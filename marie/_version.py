@@ -2,7 +2,7 @@
 
 import docarray
 
-__version__ = "5.2.2"
+__version__ = "5.2.3"
 __proto_version__ = "0.1.28"
 
 try:
