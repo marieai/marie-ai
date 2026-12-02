@@ -58,15 +58,14 @@ def init(model_path, beam=5, device="") -> Tuple[Any, Any, Any, Any, Any, Compos
     # decoder_pretrained = None
     tokenizer_dir = os.path.join(__model_path__, "assets", "gpt2")
     tokenizer_overrides = {}
-    if os.path.isdir(tokenizer_dir):
-        for name, filename in (
-            ("gpt2_encoder_json", "encoder.json"),
-            ("gpt2_vocab_bpe", "vocab.bpe"),
-        ):
-            path = os.path.join(tokenizer_dir, filename)
-            if not os.path.isfile(path):
-                raise FileNotFoundError(f"TrOCR tokenizer file not found: {path}")
-            tokenizer_overrides[name] = path
+    for name, filename in (
+        ("gpt2_encoder_json", "encoder.json"),
+        ("gpt2_vocab_bpe", "vocab.bpe"),
+    ):
+        path = os.path.join(tokenizer_dir, filename)
+        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+            raise FileNotFoundError(f"Missing or empty TrOCR tokenizer asset: {path}")
+        tokenizer_overrides[name] = path
 
     model, cfg, inference_task = fairseq.checkpoint_utils.load_model_ensemble_and_task(
         [model_path],
