@@ -4,7 +4,7 @@ description: Marie-AI - Agentic Document Intelligence Platform
 
 type: application
 version: 0.1.0
-appVersion: "5.2.4"
+appVersion: "5.2.5"
 
 keywords:
   - document-processing

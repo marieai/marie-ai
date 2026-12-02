@@ -177,9 +177,9 @@ show_help() {
     echo
     echo "Examples:"
     echo "  $0                                    # Interactive mode with default version"
-    echo "  $0 --version 5.2.4 marie-cuda        # Build CUDA image with version 5.2.4"
-    echo "  $0 -v 5.2.4 all                      # Build all images with version 5.2.4"
-    echo "  MARIE_VERSION=5.2.4 $0 marie-cuda    # Using environment variable"
+    echo "  $0 --version 5.2.5 marie-cuda        # Build CUDA image with version 5.2.5"
+    echo "  $0 -v 5.2.5 all                      # Build all images with version 5.2.5"
+    echo "  MARIE_VERSION=5.2.5 $0 marie-cuda    # Using environment variable"
 }
 
 # Select build profile
