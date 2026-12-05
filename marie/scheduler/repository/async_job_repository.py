@@ -2988,7 +2988,7 @@ class AsyncJobRepository:
                     insert_dag(DEFAULT_SCHEMA),
                     dag_id,
                     dag_name,
-                    Jsonb(plan.model_dump()),
+                    Jsonb(plan.model_dump(mode="json")),
                     work_info.soft_sla,
                     work_info.hard_sla,
                     planner,

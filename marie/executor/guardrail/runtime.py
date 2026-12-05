@@ -35,6 +35,7 @@ class GuardrailRuntime:
         full_context: Dict[str, Any] | None = None,
     ) -> GuardrailEvaluationReport:
         started_at = time.perf_counter()
+        rule_digest = spec.rule_digest()
         results: list[GuardrailResult] = []
         metric_context = {
             "input": input_data,
@@ -58,6 +59,8 @@ class GuardrailRuntime:
             spec.pass_threshold,
         )
         return GuardrailEvaluationReport(
+            rule_digest=rule_digest,
+            procedure_reference=spec.procedure_reference,
             overall_passed=overall_passed,
             overall_score=overall_score,
             individual_results=results,

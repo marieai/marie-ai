@@ -1,4 +1,5 @@
 import json
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -10,6 +11,7 @@ from marie.executor.guardrail.evaluation_executor import GuardrailEvaluationExec
 from marie.executor.guardrail.runtime import GuardrailRuntime
 from marie.query_planner.guardrail import (
     GuardrailAggregationMode,
+    GuardrailEvaluationReport,
     GuardrailExecutionSpec,
     GuardrailMetric,
     GuardrailMetricType,
@@ -45,6 +47,50 @@ async def test_runtime_uses_configured_weights() -> None:
     assert report.overall_score == pytest.approx(0.25)
     assert report.overall_passed is False
     assert report.outcome == "INVALID"
+
+
+@pytest.mark.asyncio
+async def test_runtime_reports_digest_of_the_evaluated_rule_and_reference() -> None:
+    runtime = GuardrailRuntime({})
+    reference = {
+        "tenantId": "10000000-0000-4000-8000-000000000001",
+        "indexId": "10000000-0000-4000-8000-000000000002",
+        "citation": {
+            "sourceId": "handbook",
+            "itemId": "appeals",
+            "sectionId": "1" * 64,
+            "indexedDagId": "10000000-0000-4000-8000-000000000003",
+            "sourceDigest": "2" * 64,
+        },
+    }
+    metric = {"type": "length_check", "name": "length", "params": {"min": 2, "max": 8}}
+    spec = {"metrics": [metric], "procedure_reference": reference}
+
+    async def run(config: dict, value: str = "ok") -> dict:
+        report = await runtime.evaluate(
+            GuardrailExecutionSpec.model_validate(config), value
+        )
+        return report.model_dump(mode="json", exclude_none=True)
+
+    original = await run(spec)
+    digest = original["rule_digest"]
+    assert re.fullmatch("[a-f0-9]{64}", digest)
+    assert original["procedure_reference"] == reference
+    reordered = {**metric, "params": {"max": 8, "min": 2}}
+    assert (await run({**spec, "metrics": [reordered]}, "x"))["rule_digest"] == digest
+    stricter = {**metric, "params": {"min": 3, "max": 8}}
+    assert (await run({**spec, "metrics": [stricter]}))["rule_digest"] != digest
+    revised = {
+        **reference,
+        "citation": {**reference["citation"], "sourceDigest": "3" * 64},
+    }
+    assert (await run({**spec, "procedure_reference": revised}))[
+        "rule_digest"
+    ] != digest
+    unlinked = await run({"metrics": [metric]})
+    assert "procedure_reference" not in unlinked
+    del unlinked["rule_digest"]
+    assert GuardrailEvaluationReport.model_validate(unlinked).rule_digest is None
 
 
 @pytest.mark.asyncio
@@ -108,6 +154,7 @@ async def test_executor_materializes_report_and_returns_only_report_reference() 
     report = json.loads(write.call_args.args[0].getvalue())
     assert write.call_args.args[1].startswith("s3://")
     assert write.call_args.args[2] is True
+    assert re.fullmatch("[a-f0-9]{64}", report["rule_digest"])
     assert report["overall_passed"] is True
     assert report["outcome"] == "VALID"
     assert report["individual_results"][0]["metric_name"] == "length"
