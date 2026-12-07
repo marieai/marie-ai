@@ -31,6 +31,26 @@ try:
 except:
     from unilm_models import UniLMDecoder
 
+def _load_roberta(args: Namespace) -> torch.nn.Module:
+    model = args.decoder_pretrained
+    if '-' in model:
+        model = model.replace('-', '.')
+    elif args.decoder_layers == 6:
+        model = 'roberta.base'
+    elif args.decoder_layers == 12:
+        model = 'roberta.large'
+    else:
+        raise AttributeError('Cannot determine the pre-trained model')
+
+    tokenizer_overrides = {
+        name: getattr(args, name)
+        for name in ('gpt2_encoder_json', 'gpt2_vocab_bpe')
+        if getattr(args, name, None)
+    }
+    logger.info('Load pre-trained decoder parameters from %s', model)
+    return torch.hub.load('pytorch/fairseq:main', model, **tokenizer_overrides)
+
+
 @register_model('DeiT_TR')
 @register_model('TrOCR')
 class TrOCRModel(FairseqEncoderDecoderModel):
@@ -152,34 +172,10 @@ class TrOCRModel(FairseqEncoderDecoderModel):
                 args, task.target_dictionary, args.decoder_embed_dim, args.decoder_embed_path
             )
             
-            pretrained_model = getattr(args, "decoder_pretrained", None)
-            specified = pretrained_model.find('-')!=-1
-            tokenizer_overrides = {
-                name: getattr(args, name)
-                for name in ('gpt2_encoder_json', 'gpt2_vocab_bpe')
-                if getattr(args, name, None)
-            }
-
             if 'LOCAL_RANK' in os.environ and os.environ['LOCAL_RANK'] != '0':
                 torch.distributed.barrier()
-            if specified:
-                pretrained_model = pretrained_model.replace('-', '.')
-                logger.info('Load pre-trained decoder parameters from {}'.format(pretrained_model))
-                roberta = torch.hub.load(
-                    'pytorch/fairseq:main', pretrained_model, **tokenizer_overrides
-                )
-            elif args.decoder_layers == 6:
-                logger.info('Load pre-trained decoder parameters from roberta.base')
-                roberta = torch.hub.load(
-                    'pytorch/fairseq:main', 'roberta.base', **tokenizer_overrides
-                )
-            elif args.decoder_layers == 12:
-                logger.info('Load pre-trained decoder parameters from roberta.large')                    
-                roberta = torch.hub.load(
-                    'pytorch/fairseq:main', 'roberta.large', **tokenizer_overrides
-                )
-            else:
-                raise AttributeError('Cannot determined the pre-trained model')
+
+            roberta = _load_roberta(args)
 
             if 'LOCAL_RANK' in os.environ and os.environ['LOCAL_RANK'] == '0':
                 torch.distributed.barrier()
@@ -349,24 +345,10 @@ class TrOCRModel(FairseqEncoderDecoderModel):
                 no_encoder_attn=False
             )
 
-            pretrained_model = getattr(args, "decoder_pretrained", None)
-            specified = pretrained_model.find('-')!=-1
-
             if 'LOCAL_RANK' in os.environ and os.environ['LOCAL_RANK'] != '0':
                 torch.distributed.barrier()
 
-            if specified:
-                pretrained_model = pretrained_model.replace('-', '.')
-                logger.info('Load pre-trained decoder parameters from {}'.format(pretrained_model))
-                roberta = torch.hub.load('pytorch/fairseq:main', pretrained_model)
-            elif args.decoder_layers == 6:
-                logger.info('Load pre-trained decoder parameters from roberta.base')
-                roberta = torch.hub.load('pytorch/fairseq:main', 'roberta.base')
-            elif args.decoder_layers == 12:
-                logger.info('Load pre-trained decoder parameters from roberta.large')
-                roberta = torch.hub.load('pytorch/fairseq:main', 'roberta.large')
-            else:
-                raise AttributeError('Cannot determined the pre-trained model')
+            roberta = _load_roberta(args)
 
             if 'LOCAL_RANK' in os.environ and os.environ['LOCAL_RANK'] == '0':
                 torch.distributed.barrier()
