@@ -4,91 +4,42 @@ sidebar_position: 1
 
 # Skills
 
-Marie-AI's skill system provides a filesystem-based framework for packaging domain expertise as reusable, discoverable capabilities. Skills follow the [ADK specification](https://agentskills.io) and use a progressive disclosure pattern to minimize token usage.
+A skill is a directory containing a `SKILL.md` file. The Strands `AgentSkills` plugin makes the skill's name and description available to the model. When the model calls the SDK's `skills` tool, it receives the full instructions and a list of associated resource files.
 
-## Overview
+## Create a skill
 
-Skills are multi-step capabilities stored as Markdown files with YAML frontmatter. They are organized into three tiers:
-
-| Tier | Content | Token Cost | When Loaded |
-|------|---------|------------|-------------|
-| **L1 Metadata** | Name, description, tags | ~100 tokens/skill | Always available |
-| **L2 Instructions** | Full instructions, examples | Fewer than 5,000 tokens | On demand via `load_skill` |
-| **L3 Resources** | Reference docs, scripts, templates | Varies | On demand via `load_skill_resource` |
-
-## Skill Sources
-
-Skills are discovered from two locations:
-
-| Source | Path | Writable | Purpose |
-|--------|------|----------|---------|
-| Built-in | `config/skills/` | No | Product skills shipped with Marie-AI |
-| Workspace | `.marie/skills/` | Yes | User/agent-created skills |
-
-Workspace skills take precedence over built-in skills with the same name.
-
-## Directory Structure
-
-Each skill lives in its own directory:
-
-```
-.marie/skills/
-  my-skill/
-    SKILL.md           # Required: frontmatter + instructions
-    evals/
-      evals.json       # Optional: evaluation test cases
-    references/
-      style-guide.md   # Optional: reference documentation
-    scripts/
-      helper.py        # Optional: executable scripts
-    assets/
-      template.md      # Optional: templates
-```
-
-## SKILL.md Format
+For example, create `skills/invoice-review/SKILL.md` with the following content.
 
 ```markdown
 ---
-name: my-skill
-description: What this skill does
-version: 1.0.0
-user-invokable: true
-argument-hint: <target>
-allowed-tools: Read Write Bash
-providers:
-  - openai
-  - claude
-tags:
-  - code
-  - review
+name: invoice-review
+description: Review invoice amounts and identify discrepancies.
 ---
 
-## When to Use
-
-Use this skill when you need to...
-
-## Instructions
-
-1. First, do this
-2. Then do that
-3. Finally, verify the result
-
-## Examples
-
-- Input: "Review this PR"
-- Action: Run code review checklist
+Compare the sum of the line items with the subtotal. Add taxes and discounts
+and report any difference from the printed total. Cite the relevant page.
 ```
 
-## Quick Start
+Put supporting files in `references/`, `scripts/`, or `assets/` inside the skill directory. Give the agent any tools it needs to use those resources. Skill instructions describe how to perform a task. Tool registration controls the operations the agent can execute.
+
+## Supply skills to an agent
 
 ```python
-from marie.agent.skills import toolset  # Auto-registers tools
+import os
+from pathlib import Path
 
-# Include skill tools in an agent
-agent = BaseAgent(
-    function_list=["discover_skills", "load_skill", "load_skill_resource"],
-    llm=my_llm,
+from strands import Agent
+from strands.vended_plugins.skills import AgentSkills
+
+from marie.agent.runtime import openai_model
+
+skills = AgentSkills(skills=Path("skills"))
+agent = Agent(
+    model=openai_model(os.environ["OPENAI_MODEL"]),
+    plugins=[skills],
+    callback_handler=None,
 )
+print(agent("Use the invoice-review skill to explain how to check an invoice."))
 ```
 
-See [Agent Tools](./agent-tools) for the complete API reference.
+In the Marie source checkout, `config/skills/` contains example skills for document extraction, code analysis, and retrieval. To inspect the loaded catalog, activation state, and executor settings, see [agent tools](./agent-tools.md).

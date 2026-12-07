@@ -1,7 +1,8 @@
 """Marie Agent Examples.
 
-This package contains examples demonstrating how to use the Marie Agent Framework
-for various document understanding and AI assistant tasks.
+These examples use Strands agents for document understanding and assistant tasks.
+Set OPENAI_API_KEY for model access. Set OPENAI_BASE_URL for an OpenAI-compatible
+endpoint and select its model with --model.
 
 Examples:
     - agent_simple.py: Simple starter template with basic tools

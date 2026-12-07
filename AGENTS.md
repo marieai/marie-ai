@@ -93,8 +93,8 @@ from marie.logging_core.logger import MarieLogger
 ### Agent Framework Patterns
 
 - Executors use `@requests` decorator for endpoint binding
-- Agent configs are Pydantic `BaseModel` subclasses in `marie/agent/config.py`
-- Skills follow the `agentskills.io` spec — see `marie/agent/skills/models.py`
+- Agent configs are Pydantic `BaseModel` subclasses in `marie/executor/agent/config.py`
+- Register filesystem skills with the Strands `AgentSkills` plugin (see `docs/docs/skills/agent-tools.md`).
 - Use `MarieLogger("module.name")` for logging, not `print()` or stdlib `logging`
 
 ### Configuration

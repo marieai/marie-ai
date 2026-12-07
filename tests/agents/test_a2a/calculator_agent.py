@@ -27,24 +27,28 @@ calc_skills = [
         id="add",
         name="Add Numbers",
         description="Add two numbers together",
+        tags=["arithmetic"],
         examples=["add 5 3", '{"op": "add", "a": 5, "b": 3}'],
     ),
     AgentSkill(
         id="multiply",
         name="Multiply Numbers",
         description="Multiply two numbers",
+        tags=["arithmetic"],
         examples=["multiply 5 3", '{"op": "multiply", "a": 5, "b": 3}'],
     ),
     AgentSkill(
         id="subtract",
         name="Subtract Numbers",
         description="Subtract two numbers",
+        tags=["arithmetic"],
         examples=["subtract 5 3", '{"op": "subtract", "a": 5, "b": 3}'],
     ),
     AgentSkill(
         id="divide",
         name="Divide Numbers",
         description="Divide two numbers",
+        tags=["arithmetic"],
         examples=["divide 10 2", '{"op": "divide", "a": 10, "b": 2}'],
     ),
 ]

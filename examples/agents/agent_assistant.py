@@ -52,8 +52,8 @@ Usage Examples:
     # Interactive mode
     python agent_assistant.py --tui
 
-    # With OpenAI backend
-    python agent_assistant.py --backend openai --task "Calculate 15% tip on $85"
+    # With an explicit model
+    python agent_assistant.py --model gpt-4o-mini --task "Calculate 15% tip on $85"
 
     # Debug mode - show raw LLM responses
     python agent_assistant.py --task "Calculate 15% tip on $85" --debug
@@ -66,26 +66,21 @@ import subprocess
 from datetime import datetime, timezone
 from typing import Optional
 
-from dotenv import load_dotenv
+from marie.agent.tools.base import AgentTool, ToolMetadata, ToolOutput
+from strands import Agent, tool
 
-from marie.agent import (
-    AgentTool,
-    ReactAgent,
-    ToolMetadata,
-    ToolOutput,
-    register_tool,
-)
-from utils import print_debug_response
+if __package__:
+    from .utils import create_model, print_turn
+else:
+    from utils import create_model, print_turn
 
-# Load environment variables from .env file
-load_dotenv()
 
 # =============================================================================
-# Function-Based Tools (using @register_tool decorator)
+# Function-Based Tools (using @tool decorator)
 # =============================================================================
 
 
-@register_tool("get_current_time")
+@tool
 def get_current_time(timezone_name: str = "UTC") -> str:
     """Get the current time in a specified timezone.
 
@@ -122,7 +117,7 @@ def get_current_time(timezone_name: str = "UTC") -> str:
         )
 
 
-@register_tool("calculator")
+@tool
 def calculator(expression: str) -> str:
     """Evaluate a mathematical expression safely.
 
@@ -192,7 +187,7 @@ def calculator(expression: str) -> str:
         )
 
 
-@register_tool("run_shell_command")
+@tool
 def run_shell_command(command: str, timeout: int = 30) -> str:
     """Execute a shell command and return the output.
 
@@ -260,7 +255,7 @@ def run_shell_command(command: str, timeout: int = 30) -> str:
         )
 
 
-@register_tool("read_file")
+@tool
 def read_file(file_path: str, max_lines: int = 100) -> str:
     """Read contents of a file.
 
@@ -315,7 +310,7 @@ def read_file(file_path: str, max_lines: int = 100) -> str:
         )
 
 
-@register_tool("write_file")
+@tool
 def write_file(file_path: str, content: str, append: bool = False) -> str:
     """Write content to a file.
 
@@ -497,36 +492,32 @@ class SystemInfoTool(AgentTool):
 # =============================================================================
 
 
-def create_assistant(backend: str = "marie", model: Optional[str] = None) -> ReactAgent:
+def create_assistant(model: Optional[str] = None) -> Agent:
     """Create an assistant agent with real tools.
 
     Args:
-        backend: LLM backend ("marie" or "openai")
         model: Model name to use
 
     Returns:
-        Configured ReactAgent instance.
+        Configured Strands agent.
     """
-    from utils import create_llm
-
-    llm = create_llm(backend=backend, model=model)
-
     tools = [
-        "get_current_time",
-        "calculator",
-        "run_shell_command",
-        "read_file",
-        "write_file",
+        get_current_time,
+        calculator,
+        run_shell_command,
+        read_file,
+        write_file,
         WebFetchTool(timeout=10),
         SystemInfoTool(),
     ]
 
-    return ReactAgent(
-        llm=llm,
-        function_list=tools,
+    return Agent(
+        model=create_model(model),
+        callback_handler=None,
+        tools=tools,
         name="Basic Assistant",
         description="A helpful assistant with time, calculator, file, shell, and web tools.",
-        system_message="""You are a helpful assistant with access to tools:
+        system_prompt="""You are a helpful assistant with access to tools:
 
 1. **get_current_time**: Get time in any timezone (use IANA names like "America/New_York")
 2. **calculator**: Evaluate math expressions, percentages (e.g., "15% of 85")
@@ -537,40 +528,23 @@ def create_assistant(backend: str = "marie", model: Optional[str] = None) -> Rea
 7. **system_info**: Get system information
 
 Use the appropriate tool for each task. Handle errors gracefully.""",
-        max_iterations=10,
     )
 
 
 def run_single_query(
-    query: str, backend: str = "marie", model: Optional[str] = None, debug: bool = False
-):
+    query: str, model: Optional[str] = None, debug: bool = False
+) -> None:
     """Run a single query."""
     print(f"Query: {query}")
     if debug:
-        print(f"Backend: {backend}")
         print(f"Debug: ON")
     print("-" * 60)
 
-    agent = create_assistant(backend=backend, model=model)
-    messages = [{"role": "user", "content": query}]
-
-    iteration = 0
-    for responses in agent.run(messages=messages):
-        if responses:
-            iteration += 1
-            if debug:
-                for resp in responses:
-                    print_debug_response(resp, iteration)
-
-            last = responses[-1]
-            content = (
-                last.get("content", "") if isinstance(last, dict) else last.content
-            )
-            if content:
-                print(f"\n{content}")
+    agent = create_assistant(model=model)
+    print_turn(agent, query, debug=debug, turns=10)
 
 
-def run_interactive(backend: str = "marie", debug: bool = False):
+def run_interactive(model: Optional[str] = None, debug: bool = False) -> None:
     """Run in interactive mode."""
     print("=" * 60)
     print("Basic Assistant - Interactive Mode")
@@ -580,8 +554,7 @@ def run_interactive(backend: str = "marie", debug: bool = False):
     print("Commands: 'quit', 'exit', 'clear'")
     print()
 
-    agent = create_assistant(backend=backend)
-    messages = []
+    agent = create_assistant(model=model)
 
     while True:
         try:
@@ -595,39 +568,18 @@ def run_interactive(backend: str = "marie", debug: bool = False):
         if user_input.lower() in ("quit", "exit"):
             break
         if user_input.lower() == "clear":
-            messages = []
+            agent.messages.clear()
             print("Conversation cleared.")
             continue
 
-        messages.append({"role": "user", "content": user_input})
-        print("\nAssistant: ", end="", flush=True)
-
-        iteration = 0
-        response_list = []
-        for response_list in agent.run(messages=messages):
-            if response_list:
-                iteration += 1
-                if debug:
-                    for resp in response_list:
-                        print_debug_response(resp, iteration)
-
-                last = response_list[-1]
-                content = (
-                    last.get("content", "") if isinstance(last, dict) else last.content
-                )
-                if content:
-                    print(content)
-
-        if response_list:
-            for r in response_list:
-                messages.append(r if isinstance(r, dict) else r.model_dump())
+        print_turn(agent, user_input, debug=debug, turns=10)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Basic Assistant Agent")
     parser.add_argument("--task", "-t", type=str, help="Task to run")
     parser.add_argument("--tui", action="store_true", help="Interactive mode")
-    parser.add_argument("--backend", default="marie", choices=["marie", "openai"])
+
     parser.add_argument("--model", type=str, help="Model name")
     parser.add_argument(
         "--debug", "-d", action="store_true", help="Show raw LLM responses"
@@ -636,11 +588,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.tui:
-        run_interactive(backend=args.backend, debug=args.debug)
+        run_interactive(model=args.model, debug=args.debug)
     elif args.task:
-        run_single_query(
-            args.task, backend=args.backend, model=args.model, debug=args.debug
-        )
+        run_single_query(args.task, model=args.model, debug=args.debug)
     else:
         print("Assistant Agent - Production Ready")
         print("=" * 60)
@@ -663,5 +613,5 @@ if __name__ == "__main__":
         print("  python agent_assistant.py --task 'List files here'")
         print("  python agent_assistant.py --task 'List files and show time'")
         print("  python agent_assistant.py --tui")
-        print("  python agent_assistant.py --backend openai --task '...'")
+        print("  python agent_assistant.py --model gpt-4o-mini --task '...'")
         print("  python agent_assistant.py --task '...' --debug")

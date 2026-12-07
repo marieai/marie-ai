@@ -21,23 +21,16 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
-from dotenv import load_dotenv
+from marie.agent.tools.base import AgentTool, ToolMetadata, ToolOutput
+from strands import Agent, tool
 
-from marie.agent import (
-    AgentTool,
-    ContentItem,
-    Message,
-    ReactAgent,
-    ToolMetadata,
-    ToolOutput,
-    register_tool,
-)
-
-# Load environment variables from .env file
-load_dotenv()
+if __package__:
+    from .utils import create_model, file_prompt, print_turn
+else:
+    from utils import create_model, file_prompt, print_turn
 
 
-@register_tool("image_info")
+@tool
 def image_info(image_path: str) -> str:
     """Get metadata and basic information about an image.
 
@@ -81,7 +74,7 @@ def image_info(image_path: str) -> str:
         return json.dumps({"error": str(e), "image_path": image_path})
 
 
-@register_tool("crop_image")
+@tool
 def crop_image(image_path: str, region: str, output_path: Optional[str] = None) -> str:
     """Crop a region from an image.
 
@@ -151,7 +144,7 @@ def crop_image(image_path: str, region: str, output_path: Optional[str] = None) 
         return json.dumps({"error": str(e)})
 
 
-@register_tool("resize_image")
+@tool
 def resize_image(
     image_path: str,
     width: Optional[int] = None,
@@ -219,7 +212,7 @@ def resize_image(
         return json.dumps({"error": str(e)})
 
 
-@register_tool("convert_image")
+@tool
 def convert_image(
     image_path: str, output_format: str, output_path: Optional[str] = None
 ) -> str:
@@ -420,36 +413,30 @@ class ExecutorVisionTool(AgentTool):
 # =============================================================================
 
 
-def create_vision_assistant(
-    backend: str = "marie", model: Optional[str] = None
-) -> ReactAgent:
+def create_vision_assistant(model: Optional[str] = None) -> Agent:
     """Create a vision-language assistant agent.
 
     Args:
-        backend: LLM backend ("marie", "openai")
         model: Model name (should support vision)
 
     Returns:
-        Configured ReactAgent instance.
+        Configured Strands agent.
     """
-    from utils import create_llm
-
-    llm = create_llm(backend=backend, model=model)
-
     tools = [
-        "image_info",
-        "crop_image",
-        "resize_image",
-        "convert_image",
+        image_info,
+        crop_image,
+        resize_image,
+        convert_image,
         ExecutorVisionTool(executor_name="document_analysis"),
     ]
 
-    return ReactAgent(
-        llm=llm,
-        function_list=tools,
+    return Agent(
+        model=create_model(model),
+        callback_handler=None,
+        tools=tools,
         name="Vision Assistant",
         description="A vision-language assistant for image and document analysis.",
-        system_message="""You are a vision-language AI assistant specialized in image and document analysis.
+        system_prompt="""You are a vision-language AI assistant specialized in image and document analysis.
 
 You can see and analyze images directly. You also have tools for image manipulation:
 
@@ -465,7 +452,6 @@ When analyzing images:
 3. Provide clear, detailed analysis
 
 You have direct vision capabilities - describe images before using tools.""",
-        max_iterations=10,
     )
 
 
@@ -474,36 +460,18 @@ You have direct vision capabilities - describe images before using tools.""",
 # =============================================================================
 
 
-def analyze_image(image_path: str, query: str, backend: str = "marie"):
+def analyze_image(image_path: str, query: str, model: Optional[str] = None) -> None:
     """Analyze an image with a query."""
     print(f"Image: {image_path}")
     print(f"Query: {query}")
     print("-" * 60)
 
-    agent = create_vision_assistant(backend=backend)
+    agent = create_vision_assistant(model=model)
 
-    # Create multimodal message
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {"image": image_path},
-                {"text": query},
-            ],
-        }
-    ]
-
-    for responses in agent.run(messages=messages):
-        if responses:
-            last = responses[-1]
-            content = (
-                last.get("content", "") if isinstance(last, dict) else last.content
-            )
-            if content:
-                print(content)
+    print_turn(agent, file_prompt(query, image_path))
 
 
-def run_interactive():
+def run_interactive(model: Optional[str] = None) -> None:
     """Run in interactive mode."""
     print("=" * 60)
     print("Vision Assistant - Interactive Mode")
@@ -515,8 +483,7 @@ def run_interactive():
     print("  quit          - Exit")
     print()
 
-    agent = create_vision_assistant()
-    messages = []
+    agent = create_vision_assistant(model)
     current_image = None
 
     while True:
@@ -531,43 +498,26 @@ def run_interactive():
         if user_input.lower() in ("quit", "exit"):
             break
         if user_input.lower() == "clear":
-            messages = []
+            agent.messages.clear()
             print("Conversation cleared.")
             continue
         if user_input.lower().startswith("image "):
-            current_image = user_input[6:].strip()
-            if Path(current_image).exists():
+            candidate = user_input[6:].strip()
+            if Path(candidate).is_file():
+                current_image = candidate
                 print(f"Image set: {current_image}")
             else:
-                print(f"Warning: File not found: {current_image}")
+                print(f"Warning: File not found: {candidate}")
             continue
         if user_input.lower() == "info" and current_image:
             result = image_info(current_image)
             print(result)
             continue
 
-        # Build message
-        if current_image:
-            content = [{"image": current_image}, {"text": user_input}]
-        else:
-            content = user_input
-
-        messages.append({"role": "user", "content": content})
-        print("\nAssistant: ", end="", flush=True)
-
-        response_list = []
-        for response_list in agent.run(messages=messages):
-            if response_list:
-                last = response_list[-1]
-                content = (
-                    last.get("content", "") if isinstance(last, dict) else last.content
-                )
-                if content:
-                    print(content)
-
-        if response_list:
-            for r in response_list:
-                messages.append(r if isinstance(r, dict) else r.model_dump())
+        print_turn(
+            agent,
+            file_prompt(user_input, current_image) if current_image else user_input,
+        )
 
 
 if __name__ == "__main__":
@@ -575,14 +525,14 @@ if __name__ == "__main__":
     parser.add_argument("--image", type=str, help="Path to image file")
     parser.add_argument("--query", type=str, default="Describe this image in detail.")
     parser.add_argument("--tui", action="store_true", help="Interactive mode")
-    parser.add_argument("--backend", default="marie", choices=["marie", "openai"])
+    parser.add_argument("--model", help="OpenAI-compatible model ID")
 
     args = parser.parse_args()
 
     if args.tui:
-        run_interactive()
+        run_interactive(args.model)
     elif args.image:
-        analyze_image(args.image, args.query, backend=args.backend)
+        analyze_image(args.image, args.query, model=args.model)
     else:
         print("Examples:")
         print(

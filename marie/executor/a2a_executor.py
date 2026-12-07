@@ -1,127 +1,94 @@
-"""A2A Executor for exposing Marie agents via A2A protocol.
-
-This module provides A2AMarieExecutor that wraps Marie agents and exposes
-them via the A2A protocol using the official a2a-sdk package.
-"""
-
-from __future__ import annotations
+"""Expose Strands A2A JSON-RPC through the Marie DocList gateway."""
 
 import json
-import logging
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from collections.abc import Callable
+from importlib import import_module
+from inspect import signature
+from typing import Any, Dict, Optional
 
+import httpx
+from a2a.types import AgentCard, Part, Task, TextPart
+from a2a.utils import get_text_parts, new_agent_parts_message
 from docarray import DocList
 from docarray.documents import TextDoc
+from marie.agent.runtime import openai_model
+from strands import Agent
+from strands.multiagent.a2a import A2AServer
 
-from marie.agent.a2a import AgentCardBuilder
-from marie.executor.a2a.agent_executor import A2AExecutor
-from marie.executor.a2a.sdk_executor import MarieA2AExecutor
-from marie.logging_core.logger import MarieLogger
 from marie.runtime import Executor, requests
 from marie.serve.executors import __dry_run_endpoint__
 
-if TYPE_CHECKING:
-    from marie.agent.base import BaseAgent
-
-logger = logging.getLogger(__name__)
-
 
 class A2AMarieExecutor(Executor):
-    """Marie Executor exposing agents via A2A protocol.
+    """Forward Marie gateway requests to a context-isolated Strands A2A server.
 
-    This executor wraps a Marie agent and exposes it through standard
-    A2A protocol endpoints:
-    - `/.well-known/agent.json` - Agent card discovery
-    - `/a2a` - JSON-RPC endpoint for A2A operations
-
-    Example:
-        # In executor config YAML:
-        jtype: A2AMarieExecutor
-        with:
-          agent_class: marie.agent.backends.OpenAIAgentBackend
-          agent_config:
-            name: "My Agent"
-            model: "qwen2.5-72b"
-          a2a_config:
-            url: "http://localhost:8000"
-            streaming: true
+    Provide agent_config with an OpenAI-compatible model ID, or supply a
+    factory that returns a fresh Strands Agent for the given A2A context.
     """
 
     def __init__(
         self,
-        agent_class: Optional[str] = None,
-        agent_config: Optional[Dict[str, Any]] = None,
-        a2a_config: Optional[Dict[str, Any]] = None,
-        agent: Optional["BaseAgent"] = None,
-        **kwargs,
-    ):
-        """Initialize the A2A executor.
-
-        Args:
-            agent_class: Fully qualified class name of the agent to instantiate.
-            agent_config: Configuration dict to pass to the agent constructor.
-            a2a_config: A2A-specific configuration (url, streaming, etc.).
-            agent: Pre-instantiated agent instance (alternative to agent_class).
-            **kwargs: Additional arguments for the base Executor.
-        """
+        agent_config: dict[str, Any] | None = None,
+        a2a_config: dict[str, Any] | None = None,
+        agent_factory: Callable[[str], Agent] | str | None = None,
+        agent_class: str | None = None,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
-        self.logger = MarieLogger(self.__class__.__name__)
-        self.logger.info("A2AMarieExecutor initializing")
+        config = dict(agent_config or {})
+        options = dict(a2a_config or {})
+        url = options.pop("url", "http://localhost:8000/a2a")
+        self._return_completed_message = not options.pop("streaming", True)
+        push_notifications = options.pop("push_notifications", False)
 
-        # Extract A2A config
-        a2a_config = a2a_config or {}
-        self._url = a2a_config.get("url", "http://localhost:8000")
-        self._streaming = a2a_config.get("streaming", True)
-        self._push_notifications = a2a_config.get("push_notifications", False)
-        self._version = a2a_config.get("version", "1.0.0")
+        if agent_factory is not None and agent_class is not None:
+            raise ValueError("Specify one of agent_factory and agent_class")
+        target = agent_factory if agent_factory is not None else agent_class
+        if isinstance(target, str):
+            module, _, name = target.rpartition(".")
+            target = getattr(import_module(module), name)
 
-        # Instantiate or use provided agent
-        if agent is not None:
-            self._agent = agent
-        elif agent_class:
-            self._agent = self._instantiate_agent(agent_class, agent_config or {})
-        else:
-            raise ValueError("Either agent or agent_class must be provided")
-
-        # Initialize A2A executor
-        self._a2a_executor = None
-        self._initialized = False
-
-    def _instantiate_agent(
-        self, agent_class: str, config: Dict[str, Any]
-    ) -> "BaseAgent":
-        """Dynamically instantiate an agent from class name."""
-        from marie.helper import import_class
-
-        cls = import_class(agent_class)
-        return cls(**config)
-
-    def _ensure_initialized(self) -> None:
-        """Lazy initialization of A2A executor."""
-        if self._initialized:
-            return
-
-        self._a2a_executor = A2AExecutor(
-            agent=self._agent,
-            name=getattr(self._agent, "name", None),
-            url=self._url,
-            version=self._version,
-            description=getattr(self._agent, "description", None),
-            streaming=self._streaming,
-            push_notifications=self._push_notifications,
+        class_uses_context = (
+            agent_class is not None and "context_id" in signature(target).parameters
         )
-        self._initialized = True
-        self.logger.info(
-            f"A2A executor initialized for agent: {self._a2a_executor.agent_card.name}"
+
+        def build_agent(context_id: str) -> Agent:
+            if agent_class is not None:
+                if class_uses_context:
+                    return target(**{**config, "context_id": context_id})
+                return target(**config)
+            if target is not None:
+                return target(context_id, **config)
+            settings = dict(config)
+            model_id = settings.pop("model")
+            model = openai_model(model_id, **settings.pop("model_options", {}))
+            settings.setdefault("name", "Marie Agent")
+            settings.setdefault(
+                "description", "Answers requests through the Marie gateway."
+            )
+            settings.setdefault("callback_handler", None)
+            return Agent(model=model, **settings)
+
+        self._server = A2AServer(
+            agent_factory=build_agent,
+            http_url=url,
+            serve_at_root=True,
+            version=options.pop("version", "1.0.0"),
+            enable_a2a_compliant_streaming=True,
+            **options,
         )
+        self._server.agent_card_url = url
+        self._server.capabilities.push_notifications = push_notifications
+        self._rpc_transport = httpx.ASGITransport(app=self._server.to_starlette_app())
 
     @property
-    def agent_card(self):
-        """Get the A2A agent card."""
-        self._ensure_initialized()
-        return self._a2a_executor.agent_card
+    def agent_card(self) -> AgentCard:
+        """Return the SDK-generated card advertised by the gateway."""
+        card = self._server.public_agent_card
+        card.capabilities = card.capabilities.model_copy(update={"streaming": False})
+        return card
 
-    @requests(on="/.well-known/agent.json")
+    @requests(on=["/.well-known/agent-card.json", "/.well-known/agent.json"])
     async def agent_card_endpoint(
         self,
         docs: DocList[TextDoc],
@@ -133,10 +100,7 @@ class A2AMarieExecutor(Executor):
         Returns:
             DocList containing the agent card as JSON.
         """
-        self._ensure_initialized()
-        card_json = self._a2a_executor.agent_card.model_dump(
-            by_alias=True, exclude_none=True
-        )
+        card_json = self.agent_card.model_dump(by_alias=True, exclude_none=True)
         return DocList[TextDoc]([TextDoc(text=json.dumps(card_json))])
 
     @requests(on="/a2a")
@@ -158,7 +122,6 @@ class A2AMarieExecutor(Executor):
         Returns:
             DocList containing the JSON-RPC response.
         """
-        self._ensure_initialized()
 
         # Extract request from first doc
         if not docs or not docs[0].text:
@@ -185,16 +148,51 @@ class A2AMarieExecutor(Executor):
             }
             return DocList[TextDoc]([TextDoc(text=json.dumps(error_response))])
 
-        # Handle request via SDK
-        response = await self._a2a_executor.handle_request(request)
-
-        # Convert response to JSON
-        if hasattr(response, "model_dump"):
-            response_json = response.model_dump(by_alias=True, exclude_none=True)
+        if not isinstance(request, dict):
+            response = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {
+                    "code": -32600,
+                    "message": "Expected a JSON-RPC request object",
+                },
+            }
+        elif request.get("method") in {"message/stream", "tasks/resubscribe"}:
+            response = {
+                "jsonrpc": "2.0",
+                "id": request.get("id"),
+                "error": {"code": -32004, "message": "Use the HTTP streaming endpoint"},
+            }
         else:
-            response_json = response
-
-        return DocList[TextDoc]([TextDoc(text=json.dumps(response_json))])
+            async with httpx.AsyncClient(
+                transport=self._rpc_transport, base_url="http://a2a"
+            ) as client:
+                raw_response = await client.post("/", json=request)
+                response = raw_response.json()
+            result = response.get("result")
+            if (
+                self._return_completed_message
+                and request.get("method") == "message/send"
+                and isinstance(result, dict)
+                and result.get("kind") == "task"
+                and result.get("status", {}).get("state") == "completed"
+            ):
+                # The nonstreaming gateway contract returns a Message for completed sends.
+                task = Task.model_validate(result)
+                parts = [
+                    part for artifact in task.artifacts or [] for part in artifact.parts
+                ]
+                # Plain text deltas historically form one text part, even for empty output.
+                if all(
+                    isinstance(part.root, TextPart) and part.root.metadata is None
+                    for part in parts
+                ):
+                    parts = [Part(root=TextPart(text="".join(get_text_parts(parts))))]
+                message = new_agent_parts_message(parts, task.context_id, task.id)
+                response["result"] = message.model_dump(
+                    by_alias=True, exclude_none=True
+                )
+        return DocList[TextDoc]([TextDoc(text=json.dumps(response))])
 
     @requests(on="/")
     async def default_endpoint(
@@ -204,13 +202,12 @@ class A2AMarieExecutor(Executor):
         **kwargs,
     ) -> DocList[TextDoc]:
         """Default endpoint returning agent info."""
-        self._ensure_initialized()
         info = {
-            "name": self._a2a_executor.agent_card.name,
-            "description": self._a2a_executor.agent_card.description,
-            "version": self._a2a_executor.agent_card.version,
+            "name": self.agent_card.name,
+            "description": self.agent_card.description,
+            "version": self.agent_card.version,
             "a2a_endpoint": "/a2a",
-            "agent_card_endpoint": "/.well-known/agent.json",
+            "agent_card_endpoint": "/.well-known/agent-card.json",
         }
         return DocList[TextDoc]([TextDoc(text=json.dumps(info))])
 
@@ -222,5 +219,4 @@ class A2AMarieExecutor(Executor):
         **kwargs,
     ) -> None:
         """Dry run endpoint for health checks."""
-        self._ensure_initialized()
         self.logger.debug("A2A executor dry run completed")

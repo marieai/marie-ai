@@ -7,7 +7,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from marie.agent.coordination.state import AgentWorkflowState
+    from marie.agent_workflow.state import AgentWorkflowState
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +71,13 @@ class PostgresCheckpointStore:
     async def save(self, workflow_id: str, state: AgentWorkflowState) -> None:
         await self.initialize()
         pool = await self._get_pool()
+        state_json = json.dumps(state.to_dict(), default=str)
+        if r"\u0000" in state_json:
+            # JSONB rejects NUL in strings. Preserve the escaped document and
+            # expose status for the checkpoint cleanup query.
+            state_json = json.dumps(
+                {"status": state.status.value, "escaped_state": state_json}
+            )
         await pool.execute(
             f"""
             INSERT INTO {self.qualified_table}
@@ -81,11 +88,11 @@ class PostgresCheckpointStore:
                 updated_at = CURRENT_TIMESTAMP
             """,
             workflow_id,
-            json.dumps(state.to_dict(), default=str),
+            state_json,
         )
 
     async def load(self, workflow_id: str) -> AgentWorkflowState | None:
-        from marie.agent.coordination.state import AgentWorkflowState
+        from marie.agent_workflow.state import AgentWorkflowState
 
         await self.initialize()
         pool = await self._get_pool()
@@ -95,7 +102,12 @@ class PostgresCheckpointStore:
         )
         if row is None:
             return None
-        return AgentWorkflowState.from_dict(json.loads(row["state_json"]))
+        data = row["state_json"]
+        if isinstance(data, (str, bytes, bytearray)):
+            data = json.loads(data)
+        if "escaped_state" in data:
+            data = json.loads(data["escaped_state"])
+        return AgentWorkflowState.from_dict(data)
 
     async def delete(self, workflow_id: str) -> None:
         await self.initialize()

@@ -6,7 +6,7 @@ at runtime, invoked via the marie plugin daemon over a *signed* envelope.
 
 WHAT IT DOES
   1. Builds the plugin-tool spec in the Studio `extension_tool` shape.
-  2. resolve_tools() turns it into a `PluginTool` (same path an agent uses).
+  2. resolve_executor_tools() turns it into a `PluginTool` (same path an agent uses).
   3. Connects to the daemon and HMAC-signs the runtime envelope (the daemon
      verifies it — same scheme Studio uses).
   4. Calls the tool -> prints the ToolOutput (marie-ai -> /v1/dispatch/invoke ->
@@ -29,9 +29,13 @@ daemon and run:
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
+from pathlib import Path
+from tempfile import mkdtemp
 
-from marie.agent.tools.registry import resolve_tools
+from marie.executor.agent.tools.registry import resolve_executor_tools
 from marie.plugins.agent_tool import PluginTool
 from marie.plugins.daemon_client import PluginDaemonClient
 
@@ -84,8 +88,8 @@ TOOL_ARGS = {"url": "https://example.com"}
 
 def main() -> None:
     # 1-2. Resolve the dropped tool into a PluginTool — exactly how an agent does
-    #      it via resolve_tools() (AgentExecutor(tools=[DROPPED_TOOL]) would too).
-    tools = resolve_tools([DROPPED_TOOL])
+    #      it via resolve_executor_tools() (AgentExecutor(tools=[DROPPED_TOOL]) would too).
+    tools = resolve_executor_tools([DROPPED_TOOL])
     tool = next(t for t in tools.values() if isinstance(t, PluginTool))
     print(f"resolved PluginTool: name={tool.name!r} ref={tool.spec.tool_ref!r}")
 
@@ -112,55 +116,30 @@ def main() -> None:
         spawn_local=spawn,
         env=dict(os.environ),
     )
-    # Optional: capture the call with DebugCaptureMiddleware (the agent debug
-    # middleware). In a REAL agent run you'd just do
-    #   YourAgent(tools=[DROPPED_TOOL, ...], middlewares=[DebugCaptureMiddleware(output_dir=...)])
-    # and the plugin tool is captured automatically (it's a normal AgentTool).
-    # Here there is no LLM, so we wire it manually — mirroring how
-    # BaseAgent._call_tool emits the tool.* events DebugCaptureMiddleware listens for.
-    debug_dir = os.getenv("MARIE_AGENT_DEBUG_DIR")
-    emitter = None
-    capture = None
-    if debug_dir:
-        from marie.agent.emitter import Emitter, emit_sync
-        from marie.agent.middleware.debug_capture import DebugCaptureMiddleware
-
-        emitter = Emitter()
-        capture = DebugCaptureMiddleware(output_dir=debug_dir)
-        capture.bind(emitter)
-        emit_sync(
-            emitter,
-            "tool.start",
-            {"tool_name": tool.name, "arguments": TOOL_ARGS},
-            source=tool.name,
-        )
-
     try:
         tool.bind_client(client)
-        # 4. Invoke via safe_call() — the OBSERVABLE path: it opens the OTel
-        #    `tool:<name>` span, emits start/success/finish events, logs + times
-        #    the call (visible in your tracing pipeline), then runs PluginTool.call
-        #    -> signed envelope -> /v1/dispatch/invoke -> daemon -> plugin -> SSE.
-        output = tool.safe_call(TOOL_ARGS)
+        output = asyncio.run(tool.safe_acall(TOOL_ARGS))
         print(f"ToolOutput (is_error={output.is_error}):")
         print(output.content)
 
-        if emitter is not None:
-            from marie.agent.emitter import emit_sync
-
-            emit_sync(
-                emitter,
-                "tool.error" if output.is_error else "tool.success",
-                {"tool_name": tool.name, "result": output.content[:240]},
-                source=tool.name,
+        debug_dir = os.getenv("MARIE_AGENT_DEBUG_DIR")
+        if debug_dir:
+            Path(debug_dir).mkdir(parents=True, exist_ok=True)
+            run_dir = Path(mkdtemp(prefix="plugin-tool-", dir=debug_dir))
+            artifact = run_dir / "tool.json"
+            artifact.write_text(
+                json.dumps(
+                    {
+                        "tool_name": tool.name,
+                        "arguments": TOOL_ARGS,
+                        "is_error": output.is_error,
+                        "result": output.content[:240],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
             )
-            emit_sync(
-                emitter,
-                "tool.finish",
-                {"tool_name": tool.name, "success": not output.is_error},
-                source=tool.name,
-            )
-            print(f"debug artifacts written to: {capture.debug_dir}")
+            print(f"debug artifact written to {artifact}")
     finally:
         client.close()
 

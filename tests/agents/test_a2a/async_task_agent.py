@@ -10,13 +10,13 @@ from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.apps.jsonrpc import A2AStarletteApplication
 from a2a.server.events import EventQueue
 from a2a.server.request_handlers import DefaultRequestHandler
-from a2a.server.tasks import InMemoryTaskStore
+from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
 from a2a.types import (
     AgentCapabilities,
     AgentCard,
     AgentSkill,
 )
-from a2a.utils.message import get_message_text, new_agent_text_message
+from a2a.utils.message import new_agent_text_message
 
 AGENT_NAME = "Async Task Agent"
 AGENT_VERSION = "1.0.0"
@@ -26,6 +26,7 @@ async_skill = AgentSkill(
     id="process",
     name="Async Processor",
     description="Simulates a long-running task with status updates",
+    tags=["tasks"],
     examples=["process data", "run task"],
 )
 
@@ -36,7 +37,7 @@ async_agent_card = AgentCard(
     version=AGENT_VERSION,
     default_input_modes=["text", "text/plain"],
     default_output_modes=["text", "text/plain"],
-    capabilities=AgentCapabilities(streaming=True, push_notifications=True),
+    capabilities=AgentCapabilities(streaming=True, push_notifications=False),
     skills=[async_skill],
 )
 
@@ -46,42 +47,38 @@ class AsyncTaskExecutor(AgentExecutor):
 
     def __init__(self, stage_delay: float = 2.0):
         self.stage_delay = stage_delay
-        self._cancelled = False
 
-    async def execute(
-        self, context: RequestContext, event_queue: EventQueue
-    ) -> None:
-        self._cancelled = False
-        input_text = get_message_text(context.message) if context.message else ""
-
-        stages = ["Initializing", "Processing", "Validating", "Finalizing"]
-
-        await event_queue.enqueue_event(
-            new_agent_text_message(f"Starting task with input: {input_text}")
+    async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
+        updater = TaskUpdater(event_queue, context.task_id, context.context_id)
+        await updater.submit(
+            new_agent_text_message(
+                f"Starting task with input: {context.get_user_input()}",
+                context.context_id,
+                context.task_id,
+            )
         )
-
+        stages = ["Initializing", "Processing", "Validating", "Finalizing"]
         for i, stage in enumerate(stages, 1):
-            if self._cancelled:
-                await event_queue.enqueue_event(
-                    new_agent_text_message(f"Task cancelled during {stage}")
+            await updater.start_work(
+                new_agent_text_message(
+                    f"Status: {stage} ({i}/{len(stages)})",
+                    context.context_id,
+                    context.task_id,
                 )
-                return
-
-            await event_queue.enqueue_event(
-                new_agent_text_message(f"Status: {stage} ({i}/{len(stages)})")
             )
             await asyncio.sleep(self.stage_delay)
-
-        await event_queue.enqueue_event(
-            new_agent_text_message("Task completed successfully")
+        await updater.complete(
+            new_agent_text_message(
+                "Task completed successfully", context.context_id, context.task_id
+            )
         )
 
-    async def cancel(
-        self, context: RequestContext, event_queue: EventQueue
-    ) -> None:
-        self._cancelled = True
-        await event_queue.enqueue_event(
-            new_agent_text_message("Task cancelled by user")
+    async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
+        updater = TaskUpdater(event_queue, context.task_id, context.context_id)
+        await updater.cancel(
+            new_agent_text_message(
+                "Task cancelled by user", context.context_id, context.task_id
+            )
         )
 
 

@@ -4,9 +4,9 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 import pytest
+from marie.agent.tools import ToolOutput
 from pydantic import BaseModel
 
-from marie.agent.tools import ToolOutput
 from marie.executor.agent.tools.component import ComponentTool
 
 
@@ -447,27 +447,13 @@ class TestComponentToolSchemaGeneration:
         assert tool.metadata.fn_schema is CustomInput
 
 
-class TestComponentToolMetadata:
-    """Tests for tool metadata generation."""
+def test_component_tool_publishes_native_schema():
+    component = SimpleComponent()
+    spec = ComponentTool.from_component(component).tool_spec
 
-    def test_openai_tool_format(self):
-        """Should generate valid OpenAI tool format."""
-        component = SimpleComponent()
-        tool = ComponentTool.from_component(component)
-
-        openai_tool = tool.to_openai_tool()
-
-        assert openai_tool["type"] == "function"
-        assert openai_tool["function"]["name"] == "simple_component"
-        assert "parameters" in openai_tool["function"]
-
-    def test_function_definition(self):
-        """Should generate function definition."""
-        component = SimpleComponent()
-        tool = ComponentTool.from_component(component)
-
-        definition = tool.get_function_definition()
-
-        assert definition["name"] == "simple_component"
-        assert "description" in definition
-        assert "parameters" in definition
+    assert spec["name"] == "simple_component"
+    assert spec["description"]
+    schema = spec["inputSchema"]["json"]
+    assert schema["properties"]["text"]["type"] == "string"
+    assert schema["properties"]["uppercase"]["default"] is False
+    assert schema["required"] == ["text"]

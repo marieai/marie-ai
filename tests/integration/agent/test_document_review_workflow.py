@@ -1,8 +1,11 @@
 """Integration tests for the document review workflow example."""
 
 import json
+from collections.abc import AsyncIterator
+from typing import Any
 
 import pytest
+from strands.models import Model
 
 from examples.agents.document_review_workflow import (
     SAMPLE_REQUESTS,
@@ -12,7 +15,6 @@ from examples.agents.document_review_workflow import (
     SpecialistFinding,
     run_document_review_workflow,
 )
-from marie.agent.message import Message
 
 
 @pytest.mark.asyncio
@@ -40,22 +42,47 @@ async def test_risky_request_is_escalated():
     assert decision.missing_evidence
 
 
-class FakeLLM:
-    def __init__(self, payloads: list[dict]):
+class ScriptedModel(Model):
+    def __init__(self, payloads: list[dict]) -> None:
         self.payloads = payloads
         self.calls = 0
 
-    async def achat(self, messages, functions=None, extra_generate_cfg=None):
-        del messages, functions, extra_generate_cfg
+    def get_config(self) -> dict:
+        return {"model_id": "document-review-test"}
+
+    def update_config(self, **kwargs: Any) -> None:
+        raise NotImplementedError
+
+    def structured_output(self, **kwargs: Any) -> AsyncIterator[dict]:
+        raise NotImplementedError
+
+    async def stream(
+        self, messages: list, tool_specs: list, system_prompt: str, **kwargs: Any
+    ) -> AsyncIterator[dict]:
         payload = self.payloads[self.calls]
         self.calls += 1
-        return Message.assistant(json.dumps(payload))
+        yield {"messageStart": {"role": "assistant"}}
+        yield {
+            "contentBlockStart": {
+                "start": {
+                    "toolUse": {
+                        "toolUseId": str(self.calls),
+                        "name": tool_specs[0]["name"],
+                    }
+                }
+            }
+        }
+        yield {
+            "contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(payload)}}}
+        }
+        yield {"contentBlockStop": {}}
+        yield {"messageStop": {"stopReason": "tool_use"}}
 
 
 @pytest.mark.asyncio
-async def test_live_mode_returns_structured_decision_with_fake_llm():
+async def test_live_mode_returns_structured_decision_with_strands_model():
     request = SAMPLE_REQUESTS["safe"].model_copy(deep=True)
-    fake_llm = FakeLLM(
+    model = ScriptedModel(
         [
             SpecialistFinding(
                 specialist="extraction",
@@ -119,11 +146,11 @@ async def test_live_mode_returns_structured_decision_with_fake_llm():
         ]
     )
 
-    workflow = DocumentReviewWorkflow(mode="live", llm=fake_llm)
+    workflow = DocumentReviewWorkflow(mode="live", llm=model)
     decision = await workflow.run(request)
 
     assert decision.decision == "approve"
     assert decision.selected_specialists == ["extraction", "policy", "risk", "history"]
     assert len(decision.specialist_findings) == 4
     assert len(decision.debate) == 2
-    assert fake_llm.calls == 7
+    assert model.calls == 7

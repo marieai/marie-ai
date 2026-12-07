@@ -7,12 +7,12 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, TypeVar
 
-from marie.agent.agents import ReactAgent
-from marie.agent.llm import OpenAICompatibleWrapper
-from marie.agent.messages import ContentItem, Message
+from marie.agent.runtime import openai_model
 from marie.agent.tools.filesystem import FileReadTool
 from marie.engine.output_parser import parse_json_markdown
 from pydantic import BaseModel
+from strands import Agent
+from strands.types.content import ContentBlock
 
 from marie_longextract.agents.repair import (
     PageLeafRepairDecision,
@@ -207,8 +207,8 @@ def _previous_string_values(
     return values
 
 
-def _image_content(asset_dir: Path, page_number: int) -> list[ContentItem]:
-    content: list[ContentItem] = []
+def _image_content(asset_dir: Path, page_number: int) -> list[ContentBlock]:
+    content: list[ContentBlock] = []
     for label, number in (
         ('Previous page image', page_number - 1),
         ('Current page image', page_number),
@@ -216,30 +216,23 @@ def _image_content(asset_dir: Path, page_number: int) -> list[ContentItem]:
     ):
         path = asset_dir / 'frames' / f'{number:05d}.png'
         if path.exists():
-            content.extend((ContentItem(text=label), ContentItem(image=str(path))))
+            content.extend(
+                (
+                    {"text": label},
+                    {
+                        "image": {
+                            "format": "png",
+                            "source": {"bytes": path.read_bytes()},
+                        }
+                    },
+                )
+            )
     return content
 
 
 def _normalize_api_base(api_base: str) -> str:
     value = api_base.rstrip('/')
     return value if value.endswith('/v1') else f'{value}/v1'
-
-
-def _collect_agent_response(agent: ReactAgent, messages: list[dict[str, Any]]) -> str:
-    final_text = ''
-    for responses in agent.run(messages):
-        for response in responses:
-            message = Message.model_validate(response)
-            if (
-                message.role == 'assistant'
-                and message.text_content
-                and not message.function_call
-                and not message.tool_calls
-            ):
-                final_text = message.text_content
-    if not final_text:
-        raise ValueError('Agent returned no final response')
-    return final_text
 
 
 async def _run_direct_agent(
@@ -257,55 +250,41 @@ async def _run_direct_agent(
     use_file_tools: bool,
     request_timeout_seconds: float,
 ) -> _DecisionT:
-    function_list = [FileReadTool(root_dir=asset_dir)] if use_file_tools else None
-    agent = ReactAgent(
-        llm=OpenAICompatibleWrapper(
-            model=model,
+    agent = Agent(
+        model=openai_model(
+            model,
             base_url=_normalize_api_base(api_base),
             api_key=api_key,
-            tool_call_format='auto',
             timeout=request_timeout_seconds,
             max_retries=0,
+            params={"temperature": 0.0, "max_tokens": max_tokens},
         ),
-        function_list=function_list,
-        system_message=system_message,
-        max_iterations=max_iterations,
-        extra_generate_cfg={'temperature': 0.0, 'max_tokens': max_tokens},
+        tools=[FileReadTool(root_dir=asset_dir)] if use_file_tools else [],
+        system_prompt=system_message,
+        callback_handler=None,
     )
     schema = json.dumps(output_model.model_json_schema(), separators=(',', ':'))
-    content = [
-        ContentItem(
-            text=(
-                f'{prompt}\n\nReturn only one JSON object matching this JSON '
-                f'Schema. Do not include commentary.\n{schema}'
-            )
-        ),
+    user_input: str | list[ContentBlock] = [
+        {
+            "text": f"{prompt}\n\nReturn only one JSON object matching this JSON Schema. "
+            f"Do not include commentary.\n{schema}"
+        },
         *_image_content(asset_dir, page_number),
     ]
-    messages = [Message.user(content).model_dump()]
     validation_error: Exception | None = None
     for _attempt in range(3):
-        response_text = await asyncio.wait_for(
-            asyncio.to_thread(
-                _collect_agent_response,
-                agent,
-                messages,
-            ),
+        response = await asyncio.wait_for(
+            agent.invoke_async(user_input, limits={"turns": max_iterations}),
             timeout=request_timeout_seconds,
         )
         try:
-            payload = parse_json_markdown(response_text)
+            payload = parse_json_markdown(str(response))
             return output_model.model_validate(payload)
-        except Exception as error:
+        except (ValueError, TypeError) as error:
             validation_error = error
-            messages.extend(
-                [
-                    Message.assistant(response_text).model_dump(),
-                    Message.user(
-                        'The previous final answer did not satisfy the required JSON '
-                        f'object schema: {error}. Return a corrected JSON object only.'
-                    ).model_dump(),
-                ]
+            user_input = (
+                'The previous final answer did not satisfy the required JSON '
+                f'object schema: {error}. Return a corrected JSON object only.'
             )
     raise ValueError(
         'Agent did not return valid structured output'

@@ -135,7 +135,7 @@ dependencies = [
     "jsonpath-ng",
     "clickhouse-driver==0.2.10",
     "python-dotenv",
-    "a2a-sdk>=0.3.9",
+    "a2a-sdk>=0.3.9,<0.4",
     "beautifulsoup4>=4.12.3",
     "pillow-heif",
     "pdf2image",
@@ -154,7 +154,7 @@ dependencies = [
     "marie-kernel",
     "marie-extension",
     "marie-instrumentation",
-    "marie-agent",
+    "marie-agent[openai]",
     "marie-engine",
     "marie-registry",
     "marie-wasm",
@@ -164,6 +164,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+agent-reviews = ["PyJWT[crypto]>=2.13.0,<3"]
+agent-a2a-server = ["strands-agents[a2a]>=1.69.0,<2"]
 cu130 = [
     "vllm==0.23.1rc1.dev737+g11840796b",
     "transformers==5.13.0",
@@ -209,6 +211,7 @@ version = { attr = "marie._version.__version__" }
 namespaces = true
 include = [
     "hubble*",
+    "deploy.firecracker",
     "marie*",
     "marie_server*",
 ]

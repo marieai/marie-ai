@@ -6,172 +6,103 @@ sidebar_position: 9
 
 Marie AI supports Google's Agent-to-Agent (A2A) protocol for bidirectional agent interoperability. This enables Marie agents to communicate with external A2A-compatible agents and expose Marie agents to external systems.
 
-## Overview
-
-The A2A integration provides:
-
-- **Server Mode**: Expose Marie agents to external A2A clients via standard endpoints
-- **Client Mode**: Call external A2A agents from Marie workflows
-- **Discovery**: Automatic agent capability detection via `/.well-known/agent.json`
-- **Streaming**: Real-time SSE responses for long-running tasks
-
-```text
-┌─────────────────────────────────────────────────────────────────────────┐
-│                          A2A Architecture                                │
-├─────────────────────────────────────────────────────────────────────────┤
-│                                                                          │
-│   External A2A Agents          Marie AI Platform          Marie Agents   │
-│   ┌─────────────────┐         ┌──────────────────┐      ┌────────────┐  │
-│   │ Google ADK      │◀───────▶│                  │◀────▶│ ReactAgent │  │
-│   │ Agent           │         │   A2AExecutor    │      └────────────┘  │
-│   └─────────────────┘         │                  │      ┌────────────┐  │
-│   ┌─────────────────┐         │   - Agent Card   │◀────▶│ Planning   │  │
-│   │ Other A2A       │◀───────▶│   - JSON-RPC     │      │ Agent      │  │
-│   │ Services        │         │   - SSE Streaming│      └────────────┘  │
-│   └─────────────────┘         └──────────────────┘      ┌────────────┐  │
-│                                       ▲                  │ Custom     │  │
-│                                       │                  │ Agents     │  │
-│                               ┌───────┴───────┐         └────────────┘  │
-│                               │  A2AClient    │                          │
-│                               │  - Discovery  │                          │
-│                               │  - Messaging  │                          │
-│                               │  - Tasks      │                          │
-│                               └───────────────┘                          │
-└─────────────────────────────────────────────────────────────────────────┘
-```
+The Strands A2A server exposes a native agent over HTTP. Clients use the
+official A2A SDK to discover the agent card, negotiate streaming and track
+tasks. Marie deployments can also send JSON-RPC through the DocList gateway.
 
 ## Quick Start
 
 ### Exposing a Marie Agent via A2A
 
-```python
-from marie.agent import ReactAgent
-from marie.agent.a2a import A2AExecutor
-from marie.agent.llm_wrapper import OpenAICompatibleWrapper
-
-# Create your Marie agent
-llm = OpenAICompatibleWrapper(model="gpt-4o-mini")
-agent = ReactAgent(
-    llm=llm,
-    name="WeatherBot",
-    description="Provides weather information",
-)
-
-# Wrap with A2A executor
-executor = A2AExecutor(
-    agent=agent,
-    url="http://localhost:8000",
-    version="1.0.0",
-)
-
-# Start the server (using FastAPI/Starlette)
-app = executor.create_app()
-
-# Agent card available at: http://localhost:8000/.well-known/agent.json
-# A2A endpoint at: http://localhost:8000/a2a
-```
-
-### Calling an External A2A Agent
+Install `marie-agent[openai]` and `strands-agents[a2a]` and set `OPENAI_API_KEY`
+for the model. The SDK serves the agent card at `/.well-known/agent-card.json`
+and accepts JSON-RPC requests at `/`.
 
 ```python
-from marie.agent.a2a import A2AClient
+from strands import Agent
+from strands.multiagent.a2a import A2AServer
 
-async def call_external_agent():
-    # Discover and connect to external agent
-    async with await A2AClient.from_url("http://external-agent:9000") as client:
-        # Send a message and get response
-        result = await client.send_message("What's the weather in Tokyo?")
-        print(result)
+from marie.agent.runtime import openai_model
 
-        # Or stream responses
-        async for event in client.stream_message("Count from 1 to 10"):
-            print(event)
+def make_agent(context_id: str) -> Agent:
+    return Agent(
+        model=openai_model("gpt-4o-mini"),
+        name="WeatherBot",
+        description="Explain weather terms and forecasts.",
+        system_prompt="Explain weather terms and forecasts.",
+        callback_handler=None,
+    )
+
+server = A2AServer(
+    agent_factory=make_agent,
+    http_url="http://localhost:8000",
+    enable_a2a_compliant_streaming=True,
+)
+app = server.to_starlette_app()
+
+if __name__ == "__main__":
+    server.serve(host="0.0.0.0", port=8000)
 ```
 
-### Using External Agents as Tools
+### Call an external agent
+
+Install `marie-agent[a2a]` for the compatible Python client dependencies.
+`ClientFactory.connect` fetches the agent card, chooses a transport and
+creates a client. Use `streaming=False` for a single blocking response. The
+client yields either a message or a pair containing the current task and its
+latest update.
 
 ```python
-from marie.agent import ReactAgent
-from marie.agent.tools import A2ARemoteAgentTool
+import httpx
+from a2a.client import ClientConfig, ClientFactory, create_text_message_object
+from a2a.types import Message
+from a2a.utils import get_artifact_text, get_message_text
 
-# Create a tool that delegates to an external agent
-weather_tool = A2ARemoteAgentTool(
-    name="weather_agent",
-    description="Gets weather information from external service",
-    agent_url="http://weather-service:9000",
-)
-
-# Use in your agent
-agent = ReactAgent(
-    llm=llm,
-    name="AssistantBot",
-    function_list=[weather_tool],
-)
+async def call_external_agent(url: str, question: str) -> str:
+    async with httpx.AsyncClient(timeout=60) as http:
+        config = ClientConfig(httpx_client=http, streaming=False)
+        client = await ClientFactory.connect(url, client_config=config)
+        async for event in client.send_message(create_text_message_object(content=question)):
+            if isinstance(event, Message):
+                return get_message_text(event)
+            task, _ = event
+            if task.artifacts:
+                return "".join(get_artifact_text(a, delimiter="") for a in task.artifacts)
+            if task.status.message:
+                return get_message_text(task.status.message)
+            raise RuntimeError(f"Task {task.id} ended in {task.status.state.value}")
+    raise RuntimeError("The remote agent returned no response")
 ```
 
-## Components
+For a stateful conversation, set `message.context_id` to the same value on
+subsequent messages. Give independent conversations distinct context IDs.
+The Strands examples show how to expose this call as a tool.
+[Remote agents as tools](./a2a-examples.md#call-a-remote-agent-from-a-strands-tool)
 
-| Component | Description |
-|-----------|-------------|
-| `A2AExecutor` | Wraps Marie agents for A2A protocol exposure |
-| `A2AClient` | Client for calling external A2A agents |
-| `A2AAgentDiscovery` | Discovers and caches agent cards |
-| `AgentRegistry` | Named registry for managing multiple external agents |
-| `A2ARemoteAgentTool` | Use external A2A agents as tools in Marie agents |
+## Marie gateway configuration
 
-## Protocol Support
-
-Marie's A2A implementation supports:
-
-| Feature | Status |
-|---------|--------|
-| Agent Card Discovery | ✅ Full support |
-| JSON-RPC 2.0 | ✅ Full support |
-| Message Send | ✅ Full support |
-| Message Stream (SSE) | ✅ Full support |
-| Task Management | ✅ Full support |
-| Push Notifications | ⚠️ Partial |
-| Authentication | ⚠️ Basic |
-
-## Configuration
-
-### Environment Variables
-
-```bash
-# Default timeout for A2A requests (seconds)
-A2A_REQUEST_TIMEOUT=60
-
-# Default timeout for streaming requests (seconds)
-A2A_STREAM_TIMEOUT=300
-
-# Cache TTL for discovered agent cards (seconds)
-A2A_DISCOVERY_CACHE_TTL=3600
-```
-
-### YAML Configuration
+In a Marie deployment, `A2AMarieExecutor` forwards the gateway's DocList JSON
+payloads to the Strands server. Clients discover the gateway card at
+`/.well-known/agent-card.json` or the legacy `/.well-known/agent.json`.
+The card advertises `streaming: false`, so the default SDK client sends
+`message/send` to `/a2a`. For SSE, connect to the native Strands HTTP server.
+A custom `agent_factory(context_id, **agent_config)` can build each context’s
+agent. The `agent_class` option also accepts a fully qualified Strands agent
+class and passes `context_id` when its constructor declares it.
 
 ```yaml
-# config/a2a.yml
-a2a:
-  server:
-    enabled: true
-    host: 0.0.0.0
-    port: 8000
-
-  client:
-    default_timeout: 60
-    stream_timeout: 300
-
-  discovery:
-    cache_ttl: 3600
-    auto_refresh: true
-
-  agents:
-    - name: weather-service
-      url: http://weather:9000
-    - name: calculator
-      url: http://calc:9001
+jtype: A2AMarieExecutor
+with:
+  agent_config:
+    model: gpt-4o-mini
+    name: WeatherBot
+    description: Explain weather terms and forecasts.
+  a2a_config:
+    url: http://localhost:8000/a2a
 ```
+
+By default, the gateway returns the SDK `Task` for a blocking send.
+Set `a2a_config.streaming: false` to receive a `Message` when the send completes.
 
 ## Studio Integration
 
@@ -231,20 +162,11 @@ For streaming-capable agents, the test interface shows real-time task status upd
 - Review agent capabilities before integrating into workflows
 - Test agents with sample messages before production use
 
-## Message Conversion Layer
+## Messages
 
-When integrating with Marie's agent system, A2A messages are automatically converted:
-
-| Marie Message | A2A Message |
-|---------------|-------------|
-| `role: "user"` | `role: "user"` |
-| `role: "assistant"` | `role: "agent"` |
-| `role: "system"` | `role: "user"` (with metadata) |
-| `role: "tool"` | `role: "agent"` (with data part) |
-| `content: str` | `parts: [TextPart]` |
-| `content: [ContentItem]` | `parts: [TextPart \| FilePart \| DataPart]` |
-
-This conversion is handled automatically by the `MessageConverter` class.
+Strands converts incoming A2A parts into model content. With compliant streaming
+enabled, generated text arrives as artifact updates followed by the final task
+state. Each context has its own agent and conversation history.
 
 ## Next Steps
 

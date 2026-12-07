@@ -17,7 +17,8 @@ $$
     SELECT j.id, r.ord
     FROM {schema}.job j
     JOIN requested r ON r.id = j.id
-    WHERE j.state IN ('created', 'retry')
+    WHERE j.policy IS DISTINCT FROM 'durable_invoice_review'
+      AND j.state IN ('created', 'retry')
       AND (_name IS NULL OR j.name = _name)
       AND (j.lease_expires_at IS NULL OR j.lease_expires_at <= now())
     ORDER BY r.ord

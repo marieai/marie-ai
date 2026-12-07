@@ -18,18 +18,22 @@ Endpoints:
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
-from marie.agent.coordination.state import AgentWorkflowStatus
+from marie.agent_workflow.message import AgentMessageType
+from marie.agent_workflow.state import AgentWorkflowStatus, create_workflow_state
 from marie.logging_core.logger import MarieLogger
 
 if TYPE_CHECKING:
-    from marie.agent.base import BaseAgent
-    from marie.agent.coordination import (
+    from strands import Agent
+
+    from marie.agent_workflow import (
         AuditLogger,
         CheckpointStore,
         WorkflowCoordinator,
@@ -223,6 +227,13 @@ class AgentWorkflowSSEEvent(BaseModel):
 # -------------------------------------------------------------------------
 
 
+@dataclass
+class _RunningWorkflow:
+    coordinator: WorkflowCoordinator
+    task: asyncio.Task[None]
+    goal: str
+
+
 class AgentWorkflowRouter:
     """Router for agent workflow coordination API endpoints.
 
@@ -247,7 +258,7 @@ class AgentWorkflowRouter:
         self,
         checkpoint_store: Optional["CheckpointStore"] = None,
         audit_logger: Optional["AuditLogger"] = None,
-        agent_registry: Optional[Dict[str, "BaseAgent"]] = None,
+        agent_registry: Optional[Dict[str, Callable[[], "Agent"]]] = None,
     ):
         """Initialize workflow router.
 
@@ -259,7 +270,7 @@ class AgentWorkflowRouter:
         self._checkpoint_store = checkpoint_store
         self._audit_logger = audit_logger
         self._agent_registry = agent_registry or {}
-        self._active_workflows: Dict[str, "WorkflowCoordinator"] = {}
+        self._active_workflows: Dict[str, _RunningWorkflow] = {}
         self._event_subscribers: Dict[str, asyncio.Queue] = {}
 
     async def start_workflow(
@@ -276,9 +287,10 @@ class AgentWorkflowRouter:
         Returns:
             StartAgentWorkflowResponse with workflow ID and status
         """
-        from marie.agent.config import CoordinationConfig
-        from marie.agent.coordination import WorkflowCoordinator
-        from marie.agent.message import Message
+        from strands.types.content import Messages
+
+        from marie.agent_workflow import WorkflowCoordinator
+        from marie.executor.agent.config import CoordinationConfig
 
         workflow_id = f"wf-{uuid.uuid4().hex[:12]}"
 
@@ -291,30 +303,56 @@ class AgentWorkflowRouter:
             timeout=config_dict.get("timeout", 30.0),
         )
 
-        # Create coordinator
+        if not request.agents:
+            raise ValueError("Workflow requires at least one agent")
+        unknown = sorted(set(request.agents).difference(self._agent_registry))
+        if unknown:
+            raise ValueError(f"Unknown workflow agents: {', '.join(unknown)}")
+        if (
+            request.initial_agent is not None
+            and request.initial_agent not in request.agents
+        ):
+            raise ValueError(f"Initial agent '{request.initial_agent}' is not selected")
+        # Metadata is forwarded as invocation kwargs through the coordinator and step runner.
+        reserved = {
+            "self",
+            "messages",
+            "workflow_id",
+            "goal",
+            "initial_agent",
+            "session_id",
+            "user_id",
+            "step",
+            "agent_name",
+            "create_agent",
+            "timeout",
+        }
+        collisions = sorted(reserved.intersection(request.metadata or {}))
+        if collisions:
+            raise ValueError(
+                f"Metadata contains reserved workflow arguments: {', '.join(collisions)}"
+            )
+        selected_agents = {name: self._agent_registry[name] for name in request.agents}
+
         coordinator = WorkflowCoordinator(
             config,
+            agent_factories=selected_agents,
             checkpoint_store=self._checkpoint_store,
             audit_logger=self._audit_logger,
         )
 
-        # Add requested agents
-        for agent_name in request.agents:
-            if agent_name in self._agent_registry:
-                coordinator.add_agent(self._agent_registry[agent_name])
-            else:
-                logger.warning(f"Agent '{agent_name}' not found in registry")
-
-        # Store active workflow
-        self._active_workflows[workflow_id] = coordinator
-
         # Build messages
-        messages = [
-            Message(**msg) if isinstance(msg, dict) else msg for msg in request.messages
-        ] or [Message.user(request.goal)]
+        messages: Messages = [
+            {
+                "role": item["role"],
+                "content": [{"text": item["content"]}]
+                if isinstance(item["content"], str)
+                else item["content"],
+            }
+            for item in request.messages
+        ] or [{"role": "user", "content": [{"text": request.goal}]}]
 
-        # Start workflow in background
-        asyncio.create_task(
+        task = asyncio.create_task(
             self._run_workflow(
                 workflow_id=workflow_id,
                 coordinator=coordinator,
@@ -325,6 +363,9 @@ class AgentWorkflowRouter:
                 session_id=request.session_id,
                 user_id=request.user_id,
             )
+        )
+        self._active_workflows[workflow_id] = _RunningWorkflow(
+            coordinator, task, request.goal
         )
 
         return StartAgentWorkflowResponse(
@@ -345,6 +386,7 @@ class AgentWorkflowRouter:
         user_id: Optional[str] = None,
     ) -> None:
         """Execute workflow and broadcast events."""
+        started = time.perf_counter()
         try:
             # Broadcast start event
             await self._broadcast_event(
@@ -366,26 +408,43 @@ class AgentWorkflowRouter:
                 **(metadata or {}),
             )
 
-            # Broadcast completion
+            state = result.workflow_state
+            if state is None:
+                raise RuntimeError("Workflow returned without a terminal state")
+            status = state.status
+            data = {
+                "status": status.value,
+                "total_steps": len(result.results),
+                "duration_ms": result.total_duration_ms,
+            }
+            if status == AgentWorkflowStatus.FAILED and state.errors:
+                data["error"] = state.errors[-1]
             await self._broadcast_event(
                 AgentWorkflowSSEEvent(
-                    event_type="workflow_completed",
+                    event_type=f"workflow_{status.value}",
                     workflow_id=workflow_id,
-                    data={
-                        "status": AgentWorkflowStatus.COMPLETED.value,
-                        "total_steps": len(result.results),
-                        "duration_ms": result.total_duration_ms,
-                    },
+                    data=data,
                 )
             )
 
         except Exception as e:
             logger.error(f"Workflow {workflow_id} failed: {e}")
+            state = coordinator.state
+            mailbox = state.mailbox if state else []
+            total_steps = sum(
+                msg.msg_type in (AgentMessageType.RESULT, AgentMessageType.ERROR)
+                for msg in mailbox
+            )
             await self._broadcast_event(
                 AgentWorkflowSSEEvent(
                     event_type="workflow_failed",
                     workflow_id=workflow_id,
-                    data={"error": str(e)},
+                    data={
+                        "status": AgentWorkflowStatus.FAILED.value,
+                        "error": str(e),
+                        "total_steps": total_steps,
+                        "duration_ms": (time.perf_counter() - started) * 1000,
+                    },
                 )
             )
 
@@ -412,18 +471,16 @@ class AgentWorkflowRouter:
         """
         # Check active workflows first
         if workflow_id in self._active_workflows:
-            coordinator = self._active_workflows[workflow_id]
+            coordinator = self._active_workflows[workflow_id].coordinator
             state = coordinator.state
 
             if state:
                 agents_info = []
-                for agent in coordinator.agents:
+                for name in coordinator.agent_factories:
                     agent_info = AgentStatusInfo(
-                        name=agent.name,
+                        name=name,
                         status=(
-                            "completed"
-                            if agent.name in state.step_history
-                            else "pending"
+                            "completed" if name in state.step_history else "pending"
                         ),
                     )
                     agents_info.append(agent_info)
@@ -478,8 +535,8 @@ class AgentWorkflowRouter:
         workflows = []
 
         # Active workflows
-        for wf_id, coordinator in self._active_workflows.items():
-            state = coordinator.state
+        for wf_id, run in self._active_workflows.items():
+            state = run.coordinator.state
             if state:
                 if status is None or state.status.value == status:
                     workflows.append(
@@ -547,22 +604,26 @@ class AgentWorkflowRouter:
         Raises:
             ValueError: If workflow not found or not running
         """
-        if workflow_id not in self._active_workflows:
+        run = self._active_workflows.get(workflow_id)
+        if run is None or run.task.done() or run.task.cancelling():
             raise ValueError(f"Workflow '{workflow_id}' not found or not running")
 
-        coordinator = self._active_workflows[workflow_id]
-        if coordinator.state:
-            coordinator.state.cancel()
-
-        # Remove from active
-        del self._active_workflows[workflow_id]
+        run.task.cancel()
+        await asyncio.gather(run.task, return_exceptions=True)
+        if not run.task.cancelled():
+            raise ValueError(f"Workflow '{workflow_id}' finished before cancellation")
+        self._active_workflows.pop(workflow_id, None)
+        state = run.coordinator.state or create_workflow_state(run.goal, workflow_id)
+        state.cancel()
+        if self._checkpoint_store:
+            await self._checkpoint_store.save(workflow_id, state)
 
         # Broadcast cancellation
         await self._broadcast_event(
             AgentWorkflowSSEEvent(
                 event_type="workflow_cancelled",
                 workflow_id=workflow_id,
-                data={"cancelled_by": user_id},
+                data={"status": state.status.value, "cancelled_by": user_id},
             )
         )
 
@@ -640,7 +701,7 @@ class AgentWorkflowRouter:
         entries = []
 
         if self._audit_logger:
-            from marie.agent.coordination.audit import AuditEventType
+            from marie.agent_workflow.audit import AuditEventType
 
             type_filter = None
             if event_type:
@@ -786,7 +847,7 @@ class AgentWorkflowRouter:
 def create_agent_workflow_router(
     checkpoint_store: Optional["CheckpointStore"] = None,
     audit_logger: Optional["AuditLogger"] = None,
-    agent_registry: Optional[Dict[str, Any]] = None,
+    agent_registry: Optional[Dict[str, Callable[[], "Agent"]]] = None,
     prefix: str = "",
 ):
     """Create FastAPI router for agent workflow coordination API.
@@ -833,7 +894,10 @@ def create_agent_workflow_router(
             user_id: str = Depends(get_current_user),
         ):
             """Start a new agent workflow execution."""
-            return await workflow_router.start_workflow(request, user_id)
+            try:
+                return await workflow_router.start_workflow(request, user_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         @api_router.get("", response_model=ListAgentWorkflowsResponse)
         async def list_workflows(
@@ -884,7 +948,7 @@ def create_agent_workflow_router(
                 queue = await workflow_router.subscribe(subscriber_id)
                 try:
                     # Send initial connection event
-                    yield f"event: connected\ndata: {{}}\n\n"
+                    yield "event: connected\ndata: {}\n\n"
 
                     while True:
                         try:

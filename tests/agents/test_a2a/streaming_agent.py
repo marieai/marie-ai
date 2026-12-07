@@ -10,13 +10,13 @@ from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.apps.jsonrpc import A2AStarletteApplication
 from a2a.server.events import EventQueue
 from a2a.server.request_handlers import DefaultRequestHandler
-from a2a.server.tasks import InMemoryTaskStore
+from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
 from a2a.types import (
     AgentCapabilities,
     AgentCard,
     AgentSkill,
 )
-from a2a.utils.message import get_message_text, new_agent_text_message
+from a2a.utils.message import new_agent_text_message
 
 AGENT_NAME = "Streaming Test Agent"
 AGENT_VERSION = "1.0.0"
@@ -26,6 +26,7 @@ streaming_skill = AgentSkill(
     id="count",
     name="Streaming Counter",
     description="Counts from 1 to N with streaming updates",
+    tags=["streaming"],
     examples=["5", "10", "count to 3"],
 )
 
@@ -46,39 +47,30 @@ class StreamingExecutor(AgentExecutor):
 
     def __init__(self, delay: float = 0.5):
         self.delay = delay
-        self._cancelled = False
 
-    async def execute(
-        self, context: RequestContext, event_queue: EventQueue
-    ) -> None:
-        self._cancelled = False
-        text = get_message_text(context.message) if context.message else "5"
-
-        # Parse the count target
-        n = self._parse_count(text)
-
+    async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
+        updater = TaskUpdater(event_queue, context.task_id, context.context_id)
+        await updater.submit()
+        n = self._parse_count(context.get_user_input())
         for i in range(1, n + 1):
-            if self._cancelled:
-                await event_queue.enqueue_event(
-                    new_agent_text_message(f"Counting cancelled at {i}")
-                )
-                return
-
             await asyncio.sleep(self.delay)
-            await event_queue.enqueue_event(
-                new_agent_text_message(f"Count: {i}")
+            await updater.start_work(
+                new_agent_text_message(
+                    f"Count: {i}", context.context_id, context.task_id
+                )
             )
-
-        await event_queue.enqueue_event(
-            new_agent_text_message(f"Completed counting to {n}")
+        await updater.complete(
+            new_agent_text_message(
+                f"Completed counting to {n}", context.context_id, context.task_id
+            )
         )
 
-    async def cancel(
-        self, context: RequestContext, event_queue: EventQueue
-    ) -> None:
-        self._cancelled = True
-        await event_queue.enqueue_event(
-            new_agent_text_message("Streaming cancelled")
+    async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
+        updater = TaskUpdater(event_queue, context.task_id, context.context_id)
+        await updater.cancel(
+            new_agent_text_message(
+                "Streaming cancelled", context.context_id, context.task_id
+            )
         )
 
     def _parse_count(self, text: str) -> int:

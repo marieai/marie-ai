@@ -1,6 +1,6 @@
 """Vision Document Agent Example.
 
-This example demonstrates the VisionDocumentAgent which specializes in
+This example demonstrates a Strands agent specialized in
 Visual Document Understanding (VDU) tasks using design patterns.
 
 The agent automatically:
@@ -33,20 +33,18 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import requests
-from dotenv import load_dotenv
-
-from marie.agent import (
-    AgentTool,
-    DocumentExtractionAgent,
-    DocumentQAAgent,
-    ToolMetadata,
-    ToolOutput,
-    VisionDocumentAgent,
-    register_tool,
+from marie.agent.patterns.document_patterns import (
+    categorize_document_task,
+    get_pattern_for_category,
+    get_suggested_tools,
 )
+from strands import Agent, tool
 
-# Load environment variables from .env file
-load_dotenv()
+if __package__:
+    from .utils import create_model, file_prompt, print_turn
+else:
+    from utils import create_model, file_prompt, print_turn
+
 
 # =============================================================================
 # Configuration
@@ -117,7 +115,7 @@ def _check_api_available() -> bool:
 # =============================================================================
 
 
-@register_tool("ocr")
+@tool
 def ocr(image: str, language: str = "eng", mode: str = "multiline") -> str:
     """Extract text from a document image using Marie's OCR API.
 
@@ -194,7 +192,7 @@ def ocr(image: str, language: str = "eng", mode: str = "multiline") -> str:
         return json.dumps({"error": str(e), "image": image})
 
 
-@register_tool("detect_tables")
+@tool
 def detect_tables(image: str) -> str:
     """Detect tables in a document image using Marie's API.
 
@@ -267,7 +265,7 @@ def detect_tables(image: str) -> str:
         return json.dumps({"error": str(e), "image": image})
 
 
-@register_tool("extract_table_structure")
+@tool
 def extract_table_structure(image: str, table_bbox: str = "") -> str:
     """Extract structured data from a detected table using Marie's API.
 
@@ -351,7 +349,7 @@ def extract_table_structure(image: str, table_bbox: str = "") -> str:
         return json.dumps({"error": str(e)})
 
 
-@register_tool("classify_document")
+@tool
 def classify_document(image: str) -> str:
     """Classify the type of document using Marie's classification API.
 
@@ -414,7 +412,7 @@ def classify_document(image: str) -> str:
         return json.dumps({"error": str(e)})
 
 
-@register_tool("extract_key_value")
+@tool
 def extract_key_value(image: str, fields: str = "") -> str:
     """Extract key-value pairs from a document using Marie's API.
 
@@ -500,7 +498,7 @@ def extract_key_value(image: str, fields: str = "") -> str:
         return json.dumps({"error": str(e)})
 
 
-@register_tool("extract_entities")
+@tool
 def extract_entities(text: str = "", image: str = "") -> str:
     """Extract named entities from text or document image using Marie's NER API.
 
@@ -609,7 +607,7 @@ def extract_entities(text: str = "", image: str = "") -> str:
     return json.dumps({"error": "No text or image provided"})
 
 
-@register_tool("vqa")
+@tool
 def vqa(image: str, question: str) -> str:
     """Answer a question about a document image.
 
@@ -719,7 +717,7 @@ def vqa(image: str, question: str) -> str:
         return json.dumps({"error": str(e)})
 
 
-@register_tool("detect_layout")
+@tool
 def detect_layout(image: str) -> str:
     """Detect the layout structure of a document using Marie's API.
 
@@ -792,7 +790,7 @@ def detect_layout(image: str) -> str:
         return json.dumps({"error": str(e)})
 
 
-@register_tool("check_marie_status")
+@tool
 def check_marie_status() -> str:
     """Check if Marie API server is online and accessible.
 
@@ -837,61 +835,149 @@ def check_marie_status() -> str:
 # =============================================================================
 
 
+VISION_DOCUMENT_PROMPT = """You are a Visual Document Understanding (VDU) specialist agent.
+
+You analyze document images and extract structured information using specialized tools.
+Your approach combines visual analysis with document processing patterns.
+
+When given a task:
+1. CATEGORIZE: Identify the task type (OCR, table extraction, form extraction, etc.)
+2. ANALYZE: Examine the document to understand its structure
+3. PLAN: Create a step-by-step plan using appropriate design patterns
+4. EXECUTE: Run the plan using available tools
+5. VERIFY: Check results for accuracy and completeness
+6. RESPOND: Provide structured, actionable output
+
+Design Pattern Categories:
+- small_text: For fine print, footnotes, dense text
+- rotated_text: For skewed or rotated documents
+- table_extraction: For tabular data
+- form_extraction: For key-value form fields
+- invoice_extraction: For invoice data
+- multi_column: For newspaper/magazine layouts
+- handwriting: For handwritten content
+- document_comparison: For comparing document versions
+- quality_assessment: For image quality issues
+- multi_page: For multi-page documents
+
+Format your response as:
+CATEGORY: [detected task category]
+PATTERN: [recommended design pattern]
+PLAN:
+1. [First step]
+2. [Second step]
+...
+
+[Execute each step with tool calls]
+
+FINAL ANSWER:
+[Structured results]"""
+
+EXTRACTION_PROMPT = """You are a document data extraction specialist.
+
+Your job is to extract structured data from documents with high accuracy.
+Focus on:
+- Accurate field identification
+- Proper data formatting
+- Confidence scores for extractions
+- Handling of ambiguous or unclear content
+
+For each extraction task:
+1. Identify the document type and structure
+2. Locate relevant fields/regions
+3. Extract and validate the data
+4. Format output as structured JSON
+
+FINAL ANSWER should be valid JSON with extracted fields."""
+
+QA_PROMPT = """You are a document question-answering specialist.
+
+Your job is to answer questions about documents accurately and completely.
+Approach:
+1. Understand the question being asked
+2. Identify relevant regions in the document
+3. Extract the necessary information
+4. Formulate a clear, accurate answer
+
+For complex questions:
+- Break down into sub-questions
+- Use multiple tools if needed
+- Synthesize information from different parts
+
+Provide answers with:
+- Direct response to the question
+- Supporting evidence from the document
+- Confidence level if uncertain
+
+FINAL ANSWER should directly address the user's question."""
+
+
 def init_vision_document_agent(
-    backend: str = "marie",
     model: Optional[str] = None,
     agent_type: str = "vision",
-) -> VisionDocumentAgent:
-    """Initialize a VisionDocumentAgent.
+) -> Agent:
+    """Build a Strands agent for document tasks.
 
     Args:
-        backend: LLM backend to use ("marie" or "openai")
         model: Model name to use
         agent_type: Type of agent ("vision", "extraction", "qa")
 
     Returns:
         Configured agent instance.
     """
-    from utils import create_llm
-
-    llm = create_llm(backend=backend, model=model)
-
     # Document processing tools (all use Marie API)
     tools = [
-        "ocr",
-        "detect_tables",
-        "extract_table_structure",
-        "classify_document",
-        "extract_key_value",
-        "extract_entities",
-        "vqa",
-        "detect_layout",
-        "check_marie_status",
+        ocr,
+        detect_tables,
+        extract_table_structure,
+        classify_document,
+        extract_key_value,
+        extract_entities,
+        vqa,
+        detect_layout,
+        check_marie_status,
     ]
 
-    # Select agent class based on type
+    # Select the document workflow for the requested task type.
     if agent_type == "extraction":
-        agent_class = DocumentExtractionAgent
+        prompt = EXTRACTION_PROMPT
         name = "Marie Document Extraction Agent"
         description = "Agent for extracting structured data from documents"
     elif agent_type == "qa":
-        agent_class = DocumentQAAgent
+        prompt = QA_PROMPT
         name = "Marie Document QA Agent"
         description = "Agent for answering questions about documents"
     else:
-        agent_class = VisionDocumentAgent
+        prompt = VISION_DOCUMENT_PROMPT
         name = "Marie Vision Document Agent"
         description = "Agent for Visual Document Understanding tasks"
 
-    return agent_class(
-        llm=llm,
-        function_list=tools,
+    return Agent(
+        system_prompt=prompt,
+        model=create_model(model),
+        callback_handler=None,
+        tools=tools,
         name=name,
         description=description,
     )
 
 
-def run_task(task: str, image_path: Optional[str] = None, agent_type: str = "vision"):
+def task_prompt(task: str, agent_type: str) -> str:
+    category = categorize_document_task(task)
+    suggested = ", ".join(get_suggested_tools(category))
+    pattern = get_pattern_for_category(category) if agent_type != "qa" else None
+    analysis = f"Task: {task}\nCategory: {category}\nSuggested tools: {suggested}"
+    if pattern:
+        analysis += f"\nDesign pattern: {pattern}"
+    return analysis
+
+
+def run_task(
+    task: str,
+    image_path: Optional[str] = None,
+    agent_type: str = "vision",
+    model: Optional[str] = None,
+) -> None:
     """Run a document processing task.
 
     Args:
@@ -907,44 +993,13 @@ def run_task(task: str, image_path: Optional[str] = None, agent_type: str = "vis
         print(f"Image: {image_path}")
     print("-" * 60)
 
-    agent = init_vision_document_agent(agent_type=agent_type)
+    agent = init_vision_document_agent(agent_type=agent_type, model=model)
 
-    # Show task analysis
-    task_info = agent.get_task_info(task)
-    print(f"\nTask Analysis:")
-    print(f"  Category: {task_info['category']}")
-    print(f"  Suggested Tools: {', '.join(task_info['suggested_tools'])}")
-    print(f"  Available Tools: {', '.join(task_info['available_tools'])}")
-    print()
-
-    # Build message
-    if image_path:
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": task},
-                    {"type": "image", "image": image_path},
-                ],
-            }
-        ]
-    else:
-        messages = [{"role": "user", "content": task}]
-
-    print("Agent Execution:\n")
-    print("-" * 60)
-
-    for responses in agent.run(messages=messages):
-        if responses:
-            last = responses[-1]
-            content = (
-                last.get("content", "") if isinstance(last, dict) else last.content
-            )
-            if content:
-                print(content)
-                print()
-
-    print("-" * 60)
+    prompt = task_prompt(task, agent_type)
+    print(prompt)
+    print_turn(
+        agent, file_prompt(prompt, image_path) if image_path else prompt, turns=15
+    )
 
 
 # =============================================================================
@@ -1085,7 +1140,7 @@ def run_demo():
     print()
 
 
-def app_tui():
+def app_tui(model: Optional[str] = None, agent_type: str = "vision") -> None:
     """Run the agent in interactive TUI mode."""
     print("=" * 60)
     print("Marie Vision Document Agent - Interactive Mode")
@@ -1099,8 +1154,7 @@ def app_tui():
     print("  quit/exit     - End session")
     print()
 
-    agent = init_vision_document_agent()
-    messages = []
+    agent = init_vision_document_agent(model=model, agent_type=agent_type)
     current_image = None
 
     while True:
@@ -1119,21 +1173,18 @@ def app_tui():
 
         # Set image command
         if user_input.lower().startswith("image "):
-            current_image = user_input[6:].strip()
-            if Path(current_image).exists():
+            candidate = user_input[6:].strip()
+            if Path(candidate).is_file():
+                current_image = candidate
                 print(f"Image set: {current_image}")
             else:
-                print(f"Warning: File not found: {current_image}")
+                print(f"Warning: File not found: {candidate}")
             continue
 
         # Info command
         if user_input.lower().startswith("info "):
             task = user_input[5:].strip()
-            info = agent.get_task_info(task)
-            print(f"\nTask Analysis for: {task}")
-            print(f"  Category: {info['category']}")
-            print(f"  Suggested Tools: {', '.join(info['suggested_tools'])}")
-            print(f"  Pattern Available: {'Yes' if info['pattern'] else 'No'}")
+            print(task_prompt(task, agent_type))
             continue
 
         # Status command
@@ -1142,39 +1193,12 @@ def app_tui():
             print(status)
             continue
 
-        # Build message
-        if current_image:
-            messages.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": user_input},
-                        {"type": "image", "image": current_image},
-                    ],
-                }
-            )
-        else:
-            messages.append({"role": "user", "content": user_input})
-
-        print("\n" + "-" * 40)
-        print("Processing...")
-        print("-" * 40 + "\n")
-
-        response_list = []
-        for response_list in agent.run(messages=messages):
-            if response_list:
-                last = response_list[-1]
-                content = (
-                    last.get("content", "") if isinstance(last, dict) else last.content
-                )
-                if content:
-                    print(content)
-
-        print("\n" + "-" * 40)
-
-        if response_list:
-            for r in response_list:
-                messages.append(r if isinstance(r, dict) else r.model_dump())
+        prompt = task_prompt(user_input, agent_type)
+        print_turn(
+            agent,
+            file_prompt(prompt, current_image) if current_image else prompt,
+            turns=15,
+        )
 
 
 # =============================================================================
@@ -1193,7 +1217,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--demo", type=str, choices=["table", "invoice", "qa", "form", "all"]
     )
-    parser.add_argument("--backend", default="marie", choices=["marie", "openai"])
+    parser.add_argument("--model", help="OpenAI-compatible model ID")
     parser.add_argument("--api-url", type=str, help="Marie API base URL")
     parser.add_argument("--api-key", type=str, help="Marie API key")
 
@@ -1204,7 +1228,7 @@ if __name__ == "__main__":
         set_api_config(api_base_url=args.api_url, api_key=args.api_key)
 
     if args.tui:
-        app_tui()
+        app_tui(model=args.model, agent_type=args.type)
     elif args.demo == "table":
         demo_table_extraction()
     elif args.demo == "invoice":
@@ -1216,6 +1240,8 @@ if __name__ == "__main__":
     elif args.demo == "all" or args.demo is None and not args.task:
         run_demo()
     elif args.task:
-        run_task(args.task, image_path=args.image, agent_type=args.type)
+        run_task(
+            args.task, image_path=args.image, agent_type=args.type, model=args.model
+        )
     else:
         run_demo()

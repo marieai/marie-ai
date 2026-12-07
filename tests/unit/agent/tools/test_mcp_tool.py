@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock
 
 import pytest
 
-from marie.agent.config import AgentConfig
-from marie.agent.tools.registry import resolve_tools
+from marie.executor.agent.config import AgentConfig
+from marie.executor.agent.tools.registry import resolve_executor_tools
 from marie.mcp.agent_tool import MCPRemoteTool
 from marie.mcp.models import (
     MCPAuthType,
@@ -85,7 +86,7 @@ class StubRepo:
 
 
 def test_resolve_tools_supports_mcp_specs() -> None:
-    resolved = resolve_tools(
+    resolved = resolve_executor_tools(
         [
             {
                 "type": "mcp",
@@ -172,3 +173,33 @@ def test_agent_config_emits_mcp_tool_specs() -> None:
     assert json.dumps(tools[2])  # sanity check the dict is JSON-serializable
     assert tools[2]["tool_name"] == "lookup_policy"
     assert tools[2]["input_schema"]["properties"]["policy_id"]["type"] == "string"
+
+
+@pytest.mark.parametrize("server_name", ["Documents", None])
+def test_direct_mcp_tool_has_a_default_description(server_name: str | None) -> None:
+    tools = resolve_executor_tools(
+        [
+            {
+                "type": "mcp",
+                "tool_name": "lookup",
+                "server_url": "http://localhost/mcp",
+                "server_name": server_name,
+            }
+        ]
+    )
+    spec = tools["lookup"].tool_spec
+    assert spec["name"] == "lookup"
+    assert "lookup" in spec["description"]
+    if server_name:
+        assert server_name in spec["description"]
+
+
+def test_registered_mcp_tool_resolves_missing_metadata_once() -> None:
+    repo = StubRepo()
+    repo.server.discovered_tools = []
+    repo.get_server = AsyncMock(wraps=repo.get_server)
+    tool = MCPRemoteTool(MCPToolSpec(server_id="server-1", tool_name="lookup"), repo=repo)
+
+    assert tool.tool_spec["description"] == "Call the lookup MCP tool on Docs MCP."
+    assert tool.tool_spec["inputSchema"]["json"]["type"] == "object"
+    repo.get_server.assert_awaited_once_with("server-1")

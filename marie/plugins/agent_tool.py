@@ -2,7 +2,7 @@
 
 Mirrors `marie.mcp.agent_tool.MCPRemoteTool` / `marie.mcp.runtime.MCPToolSpec`.
 An installed extension (plugin) tool dropped onto an agent is resolved by
-`resolve_tools()` into a `PluginTool`, which invokes the marie
+`resolve_executor_tools()` into a `PluginTool`, which invokes the marie
 plugin daemon (`POST /v1/dispatch/invoke`).
 
 Studio supplies the package identity and input schema. The execution runtime

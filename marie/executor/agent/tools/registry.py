@@ -7,7 +7,27 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from marie.agent.tools import AgentTool, resolve_tools
+from marie.agent.tools import (
+    FileListTool,
+    FileReadTool,
+    FileWriteTool,
+    HttpRequestTool,
+    ShellTool,
+    SystemInfoTool,
+    WebFetchTool,
+)
+from strands import tool
+from strands.types.tools import AgentTool
+
+_DOMAIN_TOOLS = {
+    "file_list": FileListTool,
+    "file_read": FileReadTool,
+    "file_write": FileWriteTool,
+    "http_request": HttpRequestTool,
+    "shell": ShellTool,
+    "system_info": SystemInfoTool,
+    "web_fetch": WebFetchTool,
+}
 
 
 @contextmanager
@@ -48,6 +68,13 @@ def resolve_executor_tools(
     resolved: dict[str, AgentTool] = {}
 
     for spec in tool_specs:
+        if isinstance(spec, AgentTool):
+            resolved[spec.tool_name] = spec
+            continue
+        if callable(spec):
+            native = tool(spec)
+            resolved[native.tool_name] = native
+            continue
         if isinstance(spec, dict):
             from marie.mcp.runtime import MCPToolSpec, is_mcp_tool_spec
             from marie.plugins.agent_tool import (
@@ -59,15 +86,25 @@ def resolve_executor_tools(
             if is_mcp_tool_spec(spec):
                 from marie.mcp.agent_tool import MCPRemoteTool
 
-                tool = MCPRemoteTool(MCPToolSpec.model_validate(spec))
-                resolved[tool.name] = tool
+                remote = MCPRemoteTool(MCPToolSpec.model_validate(spec))
+                resolved[remote.tool_name] = remote
                 continue
 
             if is_plugin_tool_spec(spec):
-                tool = PluginTool(PluginToolSpec.model_validate(spec))
-                resolved[tool.name] = tool
+                plugin = PluginTool(PluginToolSpec.model_validate(spec))
+                resolved[plugin.tool_name] = plugin
                 continue
 
-        resolved.update(resolve_tools([spec]))
+        if isinstance(spec, str):
+            name, config = spec, {}
+        elif isinstance(spec, dict):
+            config = dict(spec)
+            name = config.pop("name", None)
+        else:
+            raise TypeError(f"Unsupported tool specification: {type(spec).__name__}")
+        if not isinstance(name, str) or name not in _DOMAIN_TOOLS:
+            raise ValueError(f"Unknown configured tool: {name!r}")
+        domain_tool = _DOMAIN_TOOLS[name](**config)
+        resolved[domain_tool.tool_name] = domain_tool
 
     return resolved

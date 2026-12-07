@@ -258,9 +258,8 @@ python -m marie_longextract.repair_eval \
 ## Evaluate agentic leaf repair
 
 Run the string-leaf repair against a saved production-pipeline run. This path
-constructs `ReactAgent` directly; it does not route through the deployable agent
-executor. It executes the same application code packaged for the existing
-`AgentExecutor`. Each audit receives the prepared MarkItDown page text, table
+constructs a Strands `Agent` and executes the same application code packaged
+for the deployable `AgentExecutor`. Each audit receives the prepared MarkItDown page text, table
 evidence, schema, neighboring row context, and previous/current/next page images
 inline. The current extracted target value is withheld so the agent selects its
 source evidence independently. Three fresh, independently validated audits vote

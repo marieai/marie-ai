@@ -1,0 +1,33 @@
+#!/usr/local/bin/python3.12
+"""Guest PID 1. Set up bounded volatile storage before dropping privileges."""
+import ctypes
+import os
+import resource
+from pathlib import Path
+
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+def mount(source: bytes, target: bytes, kind: bytes, flags: int, data: bytes) -> None:
+    if libc.mount(source, target, kind, flags, data):
+        raise OSError(ctypes.get_errno(), 'mount failed')
+
+
+mount(b'proc', b'/proc', b'proc', 14, b'')
+mount(b'sysfs', b'/sys', b'sysfs', 15, b'')
+mount(b'tmpfs', b'/tmp', b'tmpfs', 14, b'size=8m,mode=1777')
+mount(b'tmpfs', b'/mnt/work', b'tmpfs', 14, b'size=16m,mode=700,uid=65534,gid=65534')
+if Path('/dev/vdb').exists():
+    mount(b'/dev/vdb', b'/mnt/input', b'ext4', 15, b'noload')
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128))
+resource.setrlimit(resource.RLIMIT_NPROC, (32, 32))
+os.setgroups([])
+os.setgid(65534)
+os.setuid(65534)
+os.chdir('/mnt/work')
+os.execve('/usr/local/bin/python3.12', ['/usr/local/bin/python3.12', '/opt/guest/guest.py'], {
+    'HOME': '/mnt/work', 'TMPDIR': '/tmp', 'PYTHONPATH': '/opt/wheels',
+    'PYTHONDONTWRITEBYTECODE': '1', 'PYTHON_DOTENV_DISABLED': '1',
+    'OTEL_SDK_DISABLED': 'true', 'AWS_EC2_METADATA_DISABLED': 'true',
+})

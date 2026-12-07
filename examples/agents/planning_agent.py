@@ -50,8 +50,8 @@ Usage Examples:
     # Interactive mode
     python planning_agent.py --tui
 
-    # With OpenAI backend
-    python planning_agent.py --backend openai --task "Analyze Python files"
+    # With an explicit model
+    python planning_agent.py --model gpt-4o-mini --task "Analyze Python files"
 
     # Debug mode
     python planning_agent.py --task "List files" --debug
@@ -66,22 +66,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from dotenv import load_dotenv
+from strands import Agent, tool
 
-from marie.agent import (
-    AgentTool,
-    PlanAndExecuteAgent,
-    ToolMetadata,
-    ToolOutput,
-    register_tool,
-)
-from utils import print_debug_response
-
-# Load environment variables from .env file
-load_dotenv()
+if __package__:
+    from .utils import create_model, print_turn
+else:
+    from utils import create_model, print_turn
 
 
-@register_tool("list_files")
+@tool
 def list_files(
     directory: str = ".", pattern: str = "*", recursive: bool = False
 ) -> str:
@@ -131,7 +124,7 @@ def list_files(
         return json.dumps({"error": str(e)})
 
 
-@register_tool("read_file")
+@tool
 def read_file(file_path: str, max_lines: int = 200) -> str:
     """Read contents of a file.
 
@@ -171,7 +164,7 @@ def read_file(file_path: str, max_lines: int = 200) -> str:
         return json.dumps({"error": str(e), "file_path": file_path})
 
 
-@register_tool("write_file")
+@tool
 def write_file(file_path: str, content: str, append: bool = False) -> str:
     """Write content to a file.
 
@@ -207,7 +200,7 @@ def write_file(file_path: str, content: str, append: bool = False) -> str:
         return json.dumps({"error": str(e)})
 
 
-@register_tool("analyze_text")
+@tool
 def analyze_text(text: str, analysis_type: str = "summary") -> str:
     """Analyze text content and extract statistics/insights.
 
@@ -247,7 +240,7 @@ def analyze_text(text: str, analysis_type: str = "summary") -> str:
     return json.dumps({"analysis_type": analysis_type, "statistics": stats})
 
 
-@register_tool("analyze_code")
+@tool
 def analyze_code(file_path: str) -> str:
     """Analyze a source code file for metrics.
 
@@ -304,7 +297,7 @@ def analyze_code(file_path: str) -> str:
         return json.dumps({"error": str(e), "file_path": file_path})
 
 
-@register_tool("create_csv")
+@tool
 def create_csv(file_path: str, headers: str, rows: str) -> str:
     """Create a CSV file from data.
 
@@ -343,7 +336,7 @@ def create_csv(file_path: str, headers: str, rows: str) -> str:
         return json.dumps({"error": str(e)})
 
 
-@register_tool("read_csv")
+@tool
 def read_csv(file_path: str, max_rows: int = 100) -> str:
     """Read a CSV file and return its contents.
 
@@ -376,7 +369,7 @@ def read_csv(file_path: str, max_rows: int = 100) -> str:
         return json.dumps({"error": str(e), "file_path": file_path})
 
 
-@register_tool("generate_report")
+@tool
 def generate_report(
     title: str, sections: str, output_path: str = "", format: str = "markdown"
 ) -> str:
@@ -436,7 +429,7 @@ def generate_report(
     return json.dumps(result)
 
 
-@register_tool("run_calculation")
+@tool
 def run_calculation(expression: str, variables: str = "{}") -> str:
     """Evaluate a mathematical expression with variables.
 
@@ -488,40 +481,34 @@ def run_calculation(expression: str, variables: str = "{}") -> str:
         return json.dumps({"error": str(e), "expression": expression})
 
 
-def create_planning_agent(
-    backend: str = "marie", model: Optional[str] = None
-) -> PlanAndExecuteAgent:
+def create_planning_agent(model: Optional[str] = None) -> Agent:
     """Create a planning agent with real tools.
 
     Args:
-        backend: LLM backend ("marie" or "openai")
         model: Model name
 
     Returns:
-        Configured PlanAndExecuteAgent instance.
+        Configured Strands planning agent.
     """
-    from utils import create_llm
-
-    llm = create_llm(backend=backend, model=model)
-
     tools = [
-        "list_files",
-        "read_file",
-        "write_file",
-        "analyze_text",
-        "analyze_code",
-        "create_csv",
-        "read_csv",
-        "generate_report",
-        "run_calculation",
+        list_files,
+        read_file,
+        write_file,
+        analyze_text,
+        analyze_code,
+        create_csv,
+        read_csv,
+        generate_report,
+        run_calculation,
     ]
 
-    return PlanAndExecuteAgent(
-        llm=llm,
-        function_list=tools,
+    return Agent(
+        model=create_model(model),
+        callback_handler=None,
+        tools=tools,
         name="Planning Agent",
         description="An agent that creates and executes multi-step plans using real tools.",
-        system_message="""You are a planning assistant that breaks down complex tasks into steps.
+        system_prompt="""You are a planning assistant that breaks down complex tasks into steps.
 
 When given a task:
 1. Create a numbered PLAN with clear steps
@@ -551,42 +538,24 @@ STEP 1: [Action]
 
 FINAL ANSWER:
 [Summary of completed task]""",
-        max_iterations=15,
     )
 
 
-def run_task(task: str, backend: str = "marie", debug: bool = False):
+def run_task(task: str, model: Optional[str] = None, debug: bool = False) -> None:
     """Run a planning task."""
     print("=" * 60)
     print("PLANNING AGENT")
     print("=" * 60)
     print(f"\nTask: {task}")
     if debug:
-        print(f"Backend: {backend}")
         print("Debug: ON")
     print("-" * 60)
 
-    agent = create_planning_agent(backend=backend)
-    messages = [{"role": "user", "content": task}]
-
-    iteration = 0
-    for responses in agent.run(messages=messages):
-        if responses:
-            iteration += 1
-            if debug:
-                for resp in responses:
-                    print_debug_response(resp, iteration)
-
-            last = responses[-1]
-            content = (
-                last.get("content", "") if isinstance(last, dict) else last.content
-            )
-            if content:
-                print(f"\n{content}")
-                print()
+    agent = create_planning_agent(model=model)
+    print_turn(agent, task, debug=debug, turns=15)
 
 
-def run_interactive(backend: str = "marie", debug: bool = False):
+def run_interactive(model: Optional[str] = None, debug: bool = False) -> None:
     """Run in interactive mode."""
     print("=" * 60)
     print("Planning Agent - Interactive Mode")
@@ -597,8 +566,7 @@ def run_interactive(backend: str = "marie", debug: bool = False):
     print("Commands: 'quit', 'clear'")
     print()
 
-    agent = create_planning_agent(backend=backend)
-    messages = []
+    agent = create_planning_agent(model=model)
 
     while True:
         try:
@@ -612,41 +580,18 @@ def run_interactive(backend: str = "marie", debug: bool = False):
         if user_input.lower() in ("quit", "exit"):
             break
         if user_input.lower() == "clear":
-            messages = []
+            agent.messages.clear()
             print("Cleared.")
             continue
 
-        messages.append({"role": "user", "content": user_input})
-        print("\n" + "-" * 40)
-
-        iteration = 0
-        response_list = []
-        for response_list in agent.run(messages=messages):
-            if response_list:
-                iteration += 1
-                if debug:
-                    for resp in response_list:
-                        print_debug_response(resp, iteration)
-
-                last = response_list[-1]
-                content = (
-                    last.get("content", "") if isinstance(last, dict) else last.content
-                )
-                if content:
-                    print(content)
-
-        print("-" * 40)
-
-        if response_list:
-            for r in response_list:
-                messages.append(r if isinstance(r, dict) else r.model_dump())
+        print_turn(agent, user_input, debug=debug, turns=15)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Planning Agent Example")
     parser.add_argument("--task", "-t", type=str, help="Task to execute")
     parser.add_argument("--tui", action="store_true", help="Interactive mode")
-    parser.add_argument("--backend", default="marie", choices=["marie", "openai"])
+    parser.add_argument("--model", help="OpenAI-compatible model ID")
     parser.add_argument(
         "--debug", "-d", action="store_true", help="Show raw LLM responses"
     )
@@ -654,9 +599,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.tui:
-        run_interactive(backend=args.backend, debug=args.debug)
+        run_interactive(model=args.model, debug=args.debug)
     elif args.task:
-        run_task(args.task, backend=args.backend, debug=args.debug)
+        run_task(args.task, model=args.model, debug=args.debug)
     else:
         print("Planning Agent - Multi-step Task Execution")
         print("=" * 60)
@@ -691,5 +636,5 @@ if __name__ == "__main__":
         print()
         print("  # Interactive / OpenAI / Debug")
         print("  python planning_agent.py --tui")
-        print("  python planning_agent.py --backend openai --task '...'")
+        print("  python planning_agent.py --model gpt-4o-mini --task '...'")
         print("  python planning_agent.py --task '...' --debug")

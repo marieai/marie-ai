@@ -14,8 +14,8 @@ Usage:
     python test_agents.py --example planning_agent
     python test_agents.py --example multi_agent_router
 
-    # Run with OpenAI backend
-    python test_agents.py --all --backend openai
+    # Run with an explicit model
+    python test_agents.py --all --model gpt-4o-mini
 
     # List all available tests
     python test_agents.py --list
@@ -25,10 +25,6 @@ import argparse
 import os
 import sys
 from typing import List, Optional
-
-from dotenv import load_dotenv
-
-load_dotenv()
 
 # Test cases for each example
 TEST_CASES = {
@@ -161,15 +157,13 @@ def list_tests():
 
 def run_test(
     example: str,
-    backend: str = "marie",
     model: Optional[str] = None,
     test_index: Optional[int] = None,
-):
+) -> None:
     """Run tests for a specific example.
 
     Args:
         example: Example name (e.g., "agent_simple")
-        backend: LLM backend ("marie" or "openai")
         model: Model name
         test_index: Specific test index to run (runs all if None)
     """
@@ -180,7 +174,6 @@ def run_test(
 
     info = TEST_CASES[example]
     print_header(f"{example} - {info['description']}")
-    print(f"\nBackend: {backend}")
     if model:
         print(f"Model: {model}")
     print(f"Tools: {', '.join(info['tools'])}")
@@ -190,7 +183,7 @@ def run_test(
         if 0 <= test_index < len(tests):
             tests = [tests[test_index]]
         else:
-            print(f"Invalid test index. Available: 0-{len(tests)-1}")
+            print(f"Invalid test index. Available: 0-{len(tests) - 1}")
             return
 
     # Import and run the appropriate example
@@ -198,23 +191,23 @@ def run_test(
         if example == "agent_simple":
             from agent_simple import create_agent
 
-            agent = create_agent(backend=backend, model=model)
+            agent = create_agent(model=model)
         elif example == "agent_assistant":
             from agent_assistant import create_assistant
 
-            agent = create_assistant(backend=backend, model=model)
+            agent = create_assistant(model=model)
         elif example == "planning_agent":
             from planning_agent import create_planning_agent
 
-            agent = create_planning_agent(backend=backend, model=model)
+            agent = create_planning_agent(model=model)
         elif example == "multi_agent_router":
             from multi_agent_router import create_router
 
-            agent = create_router(backend=backend, model=model)
+            agent = create_router(model=model)
         elif example == "document_agent":
             from document_agent import init_document_agent
 
-            agent = init_document_agent(backend=backend, model=model)
+            agent = init_document_agent(model=model)
         else:
             print(f"No runner implemented for: {example}")
             return
@@ -231,19 +224,8 @@ def run_test(
         print("      " + "-" * 50)
 
         try:
-            messages = [{"role": "user", "content": query}]
-            response_text = ""
-
-            for responses in agent.run(messages=messages):
-                if responses:
-                    last = responses[-1]
-                    content = (
-                        last.get("content", "")
-                        if isinstance(last, dict)
-                        else last.content
-                    )
-                    if content:
-                        response_text = content
+            agent.messages.clear()
+            response_text = str(agent(query, limits={"turns": 15}))
 
             if response_text:
                 # Indent response for readability
@@ -260,7 +242,7 @@ def run_test(
         print()
 
 
-def run_all_tests(backend: str = "marie", model: Optional[str] = None):
+def run_all_tests(model: Optional[str] = None) -> None:
     """Run all test examples."""
     print_header("Running All Agent Tests")
 
@@ -286,13 +268,12 @@ def run_all_tests(backend: str = "marie", model: Optional[str] = None):
         print("\nSkipping document_agent (import failed)")
 
     for example in examples_to_test:
-        run_test(example, backend=backend, model=model)
+        run_test(example, model=model)
 
 
-def run_quick_tests(backend: str = "marie", model: Optional[str] = None):
+def run_quick_tests(model: Optional[str] = None) -> None:
     """Run quick smoke tests (one test per example)."""
     print_header("Quick Smoke Tests")
-    print(f"Backend: {backend}")
 
     quick_tests = [
         ("agent_simple", "Add 5 and 3"),
@@ -309,33 +290,24 @@ def run_quick_tests(backend: str = "marie", model: Optional[str] = None):
             if example == "agent_simple":
                 from agent_simple import create_agent
 
-                agent = create_agent(backend=backend, model=model)
+                agent = create_agent(model=model)
             elif example == "agent_assistant":
                 from agent_assistant import create_assistant
 
-                agent = create_assistant(backend=backend, model=model)
+                agent = create_assistant(model=model)
             elif example == "planning_agent":
                 from planning_agent import create_planning_agent
 
-                agent = create_planning_agent(backend=backend, model=model)
+                agent = create_planning_agent(model=model)
             elif example == "multi_agent_router":
                 from multi_agent_router import create_router
 
-                agent = create_router(backend=backend, model=model)
+                agent = create_router(model=model)
 
-            messages = [{"role": "user", "content": query}]
-            for responses in agent.run(messages=messages):
-                if responses:
-                    last = responses[-1]
-                    content = (
-                        last.get("content", "")
-                        if isinstance(last, dict)
-                        else last.content
-                    )
-                    if content:
-                        print(content[:200])
-                        if len(content) > 200:
-                            print("...")
+            content = str(agent(query, limits={"turns": 15}))
+            print(content[:200])
+            if len(content) > 200:
+                print("...")
             print("[OK]")
 
         except Exception as e:
@@ -346,8 +318,7 @@ def show_usage():
     """Show usage examples for all tools."""
     print_header("Agent Tools Usage Examples")
 
-    print(
-        """
+    print("""
 AGENT_SIMPLE (agent_simple.py)
 ------------------------------
 Basic starter template with simple tools.
@@ -372,22 +343,22 @@ ASSISTANT_BASIC (agent_assistant.py)
 Comprehensive assistant with real-world tools.
 
   # Time with timezones
-  python agent_assistant.py --query "What time is it in Tokyo?"
-  python agent_assistant.py --query "What time is it in New York?"
+  python agent_assistant.py --task "What time is it in Tokyo?"
+  python agent_assistant.py --task "What time is it in New York?"
 
   # Calculator with percentages
-  python agent_assistant.py --query "Calculate 15% tip on $85"
-  python agent_assistant.py --query "What is sqrt(144) + 25?"
+  python agent_assistant.py --task "Calculate 15% tip on $85"
+  python agent_assistant.py --task "What is sqrt(144) + 25?"
 
   # Shell commands (safe subset)
-  python agent_assistant.py --query "Run pwd command"
-  python agent_assistant.py --query "List files with ls"
+  python agent_assistant.py --task "Run pwd command"
+  python agent_assistant.py --task "List files with ls"
 
   # System info
-  python agent_assistant.py --query "What system am I on?"
+  python agent_assistant.py --task "What system am I on?"
 
-  # With OpenAI backend
-  python agent_assistant.py --backend openai --query "Calculate 15% tip on $85"
+  # With an explicit model
+  python agent_assistant.py --model gpt-4o-mini --task "Calculate 15% tip on $85"
 
 
 PLANNING_AGENT (planning_agent.py)
@@ -449,8 +420,7 @@ All agents support interactive TUI mode:
   python planning_agent.py --tui
   python multi_agent_router.py --tui
   python document_agent.py --tui
-"""
-    )
+""")
 
 
 if __name__ == "__main__":
@@ -472,13 +442,6 @@ if __name__ == "__main__":
     parser.add_argument(
         "--test", "-t", type=int, help="Run specific test index (use with --example)"
     )
-    parser.add_argument(
-        "--backend",
-        "-b",
-        default="marie",
-        choices=["marie", "openai"],
-        help="LLM backend",
-    )
     parser.add_argument("--model", "-m", type=str, help="Model name")
 
     args = parser.parse_args()
@@ -493,13 +456,12 @@ if __name__ == "__main__":
     elif args.usage:
         show_usage()
     elif args.all:
-        run_all_tests(backend=args.backend, model=args.model)
+        run_all_tests(model=args.model)
     elif args.quick:
-        run_quick_tests(backend=args.backend, model=args.model)
+        run_quick_tests(model=args.model)
     elif args.example:
         run_test(
             args.example,
-            backend=args.backend,
             model=args.model,
             test_index=args.test,
         )
@@ -516,8 +478,8 @@ if __name__ == "__main__":
         print()
         print("RUN SPECIFIC EXAMPLE:")
         print("  python test_agents.py --example agent_simple")
-        print("  python test_agents.py --example agent_assistant --backend openai")
+        print("  python test_agents.py --example agent_assistant --model gpt-4o-mini")
         print()
         print("RUN ALL TESTS:")
         print("  python test_agents.py --all")
-        print("  python test_agents.py --all --backend openai")
+        print("  python test_agents.py --all --model gpt-4o-mini")

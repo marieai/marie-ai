@@ -11,10 +11,11 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from marie.agent.tools.base import AgentTool, ToolMetadata, ToolOutput
 from pydantic import BaseModel, Field
 
-from marie.agent.tools.base import AgentTool, ToolMetadata, ToolOutput
 from marie.helper import run_async
+from marie.rag.models import RetrievalResult
 
 if TYPE_CHECKING:
     from marie.rag.retriever import RAGRetriever
@@ -33,8 +34,8 @@ class DocumentSearchInput(BaseModel):
         default=None,
         description="Specific document source IDs to search. If not provided, searches all available sources.",
     )
-    top_k: int = Field(
-        default=5,
+    top_k: Optional[int] = Field(
+        default=None,
         description="Number of results to return. Use more for broad questions, fewer for specific lookups.",
     )
 
@@ -59,7 +60,7 @@ class DocumentSearchTool(AgentTool):
     Example usage:
         ```python
         from marie.rag import RAGRetriever
-        from marie.agent.tools import DocumentSearchTool
+        from marie.rag.agent_document_search import DocumentSearchTool
 
         retriever = RAGRetriever(vector_store=store, embeddings=embeddings)
         tool = DocumentSearchTool(
@@ -67,11 +68,8 @@ class DocumentSearchTool(AgentTool):
             available_sources=["api_docs", "user_guide"],
         )
 
-        # Use in agent
-        agent = ReactAgent(
-            llm=llm,
-            function_list=[tool],
-        )
+        output = await tool.acall("Find the API guide")
+        print(output.content)
         ```
     """
 
@@ -81,6 +79,7 @@ class DocumentSearchTool(AgentTool):
         available_sources: Optional[List[str]] = None,
         name: str = "document_search",
         description: Optional[str] = None,
+        default_top_k: int = 5,
     ):
         """Initialize DocumentSearchTool.
 
@@ -92,7 +91,8 @@ class DocumentSearchTool(AgentTool):
             description: Custom description. If None, uses default.
         """
         self._retriever = retriever
-        self._available_sources = available_sources
+        self.available_sources = available_sources
+        self._default_top_k = default_top_k
         self._name = name
         self._description = description or (
             "Search through uploaded documents to find relevant information. "
@@ -114,7 +114,7 @@ class DocumentSearchTool(AgentTool):
         self,
         query: str,
         source_ids: Optional[List[str]] = None,
-        top_k: int = 5,
+        top_k: Optional[int] = None,
         **kwargs: Any,
     ) -> ToolOutput:
         """Execute document search synchronously.
@@ -136,7 +136,7 @@ class DocumentSearchTool(AgentTool):
         self,
         query: str,
         source_ids: Optional[List[str]] = None,
-        top_k: int = 5,
+        top_k: Optional[int] = None,
         **kwargs: Any,
     ) -> ToolOutput:
         """Execute document search asynchronously.
@@ -151,19 +151,28 @@ class DocumentSearchTool(AgentTool):
             ToolOutput with formatted results and citations.
         """
         # Determine which sources to search
+        top_k = self._default_top_k if top_k is None else top_k
         search_sources = source_ids
-        if search_sources is None:
-            search_sources = self._available_sources
+        if source_ids is None:
+            search_sources = self.available_sources
+        elif self.available_sources is not None:
+            allowed_sources = set(self.available_sources)
+            search_sources = [
+                source for source in source_ids if source in allowed_sources
+            ]
 
         logger.info(f"Document search: query='{query[:50]}...', top_k={top_k}")
 
         try:
-            # Perform retrieval
-            result = await self._retriever.aretrieve(
-                query=query,
-                source_ids=search_sources,
-                top_k=top_k,
-            )
+            if search_sources == []:
+                # Some vector stores interpret an empty filter as an unrestricted query.
+                result = RetrievalResult(query=query)
+            else:
+                result = await self._retriever.aretrieve(
+                    query=query,
+                    source_ids=search_sources,
+                    top_k=top_k,
+                )
 
             # Format results for agent consumption
             formatted = self._format_results(result)

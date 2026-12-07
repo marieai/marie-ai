@@ -21,9 +21,8 @@ from typing import (
     get_type_hints,
 )
 
-from pydantic import BaseModel, Field, create_model
-
 from marie.agent.tools.base import AgentTool, ToolMetadata, ToolOutput
+from pydantic import BaseModel, Field, create_model
 
 logger = logging.getLogger("marie.agent.tools.wrappers.component")
 
@@ -259,7 +258,6 @@ class ComponentTool(AgentTool):
         method_name: str = "run",
         fn_schema: Optional[Type[BaseModel]] = None,
         output_transformer: Optional[Callable[[Any], str]] = None,
-        return_direct: bool = False,
     ) -> "ComponentTool":
         """Create a ComponentTool from a component instance.
 
@@ -270,7 +268,6 @@ class ComponentTool(AgentTool):
             method_name: Method to call (default: "run")
             fn_schema: Input schema (auto-generated if not provided)
             output_transformer: Custom output transformer
-            return_direct: Whether to return output directly
 
         Returns:
             Configured ComponentTool instance
@@ -319,7 +316,6 @@ class ComponentTool(AgentTool):
             name=tool_name,
             description=tool_description,
             fn_schema=fn_schema,
-            return_direct=return_direct,
         )
 
         return cls(

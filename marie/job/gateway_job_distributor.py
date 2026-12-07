@@ -35,7 +35,8 @@ class GatewayJobDistributor(JobDistributor):
         self.logger = logger or MarieLogger(self.__class__.__name__)
         self.streamer = gateway_streamer
         self.deployment_nodes = deployment_nodes or {}
-        self._inflight: Dict[str, asyncio.Task] = {}
+        self._inflight: dict[tuple[str, str | None], asyncio.Task] = {}
+        self._latest_attempt: dict[str, str | None] = {}
         self._ready_event = ready_event
         self._readiness_timeout = 60  # seconds to wait for gateway initialization
 
@@ -124,7 +125,7 @@ class GatewayJobDistributor(JobDistributor):
                 if node["endpoint"] == ep:
                     found = True
                     break
-            if not found:
+            if not found and target != 'firecracker_agent_executor':
                 for node in nodes:
                     if node["endpoint"] == __default_endpoint__:
                         ep = __default_endpoint__
@@ -266,11 +267,20 @@ class GatewayJobDistributor(JobDistributor):
                 send_callback=send_callback,
             )
 
+        attempt_id = (job_info.metadata or {}).get("run_attempt_id")
+        key = (submission_id, attempt_id)
+        existing = self._inflight.get(key)
+        if attempt_id is not None and existing is not None and not existing.done():
+            return existing
         task = asyncio.create_task(_run(), name=f"job:{submission_id}")
-        self._inflight[submission_id] = task
+        self._inflight[key] = task
+        self._latest_attempt[submission_id] = attempt_id
 
         def _done(t: asyncio.Task):
-            self._inflight.pop(submission_id, None)
+            if self._inflight.get(key) is t:
+                del self._inflight[key]
+                if self._latest_attempt.get(submission_id) == attempt_id:
+                    self._latest_attempt.pop(submission_id, None)
             if t.cancelled():
                 self.logger.warning("Job task cancelled for %s", submission_id)
                 return
@@ -289,15 +299,25 @@ class GatewayJobDistributor(JobDistributor):
         return task
 
     async def wait_for_result(
-        self, submission_id: str, *, timeout: Optional[float] = None
+        self,
+        submission_id: str,
+        *,
+        timeout: Optional[float] = None,
+        run_attempt_id: str | None = None,
     ) -> DataRequest:
-        task = self._inflight.get(submission_id)
+        task = self._inflight.get(
+            (submission_id, run_attempt_id or self._latest_attempt.get(submission_id))
+        )
         if not task:
             raise RuntimeError(f"No inflight job for {submission_id}")
         return await asyncio.wait_for(task, timeout=timeout)
 
-    def cancel_job(self, submission_id: str) -> bool:
-        t = self._inflight.get(submission_id)
+    def cancel_job(
+        self, submission_id: str, *, run_attempt_id: str | None = None
+    ) -> bool:
+        t = self._inflight.get(
+            (submission_id, run_attempt_id or self._latest_attempt.get(submission_id))
+        )
         if not t:
             return False
         t.cancel()

@@ -2,10 +2,8 @@
 
 from marie.agent.tools.base import (
     AgentTool,
-    FunctionTool,
     ToolMetadata,
     ToolOutput,
-    adapt_tool,
 )
 from marie.agent.tools.filesystem import (
     FileListInput,
@@ -17,14 +15,6 @@ from marie.agent.tools.filesystem import (
     ShellInput,
     ShellTool,
 )
-from marie.agent.tools.registry import (
-    TOOL_REGISTRY,
-    get_tool,
-    list_tools,
-    register_tool,
-    resolve_tools,
-)
-from marie.agent.tools.searchable import SearchableToolset
 from marie.agent.tools.utilities import (
     HttpRequestInput,
     HttpRequestTool,
@@ -35,7 +25,6 @@ from marie.agent.tools.utilities import (
 
 __all__ = [
     "AgentTool",
-    "FunctionTool",
     "FileListInput",
     "FileListTool",
     "FileReadInput",
@@ -44,18 +33,11 @@ __all__ = [
     "FileWriteTool",
     "HttpRequestInput",
     "HttpRequestTool",
-    "SearchableToolset",
     "ShellInput",
     "ShellTool",
     "SystemInfoTool",
-    "TOOL_REGISTRY",
     "ToolMetadata",
     "ToolOutput",
     "WebFetchInput",
     "WebFetchTool",
-    "adapt_tool",
-    "get_tool",
-    "list_tools",
-    "register_tool",
-    "resolve_tools",
 ]

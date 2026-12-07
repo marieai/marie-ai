@@ -1,64 +1,22 @@
-"""Reusable agent runtime for the Marie PEP 420 namespace."""
+"""Strands Agents and Marie domain tools in the marie namespace."""
 
-from marie.agent.agents import (
-    ChatAgent,
-    FunctionCallingAgent,
-    PlanAndExecuteAgent,
-    ReactAgent,
-)
-from marie.agent.base import BaseAgent, BasicAgent
-from marie.agent.cancellation import AbortController, AbortError, AbortSignal
-from marie.agent.config import AgentConfig, LLMConfig, MemoryConfig, ToolConfig
-from marie.agent.llm_wrapper import BaseLLMWrapper, OpenAICompatibleWrapper
-from marie.agent.message import (
-    ContentItem,
-    ContentItemType,
-    FunctionCall,
-    Message,
-    ToolCall,
-)
+from marie.agent.runtime import openai_model
 from marie.agent.tools import (
-    TOOL_REGISTRY,
     AgentTool,
-    FunctionTool,
     ToolMetadata,
     ToolOutput,
-    get_tool,
-    list_tools,
-    register_tool,
-    resolve_tools,
 )
+from strands import Agent, tool
+from strands.types.content import Message
 
 __all__ = [
-    "AbortController",
-    "AbortError",
-    "AbortSignal",
-    "AgentConfig",
+    "Agent",
     "AgentTool",
-    "BaseAgent",
-    "BaseLLMWrapper",
-    "BasicAgent",
-    "ChatAgent",
-    "ContentItem",
-    "ContentItemType",
-    "FunctionCall",
-    "FunctionCallingAgent",
-    "FunctionTool",
-    "LLMConfig",
-    "MemoryConfig",
     "Message",
-    "OpenAICompatibleWrapper",
-    "PlanAndExecuteAgent",
-    "ReactAgent",
-    "ToolCall",
-    "ToolConfig",
-    "TOOL_REGISTRY",
     "ToolMetadata",
     "ToolOutput",
-    "get_tool",
-    "list_tools",
-    "register_tool",
-    "resolve_tools",
+    "openai_model",
+    "tool",
 ]
 
 __version__ = "0.1.0"

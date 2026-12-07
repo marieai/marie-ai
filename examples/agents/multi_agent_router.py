@@ -2,7 +2,7 @@
 
 Demonstrates how to create a router that delegates tasks to specialized agents.
 
-The Router class acts as an orchestrator that:
+The Strands router agent acts as an orchestrator that:
 1. Receives user requests
 2. Decides whether to answer directly or delegate
 3. Routes to the appropriate specialized agent
@@ -54,8 +54,8 @@ Usage Examples:
     # Interactive mode
     python multi_agent_router.py --tui
 
-    # With OpenAI backend
-    python multi_agent_router.py --backend openai --task "What is 25 * 4?"
+    # With an explicit model
+    python multi_agent_router.py --model gpt-4o-mini --task "What is 25 * 4?"
 
     # Debug mode
     python multi_agent_router.py --task "What time is it?" --debug
@@ -67,19 +67,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from dotenv import load_dotenv
+from strands import Agent, tool
 
-from marie.agent import (
-    ReactAgent,
-    register_tool,
-)
-from marie.agent.agents.router import Router
-
-# Load environment variables from .env file
-load_dotenv()
+if __package__:
+    from .utils import create_model, print_turn
+else:
+    from utils import create_model, print_turn
 
 
-@register_tool("get_time")
+@tool
 def get_time(timezone_name: str = "UTC") -> str:
     """Get current date and time in a specified timezone.
 
@@ -114,7 +110,7 @@ def get_time(timezone_name: str = "UTC") -> str:
         )
 
 
-@register_tool("calculator")
+@tool
 def calculator(expression: str) -> str:
     """Evaluate a mathematical expression safely.
 
@@ -184,7 +180,7 @@ def calculator(expression: str) -> str:
         )
 
 
-@register_tool("list_files")
+@tool
 def list_files(directory: str = ".", pattern: str = "*") -> str:
     """List files in a directory.
 
@@ -258,110 +254,76 @@ def list_files(directory: str = ".", pattern: str = "*") -> str:
 # =============================================================================
 
 
-def create_router(backend: str = "marie", model: Optional[str] = None) -> Router:
+def create_router(model: Optional[str] = None) -> Agent:
     """Create a multi-agent router with specialized sub-agents.
 
     Args:
-        backend: LLM backend ("marie" or "openai")
         model: Model name to use
 
     Returns:
-        Configured Router instance with sub-agents.
+        A Strands agent with specialist agents as tools.
     """
-    from utils import create_llm
+    llm = create_model(model)
 
-    llm = create_llm(backend=backend, model=model)
-
-    # Create specialized agents
-    time_agent = ReactAgent(
-        llm=llm,
-        function_list=["get_time"],
-        name="time_assistant",
-        description="Gets current date, time, and day of week in any timezone.",
-        max_iterations=3,
-    )
-
-    math_agent = ReactAgent(
-        llm=llm,
-        function_list=["calculator"],
-        name="math_assistant",
-        description="Performs mathematical calculations, percentages, and arithmetic.",
-        max_iterations=3,
-    )
-
-    file_agent = ReactAgent(
-        llm=llm,
-        function_list=["list_files"],
-        name="file_assistant",
-        description="Lists and explores files and directories on the filesystem.",
-        max_iterations=3,
-    )
-
-    # Create router with all agents
-    return Router(
-        agents=[time_agent, math_agent, file_agent],
-        llm=llm,
+    specialists = [
+        Agent(
+            model=llm,
+            tools=[get_time],
+            name="time_assistant",
+            description="Get the current date and time in a timezone.",
+            callback_handler=None,
+        ),
+        Agent(
+            model=llm,
+            tools=[calculator],
+            name="math_assistant",
+            description="Calculate arithmetic, percentages, and scientific functions.",
+            callback_handler=None,
+        ),
+        Agent(
+            model=llm,
+            tools=[list_files],
+            name="file_assistant",
+            description="List files and explore local directories.",
+            callback_handler=None,
+        ),
+    ]
+    return Agent(
+        model=llm,
+        tools=specialists,
         name="Router",
-        description="Routes requests to specialized assistants.",
+        system_prompt="Delegate time, math, and file requests to the corresponding specialist. "
+        "Identify the specialist when reporting its answer. Answer general questions yourself.",
+        callback_handler=None,
     )
 
-
-from utils import print_debug_response
 
 # =============================================================================
 # Running Modes
 # =============================================================================
 
 
-def run_task(
-    task: str, backend: str = "marie", model: Optional[str] = None, debug: bool = False
-):
+def run_task(task: str, model: Optional[str] = None, debug: bool = False) -> None:
     """Run a single task through the router.
 
     Args:
         task: The task/query to process
-        backend: LLM backend to use
         model: Model name
         debug: Show raw LLM responses
     """
     print(f"Task: {task}")
     if debug:
-        print(f"Backend: {backend}")
         print("Debug: ON")
     print("-" * 60)
 
-    router = create_router(backend=backend, model=model)
-    messages = [{"role": "user", "content": task}]
-
-    iteration = 0
-    for responses in router.run(messages=messages):
-        if responses:
-            iteration += 1
-            if debug:
-                for resp in responses:
-                    print_debug_response(resp, iteration)
-
-            last = responses[-1]
-            content = (
-                last.get("content", "") if isinstance(last, dict) else last.content
-            )
-            name = (
-                last.get("name")
-                if isinstance(last, dict)
-                else getattr(last, 'name', None)
-            )
-            if content:
-                prefix = f"[{name}] " if name else ""
-                print(f"\n{prefix}{content}")
+    router = create_router(model=model)
+    print_turn(router, task, debug=debug, turns=10)
 
 
-def run_interactive(
-    backend: str = "marie", model: Optional[str] = None, debug: bool = False
-):
+def run_interactive(model: Optional[str] = None, debug: bool = False) -> None:
     """Run in interactive mode.
 
     Args:
-        backend: LLM backend to use
         model: Model name
         debug: Show raw LLM responses
     """
@@ -379,8 +341,7 @@ def run_interactive(
     print("Commands: 'quit', 'exit', 'clear'")
     print()
 
-    router = create_router(backend=backend, model=model)
-    messages = []
+    router = create_router(model=model)
 
     while True:
         try:
@@ -395,38 +356,11 @@ def run_interactive(
             print("Goodbye!")
             break
         if user_input.lower() == "clear":
-            messages = []
+            router = create_router(model=model)
             print("Conversation cleared.")
             continue
 
-        messages.append({"role": "user", "content": user_input})
-
-        iteration = 0
-        response_list = []
-        for response_list in router.run(messages=messages):
-            if response_list:
-                iteration += 1
-                if debug:
-                    for resp in response_list:
-                        print_debug_response(resp, iteration)
-
-                last = response_list[-1]
-                content = (
-                    last.get("content", "") if isinstance(last, dict) else last.content
-                )
-                name = (
-                    last.get("name")
-                    if isinstance(last, dict)
-                    else getattr(last, 'name', None)
-                )
-                if content:
-                    prefix = f"[{name}] " if name else ""
-                    print(f"Router: {prefix}{content}")
-                    print()
-
-        if response_list:
-            for r in response_list:
-                messages.append(r if isinstance(r, dict) else r.model_dump())
+        print_turn(router, user_input, debug=debug, turns=10)
 
 
 def show_help():
@@ -462,7 +396,7 @@ def show_help():
     print()
     print("  # Interactive / OpenAI / Debug")
     print("  python multi_agent_router.py --tui")
-    print("  python multi_agent_router.py --backend openai --task '...'")
+    print("  python multi_agent_router.py --model gpt-4o-mini --task '...'")
     print("  python multi_agent_router.py --task '...' --debug")
 
 
@@ -470,12 +404,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Multi-Agent Router Example")
     parser.add_argument("--task", "-t", type=str, help="Single task to run")
     parser.add_argument("--tui", action="store_true", help="Interactive mode")
-    parser.add_argument(
-        "--backend",
-        default="marie",
-        choices=["marie", "openai"],
-        help="LLM backend to use",
-    )
     parser.add_argument("--model", type=str, help="Model name")
     parser.add_argument(
         "--debug", "-d", action="store_true", help="Show raw LLM responses"
@@ -484,8 +412,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.tui:
-        run_interactive(backend=args.backend, model=args.model, debug=args.debug)
+        run_interactive(model=args.model, debug=args.debug)
     elif args.task:
-        run_task(args.task, backend=args.backend, model=args.model, debug=args.debug)
+        run_task(args.task, model=args.model, debug=args.debug)
     else:
         show_help()

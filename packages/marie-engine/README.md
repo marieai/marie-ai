@@ -5,26 +5,21 @@ It contributes `marie.engine` to the implicit PEP 420 `marie` namespace and can
 be installed without the `marie-ai` server distribution.
 
 ```bash
-uv add 'marie-engine[openai,agent]'
+uv add 'marie-engine[openai]'
 ```
 
 ```python
 from marie.engine import EngineLM, get_engine
-from marie.engine.agent_wrapper import MarieEngineLLMWrapper
 ```
 
 The base package owns engine contracts, provider selection, completion
-contracts, OpenAI-compatible execution, queue primitives, instrumentation, and
-the optional bridge to `marie-agent`. Heavy provider dependencies are extras.
+contracts, OpenAI-compatible execution, queue primitives, and instrumentation.
+Heavy provider dependencies are extras.
 
 Marie AI retains server concerns such as PostgreSQL scheduler configuration,
 runtime startup, credentials, storage-backed media resolution, Gateway
 lifecycle, and deployment routing. Hosts supply those concerns through the
 portable contracts rather than the engine importing the server.
-
-`marie-engine` may depend on `marie-agent` through its `agent` extra. The
-provider-independent `marie-agent` package does not depend on `marie-engine`,
-which keeps the dependency graph acyclic.
 
 ## Timeouts
 

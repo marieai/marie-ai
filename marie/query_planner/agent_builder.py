@@ -8,11 +8,23 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, Optional
 
-from marie.agent.agents.assistant import ReactAgent
-from marie.agent.message import Message
+from cachetools import LRUCache
+from pydantic import AfterValidator, BaseModel, Field
+from strands import Agent
+from strands.models import Model
+from strands.session import SnapshotSessionManager
+from strands.storage import InMemoryStorage
+
+from marie.query_planner.agent_tools import (
+    get_node_defaults,
+    get_node_types,
+    validate_plan_graph,
+    validate_query_plan,
+)
 from marie.schemas.query_plan import QueryPlanDefinition
 
 logger = logging.getLogger("marie.query_planner.agent_builder")
@@ -69,16 +81,7 @@ Use the `get_node_types` tool to see all available nodes. Key categories:
    - GUARDRAIL method → node_type "GUARDRAIL"
    - All others → node_type "COMPUTE"
 
-## Response Format
-After generating a valid plan, return it in this format:
-```
-REASONING: <Brief explanation of the workflow structure>
-
-PLAN:
-```json
-{...your query plan JSON...}
-```
-```
+Return the validated plan with a brief explanation of its structure. On a refinement, list the changes made.
 
 ## Examples
 
@@ -111,57 +114,55 @@ User: "Classify documents, send low confidence ones to human review"
 """
 
 
-class QueryPlanBuilderAgent(ReactAgent):
-    """Agent that generates query plans from natural language descriptions.
+class PlanDraft(BaseModel):
+    """A generated query plan and the changes made in this turn."""
 
-    Uses the ReAct pattern to:
-    1. Understand the user's requirements
-    2. Look up available node types
-    3. Generate a valid query plan
-    4. Validate the plan before returning
-    """
+    plan: Annotated[QueryPlanDefinition, AfterValidator(validate_plan_graph)]
+    reasoning: str
+    changes: list[str] = Field(default_factory=list)
+
+
+class QueryPlanBuilderAgent:
+    """Generate and refine query plans in independent Strands conversations."""
 
     def __init__(
         self,
-        llm: Optional[Any] = None,
-        system_message: Optional[str] = None,
-        name: str = "query_plan_builder",
-        description: str = "Generates query plans from natural language",
+        model: Model,
+        *,
+        system_message: str = QUERY_PLAN_BUILDER_SYSTEM_PROMPT,
         max_iterations: int = 10,
-        **kwargs: Any,
-    ):
-        """Initialize QueryPlanBuilderAgent.
+    ) -> None:
+        self._model = model
+        self._system_prompt = system_message
+        self._max_iterations = max_iterations
+        self._sessions = LRUCache[str, InMemoryStorage](maxsize=1000)
+        self._cache_lock = threading.Lock()
+        # Serialize turns for the same ID while keeping the number of locks bounded.
+        self._turn_locks = [threading.Lock() for _ in range(64)]
 
-        Args:
-            llm: LLM wrapper to use
-            system_message: Custom system message (uses default if None)
-            name: Agent name
-            description: Agent description
-            max_iterations: Maximum iterations for plan generation
-            **kwargs: Additional arguments
-        """
-        if system_message is None:
-            system_message = QUERY_PLAN_BUILDER_SYSTEM_PROMPT
-
-        # Tools for plan generation
-        function_list = [
-            "get_node_types",
-            "get_node_defaults",
-            "validate_query_plan",
-        ]
-
-        super().__init__(
-            function_list=function_list,
-            llm=llm,
-            system_message=system_message,
-            name=name,
-            description=description,
-            max_iterations=max_iterations,
-            **kwargs,
-        )
-
-        # Conversation history for refinement
-        self._conversation_history: Dict[str, List[Message]] = {}
+    def _ask(self, conversation_id: str, prompt: str, **kwargs: Any) -> PlanDraft:
+        with self._turn_locks[hash(conversation_id) % len(self._turn_locks)]:
+            # Active sessions cannot be evicted while a turn is in flight.
+            with self._cache_lock:
+                storage = self._sessions.pop(conversation_id, None)
+            if storage is None:
+                storage = InMemoryStorage()
+            try:
+                agent = Agent(
+                    model=self._model,
+                    tools=[get_node_types, get_node_defaults, validate_query_plan],
+                    system_prompt=self._system_prompt,
+                    session_manager=SnapshotSessionManager(storage=storage),
+                    structured_output_model=PlanDraft,
+                    callback_handler=None,
+                )
+                result = agent(prompt, limits={"turns": self._max_iterations}, **kwargs)
+            finally:
+                with self._cache_lock:
+                    self._sessions[conversation_id] = storage
+        if not isinstance(result.structured_output, PlanDraft):
+            raise RuntimeError(f"Plan generation stopped with {result.stop_reason}")
+        return result.structured_output
 
     def generate_plan(
         self,
@@ -188,24 +189,15 @@ class QueryPlanBuilderAgent(ReactAgent):
         if vertical:
             user_prompt += f"\n\nContext: This is for the {vertical} industry vertical."
 
-        # Get or create conversation history
-        messages = self._conversation_history.get(conversation_id, [])
-        messages.append(Message.user(content=user_prompt))
-
-        # Run the agent
-        final_response = None
         try:
-            for responses in self.run(messages, **kwargs):
-                if responses:
-                    final_response = responses[-1]
-
-            # Store updated conversation
-            if final_response:
-                messages.append(final_response)
-            self._conversation_history[conversation_id] = messages
-
-            # Parse the response
-            return self._parse_response(final_response, conversation_id)
+            draft = self._ask(conversation_id, user_prompt, **kwargs)
+            return {
+                "success": True,
+                "plan": draft.plan.model_dump(mode="json", exclude_unset=True),
+                "reasoning": draft.reasoning,
+                "conversation_id": conversation_id,
+                "error": None,
+            }
 
         except Exception as e:
             logger.error(f"Error generating plan: {e}")
@@ -247,35 +239,16 @@ Feedback: {feedback}
 
 Apply the requested changes and return the updated plan. List the changes you made."""
 
-        # Get conversation history
-        messages = self._conversation_history.get(conversation_id, [])
-        messages.append(Message.user(content=user_prompt))
-
-        # Run the agent
-        final_response = None
         try:
-            for responses in self.run(messages, **kwargs):
-                if responses:
-                    final_response = responses[-1]
-
-            # Store updated conversation
-            if final_response:
-                messages.append(final_response)
-            self._conversation_history[conversation_id] = messages
-
-            # Parse the response
-            result = self._parse_response(final_response, conversation_id)
-
-            # Extract changes from reasoning
-            changes = []
-            if result.get("reasoning"):
-                # Simple extraction of changes mentioned
-                reasoning = result["reasoning"]
-                if "change" in reasoning.lower() or "add" in reasoning.lower():
-                    changes = [reasoning]
-
-            result["changes"] = changes
-            return result
+            draft = self._ask(conversation_id, user_prompt, **kwargs)
+            return {
+                "success": True,
+                "plan": draft.plan.model_dump(mode="json", exclude_unset=True),
+                "reasoning": draft.reasoning,
+                "changes": draft.changes,
+                "conversation_id": conversation_id,
+                "error": None,
+            }
 
         except Exception as e:
             logger.error(f"Error refining plan: {e}")
@@ -287,107 +260,12 @@ Apply the requested changes and return the updated plan. List the changes you ma
                 "error": str(e),
             }
 
-    def _parse_response(
-        self,
-        response: Optional[Message],
-        conversation_id: str,
-    ) -> Dict[str, Any]:
-        """Parse the agent's response to extract plan and reasoning.
-
-        Args:
-            response: The agent's final response message
-            conversation_id: Conversation ID
-
-        Returns:
-            Dict with success, plan, reasoning, conversation_id, error
-        """
-        if not response or not response.text_content:
-            return {
-                "success": False,
-                "plan": None,
-                "reasoning": None,
-                "conversation_id": conversation_id,
-                "error": "No response from agent",
-            }
-
-        content = response.text_content
-
-        # Extract reasoning
-        reasoning = None
-        if "REASONING:" in content:
-            reasoning_start = content.find("REASONING:") + len("REASONING:")
-            reasoning_end = content.find("PLAN:", reasoning_start)
-            if reasoning_end == -1:
-                reasoning_end = content.find("```json", reasoning_start)
-            if reasoning_end != -1:
-                reasoning = content[reasoning_start:reasoning_end].strip()
-
-        # Extract JSON plan
-        plan = None
-        json_start = content.find("```json")
-        if json_start != -1:
-            json_start = content.find("\n", json_start) + 1
-            json_end = content.find("```", json_start)
-            if json_end != -1:
-                try:
-                    plan_json = content[json_start:json_end].strip()
-                    plan = json.loads(plan_json)
-                except json.JSONDecodeError as e:
-                    logger.warning(f"Failed to parse plan JSON: {e}")
-
-        # Try to find inline JSON if no code block
-        if plan is None:
-            try:
-                # Look for JSON object in content
-                brace_start = content.find("{")
-                if brace_start != -1:
-                    # Find matching closing brace
-                    depth = 0
-                    for i, char in enumerate(content[brace_start:]):
-                        if char == "{":
-                            depth += 1
-                        elif char == "}":
-                            depth -= 1
-                            if depth == 0:
-                                json_str = content[brace_start : brace_start + i + 1]
-                                plan = json.loads(json_str)
-                                break
-            except json.JSONDecodeError:
-                pass
-
-        if plan:
-            # Validate the plan
-            try:
-                QueryPlanDefinition.model_validate(plan)
-                return {
-                    "success": True,
-                    "plan": plan,
-                    "reasoning": reasoning,
-                    "conversation_id": conversation_id,
-                    "error": None,
-                }
-            except Exception as e:
-                return {
-                    "success": False,
-                    "plan": plan,
-                    "reasoning": reasoning,
-                    "conversation_id": conversation_id,
-                    "error": f"Plan validation failed: {e}",
-                }
-
-        return {
-            "success": False,
-            "plan": None,
-            "reasoning": reasoning,
-            "conversation_id": conversation_id,
-            "error": "Could not extract plan from response",
-        }
-
     def clear_conversation(self, conversation_id: str) -> None:
         """Clear conversation history for a given ID.
 
         Args:
             conversation_id: Conversation ID to clear
         """
-        if conversation_id in self._conversation_history:
-            del self._conversation_history[conversation_id]
+        with self._turn_locks[hash(conversation_id) % len(self._turn_locks)]:
+            with self._cache_lock:
+                self._sessions.pop(conversation_id, None)

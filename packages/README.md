@@ -5,13 +5,12 @@ This directory contains separately installable packages that are part of the Mar
 ## Available Packages
 
 ### 📦 marie-agent
-**Reusable agent runtime**
+**Marie tools for Strands Agents**
 
-Provider-independent agents, messages, tools, skills, guardrails, coordination,
-and optional backend integrations. Marie server adapters depend on this package;
-the package does not depend on the Marie server.
+Use Strands for model calls, tool execution, conversation history, and skills.
+The standalone Marie package supplies document tools, guardrails, and optional
+integrations that applications can register with a Strands agent.
 
-- **Purpose**: Share the agent runtime across Marie applications
 - **Install**: `uv add marie-agent`
 - **Import**: `marie.agent`
 - **Docs**: [packages/marie-agent/README.md](./marie-agent/README.md)
@@ -31,12 +30,11 @@ without depending on the `marie-ai` server package.
 ### 📦 marie-engine
 **Reusable model execution engine**
 
-Provider selection, completion contracts, OpenAI-compatible execution, LLM
-queue primitives, and the optional `marie-agent` bridge. Server persistence and
-Gateway lifecycle remain in Marie AI adapters.
+Provider selection, completion contracts, OpenAI-compatible execution, and LLM
+queue primitives. Marie AI adapters handle server persistence and Gateway lifecycle.
 
 - **Purpose**: Share model execution across Marie AI and agent applications
-- **Install**: `uv add 'marie-engine[openai,agent]'`
+- **Install**: `uv add 'marie-engine[openai]'`
 - **Import**: `marie.engine`
 - **Docs**: [packages/marie-engine/README.md](./marie-engine/README.md)
 
@@ -189,7 +187,7 @@ marie-ai/
 │   └── Gateway & scheduler
 │
 └── packages/                   # Additional packages (client-side)
-    ├── marie-agent/            # Reusable agent runtime
+    ├── marie-agent/            # Marie tools for Strands Agents
     │   ├── src/marie/agent/
     │   ├── pyproject.toml
     │   └── README.md

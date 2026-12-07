@@ -6,7 +6,7 @@ designed for learning. Copy this file as a starting point for your own agents.
 For a production-ready example with full features, see: agent_assistant.py
 
 What You'll Learn:
-- Function-based tools using @register_tool (easiest approach)
+- Function-based tools using @tool (easiest approach)
 - Class-based tools using AgentTool (for stateful tools)
 - How to create and run an agent
 - Multimodal messages (text + images)
@@ -48,8 +48,8 @@ Usage Examples:
     # Interactive mode
     python agent_simple.py --tui
 
-    # With OpenAI backend
-    python agent_simple.py --backend openai --task "Add 5 and 3"
+    # With an explicit model
+    python agent_simple.py --model gpt-4o-mini --task "Add 5 and 3"
 
     # Debug mode - show raw LLM responses
     python agent_simple.py --task "Add 5 and 3" --debug
@@ -61,33 +61,27 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from dotenv import load_dotenv
+from marie.agent.tools.base import AgentTool, ToolMetadata, ToolOutput
+from strands import Agent, tool
 
-from marie.agent import (
-    AgentTool,
-    ReactAgent,
-    ToolMetadata,
-    ToolOutput,
-    register_tool,
-)
-from utils import create_llm, print_debug_response
-
-# Load environment variables from .env file
-load_dotenv()
+if __package__:
+    from .utils import create_model, file_prompt, print_turn
+else:
+    from utils import create_model, file_prompt, print_turn
 
 
 # =============================================================================
-# FUNCTION-BASED TOOLS (using @register_tool)
+# FUNCTION-BASED TOOLS (using @tool)
 #
 # This is the simplest way to create tools:
 # 1. Write a function with type hints
 # 2. Add a docstring (used as tool description)
 # 3. Return a JSON string
-# 4. Decorate with @register_tool("name")
+# 4. Decorate with @tool
 # =============================================================================
 
 
-@register_tool("add")
+@tool
 def add(a: float, b: float) -> str:
     """Add two numbers.
 
@@ -102,7 +96,7 @@ def add(a: float, b: float) -> str:
     return json.dumps({"a": a, "b": b, "result": result})
 
 
-@register_tool("multiply")
+@tool
 def multiply(a: float, b: float) -> str:
     """Multiply two numbers.
 
@@ -117,7 +111,7 @@ def multiply(a: float, b: float) -> str:
     return json.dumps({"a": a, "b": b, "result": result})
 
 
-@register_tool("get_time")
+@tool
 def get_time() -> str:
     """Get the current date and time.
 
@@ -134,7 +128,7 @@ def get_time() -> str:
     )
 
 
-@register_tool("list_files")
+@tool
 def list_files(directory: str = ".", pattern: str = "*") -> str:
     """List files in a directory.
 
@@ -165,7 +159,7 @@ def list_files(directory: str = ".", pattern: str = "*") -> str:
     )
 
 
-@register_tool("read_file")
+@tool
 def read_file(path: str) -> str:
     """Read a text file.
 
@@ -186,7 +180,7 @@ def read_file(path: str) -> str:
         return json.dumps({"error": str(e)})
 
 
-@register_tool("image_info")
+@tool
 def image_info(image_path: str) -> str:
     """Get metadata about an image file.
 
@@ -284,27 +278,25 @@ class CounterTool(AgentTool):
         )
 
 
-def create_agent(backend: str = "marie", model: Optional[str] = None) -> ReactAgent:
+def create_agent(model: Optional[str] = None) -> Agent:
     """Create an agent with our tools."""
-    llm = create_llm(backend=backend, model=model)
-
-    # List tools - function names (strings) and class instances
     tools = [
-        "add",
-        "multiply",
-        "get_time",
-        "list_files",
-        "read_file",
-        "image_info",
+        add,
+        multiply,
+        get_time,
+        list_files,
+        read_file,
+        image_info,
         CounterTool(start=0),
     ]
 
-    return ReactAgent(
-        llm=llm,
-        function_list=tools,
+    return Agent(
+        model=create_model(model),
+        callback_handler=None,
+        tools=tools,
         name="Simple Agent",
         description="A simple agent with basic tools.",
-        system_message="""You are a helpful assistant with these tools:
+        system_prompt="""You are a helpful assistant with these tools:
 - add: Add two numbers
 - multiply: Multiply two numbers
 - get_time: Get current date/time
@@ -320,48 +312,30 @@ Use the appropriate tool to help the user.""",
     )
 
 
-def run_task(task: str, backend: str = "marie", debug: bool = False):
+def run_task(task: str, model: Optional[str] = None, debug: bool = False) -> None:
     """Run a single task."""
     print(f"Task: {task}")
     if debug:
-        print(f"Backend: {backend}")
         print(f"Debug: ON")
     print("-" * 40)
 
-    agent = create_agent(backend=backend)
-    messages = [{"role": "user", "content": task}]
-
-    iteration = 0
-    for responses in agent.run(messages=messages):
-        if responses:
-            iteration += 1
-            for resp in responses:
-                if debug:
-                    print_debug_response(resp, iteration)
-
-            last = responses[-1]
-            content = (
-                last.get("content", "") if isinstance(last, dict) else last.content
-            )
-            if content:
-                print(f"\nAgent: {content}")
+    agent = create_agent(model=model)
+    print_turn(agent, task, debug=debug, turns=10)
 
 
 def run_image_task(
-    image_path: str, task: str, backend: str = "marie", debug: bool = False
-):
+    image_path: str, task: str, model: Optional[str] = None, debug: bool = False
+) -> None:
     """Run a task with an image (multimodal).
 
     Args:
         image_path: Path to the image file
         task: The query/task about the image
-        backend: LLM backend to use
         debug: Show raw LLM responses
     """
     print(f"Image: {image_path}")
     print(f"Task: {task}")
     if debug:
-        print(f"Backend: {backend}")
         print(f"Debug: ON")
     print("-" * 40)
 
@@ -370,45 +344,19 @@ def run_image_task(
         print(f"Error: Image not found: {image_path}")
         return
 
-    agent = create_agent(backend=backend)
+    agent = create_agent(model=model)
 
-    # Create multimodal message with image + text
-    # The format uses {"image": path} and {"text": query} content items
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {"image": image_path},
-                {"text": task},
-            ],
-        }
-    ]
-
-    iteration = 0
-    for responses in agent.run(messages=messages):
-        if responses:
-            iteration += 1
-            for resp in responses:
-                if debug:
-                    print_debug_response(resp, iteration)
-
-            last = responses[-1]
-            content = (
-                last.get("content", "") if isinstance(last, dict) else last.content
-            )
-            if content:
-                print(f"\nAgent: {content}")
+    print_turn(agent, file_prompt(task, image_path), debug=debug)
 
 
-def run_interactive(backend: str = "marie", debug: bool = False):
+def run_interactive(model: Optional[str] = None, debug: bool = False) -> None:
     """Interactive mode."""
     print("Simple Agent - Interactive Mode")
     if debug:
         print("Debug: ON")
     print("Type 'quit' to exit\n")
 
-    agent = create_agent(backend=backend)
-    messages = []
+    agent = create_agent(model=model)
 
     while True:
         try:
@@ -421,27 +369,7 @@ def run_interactive(backend: str = "marie", debug: bool = False):
         if user_input.lower() in ("quit", "exit"):
             break
 
-        messages.append({"role": "user", "content": user_input})
-
-        iteration = 0
-        response_list = []
-        for response_list in agent.run(messages=messages):
-            if response_list:
-                iteration += 1
-                if debug:
-                    for resp in response_list:
-                        print_debug_response(resp, iteration)
-
-                last = response_list[-1]
-                content = (
-                    last.get("content", "") if isinstance(last, dict) else last.content
-                )
-                if content:
-                    print(f"Agent: {content}\n")
-
-        if response_list:
-            for r in response_list:
-                messages.append(r if isinstance(r, dict) else r.model_dump())
+        print_turn(agent, user_input, debug=debug, turns=10)
 
     print("Goodbye!")
 
@@ -451,7 +379,7 @@ if __name__ == "__main__":
     parser.add_argument("--task", "-t", help="Task to run")
     parser.add_argument("--image", "-i", help="Image file for multimodal analysis")
     parser.add_argument("--tui", action="store_true", help="Interactive mode")
-    parser.add_argument("--backend", default="marie", choices=["marie", "openai"])
+    parser.add_argument("--model", help="OpenAI-compatible model ID")
     parser.add_argument(
         "--debug", "-d", action="store_true", help="Show raw LLM responses"
     )
@@ -459,19 +387,19 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.tui:
-        run_interactive(backend=args.backend, debug=args.debug)
+        run_interactive(model=args.model, debug=args.debug)
     elif args.image and args.task:
-        run_image_task(args.image, args.task, backend=args.backend, debug=args.debug)
+        run_image_task(args.image, args.task, model=args.model, debug=args.debug)
     elif args.image:
         # Image provided without task - use default description task
         run_image_task(
             args.image,
             "Describe this image in detail.",
-            backend=args.backend,
+            model=args.model,
             debug=args.debug,
         )
     elif args.task:
-        run_task(args.task, backend=args.backend, debug=args.debug)
+        run_task(args.task, model=args.model, debug=args.debug)
     else:
         print("Simple Agent - Tutorial / Starter Template")
         print("=" * 60)
@@ -501,5 +429,5 @@ if __name__ == "__main__":
         print()
         print("  # Other options")
         print("  python agent_simple.py --tui")
-        print("  python agent_simple.py --backend openai --task 'Add 5 and 3'")
+        print("  python agent_simple.py --model gpt-4o-mini --task 'Add 5 and 3'")
         print("  python agent_simple.py --task 'Add 5 and 3' --debug")

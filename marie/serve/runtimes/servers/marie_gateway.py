@@ -1512,6 +1512,14 @@ class MarieServerGateway(CompositeServer):
             register_kb_routes(app, self.args.get("kb"), lambda: self.streamer)
             register_kb_catalog_routes(app, lambda: self.job_scheduler.repository._pool)
 
+            review_config = self.args.get('agent_reviews') or {}
+            if review_config.get('enabled') is True:
+                from marie.api.routes.agent_reviews import register_agent_review_routes
+
+                register_agent_review_routes(
+                    app, review_config, lambda: self.job_scheduler.repository._pool
+                )
+
             return app
 
         marie.helper.extend_rest_interface = _extend_rest_function

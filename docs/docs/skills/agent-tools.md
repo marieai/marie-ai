@@ -4,166 +4,48 @@ sidebar_position: 2
 
 # Agent Tools
 
-Marie-AI provides three agent-facing tools that allow agents to dynamically discover and load skills during execution. These tools follow the ADK progressive disclosure pattern to minimize token consumption.
+Strands supplies the `skills` tool through its `AgentSkills` plugin. The plugin discovers the configured skills, adds their names and descriptions to the prompt before invocation, and loads their full instructions on demand. Its activation state belongs to the individual agent.
 
-## Tool Reference
+## Inspect and activate a skill
 
-### discover_skills
-
-**Level 1** — Returns lightweight metadata for skill discovery and routing.
-
-**Parameters:**
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `tags` | `List[str]` | `None` | Filter skills by tags (any match) |
-| `query` | `str` | `None` | Search query against names and descriptions |
-| `limit` | `int` | `20` | Maximum number of results |
-
-**Returns:** JSON array of skill metadata objects.
-
-**Example:**
+Run this example from the Marie-AI source checkout with `OPENAI_MODEL` and `OPENAI_API_KEY` set. The direct tool call loads the instructions without invoking the model.
 
 ```python
-from marie.agent.skills.toolset import discover_skills
+import os
+from pathlib import Path
 
-# List all skills
-result = discover_skills()
+from strands import Agent
+from strands.vended_plugins.skills import AgentSkills
 
-# Search by query
-result = discover_skills(query="code review")
+from marie.agent.runtime import openai_model
 
-# Filter by tags
-result = discover_skills(tags=["document", "extraction"])
-```
-
-**Response:**
-
-```json
-[
-  {
-    "name": "code-review",
-    "description": "Review code for best practices and bugs",
-    "tags": ["code", "review", "quality"],
-    "user_invokable": true,
-    "allowed_tools": ["Read", "Bash"]
-  }
-]
-```
-
-### load_skill
-
-**Level 2** — Loads full instructions for a specific skill.
-
-**Parameters:**
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `name` | `str` | *required* | Exact skill name |
-| `include_full_content` | `bool` | `False` | Include raw markdown content |
-
-**Returns:** JSON object with parsed skill sections.
-
-**Example:**
-
-```python
-from marie.agent.skills.toolset import load_skill
-
-result = load_skill(name="code-review")
-```
-
-**Response:**
-
-```json
-{
-  "name": "code-review",
-  "description": "Review code for best practices and bugs",
-  "when_to_use": "Use this skill when reviewing pull requests...",
-  "instructions": "1. Read the changed files\n2. Check for...",
-  "examples": [
-    {"input": "Review this PR", "action": "Run code review checklist"}
-  ],
-  "allowed_tools": ["Read", "Bash"]
-}
-```
-
-### load_skill_resource
-
-**Level 3** — Loads a specific resource file from a skill.
-
-**Parameters:**
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `skill_name` | `str` | *required* | Name of the skill |
-| `resource_path` | `str` | *required* | Filename (e.g., `style-guide.md`) |
-| `resource_type` | `str` | `"references"` | One of: `references`, `scripts`, `templates` |
-
-**Returns:** File content as string, or error JSON if not found.
-
-**Example:**
-
-```python
-from marie.agent.skills.toolset import load_skill_resource
-
-content = load_skill_resource(
-    skill_name="code-review",
-    resource_path="style-guide.md",
-    resource_type="references",
+skills = AgentSkills(skills=Path("config/skills"))
+agent = Agent(
+    model=openai_model(os.environ["OPENAI_MODEL"]),
+    plugins=[skills],
+    callback_handler=None,
 )
+print([entry.name for entry in skills.get_available_skills(agent)])
+
+result = agent.tool.skills(skill_name="document-extraction")
+print(result["content"][0]["text"])
+print(skills.get_activated_skills(agent))
 ```
 
-## Usage Patterns
+The model can request the same tool during an ordinary conversation. For a filesystem skill, the returned text includes instructions, metadata, and available resource paths. The application chooses which filesystem or execution tools the agent receives.
 
-### Auto-Registration
+## Configure the Marie executor
 
-Skill tools are auto-registered when the toolset module is imported:
+Set `skills.skill_paths` to an individual skill directory or a directory containing skills. The executor reads `SKILL.md` using the native SDK and registers the available skills on the request's agent.
 
-```python
-from marie.agent.skills import toolset  # Auto-registers tools
-
-agent = BaseAgent(
-    function_list=["discover_skills", "load_skill", "load_skill_resource"],
-    llm=my_llm,
-)
+```yaml
+skills:
+  enabled: true
+  skill_paths:
+    - config/skills
+  default_skills:
+    - document-extraction
+  auto_match: true
 ```
 
-### Using SkillToolset Helper
-
-```python
-from marie.agent.skills import SkillToolset
-
-agent = BaseAgent(
-    function_list=SkillToolset.get_tool_names(),
-    llm=my_llm,
-)
-```
-
-## Runtime Refresh
-
-Workspace skills created at runtime (e.g., via M3 Forge UI) are discoverable without process restart:
-
-```python
-from marie.agent.skills.loader import get_skill_loader
-
-loader = get_skill_loader()
-count = loader.refresh_workspace_skills("/path/to/workspace")
-# Returns number of skills discovered
-```
-
-The refresh operation:
-1. Clears only workspace skills from the registry (built-in skills are preserved)
-2. Re-scans the workspace `.marie/skills/` directory
-3. Registers newly discovered skills
-
-## Error Handling
-
-All tools return JSON responses. When a skill or resource is not found, the response includes available alternatives:
-
-```json
-{
-  "error": "Skill 'nonexistent' not found",
-  "available_skills": ["code-review", "document-extraction"],
-  "hint": "Use discover_skills() to see all available skills"
-}
-```
+Configured default skills contribute their instructions to the system prompt. A request can select an additional configured skill with its `skill_name`. With `auto_match: true` the model can also activate other configured skills through the native tool. With `auto_match: false`, the executor exposes only default and explicitly requested skills. If no paths are configured, the executor looks for `MARIE_SKILLS_PATH` or `config/skills`.

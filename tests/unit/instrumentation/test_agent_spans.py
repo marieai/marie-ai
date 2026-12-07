@@ -12,9 +12,12 @@ import json
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Optional, Sequence
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from marie.agent.tools.base import AgentTool, ToolMetadata, ToolOutput
+from marie.engine.completion_contract import RequestContext
+from marie.instrumentation import set_llm_io
 from openinference.semconv.trace import (
     ImageAttributes,
     MessageAttributes,
@@ -30,10 +33,6 @@ from opentelemetry.sdk.trace.export import (
 )
 from opentelemetry.trace import StatusCode
 
-from marie.agent.message import Message
-from marie.agent.tools.base import AgentTool, ToolMetadata, ToolOutput
-from marie.engine.completion_contract import RequestContext
-from marie.instrumentation import set_llm_io
 from marie.observability.media import resolve_media_reference
 from marie.utils.asset_util import s3_asset_path
 
@@ -117,7 +116,7 @@ def otel_setup_with_processor():
 
 @pytest.fixture
 def sample_messages():
-    return [Message.user("Hello, world!")]
+    return [{"role":"user","content":[{"text":"Hello, world!"}]}]
 
 
 def test_set_llm_io_expands_multimodal_message_content(otel_setup):
@@ -237,29 +236,14 @@ class _MockAgent:
     response: str = "mock response"
     call_count: int = field(default=0, init=False)
 
-    async def arun(self, messages, **kwargs):
+    async def invoke_async(self, messages, **kwargs):
+        from types import SimpleNamespace
         self.call_count += 1
-        return {
-            "output": self.response,
-            "messages": [],
-            "metadata": {"next_agent": "__end__"},
-        }
+        return SimpleNamespace(stop_reason="end_turn", structured_output=None,
+                               message={"role":"assistant","content":[{"text":self.response}]})
 
 
-class _SimpleAgent:
-    """Minimal concrete BaseAgent for testing span creation."""
 
-    def __init__(self, name: str = "test-agent"):
-        from marie.agent.base import BaseAgent
-
-        class _Impl(BaseAgent):
-            def _run(self_inner, messages, **kwargs) -> Iterator[List[Message]]:
-                yield [Message.assistant("Hello from agent")]
-
-        self._impl = _Impl(name=name)
-
-    def run(self, messages):
-        return self._impl.run(messages)
 
 
 class _ConcreteTool(AgentTool):
@@ -334,14 +318,13 @@ async def test_coordinator_creates_workflow_span(otel_setup, sample_messages):
     """CHAIN span with marie.workflow_id attribute."""
     exporter = otel_setup
 
-    from marie.agent.config import CoordinationConfig
-    from marie.agent.coordination import WorkflowCoordinator
+    from marie.agent_workflow import WorkflowCoordinator
+    from marie.executor.agent.config import CoordinationConfig
 
     config = CoordinationConfig(topology="workflow", max_steps=5, timeout=10.0)
     coordinator = WorkflowCoordinator(config)
 
-    agent_a = _MockAgent(name="agent_a")
-    coordinator.add_agent(agent_a)
+    coordinator.agent_factories["agent_a"] = lambda: _MockAgent(name="agent_a")
 
     await coordinator.run(
         sample_messages,
@@ -365,85 +348,6 @@ async def test_coordinator_creates_workflow_span(otel_setup, sample_messages):
 # ---------------------------------------------------------------------------
 
 
-def test_agent_creates_agent_span(otel_setup, sample_messages):
-    """AGENT span with agent.name attribute."""
-    exporter = otel_setup
-    agent = _SimpleAgent(name="my-agent")
-
-    for responses in agent.run(sample_messages):
-        pass  # consume the generator
-
-    spans = exporter.get_finished_spans()
-    agent_spans = [s for s in spans if "agent:" in s.name]
-    assert len(agent_spans) == 1
-
-    span = agent_spans[0]
-    assert span.name == "agent:my-agent"
-    assert span.attributes.get(SpanAttributes.AGENT_NAME) == "my-agent"
-    assert span.status.status_code == StatusCode.OK
-
-
-# ---------------------------------------------------------------------------
-# 3. LLM wrapper creates LLM span (MarieEngineLLMWrapper.chat)
-# ---------------------------------------------------------------------------
-
-
-def test_llm_wrapper_creates_generation_span(otel_setup):
-    """LLM span with llm.model_name and llm.system."""
-    exporter = otel_setup
-
-    # Patch get_engine at the location where it's imported
-    with patch("marie.engine.get_engine") as mock_get_engine:
-        mock_engine = MagicMock()
-        mock_engine.generate.return_value = "Hello from LLM"
-        mock_get_engine.return_value = mock_engine
-
-        from marie.engine.agent_wrapper import MarieEngineLLMWrapper
-
-        wrapper = MarieEngineLLMWrapper(engine_name="gpt-4", provider="openai")
-
-        messages = [Message.user("Test")]
-        for responses in wrapper.chat(messages):
-            pass
-
-    spans = exporter.get_finished_spans()
-    llm_spans = [s for s in spans if "llm:" in s.name]
-    assert len(llm_spans) == 1
-
-    span = llm_spans[0]
-    assert span.name == "llm:gpt-4"
-    assert span.attributes.get(SpanAttributes.LLM_MODEL_NAME) == "gpt-4"
-    assert span.attributes.get(SpanAttributes.LLM_SYSTEM) == "openai"
-    assert span.status.status_code == StatusCode.OK
-
-
-# ---------------------------------------------------------------------------
-# 4. Streaming span ends OK on GeneratorExit
-# ---------------------------------------------------------------------------
-
-
-def test_streaming_span_on_generator_exit(otel_setup):
-    """Span ends with OK status when generator is abandoned (GeneratorExit)."""
-    exporter = otel_setup
-
-    with patch("marie.engine.get_engine") as mock_get_engine:
-        mock_engine = MagicMock()
-        mock_engine.generate.return_value = "Hello"
-        mock_get_engine.return_value = mock_engine
-
-        from marie.engine.agent_wrapper import MarieEngineLLMWrapper
-
-        wrapper = MarieEngineLLMWrapper(engine_name="qwen-7b", provider="vllm")
-
-        messages = [Message.user("Test")]
-        gen = wrapper.chat(messages)
-        next(gen)  # Get first yield
-        gen.close()  # Trigger GeneratorExit
-
-    spans = exporter.get_finished_spans()
-    llm_spans = [s for s in spans if "llm:" in s.name]
-    assert len(llm_spans) == 1
-    assert llm_spans[0].status.status_code == StatusCode.OK
 
 
 # ---------------------------------------------------------------------------
@@ -451,64 +355,6 @@ def test_streaming_span_on_generator_exit(otel_setup):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_streaming_span_tiktoken_fallback(otel_setup):
-    """Token count estimated when provider doesn't report usage."""
-    exporter = otel_setup
-
-    from marie.agent.llm_wrapper import OpenAICompatibleWrapper
-
-    # Create wrapper via __new__ to skip __init__ OpenAI import
-    wrapper = OpenAICompatibleWrapper.__new__(OpenAICompatibleWrapper)
-    wrapper.model = "gpt-4"
-    wrapper._async_client = None
-    wrapper._emitter = None
-    wrapper._tool_call_parser = MagicMock()
-
-    # Create mock streaming response
-    mock_chunk_content = MagicMock()
-    mock_chunk_content.choices = [
-        MagicMock(
-            delta=MagicMock(content="Hello world", tool_calls=None),
-            finish_reason=None,
-        )
-    ]
-    mock_chunk_content.usage = None
-
-    mock_chunk_done = MagicMock()
-    mock_chunk_done.choices = [
-        MagicMock(
-            delta=MagicMock(content=None, tool_calls=None),
-            finish_reason="stop",
-        )
-    ]
-    mock_chunk_done.usage = None  # No provider usage
-
-    async def mock_stream():
-        yield mock_chunk_content
-        yield mock_chunk_done
-
-    mock_client = AsyncMock()
-    mock_client.chat.completions.create.return_value = mock_stream()
-
-    wrapper._get_async_client = lambda: mock_client
-    wrapper._build_api_kwargs = lambda msgs, fns, cfg: {
-        "model": "gpt-4",
-        "messages": [],
-    }
-
-    messages = [Message.user("Test")]
-    async for chunk in wrapper.achat_stream(messages):
-        pass
-
-    spans = exporter.get_finished_spans()
-    llm_spans = [s for s in spans if "llm:" in s.name]
-    assert len(llm_spans) == 1
-    span = llm_spans[0]
-    assert span.status.status_code == StatusCode.OK
-    # Should have estimated token count since no provider usage
-    assert span.attributes.get("marie.token_count_estimated") is True
-    assert span.attributes.get(SpanAttributes.LLM_TOKEN_COUNT_COMPLETION, 0) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -516,12 +362,13 @@ async def test_streaming_span_tiktoken_fallback(otel_setup):
 # ---------------------------------------------------------------------------
 
 
-def test_tool_creates_tool_span(otel_setup):
+@pytest.mark.asyncio
+async def test_tool_creates_tool_span(otel_setup):
     """TOOL span with tool.name attribute."""
     exporter = otel_setup
 
     tool = _ConcreteTool(name="search")
-    result = tool.safe_call({"text": "hello"})
+    result = await tool.safe_acall({"text": "hello"})
 
     assert not result.is_error
 
@@ -541,13 +388,14 @@ def test_tool_creates_tool_span(otel_setup):
 # ---------------------------------------------------------------------------
 
 
-def test_tool_span_survives_bad_output(otel_setup):
+@pytest.mark.asyncio
+async def test_tool_span_survives_bad_output(otel_setup):
     """Attribute serialization error doesn't crash tool execution."""
     exporter = otel_setup
 
     tool = _BadOutputTool()
     # Should NOT raise even though str(result.content) throws TypeError
-    result = tool.safe_call({})
+    result = await tool.safe_acall({})
 
     spans = exporter.get_finished_spans()
     tool_spans = [s for s in spans if "tool:" in s.name]
@@ -561,28 +409,6 @@ def test_tool_span_survives_bad_output(otel_setup):
 # ---------------------------------------------------------------------------
 
 
-def test_agent_llm_tool_parent_child(otel_setup):
-    """Verify correct span nesting: AGENT → child spans."""
-    exporter = otel_setup
-
-    agent = _SimpleAgent(name="nested-agent")
-    for responses in agent.run([Message.user("Hi")]):
-        pass
-
-    # Also create a tool span in the same trace context
-    tool = _ConcreteTool(name="nested-tool")
-    tool.safe_call({"text": "data"})
-
-    spans = exporter.get_finished_spans()
-    agent_spans = [s for s in spans if "agent:" in s.name]
-    tool_spans = [s for s in spans if "tool:" in s.name]
-
-    assert len(agent_spans) >= 1
-    assert len(tool_spans) >= 1
-
-    # Both should be valid spans with trace IDs
-    for s in spans:
-        assert s.context.trace_id != 0
 
 
 # ---------------------------------------------------------------------------
@@ -595,12 +421,12 @@ async def test_workflow_id_propagated(otel_setup, sample_messages):
     """All child spans within a workflow carry the workflow_id."""
     exporter = otel_setup
 
-    from marie.agent.config import CoordinationConfig
-    from marie.agent.coordination import WorkflowCoordinator
+    from marie.agent_workflow import WorkflowCoordinator
+    from marie.executor.agent.config import CoordinationConfig
 
     config = CoordinationConfig(topology="workflow", max_steps=5, timeout=10.0)
     coordinator = WorkflowCoordinator(config)
-    coordinator.add_agent(_MockAgent(name="worker"))
+    coordinator.agent_factories["worker"] = lambda: _MockAgent(name="worker")
 
     await coordinator.run(
         sample_messages,
@@ -623,16 +449,16 @@ async def test_concurrent_workflows_no_context_leak(otel_setup, sample_messages)
     """Two concurrent coordinators produce independent workflow_id attributes."""
     exporter = otel_setup
 
-    from marie.agent.config import CoordinationConfig
-    from marie.agent.coordination import WorkflowCoordinator
+    from marie.agent_workflow import WorkflowCoordinator
+    from marie.executor.agent.config import CoordinationConfig
 
     config = CoordinationConfig(topology="workflow", max_steps=5, timeout=10.0)
 
     coord_a = WorkflowCoordinator(config)
-    coord_a.add_agent(_MockAgent(name="a_worker"))
+    coord_a.agent_factories["a_worker"] = lambda: _MockAgent(name="a_worker")
 
     coord_b = WorkflowCoordinator(config)
-    coord_b.add_agent(_MockAgent(name="b_worker"))
+    coord_b.agent_factories["b_worker"] = lambda: _MockAgent(name="b_worker")
 
     await asyncio.gather(
         coord_a.run(sample_messages, workflow_id="wf-A"),
@@ -656,12 +482,13 @@ async def test_concurrent_workflows_no_context_leak(otel_setup, sample_messages)
 # ---------------------------------------------------------------------------
 
 
-def test_tool_error_produces_error_span(otel_setup):
+@pytest.mark.asyncio
+async def test_tool_error_produces_error_span(otel_setup):
     """Tool failure maps to StatusCode.ERROR with exception recorded."""
     exporter = otel_setup
 
     tool = _FailingTool(name="bad_tool")
-    result = tool.safe_call({})
+    result = await tool.safe_acall({})
 
     assert result.is_error
 
@@ -706,12 +533,12 @@ async def test_session_id_on_workflow_span(otel_setup, sample_messages):
     """CHAIN span carries session.id when passed via kwargs."""
     exporter = otel_setup
 
-    from marie.agent.config import CoordinationConfig
-    from marie.agent.coordination import WorkflowCoordinator
+    from marie.agent_workflow import WorkflowCoordinator
+    from marie.executor.agent.config import CoordinationConfig
 
     config = CoordinationConfig(topology="workflow", max_steps=5, timeout=10.0)
     coordinator = WorkflowCoordinator(config)
-    coordinator.add_agent(_MockAgent(name="worker"))
+    coordinator.agent_factories["worker"] = lambda: _MockAgent(name="worker")
 
     await coordinator.run(
         sample_messages,
@@ -738,12 +565,12 @@ async def test_user_id_on_workflow_span(otel_setup, sample_messages):
     """CHAIN span carries user.id when passed via kwargs."""
     exporter = otel_setup
 
-    from marie.agent.config import CoordinationConfig
-    from marie.agent.coordination import WorkflowCoordinator
+    from marie.agent_workflow import WorkflowCoordinator
+    from marie.executor.agent.config import CoordinationConfig
 
     config = CoordinationConfig(topology="workflow", max_steps=5, timeout=10.0)
     coordinator = WorkflowCoordinator(config)
-    coordinator.add_agent(_MockAgent(name="worker"))
+    coordinator.agent_factories["worker"] = lambda: _MockAgent(name="worker")
 
     await coordinator.run(
         sample_messages,
@@ -765,20 +592,6 @@ async def test_user_id_on_workflow_span(otel_setup, sample_messages):
 # ---------------------------------------------------------------------------
 
 
-def test_session_id_on_agent_span(otel_setup, sample_messages):
-    """AGENT span carries session.id when passed via kwargs."""
-    exporter = otel_setup
-    agent = _SimpleAgent(name="session-agent")
-
-    for responses in agent._impl.run(sample_messages, session_id="sess-agent-001"):
-        pass
-
-    spans = exporter.get_finished_spans()
-    agent_spans = [s for s in spans if "agent:" in s.name]
-    assert len(agent_spans) == 1
-
-    span = agent_spans[0]
-    assert span.attributes.get(SpanAttributes.SESSION_ID) == "sess-agent-001"
 
 
 # ---------------------------------------------------------------------------
@@ -835,12 +648,12 @@ async def test_no_session_id_when_not_provided(otel_setup, sample_messages):
     """No session.id attribute set when session_id kwarg is omitted."""
     exporter = otel_setup
 
-    from marie.agent.config import CoordinationConfig
-    from marie.agent.coordination import WorkflowCoordinator
+    from marie.agent_workflow import WorkflowCoordinator
+    from marie.executor.agent.config import CoordinationConfig
 
     config = CoordinationConfig(topology="workflow", max_steps=5, timeout=10.0)
     coordinator = WorkflowCoordinator(config)
-    coordinator.add_agent(_MockAgent(name="worker"))
+    coordinator.agent_factories["worker"] = lambda: _MockAgent(name="worker")
 
     await coordinator.run(
         sample_messages,

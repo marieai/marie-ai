@@ -1,255 +1,163 @@
-"""Tests for the SDK-based A2A executor.
+"""Exercise the Marie gateway with Strands' native, context-isolated A2A server."""
 
-These tests verify that MarieA2AExecutor correctly bridges
-Marie agents to the A2A SDK interface.
-"""
+import json
+import sys
 
-import uuid
-from unittest.mock import MagicMock
-
+import httpx
 import pytest
+from a2a.client import ClientConfig, ClientFactory, create_text_message_object
+from a2a.types import Message, TaskState
+from a2a.utils import get_artifact_text, get_message_text
+from docarray import DocList
+from docarray.documents import TextDoc
+from strands import Agent
+from strands.models.openai import OpenAIModel
 
-from marie.agent.a2a import (
-    AgentCapabilities,
-    AgentCard,
-    AgentCardBuilder,
-    Message,
-    Role,
-    TextPart,
-)
-from marie.executor.a2a.agent_executor import A2AExecutor
-from marie.executor.a2a.sdk_executor import MarieA2AExecutor
+from marie.executor.a2a_executor import A2AMarieExecutor
 
 
-class MockAgent:
-    """Mock Marie agent for testing."""
-
-    def __init__(self, name: str = "Test Agent", description: str = "A test agent"):
-        self.name = name
-        self.description = description
-        self.function_map = {}
-
-    def run_nonstream(self, messages):
-        """Synchronous non-streaming response."""
-        user_message = messages[-1]["content"] if messages else ""
-        return [MagicMock(content=f"Response to: {user_message}")]
-
-    def run(self, messages):
-        """Synchronous streaming response (yields chunks)."""
-        user_message = messages[-1]["content"] if messages else ""
-        yield [MagicMock(content=f"Chunk 1: {user_message}")]
-        yield [MagicMock(content=f"Chunk 2: {user_message}")]
-
-
-class TestMarieA2AExecutor:
-    """Tests for MarieA2AExecutor class."""
-
-    @pytest.fixture
-    def mock_agent(self):
-        """Create a mock agent."""
-        return MockAgent()
-
-    @pytest.fixture
-    def agent_card(self):
-        """Create a test agent card."""
-        return AgentCard(
-            name="Test Agent",
-            url="http://localhost:8000",
-            description="A test agent",
-            version="1.0.0",
-            skills=[],
-            default_input_modes=["text/plain"],
-            default_output_modes=["text/plain"],
-            capabilities=AgentCapabilities(streaming=True, push_notifications=False),
+def gateway_http(gateway: A2AMarieExecutor) -> httpx.AsyncClient:
+    async def forward(request: httpx.Request) -> httpx.Response:
+        if request.url.path not in gateway.requests:
+            return httpx.Response(404)
+        docs = DocList[TextDoc]([TextDoc(text=request.content.decode())])
+        response = await gateway.__acall__(
+            request.url.path, docs=docs, tracing_context=None
         )
+        return httpx.Response(200, text=response[0].text)
 
-    @pytest.fixture
-    def executor(self, mock_agent, agent_card):
-        """Create an executor with mock agent."""
-        return MarieA2AExecutor(
-            agent=mock_agent,
-            agent_card=agent_card,
-            streaming=True,
+    return httpx.AsyncClient(transport=httpx.MockTransport(forward))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize("use_class", [True, False])
+async def test_context_isolation_and_gateway_result(
+    streaming: bool, use_class: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = OpenAIModel(model_id="local-test", client_args={"api_key": "local-test"})
+
+    async def stream(messages, *args, **kwargs):
+        text = ",".join(
+            item["content"][0]["text"] for item in messages if item["role"] == "user"
         )
+        yield {"messageStart": {"role": "assistant"}}
+        yield {"contentBlockStart": {"start": {}}}
+        for token in (text[:1], text[1:]):
+            yield {"contentBlockDelta": {"delta": {"text": token}}}
+        yield {"contentBlockStop": {}}
+        yield {"messageStop": {"stopReason": "end_turn"}}
 
-    def test_executor_creation(self, executor, agent_card):
-        """Test executor can be created."""
-        assert executor.agent_card == agent_card
-        assert executor._streaming is True
+    monkeypatch.setattr(model, "stream", stream)
 
-    def test_extract_text_from_message(self, executor):
-        """Test text extraction from A2A message."""
-        message = Message(
-            message_id=str(uuid.uuid4()),
-            role=Role.user,
-            parts=[
-                TextPart(text="Hello"),
-                TextPart(text="World"),
-            ],
-        )
-        text = executor._extract_text(message)
-        assert text == "Hello\nWorld"
+    contexts = []
 
-    def test_extract_text_single_part(self, executor):
-        """Test text extraction with single part."""
-        message = Message(
-            message_id=str(uuid.uuid4()),
-            role=Role.user,
-            parts=[TextPart(text="Single message")],
-        )
-        text = executor._extract_text(message)
-        assert text == "Single message"
-
-
-class TestA2AExecutor:
-    """Tests for the high-level A2AExecutor class."""
-
-    @pytest.fixture
-    def mock_agent(self):
-        """Create a mock agent."""
-        return MockAgent()
-
-    def test_executor_creation(self, mock_agent):
-        """Test A2AExecutor can be created with an agent."""
-        executor = A2AExecutor(
-            agent=mock_agent,
-            name="My Agent",
-            url="http://localhost:8000",
-            description="Test description",
-            streaming=True,
-        )
-
-        assert executor.agent_card.name == "My Agent"
-        assert executor.agent_card.url == "http://localhost:8000"
-        assert executor.agent_card.capabilities.streaming is True
-
-    def test_executor_uses_agent_name(self, mock_agent):
-        """Test executor uses agent's name if not specified."""
-        executor = A2AExecutor(
-            agent=mock_agent,
-            url="http://localhost:8000",
-        )
-
-        assert executor.agent_card.name == mock_agent.name
-
-    def test_get_app(self, mock_agent):
-        """Test getting Starlette application."""
-        executor = A2AExecutor(
-            agent=mock_agent,
-            url="http://localhost:8000",
-        )
-
-        app = executor.get_app()
-        assert app is not None
-        # Calling again should return same instance
-        assert executor.get_app() is app
-
-
-class TestAgentCardBuilder:
-    """Tests for AgentCardBuilder class."""
-
-    @pytest.fixture
-    def mock_agent(self):
-        """Create a mock agent."""
-        return MockAgent(
-            name="Builder Test Agent",
-            description="Agent for testing builder",
-        )
-
-    def test_build_basic_card(self):
-        """Test building a basic agent card."""
-        card = (
-            AgentCardBuilder()
-            .with_name("Basic Agent")
-            .with_url("http://localhost:9000")
-            .build()
-        )
-
-        assert card.name == "Basic Agent"
-        assert card.url == "http://localhost:9000"
-
-    def test_build_with_capabilities(self):
-        """Test building card with capabilities."""
-        card = (
-            AgentCardBuilder()
-            .with_name("Capable Agent")
-            .with_url("http://localhost:9000")
-            .with_capabilities(streaming=True, push_notifications=False)
-            .build()
-        )
-
-        assert card.capabilities.streaming is True
-        assert card.capabilities.push_notifications is False
-
-    def test_build_from_agent(self, mock_agent):
-        """Test building card from agent."""
-        card = (
-            AgentCardBuilder()
-            .with_url("http://localhost:9000")
-            .from_agent(mock_agent)
-            .build()
-        )
-
-        assert card.name == mock_agent.name
-        assert card.description == mock_agent.description
-
-    def test_build_with_skills(self):
-        """Test building card with skills."""
-        card = (
-            AgentCardBuilder()
-            .with_name("Skilled Agent")
-            .with_url("http://localhost:9000")
-            .with_skill(
-                id="search",
-                name="Search",
-                description="Searches the web",
+    class EchoAgent(Agent):
+        def __init__(self, context_id: str):
+            contexts.append(context_id)
+            super().__init__(
+                model=model,
+                callback_handler=None,
+                name="Echo",
+                description="Recall this context's messages.",
             )
-            .with_skill(
-                id="calculate",
-                name="Calculate",
-                description="Performs calculations",
-            )
-            .build()
+
+    if use_class:
+        monkeypatch.setattr(
+            sys.modules[__name__], "EchoAgent", EchoAgent, raising=False
+        )
+        settings = {"agent_class": f"{__name__}.EchoAgent"}
+        base_url = "http://localhost:8000"
+        options = {}
+    else:
+        settings = {"agent_factory": EchoAgent}
+        base_url = "http://gateway"
+        options = {"url": f"{base_url}/a2a"}
+    gateway = A2AMarieExecutor(
+        **settings, a2a_config={**options, "streaming": streaming}
+    )
+
+    async with gateway_http(gateway) as http:
+        client = await ClientFactory.connect(
+            base_url, ClientConfig(httpx_client=http)
+        )
+        card = await client.get_card()
+        assert card.name == "Echo"
+        assert card.capabilities.streaming is False
+        assert card.url == f"{base_url}/a2a"
+        legacy = await http.get(f"{base_url}/.well-known/agent.json")
+        legacy.raise_for_status()
+        assert legacy.json() == card.model_dump(by_alias=True, exclude_none=True)
+        for question, context_id, expected in [
+            ("First", "one", "First"),
+            ("Second", "two", "Second"),
+            ("Third", "one", "First,Third"),
+        ]:
+            message = create_text_message_object(content=question)
+            message.context_id = context_id
+            replies = [reply async for reply in client.send_message(message)]
+            assert len(replies) == 1
+            if streaming:
+                task, update = replies[0]
+                assert update is None
+                assert task.context_id == context_id
+                assert task.status.state == TaskState.completed
+                assert get_artifact_text(task.artifacts[0], delimiter="") == expected
+            else:
+                reply = replies[0]
+                assert isinstance(reply, Message)
+                assert reply.context_id == context_id
+                assert len(reply.parts) == 1
+                assert get_message_text(reply) == expected
+    assert contexts[-2:] == ["one", "two"]
+
+
+@pytest.mark.asyncio
+async def test_completed_message_preserves_mixed_artifact_parts() -> None:
+    model = OpenAIModel(model_id="local-test", client_args={"api_key": "local-test"})
+    gateway = A2AMarieExecutor(
+        agent_factory=lambda _: Agent(model=model, name="Reports", description="Return a report."),
+        a2a_config={"streaming": False},
+    )
+    parts = [
+        {"kind": "text", "text": "Report", "metadata": {"language": "en"}},
+        {"kind": "file", "file": {"name": "report.txt", "bytes": "T0s="}},
+        {"kind": "data", "data": {"pages": 2}, "metadata": {"schema": "v1"}},
+        {"kind": "file", "file": {"uri": "https://example.org/report"}},
+        {"kind": "text", "text": "Done"},
+    ]
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": json.loads(request.content)["id"],
+                "result": {
+                    "kind": "task",
+                    "id": "report-task",
+                    "contextId": "report-context",
+                    "status": {"state": "completed"},
+                    "artifacts": [
+                        {"artifactId": "intro", "parts": parts[:2]},
+                        {"artifactId": "results", "parts": parts[2:]},
+                    ],
+                },
+            },
         )
 
-        assert len(card.skills) == 2
-        assert card.skills[0].id == "search"
-        assert card.skills[1].id == "calculate"
-
-    def test_build_requires_name(self):
-        """Test that name is required."""
-        with pytest.raises(ValueError, match="name is required"):
-            AgentCardBuilder().with_url("http://localhost:9000").build()
-
-    def test_build_requires_url(self):
-        """Test that URL is required."""
-        with pytest.raises(ValueError, match="URL is required"):
-            AgentCardBuilder().with_name("Agent").build()
-
-    def test_build_with_provider(self):
-        """Test building card with provider info."""
-        card = (
-            AgentCardBuilder()
-            .with_name("Provider Agent")
-            .with_url("http://localhost:9000")
-            .with_provider(organization="Marie AI", url="https://marie-ai.com")
-            .build()
+    gateway._rpc_transport = httpx.MockTransport(upstream)
+    async with gateway_http(gateway) as http:
+        client = await ClientFactory.connect(
+            "http://localhost:8000", ClientConfig(httpx_client=http)
         )
+        message = create_text_message_object(content="Report")
+        replies = [reply async for reply in client.send_message(message)]
 
-        assert card.provider.organization == "Marie AI"
-        assert card.provider.url == "https://marie-ai.com"
-
-    def test_build_with_modes(self):
-        """Test building card with custom input/output modes."""
-        card = (
-            AgentCardBuilder()
-            .with_name("Modes Agent")
-            .with_url("http://localhost:9000")
-            .with_input_modes(["text/plain", "application/json"])
-            .with_output_modes(["text/plain", "image/png"])
-            .build()
-        )
-
-        assert "text/plain" in card.default_input_modes
-        assert "application/json" in card.default_input_modes
-        assert "image/png" in card.default_output_modes
+    (reply,) = replies
+    assert isinstance(reply, Message)
+    assert reply.task_id == "report-task"
+    assert reply.context_id == "report-context"
+    assert [
+        part.model_dump(by_alias=True, exclude_none=True) for part in reply.parts
+    ] == parts

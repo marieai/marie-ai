@@ -8,8 +8,7 @@ from datetime import datetime
 
 import pytest
 
-from marie.agent import Message
-from marie.agent.state import ConversationState, ConversationStore
+from marie.executor.agent.conversation import ConversationState, ConversationStore
 
 
 class TestConversationState:
@@ -28,7 +27,7 @@ class TestConversationState:
         """Test adding messages to state."""
         state = ConversationState(conversation_id="test")
 
-        msg = Message.user("Hello")
+        msg = {"role": "user", "content": [{"text": "Hello"}]}
         state.add_message(msg)
 
         assert len(state.messages) == 1
@@ -37,7 +36,7 @@ class TestConversationState:
         """Test adding message as dict."""
         state = ConversationState(conversation_id="test")
 
-        state.add_message({"role": "user", "content": "Hello"})
+        state.add_message({"role": "user", "content": [{"text": "Hello"}]})
 
         assert len(state.messages) == 1
 
@@ -45,9 +44,9 @@ class TestConversationState:
         """Test adding multiple messages."""
         state = ConversationState(conversation_id="test")
 
-        state.add_message(Message.user("Hello"))
-        state.add_message(Message.assistant("Hi there!"))
-        state.add_message(Message.user("How are you?"))
+        state.add_message({"role": "user", "content": [{"text": "Hello"}]})
+        state.add_message({"role": "assistant", "content": [{"text": "Hi there!"}]})
+        state.add_message({"role": "user", "content": [{"text": "How are you?"}]})
 
         assert len(state.messages) == 3
         assert state.message_count == 3
@@ -57,25 +56,28 @@ class TestConversationState:
         state = ConversationState(conversation_id="test")
 
         for i in range(10):
-            state.add_message(Message.user(f"Message {i}"))
+            state.add_message({"role": "user", "content": [{"text": f"Message {i}"}]})
 
         # Get all
         all_msgs = state.get_messages()
         assert len(all_msgs) == 10
-        assert all(isinstance(m, Message) for m in all_msgs)
+        assert all(
+            m["role"] in {"user", "assistant"} and isinstance(m["content"], list)
+            for m in all_msgs
+        )
 
         # Get with limit
         limited = state.get_messages(limit=5)
         assert len(limited) == 5
         # Should get the last 5 messages
-        assert limited[0].content == "Message 5"
+        assert limited[0]["content"][0]["text"] == "Message 5"
 
     def test_clear_messages(self):
         """Test clearing messages."""
         state = ConversationState(conversation_id="test")
 
-        state.add_message(Message.user("Hello"))
-        state.add_message(Message.assistant("Hi!"))
+        state.add_message({"role": "user", "content": [{"text": "Hello"}]})
+        state.add_message({"role": "assistant", "content": [{"text": "Hi!"}]})
         assert len(state.messages) > 0
 
         state.clear_messages()
@@ -87,7 +89,7 @@ class TestConversationState:
         original_updated = state.updated_at
 
         time.sleep(0.01)  # Small delay
-        state.add_message(Message.user("Hello"))
+        state.add_message({"role": "user", "content": [{"text": "Hello"}]})
 
         # updated_at should be different
         assert state.updated_at >= original_updated
@@ -95,8 +97,7 @@ class TestConversationState:
     def test_metadata(self):
         """Test metadata storage."""
         state = ConversationState(
-            conversation_id="test",
-            metadata={"user_id": "user-123"}
+            conversation_id="test", metadata={"user_id": "user-123"}
         )
 
         assert state.metadata["user_id"] == "user-123"
@@ -104,38 +105,6 @@ class TestConversationState:
         # Update metadata
         state.metadata["session"] = "session-456"
         assert state.metadata["session"] == "session-456"
-
-
-class TestConversationStateToolResults:
-    """Test tool result caching in ConversationState."""
-
-    def test_add_tool_result(self):
-        """Test adding a tool result."""
-        state = ConversationState(conversation_id="test")
-
-        state.add_tool_result("search_123", {"results": ["a", "b"]})
-
-        result = state.get_tool_result("search_123")
-        assert result == {"results": ["a", "b"]}
-
-    def test_get_nonexistent_tool_result(self):
-        """Test getting non-existent tool result."""
-        state = ConversationState(conversation_id="test")
-
-        result = state.get_tool_result("nonexistent")
-        assert result is None
-
-    def test_clear_tool_results(self):
-        """Test clearing tool results."""
-        state = ConversationState(conversation_id="test")
-
-        state.add_tool_result("a", "value_a")
-        state.add_tool_result("b", "value_b")
-
-        state.clear_tool_results()
-
-        assert state.get_tool_result("a") is None
-        assert state.get_tool_result("b") is None
 
 
 class TestConversationStore:
@@ -179,7 +148,7 @@ class TestConversationStore:
         """Test adding message through store."""
         store = ConversationStore()
 
-        msg = Message.user("Hello from store")
+        msg = {"role": "user", "content": [{"text": "Hello from store"}]}
         await store.add_message("test-conv", msg)
 
         state = await store.get("test-conv")
@@ -190,13 +159,20 @@ class TestConversationStore:
         """Test getting messages through store."""
         store = ConversationStore()
 
-        await store.add_message("conv", Message.user("Message 1"))
-        await store.add_message("conv", Message.assistant("Response 1"))
+        await store.add_message(
+            "conv", {"role": "user", "content": [{"text": "Message 1"}]}
+        )
+        await store.add_message(
+            "conv", {"role": "assistant", "content": [{"text": "Response 1"}]}
+        )
 
         messages = await store.get_messages("conv")
 
         assert len(messages) == 2
-        assert all(isinstance(m, Message) for m in messages)
+        assert all(
+            m["role"] in {"user", "assistant"} and isinstance(m["content"], list)
+            for m in messages
+        )
 
     @pytest.mark.asyncio
     async def test_clear_conversation(self):
@@ -271,7 +247,9 @@ class TestConversationStore:
         store = ConversationStore(max_messages_per_conversation=5)
 
         for i in range(10):
-            await store.add_message("conv", Message.user(f"Message {i}"))
+            await store.add_message(
+                "conv", {"role": "user", "content": [{"text": f"Message {i}"}]}
+            )
 
         messages = await store.get_messages("conv")
 
@@ -288,8 +266,7 @@ class TestConversationStoreWithMetadata:
         store = ConversationStore()
 
         state = await store.get_or_create(
-            "meta-conv",
-            metadata={"user_id": "user-123", "session": "sess-456"}
+            "meta-conv", metadata={"user_id": "user-123", "session": "sess-456"}
         )
 
         assert state.metadata["user_id"] == "user-123"
@@ -329,12 +306,9 @@ class TestConversationStateSerialization:
 
     def test_conversation_state_model_dump(self):
         """Test model_dump for ConversationState."""
-        state = ConversationState(
-            conversation_id="test-123",
-            metadata={"key": "value"}
-        )
-        state.add_message(Message.user("Hello"))
-        state.add_message(Message.assistant("Hi!"))
+        state = ConversationState(conversation_id="test-123", metadata={"key": "value"})
+        state.add_message({"role": "user", "content": [{"text": "Hello"}]})
+        state.add_message({"role": "assistant", "content": [{"text": "Hi!"}]})
 
         data = state.model_dump()
 
@@ -361,6 +335,7 @@ class TestConversationStateSerialization:
         assert state.conversation_id == "restored-123"
         assert len(state.messages) == 2
         assert state.metadata["restored"] is True
+        assert state.get_messages()[0]["content"] == [{"text": "Hello"}]
 
 
 class TestConversationStoreThreadSafety:
@@ -377,7 +352,9 @@ class TestConversationStoreThreadSafety:
 
         async def add_messages():
             for i in range(10):
-                await store.add_message(conv_id, Message.user(f"Message {i}"))
+                await store.add_message(
+                    conv_id, {"role": "user", "content": [{"text": f"Message {i}"}]}
+                )
 
         # Run multiple coroutines concurrently
         await asyncio.gather(*[add_messages() for _ in range(5)])

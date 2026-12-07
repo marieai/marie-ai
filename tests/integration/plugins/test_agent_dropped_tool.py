@@ -9,14 +9,15 @@ import secrets
 import subprocess
 import time
 import zipfile
+from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 from urllib.request import Request, urlopen
 
 import pytest
 from docarray import DocList
 from docarray.documents import TextDoc
-from marie.agent.backends.base import AgentResult, AgentStatus
-from marie.agent.streaming import StreamChunk
+from strands.models import Model
 
 from marie.executor.agent import AgentExecutor
 from marie.plugin_daemon import build_invocation_envelope, sign_envelope
@@ -29,7 +30,7 @@ from .test_plugin_daemon_executor_signed import daemon_binary as daemon_binary
 
 @pytest.mark.parametrize(
     'endpoint',
-    ['execute_endpoint', 'chat_endpoint', 'chat_stream_endpoint', 'coordinated_chat'],
+    ['execute_endpoint', 'chat_endpoint', 'chat_stream_endpoint'],
 )
 @pytest.mark.timeout(60)
 async def test_agent_binds_dropped_tool_per_request(
@@ -121,38 +122,62 @@ async def test_agent_binds_dropped_tool_per_request(
 
         ready = asyncio.Event()
 
-        class ToolCallingBackend:
+        class ToolCallingModel(Model):
             calls = 0
 
-            async def run(self, *, tools: dict, **kwargs: object) -> AgentResult:
-                tool = tools['fixture_echo']
-                assert tool.metadata.get_parameters_dict()['required'] == ['url']
+            def get_config(self) -> dict:
+                return {"model_id": "fixture"}
+
+            def update_config(self, **kwargs: Any) -> None:
+                raise NotImplementedError
+
+            def structured_output(self, **kwargs: Any) -> AsyncIterator[dict]:
+                raise NotImplementedError
+
+            async def stream(
+                self,
+                messages: list,
+                tool_specs: list,
+                system_prompt: str,
+                **kwargs: Any,
+            ) -> AsyncIterator[dict]:
+                yield {"messageStart": {"role": "assistant"}}
+                if "toolResult" in messages[-1]["content"][0]:
+                    returned = messages[-1]["content"][0]["toolResult"]
+                    assert returned["status"] == "success"
+                    yield {"contentBlockStart": {"start": {}}}
+                    yield {
+                        "contentBlockDelta": {
+                            "delta": {"text": returned["content"][0]["text"]}
+                        }
+                    }
+                    yield {"contentBlockStop": {}}
+                    yield {"messageStop": {"stopReason": "end_turn"}}
+                    return
+                assert tool_specs[0]["name"] == "fixture_echo"
+                assert tool_specs[0]["inputSchema"]["json"]["required"] == ["url"]
                 self.calls += 1
                 if self.calls == 2:
                     ready.set()
                 await asyncio.wait_for(ready.wait(), timeout=3)
-                output = await tool.acall(url='https://example.com')
-                return AgentResult(output=output.content, status=AgentStatus.COMPLETED)
+                yield {
+                    "contentBlockStart": {
+                        "start": {
+                            "toolUse": {"toolUseId": "echo-one", "name": "fixture_echo"}
+                        }
+                    }
+                }
+                yield {
+                    "contentBlockDelta": {
+                        "delta": {"toolUse": {"input": '{"url":"https://example.com"}'}}
+                    }
+                }
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
 
-            async def run_stream(self, **kwargs: object):
-                result = await self.run(**kwargs)
-                yield StreamChunk(content=result.output_text)
-                yield result
-
-        executor = AgentExecutor(tools=[dropped], enable_conversation_store=False)
-        backend = ToolCallingBackend()
-        monkeypatch.setattr(executor, '_create_backend', lambda: backend)
-        if endpoint == 'coordinated_chat':
-
-            async def coordinated(
-                docs: DocList[TextDoc], parameters: dict
-            ) -> DocList[TextDoc]:
-                result = await backend.run(tools=executor._tools)
-                return DocList[TextDoc]([TextDoc(text=result.output_text)])
-
-            monkeypatch.setattr(executor, '_should_use_coordination', lambda: True)
-            monkeypatch.setattr(executor, '_coordinated_chat', coordinated)
-            endpoint = 'chat_endpoint'
+        executor = AgentExecutor(
+            tools=[dropped], model=ToolCallingModel(), enable_conversation_store=False
+        )
         responses = await asyncio.gather(
             *[
                 getattr(executor, endpoint)(

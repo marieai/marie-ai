@@ -10,7 +10,7 @@ services:
     ports:
       - "9001:9001"
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9001/.well-known/agent.json"]
+      test: ["CMD", "curl", "-f", "http://localhost:9001/.well-known/agent-card.json"]
       interval: 5s
       timeout: 3s
       retries: 5
@@ -25,7 +25,7 @@ services:
     ports:
       - "9002:9002"
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9002/.well-known/agent.json"]
+      test: ["CMD", "curl", "-f", "http://localhost:9002/.well-known/agent-card.json"]
       interval: 5s
       timeout: 3s
       retries: 5
@@ -40,7 +40,7 @@ services:
     ports:
       - "9003:9003"
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9003/.well-known/agent.json"]
+      test: ["CMD", "curl", "-f", "http://localhost:9003/.well-known/agent-card.json"]
       interval: 5s
       timeout: 3s
       retries: 5
@@ -55,7 +55,7 @@ services:
     ports:
       - "9004:9004"
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9004/.well-known/agent.json"]
+      test: ["CMD", "curl", "-f", "http://localhost:9004/.well-known/agent-card.json"]
       interval: 5s
       timeout: 3s
       retries: 5

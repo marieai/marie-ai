@@ -294,11 +294,11 @@ def test_runtime_uses_public_agent_api_and_benchmark_wrappers_own_grading() -> N
     host_source = (root / 'src' / 'marie_longextract' / 'repair_eval.py').read_text(
         encoding='utf-8',
     )
-    assert 'from marie.agent.agents import ReactAgent' in runtime_source
-    assert 'from marie.agent.llm import OpenAICompatibleWrapper' in runtime_source
-    assert 'from marie.agent.messages import ContentItem, Message' in runtime_source
+    assert 'from strands import Agent' in runtime_source
+    assert 'from marie.agent.runtime import openai_model' in runtime_source
+    assert 'from strands.types.content import ContentBlock' in runtime_source
     assert 'longextract_bench.grading' not in runtime_source
-    assert 'ReactAgent' not in host_source
+    assert 'from strands import Agent' not in host_source
 
     for name in ('evaluate-agent-leaves.py', 'evaluate-agent-repair.py'):
         wrapper_source = (root / 'tools' / name).read_text(encoding='utf-8')

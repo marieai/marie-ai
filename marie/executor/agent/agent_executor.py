@@ -1,47 +1,48 @@
-"""AgentExecutor - Marie Executor for running agents with pluggable backends.
+"""Marie executor for request-scoped Strands agents.
 
 This module provides the AgentExecutor which integrates the agent framework
 with Marie's executor system, enabling agents to be deployed as services.
 """
 
-from __future__ import annotations
-
 import asyncio
+import base64
+import inspect
 import json
+import os
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Type, Union
+from pkgutil import resolve_name
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 if TYPE_CHECKING:
-    from marie.agent.base import BaseAgent
     from marie.agent.guardrails.chain import GuardrailChain
+    from marie.agent.memory import Mem0Store
+    from strands.vended_plugins.skills import Skill
+
+    from marie.executor.agent.invoice_runtime import InvoiceRuntime
 
 from docarray import DocList
 from docarray.documents import TextDoc
-from marie.agent.backends.base import (
-    AgentBackend,
-    AgentResult,
-    AgentStatus,
-    BackendConfig,
-)
-from marie.agent.backends.openai_backend import (
-    OpenAIAgentBackend,
-    OpenAIBackendConfig,
-)
-from marie.agent.config import AgentConfig, load_config
-from marie.agent.coordination import (
-    AgentExecutionContext,
-    CoordinatorFactory,
-    coordination_result_to_agent_result,
-)
-from marie.agent.message import ContentItem, Message
-from marie.agent.state.conversation import ConversationStore
-from marie.agent.tools.base import AgentTool
+from marie.agent.guardrails.tool_hook import ToolGuardrails
+from marie.agent.runtime import openai_model
 from marie.engine.output_parser import parse_json_markdown
+from strands import Agent
+from strands.models import Model
+from strands.tools.executors import SequentialToolExecutor
+from strands.types.content import ContentBlock, Message
+from strands.types.tools import AgentTool
+from strands.vended_interventions.hitl import HumanInTheLoop
 
 from marie.api import AssetKeyDoc
 from marie.constants import DEFAULT_DAEMON_ADDR
+from marie.executor.agent.config import AgentConfig
+from marie.executor.agent.conversation import (
+    ConversationStore,
+    Scope,
+    conversation_scope,
+)
 from marie.executor.agent.plugin_models import (
     AgentPluginRequest,
     AgentPluginResponse,
@@ -54,27 +55,21 @@ from marie.executor.agent.tools.registry import (
 from marie.executor.marie_executor import MarieExecutor
 from marie.logging_core.logger import MarieLogger
 from marie.plugins.embedded import EmbeddedPlugins
-
-try:
-    from marie.serve.executors import requests
-except ImportError:
-    # Fallback for testing
-    def requests(on: str = "/"):
-        def decorator(func):
-            func.__requests__ = {"on": on}
-            return func
-
-        return decorator
-
+from marie.runtime import requests
 
 logger = MarieLogger("marie.executor.agent.agent_executor")
 
 
+class AgentResponseDoc(TextDoc):
+    """Agent output and execution metadata serialized by DocArray."""
+
+    tags: dict[str, Any]
+
+
 class AgentExecutor(MarieExecutor):
-    """Marie Executor for running agents with pluggable backends.
+    """Execute a Strands agent with request-scoped tools and guardrails.
 
     Provides HTTP/gRPC endpoints for agent interactions with support for:
-    - Multiple backend types (OpenAI, Haystack, AutoGen)
     - Tool registration and management
     - Conversation state persistence
     - Streaming responses
@@ -114,11 +109,6 @@ class AgentExecutor(MarieExecutor):
         ```
     """
 
-    # Backend registry mapping names to backend classes
-    BACKEND_REGISTRY: Dict[str, Type[AgentBackend]] = {
-        "openai": OpenAIAgentBackend,
-    }
-
     def __init__(
         self,
         backend: str = "openai",
@@ -130,13 +120,18 @@ class AgentExecutor(MarieExecutor):
         plugins: list[dict[str, Any]] | None = None,
         agent_routes: dict[str, dict[str, Any] | AgentPluginRoute] | None = None,
         plugin_daemon_addr: str = DEFAULT_DAEMON_ADDR,
+        invoice_runtime: "InvoiceRuntime | None" = None,
+        model: Model | None = None,
+        review_tool_call: Callable[[str], Awaitable[bool]] | str | None = None,
         **kwargs: Any,
     ):
         """Initialize the AgentExecutor.
 
         Args:
-            backend: Backend type ('openai', 'haystack', 'autogen')
-            backend_config: Backend-specific configuration
+            backend: OpenAI-compatible provider for existing YAML deployments
+            backend_config: OpenAI inference and execution limit settings
+            model: Optional native Strands model supplied by the deployment
+            review_tool_call: Async reviewer callable, or its module:function deployment path
             tools: List of tool names, configs, or instances
             system_message: System message for the agent
             config_path: Path to YAML configuration file
@@ -151,17 +146,60 @@ class AgentExecutor(MarieExecutor):
         # Load config from file if provided
         config: Optional[AgentConfig] = None
         if config_path:
-            config = load_config(path=config_path)
+            config = AgentConfig.from_yaml(config_path)
             backend = config.backend
-            backend_config = config.llm.model_dump()
+            backend_config = {
+                **config.llm.model_dump(exclude_none=True),
+                "max_iterations": config.max_iterations,
+            }
             tools = config.get_tool_list()
             system_message = config.system_message
 
-        # Store full config for coordination support
+        # Guardrail configuration is resolved after tool registration.
+        self._invoice_runtime = invoice_runtime
         self._config = config
+        self._skills: dict[str, Skill] = {}
 
-        self._backend_name = backend
+        if backend != "openai":
+            raise ValueError(
+                f"Unsupported backend {backend!r}; supply a Strands model with model="
+            )
+        self._mem0_client = None
+        self._model = model
+        if isinstance(review_tool_call, str):
+            if ":" not in review_tool_call:
+                raise ValueError("Configure review_tool_call as module:function")
+            review_tool_call = resolve_name(review_tool_call)
+            if not (
+                inspect.iscoroutinefunction(review_tool_call)
+                or inspect.iscoroutinefunction(
+                    getattr(review_tool_call, "__call__", None)
+                )
+            ):
+                raise ValueError(
+                    "Configured review_tool_call must be an async callable"
+                )
+        if review_tool_call is not None and not callable(review_tool_call):
+            raise ValueError("Configured review_tool_call must be callable")
+        self._review_tool_call = review_tool_call
+        self._agent_name = config.name if config else "openai"
         self._backend_config = backend_config or {}
+        unknown = set(self._backend_config) - {
+            "model",
+            "system_message",
+            "temperature",
+            "max_tokens",
+            "api_key",
+            "base_url",
+            "timeout_seconds",
+            "max_retries",
+            "stream",
+            "max_iterations",
+        }
+        if unknown:
+            raise ValueError(
+                f"Unsupported executor backend_config options: {sorted(unknown)}"
+            )
         self._system_message = system_message
         self._tool_specs = tools or []
 
@@ -191,16 +229,15 @@ class AgentExecutor(MarieExecutor):
         self._preflight_plugins()
 
         # Initialize components
-        self._backend: Optional[AgentBackend] = None
         self._tools: Dict[str, AgentTool] = {}
         self._conversation_store: Optional[ConversationStore] = None
 
+        self._enable_conversation_store = enable_conversation_store
         if enable_conversation_store:
             self._conversation_store = ConversationStore()
 
         # Lazy initialization
         self._initialized = False
-        self._sub_agents: Dict[str, "BaseAgent"] = {}
 
         # Guardrail chains (built lazily in _ensure_initialized)
         self._before_chain: Optional["GuardrailChain"] = None
@@ -228,9 +265,44 @@ class AgentExecutor(MarieExecutor):
         super().close()
 
     def _ensure_initialized(self) -> None:
-        """Ensure backend and tools are initialized."""
+        """Load the executor’s trusted tools, skills, and guardrail configuration."""
         if self._initialized:
             return
+
+        if self._config:
+            if self._config.mem0.enabled:
+                from mem0 import AsyncMemory
+
+                self._mem0_client = AsyncMemory.from_config(
+                    self._config.mem0.model_dump(exclude={"enabled"}, exclude_none=True)
+                )
+            memory = self._config.memory
+            if self._enable_conversation_store:
+                self._conversation_store = (
+                    ConversationStore(max_messages_per_conversation=memory.max_messages)
+                    if memory.type == "chat_buffer"
+                    else None
+                )
+            skills = self._config.skills
+            if skills.enabled:
+                from strands.vended_plugins.skills import Skill
+
+                paths = [Path(path) for path in skills.skill_paths]
+                if not paths:
+                    default_path = Path(
+                        os.environ.get("MARIE_SKILLS_PATH", "config/skills")
+                    )
+                    if default_path.is_dir():
+                        paths.append(default_path)
+                for path in paths:
+                    if not path.is_dir():
+                        raise ValueError(f"Skill directory does not exist: {path}")
+                    loaded = (
+                        [Skill.from_file(path)]
+                        if (path / "SKILL.md").is_file()
+                        else Skill.from_directory(path)
+                    )
+                    self._skills.update((skill.name, skill) for skill in loaded)
 
         # Initialize tools
         if self._tool_specs:
@@ -262,247 +334,195 @@ class AgentExecutor(MarieExecutor):
                 self._after_chain = GuardrailChain(after_guards)
                 logger.info(f"Initialized {len(after_guards)} after-guardrails")
 
-            # Build tool-call guardrails and wrap tools
+            # The SDK runs tool guards before dispatch, including plugin-provided tools.
             if gc.tool_call:
-                from marie.agent.guardrails.guarded_tool import GuardedTool
-
                 tool_guards = resolve_guardrails_for_phase(
                     "tool_call", [e.model_dump() for e in gc.tool_call]
                 )
                 self._tool_call_chain = GuardrailChain(tool_guards)
                 logger.info(f"Initialized {len(tool_guards)} tool-call guardrails")
 
-                # Wrap all tools with guardrails
-                self._tools = {
-                    name: GuardedTool(tool, self._tool_call_chain)
-                    for name, tool in self._tools.items()
-                }
-                logger.info("Wrapped tools with tool-call guardrails")
-
-        # Initialize backend
-        self._backend = self._create_backend()
-        logger.info(f"Initialized backend: {self._backend_name}")
-
         self._initialized = True
 
-    def _should_use_coordination(self) -> bool:
-        """Check if coordination mode should be used."""
-        return (
-            self._config is not None
-            and self._config.coordination is not None
-            and self._config.coordination.topology
-            in ("parallel", "sequential", "workflow")
-            and self._config.sub_agents is not None
-            and len(self._config.sub_agents) > 0
+    def _request_memory(self, parameters: dict[str, Any]) -> "Mem0Store | None":
+        if self._mem0_client is None:
+            return None
+        from marie.agent.memory import Mem0Store
+
+        tenant_id, user_id = (
+            parameters.get("organization_id"),
+            parameters.get("user_id"),
+        )
+        if not tenant_id or not user_id:
+            raise ValueError("Mem0 requires organization_id and user_id")
+        return Mem0Store(
+            self._mem0_client,
+            tenant_id=str(tenant_id),
+            user_id=str(user_id),
+            agent_id=self._agent_name,
+            auto_store=False,
         )
 
-    def _load_sub_agents(self) -> Dict[str, "BaseAgent"]:
-        """Load sub-agents by name.
-
-        Note: For now, this returns cached agents. In production, this would
-        resolve agent names to actual agent instances from a registry.
-        """
-        if self._sub_agents:
-            return self._sub_agents
-
-        if not self._config or not self._config.sub_agents:
-            return {}
-
-        # TODO: Implement agent registry lookup
-        # For now, log a warning that sub-agents need to be registered
-        logger.warning(
-            f"Sub-agents requested but not registered: {self._config.sub_agents}. "
-            "Use register_sub_agent() to add agent instances."
-        )
-        return self._sub_agents
-
-    def register_sub_agent(self, name: str, agent: "BaseAgent") -> None:
-        """Register a sub-agent for coordination.
-
-        Args:
-            name: Agent name (must match name in config.sub_agents)
-            agent: Agent instance
-        """
-        self._sub_agents[name] = agent
-        logger.info(f"Registered sub-agent: {name}")
-
-    async def _coordinated_chat(
+    def _create_agent(
         self,
-        docs: DocList[TextDoc],
-        parameters: Dict[str, Any],
-    ) -> DocList[TextDoc]:
-        """Execute chat using coordination mode.
-
-        Args:
-            docs: Input documents
-            parameters: Request parameters
-
-        Returns:
-            DocList with coordinated response
-        """
-        conversation_id = parameters.get("conversation_id", str(uuid.uuid4()))
-
-        # ── BEFORE GUARDRAILS ──
-        docs, before_results, early_return = await self._run_before_guardrails(
-            docs,
-            conversation_id,
-            parameters,
-        )
-        if early_return is not None:
-            return early_return
-
-        messages = await self._build_messages(docs, conversation_id, parameters)
-
-        start_time = time.time()
-
-        # Create execution context for tracing
-        with AgentExecutionContext(
-            workflow_id=f"coord-{conversation_id}",
-            agent_name="coordinator",
-            session_id=parameters.get("session_id"),
-            user_id=parameters.get("user_id"),
-        ):
-            # Get coordinator
-            coord_config = self._config.coordination
-            coordinator = CoordinatorFactory.create(coord_config)
-
-            # Load and add sub-agents
-            sub_agents = self._load_sub_agents()
-            if not sub_agents:
-                logger.error("No sub-agents available for coordination")
-                return DocList[TextDoc](
-                    [
-                        TextDoc(
-                            text="Error: No sub-agents configured for coordination",
-                            tags={"status": "failed", "error": "no_sub_agents"},
-                        )
-                    ]
+        parameters: dict[str, Any],
+        history: list[Message] | None = None,
+        memory_store: "Mem0Store | None" = None,
+        *,
+        review: Callable[[str], Awaitable[bool]] | None = None,
+    ) -> Agent:
+        config = self._backend_config
+        model = self._model
+        if model is None:
+            if not config.get("model"):
+                raise ValueError(
+                    "Configure backend_config.model or supply a Strands model"
                 )
-
-            for agent in sub_agents.values():
-                coordinator.add_agent(agent)
-
-            # Run coordination
-            try:
-                coord_result = await asyncio.wait_for(
-                    coordinator.run(
-                        messages,
-                        session_id=parameters.get("session_id"),
-                        user_id=parameters.get("user_id"),
-                    ),
-                    timeout=coord_config.timeout,
-                )
-            except asyncio.TimeoutError:
-                logger.error(f"Coordination timed out after {coord_config.timeout}s")
-                return DocList[TextDoc](
-                    [
-                        TextDoc(
-                            text=f"Coordination timed out after {coord_config.timeout} seconds",
-                            tags={
-                                "status": "timeout",
-                                "conversation_id": conversation_id,
-                            },
-                        )
-                    ]
-                )
-
-            # Convert to AgentResult for API compatibility
-            result = coordination_result_to_agent_result(coord_result)
-
-        # ── AFTER GUARDRAILS ──
-        response_text, after_results = await self._run_after_guardrails(
-            result.output_text,
-            conversation_id,
-            parameters,
-        )
-
-        # Update conversation store with SANITIZED text
-        if self._conversation_store:
-            user_content = (
-                "\n".join(doc.text for doc in docs if doc.text) if docs else ""
+            params = {
+                name: config[name]
+                for name in ("temperature", "max_tokens")
+                if config.get(name) is not None
+            }
+            if parameters.get("seed") is not None:
+                params["seed"] = parameters["seed"]
+            model = openai_model(
+                config["model"],
+                api_key=config.get("api_key"),
+                base_url=config.get("base_url"),
+                timeout=config.get("timeout_seconds", 300.0),
+                max_retries=config.get("max_retries", 0),
+                params=params,
+                stream=config.get("stream", True),
             )
-            await self._conversation_store.add_message(
-                conversation_id,
-                Message.user(user_content),
-            )
-            if response_text:
-                await self._conversation_store.add_message(
-                    conversation_id,
-                    Message.assistant(response_text),
-                )
-
-        # Build response
-        duration_ms = (time.time() - start_time) * 1000
-
-        response_doc = TextDoc(
-            text=response_text,
-            tags={
-                "conversation_id": conversation_id,
-                "status": result.status.value,
-                "duration_ms": duration_ms,
-                "coordination": {
-                    "topology": coord_result.topology,
-                    "success_count": coord_result.success_count,
-                    "failure_count": coord_result.failure_count,
-                },
-                "guardrails": {
-                    "before": before_results,
-                    "after": after_results,
-                },
-            },
+        system_prompt = self._system_message or config.get(
+            "system_message", "You are a helpful assistant."
         )
+        default_names = (
+            self._config.skills.default_skills
+            if self._config and self._config.skills.enabled
+            else []
+        )
+        required = list(default_names)
+        if parameters.get("skill_name"):
+            required.append(parameters["skill_name"])
+        for name in dict.fromkeys(required):
+            if name not in self._skills:
+                raise ValueError(f"Unknown configured skill: {name}")
+            system_prompt += f"\n\nSkill {name}\n{self._skills[name].instructions}"
+        plugins = []
+        if self._skills:
+            from strands.vended_plugins.skills import AgentSkills
 
-        return DocList[TextDoc]([response_doc])
+            available = [
+                skill
+                for name, skill in self._skills.items()
+                if name not in required and self._config.skills.auto_match
+            ]
+            if available:
+                plugins.append(AgentSkills(skills=available))
+        reviewer = self._review_tool_call if review is None else review
+        agent = Agent(
+            model=model,
+            name=self._agent_name,
+            description=self._config.description if self._config else None,
+            tools=list(self._tools.values()),
+            messages=history,
+            callback_handler=None,
+            interventions=[HumanInTheLoop(ask=reviewer)]
+            if reviewer is not None
+            else None,
+            hooks=[ToolGuardrails(self._tool_call_chain)]
+            if self._tool_call_chain
+            else None,
+            retry_strategy=None,
+            tool_executor=SequentialToolExecutor(),
+            system_prompt=system_prompt,
+            plugins=plugins,
+            memory_manager={"stores": [memory_store], "search_tool_config": False}
+            if memory_store
+            else None,
+        )
+        return agent
 
-    def _create_backend(self) -> AgentBackend:
-        """Create the agent backend.
+    def _turn_limit(self, parameters: dict[str, Any]) -> dict[str, int]:
+        return {
+            "turns": parameters.get(
+                "max_iterations", self._backend_config.get("max_iterations", 10)
+            )
+        }
 
-        Returns:
-            Configured AgentBackend instance
-
-        Raises:
-            ValueError: If backend type is unknown
-        """
-        # Try to import additional backends lazily
-        self._register_optional_backends()
-
-        if self._backend_name not in self.BACKEND_REGISTRY:
-            available = ", ".join(self.BACKEND_REGISTRY.keys())
+    def _invoice_job(self, parameters: dict[str, Any]) -> str:
+        if self._invoice_runtime is None:
             raise ValueError(
-                f"Unknown backend '{self._backend_name}'. "
-                f"Available backends: {available}"
+                "Invoice review requires the isolated scheduler deployment"
             )
+        if set(parameters) != {"job_id"}:
+            raise ValueError("Invoice routes accept only the scheduler job ID")
+        return str(uuid.UUID(parameters["job_id"]))
 
-        backend_cls = self.BACKEND_REGISTRY[self._backend_name]
+    @requests(on="/agent/invoice-review")
+    async def invoice_review_endpoint(
+        self, docs: DocList[AssetKeyDoc], parameters: dict[str, Any], **kwargs: Any
+    ) -> DocList[AgentResponseDoc]:
+        """Claim and run one isolated invoice segment on the dedicated scheduler."""
+        job_id = self._invoice_job(parameters)
+        outcome = await self._invoice_runtime.execute(job_id)
+        return DocList[AgentResponseDoc](
+            [
+                AgentResponseDoc(
+                    text=outcome.get("agent_text", ""),
+                    tags={
+                        key: value
+                        for key, value in outcome.items()
+                        if key != "agent_text"
+                    },
+                )
+            ]
+        )
 
-        # Add system message to config
-        config = dict(self._backend_config)
-        if self._system_message:
-            config["system_message"] = self._system_message
+    @requests(on="/agent/consume-invoice-review")
+    async def invoice_consumer_endpoint(
+        self, docs: DocList[AssetKeyDoc], parameters: dict[str, Any], **kwargs: Any
+    ) -> DocList[AgentResponseDoc]:
+        """Consume a scheduler-verified invoice disposition."""
+        job_id = self._invoice_job(parameters)
+        outcome = await self._invoice_runtime.consume(job_id)
+        return DocList[AgentResponseDoc]([AgentResponseDoc(text="", tags=outcome)])
 
-        if backend_cls is OpenAIAgentBackend:
-            return backend_cls(config=OpenAIBackendConfig(**config))
-        return backend_cls(config=BackendConfig(**config))
+    @requests(on="/agent/execute-reviewed")
+    async def execute_reviewed_endpoint(
+        self,
+        docs: DocList[AssetKeyDoc],
+        parameters: Dict[str, Any],
+        **kwargs: Any,
+    ) -> DocList[AgentResponseDoc]:
+        """Execute the scheduled text task with the deployment's tool reviewer."""
+        reviewer = self._review_tool_call
+        if reviewer is None:
+            raise ValueError(
+                "Reviewed agent execution requires a configured review_tool_call"
+            )
+        task = (parameters.get("payload") or {}).get("op_params", {}).get("task")
+        if not isinstance(task, str) or not task.strip():
+            raise ValueError("Reviewed agent execution requires payload.op_params.task")
+        job_id = self._required_execution_id(parameters, "job_id")
+        decisions = {"approved": 0, "denied": 0}
 
-    def _register_optional_backends(self) -> None:
-        """Register optional backends if their dependencies are available."""
-        # Haystack backend
-        if "haystack" not in self.BACKEND_REGISTRY:
-            try:
-                from marie.agent.backends.haystack_backend import HaystackAgentBackend
+        async def review(proposal: str) -> bool:
+            # A fresh ID distinguishes repeated calls with identical arguments.
+            answer = await reviewer(f"Job {job_id} | Review {uuid.uuid4()}\n{proposal}")
+            approved = answer is True
+            decisions["approved" if approved else "denied"] += 1
+            return approved
 
-                self.BACKEND_REGISTRY["haystack"] = HaystackAgentBackend
-            except ImportError:
-                pass
-
-        # AutoGen backend
-        if "autogen" not in self.BACKEND_REGISTRY:
-            try:
-                from marie.agent.backends.autogen_backend import AutoGenAgentBackend
-
-                self.BACKEND_REGISTRY["autogen"] = AutoGenAgentBackend
-            except ImportError:
-                pass
+        result = await self._execute(
+            DocList[TextDoc]([TextDoc(text=task)]),
+            {"execution_id": job_id},
+            review=review,
+        )
+        for doc in result:
+            doc.tags["tool_reviews"] = decisions
+        return result
 
     @requests(on="/agent/execute")
     async def execute_endpoint(
@@ -510,13 +530,21 @@ class AgentExecutor(MarieExecutor):
         docs: DocList[TextDoc],
         parameters: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
-    ) -> DocList[TextDoc]:
+    ) -> DocList[AgentResponseDoc]:
         """Execute one stateless agent task for a workflow node."""
+        return await self._execute(docs, parameters or {})
+
+    async def _execute(
+        self,
+        docs: DocList[TextDoc],
+        parameters: dict[str, Any],
+        *,
+        review: Callable[[str], Awaitable[bool]] | None = None,
+    ) -> DocList[AgentResponseDoc]:
         self._ensure_initialized()
-        parameters = parameters or {}
         execution_id = str(parameters.get("execution_id") or uuid.uuid4())
 
-        docs, before_results, early_return = await self._run_before_guardrails(
+        prompt, before_results, early_return = await self._run_before_guardrails(
             docs,
             execution_id,
             parameters,
@@ -524,120 +552,100 @@ class AgentExecutor(MarieExecutor):
         if early_return is not None:
             return early_return
 
-        messages = await self._build_messages(
-            docs,
-            execution_id,
-            parameters,
-            include_history=False,
-        )
+        user_turn = {"role": "user", "content": list(prompt)}
         output_schema = parameters.get("output_schema")
         if output_schema is not None:
             if not isinstance(output_schema, dict):
                 raise ValueError("output_schema must be an object")
-            messages.append(
-                Message.user(
-                    "Return the final answer as one JSON object matching this JSON "
+            prompt.append(
+                {
+                    "text": "Return the final answer as one JSON object matching this JSON "
                     f"Schema. Do not include commentary.\n{json.dumps(output_schema)}"
-                )
+                }
             )
 
-        backend_parameters = {
-            key: parameters[key]
-            for key in ("agent_id", "seed", "skill_name", "user_id")
-            if key in parameters
-        }
+        retries = int(parameters.get("structured_output_retries", 1))
+        if not 0 <= retries <= 3:
+            raise ValueError("structured_output_retries must be between 0 and 3")
         timeout_seconds = float(
             parameters.get(
-                "timeout_seconds",
-                self._backend_config.get("timeout_seconds", 300.0),
+                "timeout_seconds", self._backend_config.get("timeout_seconds", 300.0)
             )
         )
-        structured_output_retries = int(parameters.get("structured_output_retries", 1))
-        if structured_output_retries < 0 or structured_output_retries > 3:
-            raise ValueError("structured_output_retries must be between 0 and 3")
-
         start_time = time.time()
-        attempt_messages = list(messages)
-        total_iterations = 0
-        total_tool_calls = 0
-        structured_output_attempts = 0
-        with AgentExecutionContext(
-            workflow_id=execution_id,
-            session_id=parameters.get("session_id"),
-            user_id=parameters.get("user_id"),
-            agent_name=self._config.name if self._config else self._backend_name,
-        ):
-            for attempt in range(structured_output_retries + 1):
-                structured_output_attempts = attempt + 1
+        memory = self._request_memory(parameters)
+        agent = self._create_agent(parameters, memory_store=memory, review=review)
+        for attempt in range(retries + 1):
+            with plugin_tool_runtime(parameters):
                 try:
-                    with plugin_tool_runtime(parameters):
-                        result = await asyncio.wait_for(
-                            self._backend.run(
-                                messages=attempt_messages,
-                                tools=self._tools,
-                                config=None,
-                                **backend_parameters,
-                            ),
-                            timeout=timeout_seconds,
+                    async with asyncio.timeout(timeout_seconds):
+                        result = await agent.invoke_async(
+                            prompt, limits=self._turn_limit(parameters)
                         )
-                except asyncio.TimeoutError as error:
+                except TimeoutError as error:
                     raise TimeoutError(
                         f"Agent execution timed out after {timeout_seconds}s"
                     ) from error
 
-                if result.status != AgentStatus.COMPLETED:
-                    raise RuntimeError(result.error or "Agent execution failed")
-                total_iterations += result.iterations
-                total_tool_calls += len(result.tool_calls)
-
-                response_text, after_results = await self._run_after_guardrails(
-                    result.output_text,
-                    execution_id,
-                    parameters,
-                    extra_ctx={
-                        "iterations": result.iterations,
-                        "tool_calls_count": len(result.tool_calls),
-                    },
-                )
-                if output_schema is None:
-                    break
-
-                try:
-                    from jsonschema import Draft202012Validator
-
-                    payload = parse_json_markdown(response_text)
-                    if not isinstance(payload, dict):
-                        raise ValueError("Agent structured output must be an object")
-                    Draft202012Validator(output_schema).validate(payload)
-                except Exception as error:
-                    if attempt == structured_output_retries:
-                        raise
-                    attempt_messages.extend(
-                        [
-                            Message.assistant(response_text),
-                            Message.user(
-                                "The previous final answer did not satisfy the "
-                                f"required JSON object schema: {error}. Return a "
-                                "corrected JSON object only."
-                            ),
-                        ]
-                    )
-                    continue
-
-                response_text = json.dumps(payload, separators=(",", ":"))
+            if result.stop_reason not in {"end_turn", "stop_sequence"}:
+                raise RuntimeError(f"Agent stopped with {result.stop_reason}")
+            iterations = result.metrics.cycle_count
+            tool_calls = sum(
+                metric.call_count for metric in result.metrics.tool_metrics.values()
+            )
+            (
+                response_text,
+                after_results,
+                guard_status,
+            ) = await self._run_after_guardrails(
+                str(result).removesuffix("\n"),
+                execution_id,
+                parameters,
+                extra_ctx={"iterations": iterations, "tool_calls_count": tool_calls},
+            )
+            if guard_status or output_schema is None:
                 break
+            from jsonschema import Draft202012Validator
 
-        return DocList[TextDoc](
+            try:
+                payload = parse_json_markdown(response_text)
+                if not isinstance(payload, dict):
+                    raise ValueError("Agent structured output must be an object")
+                Draft202012Validator(output_schema).validate(payload)
+            except Exception as error:
+                if attempt == retries:
+                    raise
+                # Only the guarded answer may be fed back on the correction turn.
+                agent.messages[-1] = {
+                    "role": "assistant",
+                    "content": [{"text": response_text}],
+                }
+                prompt = [
+                    {
+                        "text": "The previous final answer did not satisfy the "
+                        f"required JSON object schema: {error}. Return a corrected JSON object only."
+                    }
+                ]
+                continue
+            response_text = json.dumps(payload, separators=(",", ":"))
+            break
+
+        if memory and not guard_status:
+            await memory.add_messages(
+                [user_turn, {"role": "assistant", "content": [{"text": response_text}]}]
+            )
+
+        return DocList[AgentResponseDoc](
             [
-                TextDoc(
+                AgentResponseDoc(
                     text=response_text,
                     tags={
                         "execution_id": execution_id,
-                        "status": result.status.value,
-                        "iterations": total_iterations,
-                        "structured_output_attempts": structured_output_attempts,
+                        "status": guard_status or "completed",
+                        "iterations": iterations,
+                        "structured_output_attempts": attempt + 1,
                         "duration_ms": (time.time() - start_time) * 1000,
-                        "tool_calls": total_tool_calls,
+                        "tool_calls": tool_calls,
                         "guardrails": {
                             "before": before_results,
                             "after": after_results,
@@ -800,116 +808,9 @@ class AgentExecutor(MarieExecutor):
         docs: DocList[TextDoc],
         parameters: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
-    ) -> DocList[TextDoc]:
-        """Main chat endpoint for agent interaction.
-
-        Args:
-            docs: Input documents (text content)
-            parameters: Request parameters including:
-                - conversation_id: Optional conversation ID for continuity
-                - max_iterations: Override max iterations
-                - stream: Whether to stream response
-            **kwargs: Additional arguments
-
-        Returns:
-            DocList containing agent response
-        """
-        self._ensure_initialized()
-        parameters = parameters or {}
-
-        # Check for coordination mode
-        if self._should_use_coordination():
-            with plugin_tool_runtime(parameters):
-                return await self._coordinated_chat(docs, parameters)
-
-        # Extract conversation ID
-        conversation_id = parameters.get("conversation_id", str(uuid.uuid4()))
-
-        # ── BEFORE GUARDRAILS ──
-        docs, before_results, early_return = await self._run_before_guardrails(
-            docs,
-            conversation_id,
-            parameters,
-        )
-        if early_return is not None:
-            return early_return
-
-        # Build messages from docs and conversation history
-        messages = await self._build_messages(docs, conversation_id, parameters)
-
-        # Get timeout from backend config (default 300 seconds)
-        timeout_seconds = self._backend_config.get("timeout_seconds", 300.0)
-
-        # Run agent with timeout
-        start_time = time.time()
-        try:
-            with plugin_tool_runtime(parameters):
-                result = await asyncio.wait_for(
-                    self._backend.run(
-                        messages=messages,
-                        tools=self._tools,
-                        config=None,
-                        **parameters,
-                    ),
-                    timeout=timeout_seconds,
-                )
-        except asyncio.TimeoutError:
-            logger.error(f"Agent execution timed out after {timeout_seconds}s")
-            from marie.agent.backends.base import AgentResult, AgentStatus
-
-            result = AgentResult(
-                output=f"Request timed out after {timeout_seconds} seconds.",
-                status=AgentStatus.FAILED,
-                error="Execution timeout",
-            )
-
-        # ── AFTER GUARDRAILS ──
-        response_text, after_results = await self._run_after_guardrails(
-            result.output_text,
-            conversation_id,
-            parameters,
-            extra_ctx={
-                "iterations": result.iterations,
-                "tool_calls_count": len(result.tool_calls),
-            },
-        )
-
-        # Update conversation store with SANITIZED text
-        if self._conversation_store:
-            # Add user message
-            user_content = (
-                "\n".join(doc.text for doc in docs if doc.text) if docs else ""
-            )
-            await self._conversation_store.add_message(
-                conversation_id,
-                Message.user(user_content),
-            )
-            # Add assistant response (sanitized)
-            if response_text:
-                await self._conversation_store.add_message(
-                    conversation_id,
-                    Message.assistant(response_text),
-                )
-
-        # Build response
-        duration_ms = (time.time() - start_time) * 1000
-
-        response_doc = TextDoc(
-            text=response_text,
-            tags={
-                "conversation_id": conversation_id,
-                "status": result.status.value,
-                "iterations": result.iterations,
-                "duration_ms": duration_ms,
-                "tool_calls": len(result.tool_calls),
-                "guardrails": {
-                    "before": before_results,
-                    "after": after_results,
-                },
-            },
-        )
-
-        return DocList[TextDoc]([response_doc])
+    ) -> DocList[AgentResponseDoc]:
+        """Run one chat turn and retain the guarded response."""
+        return await self._chat(docs, parameters or {}, streamed=False)
 
     @requests(on="/chat/stream")
     async def chat_stream_endpoint(
@@ -917,112 +818,124 @@ class AgentExecutor(MarieExecutor):
         docs: DocList[TextDoc],
         parameters: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
-    ) -> DocList[TextDoc]:
-        """Streaming chat endpoint.
+    ) -> DocList[AgentResponseDoc]:
+        """Consume a native Strands event stream over the DocArray response transport."""
+        return await self._chat(docs, parameters or {}, streamed=True)
 
-        Uses ``backend.run_stream()`` to stream token-level chunks.
-        Currently collects all chunks and returns the assembled response
-        as a single ``TextDoc``.  When SSE/WebSocket transport is
-        available, the chunks can be forwarded directly.
-        """
+    async def _chat(
+        self, docs: DocList[TextDoc], parameters: dict[str, Any], *, streamed: bool
+    ) -> DocList[AgentResponseDoc]:
         self._ensure_initialized()
-        parameters = parameters or {}
+        conversation_id = parameters.get("conversation_id") or str(uuid.uuid4())
+        scope = conversation_scope(parameters)
+        if self._conversation_store:
+            async with self._conversation_store.turn(conversation_id, scope):
+                return await self._chat_turn(
+                    docs, parameters, conversation_id, scope, streamed=streamed
+                )
+        return await self._chat_turn(
+            docs, parameters, conversation_id, scope, streamed=streamed
+        )
 
-        conversation_id = parameters.get("conversation_id", str(uuid.uuid4()))
-
-        # ── BEFORE GUARDRAILS ──
-        docs, before_results, early_return = await self._run_before_guardrails(
-            docs,
-            conversation_id,
-            parameters,
+    async def _chat_turn(
+        self,
+        docs: DocList[TextDoc],
+        parameters: dict[str, Any],
+        conversation_id: str,
+        scope: Scope,
+        *,
+        streamed: bool,
+    ) -> DocList[AgentResponseDoc]:
+        prompt, before_results, early_return = await self._run_before_guardrails(
+            docs, conversation_id, parameters
         )
         if early_return is not None:
             return early_return
-
-        messages = await self._build_messages(docs, conversation_id, parameters)
-
-        # Build abort signal from optional timeout
-        from marie.agent.cancellation import AbortSignal
-        from marie.agent.streaming import StreamChunk
-
-        timeout_seconds = self._backend_config.get("timeout_seconds", 300.0)
-        abort_signal = AbortSignal.timeout(timeout_seconds)
-
-        start_time = time.time()
-        collected_text_parts: List[str] = []
-        final_result: Optional[AgentResult] = None
-
+        history = (
+            await self._conversation_store.get_messages(conversation_id, scope=scope)
+            if self._conversation_store
+            else []
+        )
+        memory = self._request_memory(parameters)
+        agent = self._create_agent(parameters, history, memory)
+        start_time = time.monotonic()
+        tags = {"conversation_id": conversation_id}
+        if streamed:
+            tags["streamed"] = True
+        timeout = parameters.get(
+            "timeout_seconds", self._backend_config.get("timeout_seconds", 300.0)
+        )
         try:
             with plugin_tool_runtime(parameters):
-                async for item in self._backend.run_stream(
-                    messages=messages,
-                    tools=self._tools,
-                    abort_signal=abort_signal,
-                    **parameters,
-                ):
-                    if isinstance(item, AgentResult):
-                        final_result = item
-                    elif isinstance(item, StreamChunk):
-                        if item.content:
-                            collected_text_parts.append(item.content)
-        except Exception as e:
-            logger.error(f"Streaming execution failed: {e}")
-            return DocList[TextDoc](
-                [
-                    TextDoc(
-                        text=f"Streaming error: {e}",
-                        tags={
-                            "conversation_id": conversation_id,
-                            "status": "failed",
-                        },
-                    )
-                ]
+                async with asyncio.timeout(float(timeout)):
+                    if streamed:
+                        result = None
+                        async for event in agent.stream_async(
+                            prompt, limits=self._turn_limit(parameters)
+                        ):
+                            if "result" in event:
+                                result = event["result"]
+                        if result is None:
+                            raise RuntimeError("Strands stream ended without a result")
+                    else:
+                        result = await agent.invoke_async(
+                            prompt, limits=self._turn_limit(parameters)
+                        )
+        except Exception as error:
+            reason = (
+                f"Agent execution timed out after {timeout}s"
+                if isinstance(error, TimeoutError)
+                else str(error)
             )
+            tags.update(
+                status="failed",
+                error=reason,
+                duration_ms=(time.monotonic() - start_time) * 1000,
+            )
+            return DocList[AgentResponseDoc]([AgentResponseDoc(text="", tags=tags)])
 
-        duration_ms = (time.time() - start_time) * 1000
-        response_text = "".join(collected_text_parts)
-
-        # ── AFTER GUARDRAILS ──
-        response_text, after_results = await self._run_after_guardrails(
-            response_text,
+        status = (
+            "completed"
+            if result.stop_reason in {"end_turn", "stop_sequence"}
+            else ("cancelled" if result.stop_reason == "cancelled" else "failed")
+        )
+        iterations = result.metrics.cycle_count
+        tool_calls = sum(
+            metric.call_count for metric in result.metrics.tool_metrics.values()
+        )
+        response_text, after_results, guard_status = await self._run_after_guardrails(
+            str(result).removesuffix("\n"),
             conversation_id,
             parameters,
+            extra_ctx={"iterations": iterations, "tool_calls_count": tool_calls},
         )
-
-        # Update conversation store with SANITIZED text
-        if self._conversation_store:
-            user_content = (
-                "\n".join(doc.text for doc in docs if doc.text) if docs else ""
-            )
-            await self._conversation_store.add_message(
-                conversation_id, Message.user(user_content)
-            )
-            if response_text:
-                await self._conversation_store.add_message(
-                    conversation_id, Message.assistant(response_text)
-                )
-
-        status = final_result.status.value if final_result else "completed"
-
-        return DocList[TextDoc](
-            [
-                TextDoc(
-                    text=response_text,
-                    tags={
-                        "conversation_id": conversation_id,
-                        "status": status,
-                        "duration_ms": duration_ms,
-                        "streamed": True,
-                        "guardrails": {
-                            "before": before_results,
-                            "after": after_results,
-                        },
-                    },
-                )
+        if guard_status:
+            status = guard_status
+        elif status == "completed":
+            turn = [
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "content": [{"text": response_text}]},
             ]
+            if self._conversation_store:
+                await self._conversation_store.add_messages(
+                    conversation_id, turn, scope=scope
+                )
+            if memory:
+                await memory.add_messages(turn)
+        else:
+            tags["error"] = f"Agent stopped with {result.stop_reason}"
+        tags.update(
+            status=status,
+            iterations=iterations,
+            tool_calls=tool_calls,
+            duration_ms=(time.monotonic() - start_time) * 1000,
+            guardrails={"before": before_results, "after": after_results},
+        )
+        return DocList[AgentResponseDoc](
+            [AgentResponseDoc(text=response_text, tags=tags)]
         )
 
-    @requests(on="/tools")
+    @requests(on="/tools", request_schema=DocList[TextDoc])
     async def list_tools_endpoint(
         self,
         docs: Optional[DocList[TextDoc]] = None,
@@ -1036,21 +949,20 @@ class AgentExecutor(MarieExecutor):
         """
         self._ensure_initialized()
 
-        import json
-
         tools_info = []
-        for name, tool in self._tools.items():
+        for tool in self._tools.values():
+            spec = tool.tool_spec
             tools_info.append(
                 {
-                    "name": name,
-                    "description": tool.description,
-                    "parameters": tool.metadata.get_parameters_dict(),
+                    "name": spec["name"],
+                    "description": spec["description"],
+                    "parameters": spec["inputSchema"]["json"],
                 }
             )
 
         return DocList[TextDoc]([TextDoc(text=json.dumps(tools_info, indent=2))])
 
-    @requests(on="/conversations")
+    @requests(on="/conversations", request_schema=DocList[TextDoc])
     async def list_conversations_endpoint(
         self,
         docs: Optional[DocList[TextDoc]] = None,
@@ -1067,10 +979,12 @@ class AgentExecutor(MarieExecutor):
         if not self._conversation_store:
             return DocList[TextDoc]([TextDoc(text="[]")])
 
-        conversations = await self._conversation_store.list_conversations()
+        conversations = await self._conversation_store.list_conversations(
+            scope=conversation_scope(parameters or {})
+        )
         return DocList[TextDoc]([TextDoc(text=json.dumps(conversations, indent=2))])
 
-    @requests(on="/conversation/clear")
+    @requests(on="/conversation/clear", request_schema=DocList[TextDoc])
     async def clear_conversation_endpoint(
         self,
         docs: Optional[DocList[TextDoc]] = None,
@@ -1094,59 +1008,62 @@ class AgentExecutor(MarieExecutor):
             )
 
         if self._conversation_store:
-            await self._conversation_store.clear(conversation_id)
+            await self._conversation_store.clear(
+                conversation_id, scope=conversation_scope(parameters)
+            )
 
         return DocList[TextDoc](
             [TextDoc(text=f"Conversation {conversation_id} cleared")]
         )
 
-    async def _build_messages(
-        self,
-        docs: DocList[TextDoc],
-        conversation_id: str,
-        parameters: Dict[str, Any],
-        *,
-        include_history: bool = True,
-    ) -> List[Message]:
-        """Build message list from docs and conversation history.
-
-        Args:
-            docs: Input documents
-            conversation_id: Conversation ID for history lookup
-            parameters: Request parameters
-
-        Returns:
-            List of Messages including history and new input
-        """
-        messages: List[Message] = []
-
-        # Add conversation history
-        if include_history and self._conversation_store:
-            history = await self._conversation_store.get_messages(conversation_id)
-            messages.extend(history)
-
-        content: List[ContentItem] = []
-        user_content = "\n".join(doc.text for doc in docs if doc.text)
-        if user_content:
-            content.append(ContentItem(text=user_content))
-
-        content_items = parameters.get("content_items")
-        if content_items is not None:
-            if not isinstance(content_items, list):
-                raise ValueError("content_items must be an array")
-            content.extend(ContentItem.model_validate(item) for item in content_items)
-
-        if content:
-            messages.append(Message.user(content))
-
-        return messages
+    @staticmethod
+    def _user_content(
+        docs: DocList[TextDoc], parameters: dict[str, Any]
+    ) -> list[ContentBlock]:
+        text = "\n".join(doc.text for doc in docs if doc.text)
+        content = [{"text": text}] if text else []
+        items = parameters.get("content_items", [])
+        if not isinstance(items, list):
+            raise ValueError("content_items must be an array")
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError("Each content item must be a text or image object")
+            if set(item) == {"text"} and isinstance(item["text"], str):
+                content.append({"text": item["text"]})
+                continue
+            image = item.get("image")
+            if (
+                set(item) != {"image"}
+                or not isinstance(image, str)
+                or not image.startswith("data:image/")
+            ):
+                raise ValueError(
+                    "Supply text or a base64 image data URI in content_items"
+                )
+            header, separator, data = image.partition(",")
+            if not separator or not header.endswith(";base64"):
+                raise ValueError("Invalid base64 image data URI")
+            image_format = header[len("data:image/") : -len(";base64")]
+            if image_format not in {"png", "jpeg", "gif", "webp"}:
+                raise ValueError(f"Unsupported image format: {image_format}")
+            content.append(
+                {
+                    "image": {
+                        "format": image_format,
+                        "source": {"bytes": base64.b64decode(data, validate=True)},
+                    }
+                }
+            )
+        return content
 
     async def _run_before_guardrails(
         self,
         docs: DocList[TextDoc],
         conversation_id: str,
         parameters: Dict[str, Any],
-    ) -> tuple[DocList[TextDoc], List[Dict[str, Any]], Optional[DocList[TextDoc]]]:
+    ) -> tuple[
+        list[ContentBlock], List[Dict[str, Any]], Optional[DocList[AgentResponseDoc]]
+    ]:
         """Run before-guardrails on input docs.
 
         Args:
@@ -1155,22 +1072,23 @@ class AgentExecutor(MarieExecutor):
             parameters: Request parameters
 
         Returns:
-            Tuple of (possibly_modified_docs, guardrail_results, early_return_or_None).
+            Guarded input blocks, guardrail results, and an optional early response.
             If early_return is not None, the caller should return it immediately.
         """
         from marie.agent.guardrails.result import GuardrailAction
 
+        content = self._user_content(docs, parameters)
         results: List[Dict[str, Any]] = []
 
         if not self._before_chain or self._before_chain.is_empty:
-            return docs, results, None
+            return content, results, None
 
-        # Guard the FULL joined input, matching _build_messages
-        user_text = "\n".join(doc.text for doc in docs if doc.text)
+        # Guard every text block before model invocation or persistence.
+        user_text = "\n".join(block["text"] for block in content if "text" in block)
 
         ctx = {
             "phase": "before",
-            "agent_name": self._backend_name,
+            "agent_name": self._agent_name,
             "conversation_id": conversation_id,
             "user_id": parameters.get("user_id"),
         }
@@ -1184,11 +1102,11 @@ class AgentExecutor(MarieExecutor):
         if chain_result.action == GuardrailAction.BLOCK:
             blocked = chain_result.results[-1] if chain_result.results else None
             return (
-                docs,
+                content,
                 results,
-                DocList[TextDoc](
+                DocList[AgentResponseDoc](
                     [
-                        TextDoc(
+                        AgentResponseDoc(
                             text=(
                                 blocked.message
                                 if blocked
@@ -1209,11 +1127,11 @@ class AgentExecutor(MarieExecutor):
         if chain_result.action == GuardrailAction.ESCALATE:
             escalated = chain_result.results[-1] if chain_result.results else None
             return (
-                docs,
+                content,
                 results,
-                DocList[TextDoc](
+                DocList[AgentResponseDoc](
                     [
-                        TextDoc(
+                        AgentResponseDoc(
                             text="This request requires human review.",
                             tags={
                                 "conversation_id": conversation_id,
@@ -1229,9 +1147,12 @@ class AgentExecutor(MarieExecutor):
 
         # MODIFY: rebuild docs with sanitized content
         if chain_result.final_content != user_text:
-            docs = DocList[TextDoc]([TextDoc(text=chain_result.final_content)])
+            content = [
+                {"text": chain_result.final_content},
+                *(block for block in content if "text" not in block),
+            ]
 
-        return docs, results, None
+        return content, results, None
 
     async def _run_after_guardrails(
         self,
@@ -1239,7 +1160,7 @@ class AgentExecutor(MarieExecutor):
         conversation_id: str,
         parameters: Dict[str, Any],
         extra_ctx: Optional[Dict[str, Any]] = None,
-    ) -> tuple[str, List[Dict[str, Any]]]:
+    ) -> tuple[str, List[Dict[str, Any]], str | None]:
         """Run after-guardrails on response text.
 
         Args:
@@ -1249,18 +1170,18 @@ class AgentExecutor(MarieExecutor):
             extra_ctx: Additional context (iterations, tool_calls_count, etc.)
 
         Returns:
-            Tuple of (possibly_modified_response_text, guardrail_results)
+            Guarded response, evaluation summaries, and optional terminal status.
         """
         from marie.agent.guardrails.result import GuardrailAction
 
         results: List[Dict[str, Any]] = []
 
         if not self._after_chain or self._after_chain.is_empty:
-            return response_text, results
+            return response_text, results, None
 
         ctx = {
             "phase": "after",
-            "agent_name": self._backend_name,
+            "agent_name": self._agent_name,
             "conversation_id": conversation_id,
             "user_id": parameters.get("user_id"),
         }
@@ -1280,12 +1201,12 @@ class AgentExecutor(MarieExecutor):
                 blocked.guardrail_name if blocked else "unknown",
                 blocked.score if blocked else 0.0,
             )
-            return "I'm unable to provide that response.", results
+            return "I'm unable to provide that response.", results, "blocked"
 
-        if chain_result.final_content != response_text:
-            return chain_result.final_content, results
+        if chain_result.action == GuardrailAction.ESCALATE:
+            return "This response requires human review.", results, "escalated"
 
-        return response_text, results
+        return chain_result.final_content, results, None
 
     def add_tool(self, tool: Union[str, Dict, AgentTool]) -> None:
         """Add a tool to the executor.
@@ -1293,16 +1214,8 @@ class AgentExecutor(MarieExecutor):
         Args:
             tool: Tool name, config, or instance
         """
+        self._ensure_initialized()
         resolved = resolve_executor_tools([tool])
-
-        # Wrap with tool-call guardrails if active
-        if self._tool_call_chain:
-            from marie.agent.guardrails.guarded_tool import GuardedTool
-
-            resolved = {
-                name: GuardedTool(t, self._tool_call_chain)
-                for name, t in resolved.items()
-            }
 
         self._tools.update(resolved)
 
@@ -1315,6 +1228,7 @@ class AgentExecutor(MarieExecutor):
         Returns:
             True if removed, False if not found
         """
+        self._ensure_initialized()
         if name in self._tools:
             del self._tools[name]
             return True
@@ -1333,27 +1247,15 @@ class AgentExecutor(MarieExecutor):
         """
         instance = cls(
             backend=config.backend,
-            backend_config=config.llm.model_dump(),
+            backend_config={
+                **config.llm.model_dump(exclude_none=True),
+                "max_iterations": config.max_iterations,
+            },
             tools=config.get_tool_list(),
             system_message=config.system_message,
             **kwargs,
         )
-        # Preserve full config for coordination AND guardrails.
-        # __init__ only sets self._config when config_path is provided,
-        # so from_config must set it explicitly.
+        # Keep host configuration for lazy initialization on the first request.
+        instance._agent_name = config.name
         instance._config = config
         return instance
-
-    @classmethod
-    def register_backend(
-        cls,
-        name: str,
-        backend_cls: Type[AgentBackend],
-    ) -> None:
-        """Register a custom backend.
-
-        Args:
-            name: Backend name
-            backend_cls: Backend class
-        """
-        cls.BACKEND_REGISTRY[name] = backend_cls

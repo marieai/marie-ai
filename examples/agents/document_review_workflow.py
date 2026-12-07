@@ -8,7 +8,7 @@ This example mirrors a common production pattern:
 4. Emit structured JSON for downstream automation
 
 The default mode is deterministic so the example is runnable in CI and local
-development without a live model backend. A live mode is also available when
+development without a model endpoint. A live mode is also available when
 you want the specialists, debate, and judge to use a real provider-backed LLM.
 """
 
@@ -18,14 +18,11 @@ import argparse
 import asyncio
 import json
 import re
-from dataclasses import dataclass
-from typing import Any, Callable, Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
-
-from marie.agent.config import CoordinationConfig
-from marie.agent.coordination.fan_out import FanOutCoordinator
-from marie.agent.message import Message
+from strands import Agent
+from strands.models.model import Model
 
 AUTO_APPROVAL_LIMIT = 5000.0
 HIGH_RISK_VENDORS = {
@@ -78,36 +75,6 @@ class DecisionEnvelope(BaseModel):
     selected_specialists: list[str] = Field(default_factory=list)
     specialist_findings: list[SpecialistFinding] = Field(default_factory=list)
     debate: list[DebateTurn] = Field(default_factory=list)
-
-
-@dataclass
-class SpecialistAgent:
-    name: str
-    handler: Callable[[WorkflowInput], SpecialistFinding]
-
-    async def arun(self, messages: list[Message], **kwargs: Any) -> dict[str, Any]:
-        del messages
-        request: WorkflowInput = kwargs["request"]
-        finding = self.handler(request)
-        return {
-            "output": finding.model_dump(),
-            "metadata": {"confidence": max(0.25, 1.0 - finding.risk_score * 0.15)},
-        }
-
-
-@dataclass
-class LiveSpecialistAgent:
-    name: str
-    llm: Any
-
-    async def arun(self, messages: list[Message], **kwargs: Any) -> dict[str, Any]:
-        del messages
-        request: WorkflowInput = kwargs["request"]
-        finding = await build_live_specialist_finding(self.llm, self.name, request)
-        return {
-            "output": finding.model_dump(),
-            "metadata": {"confidence": max(0.25, 1.0 - finding.risk_score * 0.15)},
-        }
 
 
 def extract_amount(document_text: str) -> float | None:
@@ -312,42 +279,16 @@ def build_missing_evidence(findings: list[SpecialistFinding]) -> list[str]:
     return missing
 
 
-def parse_json_message_content(content: Any) -> dict[str, Any]:
-    if isinstance(content, dict):
-        return content
-    if not isinstance(content, str):
-        raise ValueError("Expected string or dict content from LLM response.")
-
-    text = content.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text)
-        text = re.sub(r"\s*```$", "", text)
-
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", text, re.DOTALL)
-        if match:
-            return json.loads(match.group(0))
-        raise
-
-
 async def generate_structured_model(
-    llm: Any,
+    llm: Model,
     schema: type[BaseModel],
     *,
     system_prompt: str,
     user_prompt: str,
 ) -> BaseModel:
-    response = await llm.achat(
-        [
-            Message.system(system_prompt),
-            Message.user(user_prompt),
-        ],
-        extra_generate_cfg={"guided_json": schema.model_json_schema()},
-    )
-    payload = parse_json_message_content(response.content)
-    return schema.model_validate(payload)
+    agent = Agent(model=llm, system_prompt=system_prompt, callback_handler=None)
+    result = await agent.invoke_async(user_prompt, structured_output_model=schema)
+    return schema.model_validate(result.structured_output)
 
 
 def render_json(value: Any) -> str:
@@ -396,7 +337,7 @@ def build_live_specialist_prompt(name: str, request: WorkflowInput) -> tuple[str
 
 
 async def build_live_specialist_finding(
-    llm: Any, name: str, request: WorkflowInput
+    llm: Model, name: str, request: WorkflowInput
 ) -> SpecialistFinding:
     system_prompt, user_prompt = build_live_specialist_prompt(name, request)
     finding = await generate_structured_model(
@@ -409,7 +350,7 @@ async def build_live_specialist_finding(
 
 
 async def build_live_debate_turn(
-    llm: Any,
+    llm: Model,
     position: Literal["approve", "escalate"],
     findings: list[SpecialistFinding],
 ) -> DebateTurn:
@@ -434,7 +375,7 @@ async def build_live_debate_turn(
 
 
 async def build_live_decision(
-    llm: Any,
+    llm: Model,
     request: WorkflowInput,
     selected_specialists: list[str],
     findings: list[SpecialistFinding],
@@ -519,73 +460,46 @@ class DocumentReviewWorkflow:
         self,
         *,
         mode: Literal["deterministic", "live"] = "deterministic",
-        backend: str = "openai",
         model: str | None = None,
-        llm: Any | None = None,
+        llm: Model | None = None,
     ) -> None:
         self.mode = mode
         self.llm = llm
-        if self.mode == "live" and self.llm is None:
-            from examples.agents.utils import create_llm
+        if mode == "live" and llm is None:
+            if __package__:
+                from .utils import create_model
+            else:
+                from utils import create_model
 
-            self.llm = create_llm(backend=backend, model=model)
-
-        if self.mode == "live":
-            self._agent_builders = {
-                "extraction": lambda: LiveSpecialistAgent("extraction", self.llm),
-                "policy": lambda: LiveSpecialistAgent("policy", self.llm),
-                "risk": lambda: LiveSpecialistAgent("risk", self.llm),
-                "history": lambda: LiveSpecialistAgent("history", self.llm),
-            }
-        else:
-            self._agent_builders = {
-                "extraction": lambda: SpecialistAgent(
-                    "extraction", build_extraction_finding
-                ),
-                "policy": lambda: SpecialistAgent("policy", build_policy_finding),
-                "risk": lambda: SpecialistAgent("risk", build_risk_finding),
-                "history": lambda: SpecialistAgent("history", build_history_finding),
-            }
-        self._coordination_config = CoordinationConfig(
-            topology="parallel",
-            merge_strategy="aggregate",
-            max_concurrent=4,
-            timeout=10.0,
-        )
+            self.llm = create_model(model)
 
     async def run(self, request: WorkflowInput) -> DecisionEnvelope:
         selected_specialists = select_specialists(request)
-        coordinator = FanOutCoordinator(self._coordination_config)
-        coordinator.add_agents(
-            [self._agent_builders[name]() for name in selected_specialists]
-        )
-
-        result = await coordinator.run(
-            [Message.user(request.reviewer_goal)],
-            request=request,
-        )
-        findings = [
-            SpecialistFinding.model_validate(agent_result.output)
-            for agent_result in result.results
-            if agent_result.output
-        ]
-        findings.sort(
-            key=lambda finding: selected_specialists.index(finding.specialist)
-        )
 
         if self.mode == "live":
+            assert self.llm is not None
+            async with asyncio.timeout(10):
+                findings = await asyncio.gather(
+                    *(
+                        build_live_specialist_finding(self.llm, name, request)
+                        for name in selected_specialists
+                    )
+                )
             debate = [
                 await build_live_debate_turn(self.llm, "approve", findings),
                 await build_live_debate_turn(self.llm, "escalate", findings),
             ]
             return await build_live_decision(
-                self.llm,
-                request,
-                selected_specialists,
-                findings,
-                debate,
+                self.llm, request, selected_specialists, findings, debate
             )
 
+        handlers = {
+            "extraction": build_extraction_finding,
+            "policy": build_policy_finding,
+            "risk": build_risk_finding,
+            "history": build_history_finding,
+        }
+        findings = [handlers[name](request) for name in selected_specialists]
         debate = [build_approve_turn(findings), build_escalate_turn(findings)]
         return judge(request, selected_specialists, findings, debate)
 
@@ -622,13 +536,11 @@ async def run_document_review_workflow(
     request: WorkflowInput,
     *,
     mode: Literal["deterministic", "live"] = "deterministic",
-    backend: str = "openai",
     model: str | None = None,
-    llm: Any | None = None,
+    llm: Model | None = None,
 ) -> DecisionEnvelope:
     workflow = DocumentReviewWorkflow(
         mode=mode,
-        backend=backend,
         model=model,
         llm=llm,
     )
@@ -675,12 +587,6 @@ def parse_args() -> argparse.Namespace:
         choices=["deterministic", "live"],
         default="deterministic",
     )
-    parser.add_argument(
-        "--backend",
-        choices=["marie", "openai"],
-        default="openai",
-        help="LLM backend for live mode.",
-    )
     parser.add_argument("--model", help="Optional model override for live mode.")
     parser.add_argument("--document-id")
     parser.add_argument("--reviewer-goal")
@@ -701,7 +607,6 @@ async def _main() -> None:
     decision = await run_document_review_workflow(
         request,
         mode=args.mode,
-        backend=args.backend,
         model=args.model,
     )
     print(json.dumps(decision.model_dump(), indent=2))

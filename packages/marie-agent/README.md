@@ -1,32 +1,109 @@
 # Marie Agent
 
-`marie-agent` is the reusable agent runtime distributed under Marie's PEP 420
-namespace. The distribution name is `marie-agent`; its Python API is
-`marie.agent`.
+`marie-agent` provides Marie domain tools and configuration for the Strands SDK under the `marie.agent` Python namespace. It runs independently of the
+Marie server and gateway. Applications can supply a Strands model and choose
+their own tools.
 
-The package does not contain `src/marie/__init__.py`. It can therefore share
-the `marie` namespace with `marie-ai`, `marie-instrumentation`, and future
-Marie integration distributions without one distribution owning the namespace
-root.
+## Run the simple agent
 
-```python
-from marie.agent.agents import ReactAgent
-from marie.agent.llm import OpenAICompatibleWrapper
-from marie.agent.messages import ContentItem, Message
-from marie.agent.tools.filesystem import FileReadTool
-```
-
-Install optional provider support only when needed:
+Install the package with OpenAI-compatible model support in a Python 3.12
+environment.
 
 ```bash
-pip install "marie-agent[openai]"
-pip install "marie-agent[a2a]"
-pip install "marie-agent[autogen]"
-pip install "marie-agent[haystack]"
+pip install 'marie-agent[openai]'
 ```
 
-Marie server adapters such as `AgentExecutor`, EmbeddedPlugin tools, MCP tools,
-and database tools remain in the `marie-ai` distribution. The optional
-`marie.engine` bridge is supplied by the separate `marie-engine[agent]`
-distribution. Both depend on this provider-independent package; this package
-does not depend on either engine or server.
+Set `OPENAI_API_KEY` for your provider. For a self-hosted deployment, also set
+`OPENAI_BASE_URL` to the API base, including `/v1` when your server expects it.
+Choose a served model that supports function calling. From the Marie AI source
+checkout, run the example with that model ID.
+
+```bash
+python examples/agents/agent_simple.py --model YOUR_MODEL_ID --task 'Add 5 and 3'
+```
+
+The example registers an `add` tool. Strands sends its schema to the model,
+executes the requested call in Python, and sends the result back for the final
+answer. Existing deployments can use the same endpoint URL that they use with
+other OpenAI-compatible clients. The example also accepts the older
+`OPENAI_API_URL` environment variable.
+
+## Review a tool call before it runs
+
+From the source checkout, run the standalone human-in-the-loop example with the same provider configuration:
+
+```bash
+python examples/agents/marie_agent_human_in_the_loop.py --model YOUR_MODEL_ID
+```
+
+The application displays the file edit proposed by `marie.agent.Agent`, collects your decision, and resumes the agent. Approving the default request lets Marie’s `FileWriteTool` append a line to `review-summary.txt` in your current directory.
+
+## Use Marie tools with a Strands agent
+
+```python
+import os
+
+from strands import Agent
+from strands.models.openai import OpenAIModel
+
+from marie.agent.tools.filesystem import FileReadTool
+
+model = OpenAIModel(model_id=os.environ["OPENAI_MODEL"])
+agent = Agent(model=model, tools=[FileReadTool()])
+agent("Summarize the README.md file in this directory.")
+```
+
+The model object controls inference. For an OpenAI-compatible provider, set
+`OPENAI_BASE_URL` to the provider's API base. This also works with a gateway
+that exposes Chat Completions and supports the model's tool calls.
+
+## Connect an MCP tool server
+
+The [runnable MCP example](../../examples/agents/mcp_document_agent.py) uses
+`marie.agent.Agent` to discover and call a remote tool. Run it with the
+[local AIMock fixture or your own MCP endpoint](../../docs/docs/agents/examples.md#classify-a-document-through-mcp).
+
+Applications can give Strands an MCP server URL directly. For example, with an
+MCP server that publishes a document search tool, set `MCP_SERVER_URL` to its
+streamable HTTP endpoint.
+
+```python
+import os
+
+from strands import Agent
+from strands.models.openai import OpenAIModel
+from strands.tools.mcp import MCPClient
+
+model = OpenAIModel(model_id=os.environ["OPENAI_MODEL"])
+documents = MCPClient(url=os.environ["MCP_SERVER_URL"])
+with Agent(model=model, tools=[documents]) as agent:
+    agent("Find documents about invoice reconciliation.")
+```
+
+Marie deployments can also resolve named database tools and signed plugins
+through their executor configuration. The standalone A2A example uses the
+official client SDK, available with `marie-agent[a2a]`. Install
+`marie-agent[memory]` for Mem0 and pass a tenant-scoped `Mem0Store` to the
+Strands memory manager.
+
+## Migrating Python callers
+
+Use `strands.Agent` for execution, `await agent.invoke_async(...)` for one
+response, and `agent.stream_async(...)` for SDK events. The SDK owns the
+conversation in `agent.messages`. Each message has role `user` or `assistant`
+and an ordered list of content blocks. Pass system instructions to the agent
+constructor. Supply images as SDK image blocks with image bytes.
+
+| Previous API | Replacement |
+| --- | --- |
+| `ReactAgent` and `OpenAICompatibleWrapper` | `strands.Agent` with a Strands model such as `OpenAIModel` |
+| `Message.user(text)` | Pass the text to the agent, or construct an SDK message with content blocks |
+| `FunctionTool.from_defaults` and `register_tool` | Decorate a Python function with `strands.tool` and pass it in `Agent(tools=[...])` |
+| `--backend marie` | Select a served model with `--model` and configure its OpenAI-compatible API base with `OPENAI_BASE_URL` |
+| `marie.agent.a2a.A2AClient` | Use the official `a2a.client.ClientFactory` |
+| `marie.agent.config.AgentConfig` | For executor YAML, import `marie.executor.agent.config.AgentConfig` in the host application |
+
+Tool-enabled examples require a model that supports native function calls. The
+Marie server converts its HTTP payloads at the endpoint boundary. Install
+`marie-ai[agent-a2a-server]` to expose a native Strands agent through the
+gateway A2A routes.

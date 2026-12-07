@@ -120,27 +120,18 @@ See the [m3top Operational Terminal guide](./docs/docs/getting-started/deploymen
 
 ## 🛠️ Skills
 
-Marie-AI includes a skill system for packaging domain expertise as reusable, discoverable capabilities. Skills follow the [ADK specification](https://agentskills.io) and use progressive disclosure to minimize token usage.
+Marie agents use the Strands `AgentSkills` plugin to discover domain skills and load their instructions on demand. From the source checkout, register the built-in skills on an agent with a configured Strands model.
 
-**Agent-facing tools:**
-
-| Tool | Purpose | Token Cost |
-|------|---------|------------|
-| `discover_skills` | Search available skills by name, tags, or query | ~100 tokens/skill |
-| `load_skill` | Load full instructions for a specific skill | <5,000 tokens |
-| `load_skill_resource` | Load reference docs, scripts, or templates | Varies |
-
-**Quick usage:**
 ```python
-from marie.agent.skills import toolset  # Auto-registers tools
+from pathlib import Path
 
-agent = BaseAgent(
-    function_list=["discover_skills", "load_skill", "load_skill_resource"],
-    llm=my_llm,
-)
+from strands import Agent
+from strands.vended_plugins.skills import AgentSkills
+
+agent = Agent(model=model, plugins=[AgentSkills(skills=Path("config/skills"))])
 ```
 
-Skills are stored in `.marie/skills/` (workspace) or `config/skills/` (built-in). See [Skills Documentation](./docs/docs/skills/index.md) for details.
+See the [skills guide](./docs/docs/skills/agent-tools.md) for a runnable example and the executor YAML settings.
 
 ---
 

@@ -1,0 +1,44 @@
+name: Standalone Marie Agent
+
+on:
+  push:
+    paths: &agent_paths
+      - 'packages/marie-agent/**'
+      - 'packages/marie-instrumentation/**'
+      - 'examples/agents/**'
+      - 'Dockerfiles/aimock/programmatic/agent-mcp.mjs'
+      - 'Dockerfiles/aimock/programmatic/package*.json'
+      - 'Dockerfiles/aimock/fixtures/mcp/tools.json'
+      - '.github/workflows/ci-marie-agent.yml'
+  pull_request:
+    paths: *agent_paths
+
+jobs:
+  wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv python install 3.12
+      - name: Build and install standalone wheels
+        run: |
+          for package in marie-instrumentation marie-agent; do
+            uv build --wheel "packages/$package" --out-dir "$RUNNER_TEMP/wheels"
+          done
+          uv venv --python 3.12 "$RUNNER_TEMP/standalone"
+          uv pip install --python "$RUNNER_TEMP/standalone/bin/python" "$RUNNER_TEMP"/wheels/*.whl 'marie-agent[openai]' pytest pytest-asyncio
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --prefix Dockerfiles/aimock/programmatic
+      - name: Test the installed package and examples against AIMock
+        env:
+          MARIE_AGENT_AIMOCK_URL: http://127.0.0.1:4010
+        run: |
+          node Dockerfiles/aimock/programmatic/agent-mcp.mjs &
+          aimock_pid=$!
+          trap 'kill "$aimock_pid" 2>/dev/null || true' EXIT
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 "$MARIE_AGENT_AIMOCK_URL/v1/models" >/dev/null
+          cd "$RUNNER_TEMP"
+          standalone/bin/python -c "from importlib.util import find_spec; assert find_spec('marie.mem0') is None and find_spec('marie.engine') is None and find_spec('marie.executor') is None"
+          standalone/bin/python -m pytest -q "$GITHUB_WORKSPACE/packages/marie-agent/tests"

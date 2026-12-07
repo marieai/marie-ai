@@ -1,107 +1,77 @@
-"""Shared utilities for agent examples.
+"""Shared model, attachment, and terminal helpers for Strands examples."""
 
-Common functions used across multiple agent example files.
-"""
+from __future__ import annotations
 
+import io
+import mimetypes
 import os
-from typing import Optional
+from pathlib import Path
+from typing import cast, get_args
 
-from marie.agent import OpenAICompatibleWrapper
-from marie.engine.agent_wrapper import MarieEngineLLMWrapper
-
-# Default models for each backend
-DEFAULT_MODELS = {
-    "marie": "qwen2_5_vl_7b",
-    "openai": "gpt-4o-mini",
-}
+from marie.agent.runtime import openai_model
+from strands import Agent
+from strands.models.model import Model
+from strands.types.content import ContentBlock
+from strands.types.media import DocumentFormat, ImageFormat
 
 
-def create_llm(
-    backend: str = "marie",
-    model: Optional[str] = None,
-):
-    """Create an LLM wrapper based on the backend.
+def create_model(model: str | None = None) -> Model:
+    """Use OPENAI_API_KEY and OPENAI_BASE_URL (or OPENAI_API_URL)."""
+    return openai_model(model or os.getenv("OPENAI_MODEL") or "gpt-4o-mini")
 
-    Args:
-        backend: "marie" or "openai"
-        model: Model name (uses defaults if not specified)
 
-    Returns:
-        LLM wrapper instance (MarieEngineLLMWrapper or OpenAICompatibleWrapper)
+def file_prompt(task: str, filename: str) -> list[ContentBlock]:
+    """Attach the file and include its local path for document and image tools."""
+    path = Path(filename)
+    blocks: list[ContentBlock] = [{"text": f"{task}\nFile path: {path}"}]
+    extension = path.suffix.lower().lstrip(".")
+    image_format = "jpeg" if extension == "jpg" else extension
+    if image_format in get_args(ImageFormat):
+        blocks.append(
+            {
+                "image": {
+                    "format": cast(ImageFormat, image_format),
+                    "source": {"bytes": path.read_bytes()},
+                }
+            }
+        )
+    elif (mimetypes.guess_type(path)[0] or "").startswith("image/"):
+        from PIL import Image
 
-    Raises:
-        ValueError: If backend is unknown or required env vars are missing
-
-    Environment Variables:
-        OPENAI_API_KEY: Required for OpenAI backend
-        OPENAI_API_URL: Optional, defaults to https://api.openai.com/v1
-    """
-    if backend == "marie":
-        return MarieEngineLLMWrapper(engine_name=model or DEFAULT_MODELS["marie"])
-    elif backend == "openai":
-        api_key = os.getenv("OPENAI_API_KEY")
-        base_url = os.getenv("OPENAI_API_URL")
-        if not api_key:
-            raise ValueError(
-                "OPENAI_API_KEY environment variable required for OpenAI backend"
+        with Image.open(path) as image, io.BytesIO() as buffer:
+            image.convert("RGB").save(buffer, format="PNG")
+            blocks.append(
+                {"image": {"format": "png", "source": {"bytes": buffer.getvalue()}}}
             )
-        return OpenAICompatibleWrapper(
-            model=model or DEFAULT_MODELS["openai"],
-            api_key=api_key,
-            base_url=base_url or "https://api.openai.com/v1/",
+    elif extension in get_args(DocumentFormat):
+        blocks.append(
+            {
+                "document": {
+                    "format": cast(DocumentFormat, extension),
+                    "name": path.name,
+                    "source": {"bytes": path.read_bytes()},
+                }
+            }
         )
-    else:
-        raise ValueError(f"Unknown backend: {backend}. Use 'marie' or 'openai'")
+    return blocks
 
 
-def print_debug_response(response, iteration: int = 0):
-    """Print detailed debug information about an LLM response.
-
-    Args:
-        response: The response message (dict or Message object)
-        iteration: Current iteration number for labeling
-    """
-    print(f"\n{'=' * 60}")
-    print(f"[DEBUG] Response #{iteration}")
-    print('=' * 60)
-
-    if isinstance(response, dict):
-        print(f"  Role: {response.get('role', 'N/A')}")
-        content = response.get('content')
-        print(
-            f"  Content: {str(content)[:300]}{'...' if content and len(str(content)) > 300 else ''}"
-        )
-
-        if response.get('tool_calls'):
-            print(f"  Tool Calls:")
-            for tc in response['tool_calls']:
-                if isinstance(tc, dict):
-                    print(f"    - ID: {tc.get('id')}")
-                    print(f"      Function: {tc.get('function', {}).get('name')}")
-                    print(f"      Args: {tc.get('function', {}).get('arguments')}")
+def print_turn(
+    agent: Agent,
+    prompt: str | list[ContentBlock],
+    *,
+    debug: bool = False,
+    turns: int = 10,
+) -> None:
+    """Run a turn and optionally show model messages and tool results."""
+    previous = len(agent.messages)
+    result = agent(prompt, limits={"turns": turns})
+    if debug:
+        for message in agent.messages[previous:]:
+            print(f"[{message['role']}]")
+            for block in message["content"]:
+                if "image" in block or "document" in block:
+                    print("(file attachment)")
                 else:
-                    print(f"    - ID: {tc.id}")
-                    print(f"      Function: {tc.function.name}")
-                    print(f"      Args: {tc.function.arguments}")
-
-        if response.get('tool_call_id'):
-            print(f"  Tool Call ID: {response['tool_call_id']}")
-    else:
-        # Message object
-        print(f"  Role: {getattr(response, 'role', 'N/A')}")
-        content = getattr(response, 'content', None)
-        print(
-            f"  Content: {str(content)[:300]}{'...' if content and len(str(content)) > 300 else ''}"
-        )
-
-        if hasattr(response, 'tool_calls') and response.tool_calls:
-            print(f"  Tool Calls:")
-            for tc in response.tool_calls:
-                print(f"    - ID: {tc.id}")
-                print(f"      Function: {tc.function.name}")
-                print(f"      Args: {tc.function.arguments}")
-
-        if hasattr(response, 'tool_call_id') and response.tool_call_id:
-            print(f"  Tool Call ID: {response.tool_call_id}")
-
-    print('=' * 60)
+                    print(block)
+    print(result)

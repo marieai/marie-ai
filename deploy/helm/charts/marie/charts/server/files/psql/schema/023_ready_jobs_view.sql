@@ -4,6 +4,7 @@ WITH candidate_jobs AS (
     FROM {schema}.job j
     INNER JOIN {schema}.dag d ON d.id = j.dag_id
     WHERE j.state::text IN ('created', 'retry')
+      AND j.policy IS DISTINCT FROM 'durable_invoice_review'
       AND j.start_after < now()
       AND d.state::text != 'completed'
 ),

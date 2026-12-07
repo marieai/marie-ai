@@ -12,9 +12,8 @@ import logging
 import uuid
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
-
 from marie.agent.tools.base import AgentTool, ToolMetadata, ToolOutput
+from pydantic import BaseModel, Field
 
 if TYPE_CHECKING:
     from marie.embeddings.qwen import QwenVLEmbeddings
@@ -119,7 +118,8 @@ class RAGTool(AgentTool):
 
     Example usage:
         ```python
-        from marie.agent.tools import RAGTool
+        from strands import Agent
+        from marie.rag.agent_tools import RAGTool
         from marie.vector_stores.pgvector import PGVectorStore
         from marie.embeddings.qwen import QwenVLEmbeddings
 
@@ -135,7 +135,7 @@ class RAGTool(AgentTool):
         )
 
         # Use in agent
-        agent = ReactAgent(llm=llm, function_list=[rag_tool])
+        agent = Agent(model=model, tools=[rag_tool])
         ```
     """
 

@@ -11,6 +11,7 @@ $$
     FROM {schema}.job j
     JOIN unnest(_ids) u(id) ON u.id = j.id
     WHERE j.state = 'active'
+      AND j.policy IS DISTINCT FROM 'durable_invoice_review'
       AND j.run_owner = _run_owner
       AND j.run_attempt_id = _run_attempt_id
       AND (j.run_lease_expires_at IS NULL OR j.run_lease_expires_at > now() - interval '1 minute')

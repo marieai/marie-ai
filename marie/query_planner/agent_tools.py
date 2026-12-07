@@ -7,12 +7,14 @@ This module provides tools for the QueryPlanBuilderAgent to:
 """
 
 import json
+from collections.abc import Iterator
+from graphlib import CycleError, TopologicalSorter
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, ValidationError
+from strands import tool
 
-from marie.agent.tools.registry import register_tool
-from marie.schemas.query_plan import QueryPlanDefinition
+from marie.schemas.query_plan import NodeDefinition, NodeMethod, QueryPlanDefinition
 
 
 class NodeTypeInfo(BaseModel):
@@ -415,9 +417,8 @@ NODE_CATALOG: List[NodeTypeInfo] = [
 ]
 
 
-@register_tool(
-    "get_node_types",
-    description="Get all available node types with descriptions. Optionally filter by business vertical.",
+@tool(
+    description="Get all available node types with descriptions. Optionally filter by business vertical."
 )
 def get_node_types(vertical: Optional[str] = None) -> str:
     """Returns all available node types with descriptions.
@@ -463,9 +464,78 @@ def get_node_types(vertical: Optional[str] = None) -> str:
     )
 
 
-@register_tool(
-    "validate_query_plan",
-    description="Validate a query plan JSON against the schema. Returns validation errors or 'valid'.",
+# The builder schema also accepts NOOP and MERGE in existing plans.
+_PLAN_NODE_TYPES = {
+    NodeMethod.NOOP: ("COMPUTE", "MERGER"),
+    NodeMethod.MERGE: ("COMPUTE", "MERGER"),
+    **{entry.method: (entry.node_type,) for entry in NODE_CATALOG},
+}
+
+
+def _route_targets(definition: NodeDefinition) -> Iterator[str]:
+    if definition.method in ("BRANCH", "GUARDRAIL"):
+        for path in definition.paths or ():
+            yield from path.target_node_ids
+    if definition.method == "GUARDRAIL":
+        for guardrail_path in definition.guardrail_paths or ():
+            yield from guardrail_path.target_node_ids
+    if definition.method == "SWITCH":
+        for targets in (definition.cases or {}).values():
+            yield from targets
+        yield from definition.default_case or ()
+
+
+def validate_plan_graph(plan: QueryPlanDefinition) -> QueryPlanDefinition:
+    """Validate the builder's node definitions, references and DAG boundaries."""
+    if not plan.nodes:
+        raise ValueError("Plan must have at least one node")
+
+    dependencies = {node.task_id: node.dependencies for node in plan.nodes}
+    if len(dependencies) != len(plan.nodes):
+        raise ValueError("Duplicate task_id found in nodes")
+    has_dependents = set()
+    for node in plan.nodes:
+        for parent in node.dependencies:
+            if parent not in dependencies:
+                raise ValueError(
+                    f"Node '{node.task_id}' references unknown dependency '{parent}'"
+                )
+            has_dependents.add(parent)
+
+        method = node.definition.method
+        allowed_types = _PLAN_NODE_TYPES.get(method)
+        if allowed_types is None:
+            raise ValueError(f"Node '{node.task_id}' has unknown method '{method}'")
+        if node.node_type not in allowed_types:
+            raise ValueError(
+                f"Node '{node.task_id}' method '{method}' requires node_type "
+                f"{' or '.join(allowed_types)}, got {node.node_type}"
+            )
+        for target in _route_targets(node.definition):
+            if target not in dependencies:
+                raise ValueError(
+                    f"Node '{node.task_id}' references unknown route target '{target}'"
+                )
+
+    try:
+        TopologicalSorter(dependencies).prepare()
+    except CycleError as exc:
+        raise ValueError(
+            "Plan contains a cycle - dependencies must form a DAG"
+        ) from exc
+
+    for node in plan.nodes:
+        if node.definition.method == NodeMethod.START_END:
+            continue
+        if not node.dependencies:
+            raise ValueError(f"Root node '{node.task_id}' must be a START_END node")
+        if node.task_id not in has_dependents:
+            raise ValueError(f"Terminal node '{node.task_id}' must be a START_END node")
+    return plan
+
+
+@tool(
+    description="Validate a query plan JSON against the schema. Returns validation errors or 'valid'."
 )
 def validate_query_plan(plan_json: str) -> str:
     """Validates a query plan against the Pydantic schema.
@@ -482,7 +552,7 @@ def validate_query_plan(plan_json: str) -> str:
         return f"Invalid JSON: {str(e)}"
 
     try:
-        QueryPlanDefinition.model_validate(plan_data)
+        plan = QueryPlanDefinition.model_validate(plan_data)
     except ValidationError as e:
         errors = []
         for error in e.errors():
@@ -490,62 +560,14 @@ def validate_query_plan(plan_json: str) -> str:
             errors.append(f"{location}: {error['msg']}")
         return "Validation errors:\n" + "\n".join(errors)
 
-    # Additional semantic validation
-    if not plan_data.get("nodes"):
-        return "Plan must have at least one node"
-
-    nodes = plan_data["nodes"]
-    node_ids = {node["task_id"] for node in nodes}
-
-    # Check for duplicate task_ids
-    if len(node_ids) != len(nodes):
-        return "Duplicate task_id found in nodes"
-
-    # Check dependency references
-    for node in nodes:
-        for dep in node.get("dependencies", []):
-            if dep not in node_ids:
-                return f"Node '{node['task_id']}' references unknown dependency '{dep}'"
-
-    # Check for start node
-    start_nodes = [
-        n for n in nodes if n.get("definition", {}).get("method") == "START_END"
-    ]
-    if not start_nodes:
-        return "Plan should have at least one START_END node"
-
-    # Check for DAG (no cycles) - simplified check
-    visited = set()
-    rec_stack = set()
-
-    def has_cycle(node_id: str) -> bool:
-        visited.add(node_id)
-        rec_stack.add(node_id)
-
-        node = next((n for n in nodes if n["task_id"] == node_id), None)
-        if node:
-            for dep in node.get("dependencies", []):
-                if dep not in visited:
-                    if has_cycle(dep):
-                        return True
-                elif dep in rec_stack:
-                    return True
-
-        rec_stack.remove(node_id)
-        return False
-
-    for node in nodes:
-        if node["task_id"] not in visited:
-            if has_cycle(node["task_id"]):
-                return "Plan contains a cycle - dependencies must form a DAG"
-
+    try:
+        validate_plan_graph(plan)
+    except ValueError as error:
+        return str(error)
     return "valid"
 
 
-@register_tool(
-    "get_node_defaults",
-    description="Get default configuration for a specific node method.",
-)
+@tool(description="Get default configuration for a specific node method.")
 def get_node_defaults(method: str) -> str:
     """Get default configuration values for a node method.
 

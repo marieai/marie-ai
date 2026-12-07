@@ -9,7 +9,7 @@ Key Components:
     - Guardrail: Abstract base class for guardrails
     - GuardrailConfig: Base configuration for guardrails
     - GuardrailChain: Executes multiple guardrails in priority order
-    - GuardedTool: Tool wrapper for tool-call guardrails
+    - ToolGuardrails: Strands hook that applies tool-call policies
     - register_guardrail: Decorator to register guardrail classes
     - resolve_guardrails_for_phase: Instantiate guardrails from config
 
@@ -63,7 +63,6 @@ Configuration (YAML):
 from marie.agent.guardrails import builtin as _builtin  # noqa: F401
 from marie.agent.guardrails.base import Guardrail, GuardrailConfig
 from marie.agent.guardrails.chain import GuardrailChain, GuardrailChainResult
-from marie.agent.guardrails.guarded_tool import GuardedTool
 from marie.agent.guardrails.registry import (
     GUARDRAIL_REGISTRY,
     get_available_guardrails,
@@ -71,6 +70,7 @@ from marie.agent.guardrails.registry import (
     resolve_guardrails_for_phase,
 )
 from marie.agent.guardrails.result import GuardrailAction, GuardrailResult
+from marie.agent.guardrails.tool_hook import ToolGuardrails
 
 __all__ = [
     # Core types
@@ -80,7 +80,7 @@ __all__ = [
     "GuardrailConfig",
     "GuardrailChain",
     "GuardrailChainResult",
-    "GuardedTool",
+    "ToolGuardrails",
     # Registry
     "GUARDRAIL_REGISTRY",
     "register_guardrail",

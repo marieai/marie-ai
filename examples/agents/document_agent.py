@@ -29,19 +29,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import requests
-from dotenv import load_dotenv
+from marie.agent.tools.base import AgentTool, ToolMetadata, ToolOutput
+from strands import Agent, tool
 
-from marie.agent import (
-    AgentTool,
-    PlanAndExecuteAgent,
-    ReactAgent,
-    ToolMetadata,
-    ToolOutput,
-    register_tool,
-)
-
-# Load environment variables from .env file
-load_dotenv()
+if __package__:
+    from .utils import create_model, file_prompt, print_turn
+else:
+    from utils import create_model, file_prompt, print_turn
 
 
 class MarieAPIConfig:
@@ -875,7 +869,7 @@ class KeyValueExtractorTool(AgentTool):
 # =============================================================================
 
 
-@register_tool("document_info")
+@tool
 def document_info(document_path: str) -> str:
     """Get metadata and basic information about a document.
 
@@ -940,7 +934,7 @@ def document_info(document_path: str) -> str:
     return json.dumps(info, indent=2)
 
 
-@register_tool("check_marie_status")
+@tool
 def check_marie_status() -> str:
     """Check if Marie API server is online and accessible.
 
@@ -981,17 +975,15 @@ def check_marie_status() -> str:
 
 
 def init_document_agent(
-    backend: str = "marie",
     model: Optional[str] = None,
     use_planning: bool = False,
     api_config: Optional[MarieAPIConfig] = None,
-) -> ReactAgent:
+) -> Agent:
     """Initialize the document processing agent.
 
     Args:
-        backend: LLM backend to use ("marie" or "openai")
         model: Model name
-        use_planning: If True, use PlanAndExecuteAgent for multi-step tasks
+        use_planning: If True, plan and verify each step before answering
         api_config: Optional Marie API configuration override
 
     Returns:
@@ -1000,10 +992,6 @@ def init_document_agent(
     if api_config:
         set_api_config(api_config.api_base_url, api_config.api_key, api_config.queue_id)
 
-    from utils import create_llm
-
-    llm = create_llm(backend=backend, model=model)
-
     # Initialize document processing tools (using Marie API)
     tools = [
         OCRTool(),
@@ -1011,8 +999,8 @@ def init_document_agent(
         TableExtractorTool(),
         NERExtractorTool(),
         KeyValueExtractorTool(),
-        "document_info",
-        "check_marie_status",
+        document_info,
+        check_marie_status,
     ]
 
     system_message = """You are a document processing AI assistant specialized in Visual Document Understanding.
@@ -1052,15 +1040,16 @@ For complex requests, break down the task into steps and execute them systematic
 Note: All document processing is done via Marie's API endpoints. Ensure the Marie server
 is running before processing documents."""
 
-    AgentClass = PlanAndExecuteAgent if use_planning else ReactAgent
+    if use_planning:
+        system_message += "\nFirst outline a numbered plan. Execute each step, verify its result, then summarize."
 
-    return AgentClass(
-        llm=llm,
-        function_list=tools,
+    return Agent(
+        model=create_model(model),
+        callback_handler=None,
+        tools=tools,
         name="Marie Document Agent",
         description="AI agent for comprehensive document understanding using Marie's API.",
-        system_message=system_message,
-        max_iterations=15 if use_planning else 10,
+        system_prompt=system_message,
     )
 
 
@@ -1073,50 +1062,30 @@ def process_document(
     document_path: str,
     task: str = "Extract all information from this document",
     use_planning: bool = False,
-    backend: str = "marie",
-):
+    model: Optional[str] = None,
+) -> None:
     """Process a document with the agent.
 
     Args:
         document_path: Path to the document
         task: Task description
         use_planning: Whether to use the planning agent
-        backend: LLM backend to use
     """
     print(f"Document: {document_path}")
     print(f"Task: {task}")
     print(f"Mode: {'Planning' if use_planning else 'Standard'}")
     print("=" * 60)
 
-    agent = init_document_agent(use_planning=use_planning, backend=backend)
+    agent = init_document_agent(use_planning=use_planning, model=model)
 
-    # Create message with document
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {"file": document_path},
-                {"text": task},
-            ],
-        }
-    ]
-
-    print("\nAgent Processing...\n")
-
-    for responses in agent.run(messages=messages):
-        if responses:
-            last = responses[-1]
-            content = (
-                last.get("content", "") if isinstance(last, dict) else last.content
-            )
-            if content:
-                print(content)
-                print("-" * 40)
+    print_turn(
+        agent, file_prompt(task, document_path), turns=15 if use_planning else 10
+    )
 
     print("\n" + "=" * 60)
 
 
-def run_interactive():
+def run_interactive(model: Optional[str] = None) -> None:
     """Run the document agent in interactive TUI mode."""
     print("=" * 60)
     print("Marie Document Agent - Interactive Mode")
@@ -1131,8 +1100,7 @@ def run_interactive():
 
     use_planning = False
     current_doc = None
-    agent = init_document_agent(use_planning=use_planning)
-    messages = []
+    agent = init_document_agent(use_planning=use_planning, model=model)
 
     while True:
         try:
@@ -1150,19 +1118,19 @@ def run_interactive():
             break
 
         if user_input.lower().startswith("doc "):
-            current_doc = user_input[4:].strip()
-            if Path(current_doc).exists():
+            candidate = user_input[4:].strip()
+            if Path(candidate).is_file():
+                current_doc = candidate
                 print(f"Document set to: {current_doc}")
                 info = document_info(current_doc)
                 print(f"Info: {info}")
             else:
-                print(f"Warning: File not found: {current_doc}")
+                print(f"Warning: File not found: {candidate}")
             continue
 
         if user_input.lower() == "plan":
             use_planning = not use_planning
-            agent = init_document_agent(use_planning=use_planning)
-            messages = []
+            agent = init_document_agent(use_planning=use_planning, model=model)
             print(f"Planning mode: {'ON' if use_planning else 'OFF'}")
             continue
 
@@ -1176,32 +1144,8 @@ def run_interactive():
             print(status)
             continue
 
-        # Build message
-        if current_doc:
-            content = [
-                {"file": current_doc},
-                {"text": user_input},
-            ]
-        else:
-            content = user_input
-
-        messages.append({"role": "user", "content": content})
-
-        print("\nAgent: ", end="", flush=True)
-
-        response_list = []
-        for response_list in agent.run(messages=messages):
-            if response_list:
-                last = response_list[-1]
-                content = (
-                    last.get("content", "") if isinstance(last, dict) else last.content
-                )
-                if content:
-                    print(content)
-
-        if response_list:
-            for r in response_list:
-                messages.append(r if isinstance(r, dict) else r.model_dump())
+        prompt = file_prompt(user_input, current_doc) if current_doc else user_input
+        print_turn(agent, prompt, turns=15 if use_planning else 10)
 
 
 def run_demo():
@@ -1280,7 +1224,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--demo", action="store_true", help="Show demo and configuration"
     )
-    parser.add_argument("--backend", default="marie", choices=["marie", "openai"])
+    parser.add_argument("--model", help="OpenAI-compatible model ID")
     parser.add_argument("--api-url", type=str, help="Marie API base URL")
     parser.add_argument("--api-key", type=str, help="Marie API key")
 
@@ -1293,8 +1237,8 @@ if __name__ == "__main__":
     if args.demo:
         run_demo()
     elif args.tui:
-        run_interactive()
+        run_interactive(args.model)
     elif args.document:
-        process_document(args.document, args.task, args.planning, args.backend)
+        process_document(args.document, args.task, args.planning, args.model)
     else:
         run_demo()
