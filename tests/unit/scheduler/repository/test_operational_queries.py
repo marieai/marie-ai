@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from marie.scheduler.repository import JobRepository
+from marie.scheduler.repository.async_job_repository import SCHEDULER_SCHEMA_VERSION
 
 
 class OperationalConnection:
@@ -649,7 +650,7 @@ async def test_operational_database_health_exposes_aggregates_only() -> None:
 
     health = await repository(connection).get_operational_database_health()
 
-    assert health["schema_version"] == 96
+    assert health["schema_version"] == SCHEDULER_SCHEMA_VERSION
     assert health["pool"] == {
         "minimum": 1,
         "maximum": 20,

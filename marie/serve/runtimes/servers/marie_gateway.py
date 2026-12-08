@@ -470,6 +470,28 @@ class MarieServerGateway(CompositeServer):
                 job_scheduler_kwargs.get("job_event_queue_size", 1024)
             ),
         )
+        self.event_router = None
+        event_config = self.args.get("event_bus") or {}
+        event_enabled = event_config.get("enabled", False)
+        if not isinstance(event_enabled, bool):
+            raise ValueError("event_bus.enabled must be a boolean")
+        unsupported = event_config.keys() - {
+            "enabled",
+            "archive",
+            "poll_seconds",
+            "concurrency",
+        }
+        if unsupported:
+            raise ValueError(
+                "Tenant event registrations belong in marie_runtime; remove unsupported event_bus settings: "
+                + ", ".join(sorted(unsupported))
+            )
+        if event_enabled:
+            job_scheduler_kwargs["event_bus_enabled"] = True
+            job_scheduler_kwargs["event_bus_archive"] = event_config.get("archive", {})
+        elif "event_bus" in self.args:
+            job_scheduler_kwargs["event_bus_archive"] = {"enabled": False}
+
         kb_submission = KbSubmissionHooks(lambda: self.job_scheduler.repository._pool)
         self.job_scheduler = PostgreSQLJobScheduler(
             config=job_scheduler_kwargs,
@@ -478,6 +500,26 @@ class MarieServerGateway(CompositeServer):
             prepare_submission_callback=kb_submission.prepare,
             persist_submission_callback=kb_submission.persist,
         )
+
+        if event_enabled:
+            from marie.events.routing import EventRouter
+            from marie.events.targets import SchedulerTargetDispatcher
+
+            dispatch = SchedulerTargetDispatcher(
+                self.job_scheduler,
+                self.job_scheduler.repository._pool,
+                fabric_group_id=self.llm_dispatch_runtime.config.fabric_group_id,
+            )
+            self.event_router = EventRouter(
+                self.job_scheduler.repository._pool,
+                dispatch,
+                poll_seconds=event_config.get("poll_seconds", 1),
+                concurrency=event_config.get("concurrency", 10),
+            )
+            for channel in ("event_bus", "event_delivery"):
+                self.job_scheduler.notification_service.register_handler(
+                    channel, self.event_router.wake
+                )
 
         # perform monkey patching
         GatewayRequestHandler.stream = self.custom_stream
@@ -1511,6 +1553,14 @@ class MarieServerGateway(CompositeServer):
             # streamer resolved lazily — it does not exist at registration time
             register_kb_routes(app, self.args.get("kb"), lambda: self.streamer)
             register_kb_catalog_routes(app, lambda: self.job_scheduler.repository._pool)
+            if self.event_router is not None:
+                from marie.events.gateway import register_event_routes
+
+                register_event_routes(
+                    app,
+                    lambda: self.event_router,
+                    submit_workflow=self._submit_event_workflow,
+                )
 
             return app
 
@@ -1813,11 +1863,38 @@ class MarieServerGateway(CompositeServer):
         else:
             yield self.error_response(f"Action not recognized : {action}")
 
+    async def _submit_event_workflow(self, registration: dict, body: dict) -> dict:
+        identity = registration['credential_id']
+        command = {
+            'action_type': 'command',
+            'command': 'job',
+            'action': 'submit',
+            'name': registration['queue'],
+            'api_key': identity,
+            'metadata': {
+                'organization_id': registration['organization_id'],
+                'tenant_id': registration['tenant_id'],
+                'project_id': registration['tenant_id'],
+                'workspace_id': registration['workspace_id'],
+                'planner': registration['planner'],
+                'ref_type': body['ref_type'],
+                'ref_id': body['ref_id'],
+            },
+            'run_config': body.get('run_config', {}),
+        }
+        result = await self.handle_job_submit_command(
+            command, event_registration=registration
+        )
+        if not result.parameters.get('job_id'):
+            raise ValueError('Scheduler rejected the registered workflow submission')
+        return {'job_id': result.parameters['job_id']}
+
     async def handle_job_submit_command(
         self,
         message: Dict[str, Any],
         *,
         routing_override: TrustedRoutingOverride | None = None,
+        event_registration: dict | None = None,
     ) -> Request:
         """
         Handle job submission command.
@@ -1836,6 +1913,18 @@ class MarieServerGateway(CompositeServer):
         except RoutingSubmissionError as exc:
             return self.error_response(exc.category, None, silence_exceptions)
 
+        reserved = {
+            'event_credential_id',
+            'event_source_registration_id',
+            'event_binding',
+            'event_origin',
+        }
+        message = {k: v for k, v in message.items() if k not in reserved}
+        if event_registration:
+            message['event_credential_id'] = event_registration['credential_id']
+            message['event_source_registration_id'] = event_registration[
+                'registration_id'
+            ]
         api_key = message["api_key"]
 
         now = datetime.now(timezone.utc)
@@ -2193,6 +2282,8 @@ class MarieServerGateway(CompositeServer):
                     self.logger.error("Failed stopping service resolver: %s", exc)
                 self.resolver = None
 
+            if getattr(self, 'event_router', None) is not None:
+                self.event_router.stop()
             await self._stop_control_plane_tasks()
 
             try:
@@ -2500,6 +2591,10 @@ class MarieServerGateway(CompositeServer):
                 )
 
         await self.job_scheduler.start()
+        if getattr(self, 'event_router', None) is not None:
+            self._control_plane_tasks.add(
+                asyncio.create_task(self.event_router.run(), name='gateway-event-bus')
+            )
 
         await self._start_gateway_background_runtimes()
 

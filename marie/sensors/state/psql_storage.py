@@ -753,7 +753,8 @@ class PostgreSQLSensorStorage(SensorStateStorage):
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
         """Get pending events from the event_log."""
-        conditions = []
+        # An addressed lookup also works on a separate, legacy sensor database.
+        conditions = [] if sensor_external_id else ["to_jsonb(e)->>'bus' IS NULL"]
         values = []
         param_idx = 1
 
@@ -778,7 +779,7 @@ class PostgreSQLSensorStorage(SensorStateStorage):
         async with self._connection() as conn:
             rows = await conn.fetch(
                 f"""
-                SELECT * FROM {self._schema}.event_log
+                SELECT * FROM {self._schema}.event_log AS e
                 {where_clause}
                 ORDER BY event_log_id ASC
                 LIMIT ${param_idx}
@@ -805,7 +806,7 @@ class PostgreSQLSensorStorage(SensorStateStorage):
                     source, sensor_type, sensor_external_id,
                     routing_key, event_key, payload, headers
                 )
-                VALUES ($1, $2::marie_scheduler.trigger_type, $3, $4, $5, $6, $7)
+                VALUES ($1, $2::marie_scheduler.sensor_type, $3, $4, $5, $6, $7)
                 RETURNING event_id
                 """,
                 source,

@@ -1,0 +1,277 @@
+"""Dispatch a delivery to an operator-registered, scope-bound destination."""
+
+from __future__ import annotations
+
+import logging
+from decimal import Decimal
+from typing import Any
+from uuid import NAMESPACE_URL, UUID, uuid5
+
+from jsonschema import Draft202012Validator
+
+from marie.events.json_codec import loads
+from marie.events.target_registry import (
+    TargetRegistry,
+    TargetRejected,
+    resolve_registration,
+)
+from marie.events.target_registry import _digest as _digest
+
+logger = logging.getLogger(__name__)
+
+
+def native_json(value: Any) -> Any:
+    """Convert numeric input for a runtime using standard Python JSON."""
+    if isinstance(value, Decimal):
+        if value == value.to_integral_value():
+            return int(value)
+        converted = float(value)
+        if Decimal(str(converted)) != value:
+            raise TargetRejected('Target cannot represent this JSON number exactly')
+        return converted
+    if isinstance(value, list):
+        return [native_json(item) for item in value]
+    if isinstance(value, dict):
+        return {key: native_json(item) for key, item in value.items()}
+    return value
+
+
+async def lock_delivery_target(conn, delivery_id, org, tenant) -> None:
+    row = await conn.fetchval(
+        """SELECT jsonb_build_object('target',target-'retry'-'on_dead'-'ordered','workspace_id',workspace_id)::text
+        FROM marie_scheduler.event_delivery WHERE id=$1 AND organization_id=$2 AND tenant_id=$3 AND status='in_flight'""",
+        delivery_id,
+        org,
+        tenant,
+    )
+    if row is None:
+        raise TargetRejected('No active target admission for this delivery')
+    delivery = loads(row)
+    await resolve_registration(
+        conn,
+        delivery['target'],
+        org,
+        tenant,
+        delivery['workspace_id'],
+        lock=True,
+        pinned=True,
+    )
+
+
+async def persist_execution_receipt(
+    conn, identity: tuple[str, str, str], execution_id: str
+) -> None:
+    delivery_id, org, tenant = identity
+    await lock_delivery_target(conn, delivery_id, org, tenant)
+    recorded = await conn.fetchval(
+        """UPDATE marie_scheduler.event_delivery
+           SET receipt=jsonb_build_object('execution_id',%s::text,'delivery_id',%s::text)
+           WHERE id=%s::uuid AND organization_id=%s::uuid AND tenant_id=%s::uuid
+             AND status='in_flight' AND (receipt IS NULL OR receipt->>'execution_id'=%s)
+           RETURNING id""",
+        execution_id,
+        delivery_id,
+        delivery_id,
+        org,
+        tenant,
+        execution_id,
+    )
+    if not recorded:
+        raise RuntimeError('Event delivery no longer accepts scheduler admission')
+
+
+class SchedulerTargetDispatcher(TargetRegistry):
+    def __init__(
+        self, job_scheduler, pool, *, fabric_group_id: str | None = None
+    ) -> None:
+        super().__init__(pool)
+        self.scheduler = job_scheduler
+        self.fabric = fabric_group_id
+
+    async def validate_target(
+        self, target: dict, *, organization_id, tenant_id, workspace_id=None, conn=None
+    ) -> dict:
+        resolved, _ = await resolve_registration(
+            conn or self.pool,
+            target,
+            organization_id,
+            tenant_id,
+            workspace_id,
+            lock=conn is not None,
+        )
+        return resolved
+
+    async def __call__(
+        self,
+        delivery_id,
+        target,
+        event,
+        payload,
+        *,
+        organization_id,
+        tenant_id,
+        workspace_id=None,
+    ) -> dict:
+        if 'binding_digest' not in target:
+            raise TargetRejected('Event delivery has no pinned registration')
+        target, binding = await resolve_registration(
+            self.pool, target, organization_id, tenant_id, workspace_id, pinned=True
+        )
+        delivery_id = str(UUID(str(delivery_id)))
+        if 'input_schema' in binding and not Draft202012Validator(
+            binding['input_schema']
+        ).is_valid(payload):
+            raise TargetRejected(
+                'Transformed input does not match the registered schema'
+            )
+        kind = binding['type']
+        if kind in {'job', 'dag', 'agent'}:
+            return await self._admit(
+                delivery_id, target, binding, event, payload, workspace_id
+            )
+        if kind == 'human_review':
+            depth = event.get('mariedepth', 0)
+            if type(depth) is not int or not 0 <= depth < 16:
+                raise TargetRejected('Invalid or exhausted workflow event depth')
+            from marie.events.review import admit_review
+
+            return await admit_review(
+                self.scheduler.repository._pool,
+                delivery_id,
+                binding,
+                event,
+                payload,
+                workspace_id,
+            )
+        if kind in {'http', 'grpc'}:
+            from marie.events.transports import send_grpc, send_webhook
+
+            if kind == 'grpc':
+                return await send_grpc(binding, delivery_id, payload)
+            transformed = any(
+                k in target for k in ('input', 'input_path', 'input_paths')
+            )
+            from marie.events.signing_keys import unseal
+
+            secret = unseal(
+                binding.pop('_signing_ciphertext'),
+                organization_id=str(organization_id),
+                tenant_id=str(tenant_id),
+                registration_id=target['binding_id'],
+                purpose='target',
+            )
+            return await send_webhook(
+                binding, delivery_id, payload, transformed, signing_secret=secret
+            )
+        logger.info(
+            'Event delivery %s source=%r id=%r',
+            delivery_id,
+            event['source'],
+            event['id'],
+        )
+        return {'delivery_id': delivery_id}
+
+    async def _admit(self, delivery_id, target, binding, event, payload, workspace_id):
+        from marie.sensors.daemon.worker import build_work_info
+        from marie.sensors.types import RunRequest
+
+        if self.fabric != binding['fabric_group_id']:
+            raise RuntimeError('Target requires a different scheduler fabric')
+        if not isinstance(payload, dict):
+            raise TargetRejected('Workflow target input must be a JSON object')
+        queue = binding['queue']
+        sensor_id = str(
+            uuid5(NAMESPACE_URL, f"marie:event-binding:{target['binding_digest']}")
+        )
+        key = f'delivery:{delivery_id}'
+        planner = binding.get('planner', queue)
+        work = build_work_info(
+            RunRequest(run_key=key, job_name=queue),
+            sensor_id,
+            target['binding'],
+            queue,
+            None,
+        )
+        identity = (delivery_id, binding['organization_id'], binding['tenant_id'])
+        async with self.scheduler.repository._pool.acquire() as conn:
+            recorded = await conn.fetchval(
+                """SELECT receipt FROM marie_scheduler.event_delivery WHERE id=%s::uuid
+                   AND organization_id=%s::uuid AND tenant_id=%s::uuid""",
+                *identity,
+            )
+        if recorded:
+            if recorded != {'execution_id': work.id, 'delivery_id': delivery_id}:
+                raise TargetRejected('Delivery has a different admission receipt')
+            return recorded
+        if approval_binding := binding.get('approval_binding'):
+            from marie.events.review import approved_input
+
+            try:
+                review_id = str(UUID(str(payload['review_id'])))
+                document = payload['document_id']
+                revision = payload['document_revision']
+                if (
+                    type(revision) is not int
+                    or revision < 1
+                    or not isinstance(document, str)
+                ):
+                    raise ValueError
+            except (ValueError, KeyError, TypeError):
+                raise TargetRejected(
+                    'A review and document revision are required for this agent'
+                ) from None
+            if (
+                event.get('source') != f'urn:marie:review:{identity[1]}:{identity[2]}'
+                or event.get('id') != review_id
+                or event.get('type') != 'ai.marie.review.completed.v1'
+                or not isinstance(event.get('data'), dict)
+                or event['data'].get('decision') != 'approve'
+            ):
+                raise TargetRejected(
+                    'Final approval must come from the registered review authority'
+                )
+            work._event_approval = (
+                review_id,
+                identity[1],
+                identity[2],
+                str(workspace_id) if workspace_id else None,
+                approval_binding,
+                document,
+                revision,
+            )
+            async with self.scheduler.repository._pool.acquire() as conn:
+                payload = await approved_input(conn, work._event_approval)
+        payload = native_json(payload)
+        work._event_delivery = identity
+        chain = event.get('mariedepth', 0)
+        if type(chain) is not int or not 0 <= chain < 16:
+            raise TargetRejected('Invalid or exhausted workflow event depth')
+        work.data['run_config'] = payload
+        work.data['metadata'] = {
+            'organization_id': binding['organization_id'],
+            'tenant_id': binding['tenant_id'],
+            'project_id': binding['tenant_id'],
+            'fabric_group_id': binding['fabric_group_id'],
+            'ref_type': 'event_delivery',
+            'ref_id': delivery_id,
+            'planner': planner,
+            'event_input': payload,
+            **({'workspace_id': str(workspace_id)} if workspace_id else {}),
+        }
+        work.data['event_binding'] = target['binding']
+        work.data['event_origin'] = {
+            'source': event['source'],
+            'id': event['id'],
+            'correlationid': event.get('correlationid') or delivery_id,
+            'depth': chain,
+        }
+        work.routing_fabric_group_id = binding['fabric_group_id']
+        work.priority = int(binding.get('priority', 0))
+        if binding['type'] in {'dag', 'agent'}:
+            from marie.events.workflows import pinned_plan
+
+            work._event_plan = pinned_plan(binding, work.id, payload, delivery_id)
+        execution = await self.scheduler.submit_sensor_job(work)
+        if execution != work.id:
+            raise RuntimeError('Scheduler did not confirm the reserved execution')
+        return {'execution_id': execution, 'delivery_id': delivery_id}

@@ -1107,9 +1107,9 @@ requires-dist = [
     { name = "flake8", marker = "extra == 'dev'", specifier = "==3.8.1" },
     { name = "flake8-bugbear", marker = "extra == 'dev'" },
     { name = "flake8-comprehensions", marker = "extra == 'dev'" },
-    { name = "fvcore", specifier = ">=0.1.5,<0.1.6" },
+    { name = "fvcore", specifier = ">=0.1.5" },
     { name = "hydra-core", specifier = ">=1.1" },
-    { name = "iopath", specifier = ">=0.1.7,<0.1.10" },
+    { name = "iopath", specifier = ">=0.1.7" },
     { name = "isort", marker = "extra == 'dev'", specifier = "==4.3.21" },
     { name = "matplotlib" },
     { name = "omegaconf", specifier = ">=2.1,<2.4" },
@@ -2512,6 +2512,7 @@ dependencies = [
     { name = "cloudpickle" },
     { name = "colorcet" },
     { name = "croniter" },
+    { name = "cryptography" },
     { name = "cython" },
     { name = "dataclasses-json" },
     { name = "deprecated" },
@@ -2589,11 +2590,13 @@ dependencies = [
     { name = "pyyaml" },
     { name = "reportlab" },
     { name = "requests" },
+    { name = "rfc3986-validator" },
     { name = "rtree" },
     { name = "sacrebleu" },
     { name = "scikit-image" },
     { name = "seaborn" },
     { name = "shapely" },
+    { name = "simplejson" },
     { name = "sqlalchemy" },
     { name = "tenacity" },
     { name = "tensorboard" },
@@ -2693,6 +2696,7 @@ gateway = [
     { name = "aiostream" },
     { name = "boto3" },
     { name = "cachetools" },
+    { name = "cryptography" },
     { name = "diskcache" },
     { name = "docarray" },
     { name = "docker" },
@@ -2705,6 +2709,7 @@ gateway = [
     { name = "httpx" },
     { name = "json-repair" },
     { name = "jsonpath-ng" },
+    { name = "jsonschema" },
     { name = "numpy" },
     { name = "omegaconf" },
     { name = "openinference-instrumentation" },
@@ -2725,7 +2730,9 @@ gateway = [
     { name = "python-multipart" },
     { name = "pyyaml" },
     { name = "requests" },
+    { name = "rfc3986-validator" },
     { name = "rich" },
+    { name = "simplejson" },
     { name = "tenacity" },
     { name = "typing-extensions" },
     { name = "urllib3" },
@@ -2764,6 +2771,7 @@ requires-dist = [
     { name = "cloudpickle" },
     { name = "colorcet" },
     { name = "croniter", specifier = ">=6,<7" },
+    { name = "cryptography", specifier = ">=44" },
     { name = "cython" },
     { name = "dataclasses-json" },
     { name = "deprecated" },
@@ -2855,6 +2863,7 @@ requires-dist = [
     { name = "qwen-vl-utils", marker = "extra == 'cu130'", specifier = "==0.0.14" },
     { name = "reportlab" },
     { name = "requests" },
+    { name = "rfc3986-validator", specifier = ">=0.1.1,<1" },
     { name = "rtree" },
     { name = "ruamel-yaml", marker = "extra == 'cu130'" },
     { name = "sacrebleu" },
@@ -2864,6 +2873,7 @@ requires-dist = [
     { name = "sentence-transformers", marker = "extra == 'cu130'", specifier = "==5.6.0" },
     { name = "sentencepiece", marker = "extra == 'cu130'" },
     { name = "shapely" },
+    { name = "simplejson", specifier = ">=3.20,<5" },
     { name = "sqlalchemy" },
     { name = "tenacity" },
     { name = "tensorboard", specifier = "<2.20" },
@@ -2942,6 +2952,7 @@ gateway = [
     { name = "aiostream" },
     { name = "boto3" },
     { name = "cachetools", specifier = "==5.5.0" },
+    { name = "cryptography", specifier = ">=44" },
     { name = "diskcache" },
     { name = "docarray", specifier = ">=0.30,<=0.40.0" },
     { name = "docker" },
@@ -2954,6 +2965,7 @@ gateway = [
     { name = "httpx", specifier = ">=0.25.0" },
     { name = "json-repair" },
     { name = "jsonpath-ng" },
+    { name = "jsonschema", specifier = ">=4.23.0,<5.0.0" },
     { name = "numpy", specifier = "==2.3.5" },
     { name = "omegaconf", specifier = "==2.3.0" },
     { name = "openinference-instrumentation", specifier = ">=0.1.46" },
@@ -2974,7 +2986,9 @@ gateway = [
     { name = "python-multipart" },
     { name = "pyyaml", specifier = ">=5.3.1" },
     { name = "requests" },
+    { name = "rfc3986-validator", specifier = ">=0.1.1,<1" },
     { name = "rich", specifier = ">=13.0.0" },
+    { name = "simplejson", specifier = ">=3.20,<5" },
     { name = "tenacity" },
     { name = "typing-extensions", specifier = ">=4.12.2" },
     { name = "urllib3", specifier = ">=1.25.9,<2.0.0" },
@@ -5520,6 +5534,15 @@ wheels = [
 ]
 
 [[package]]
+name = "rfc3986-validator"
+version = "0.1.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/da/88/f270de456dd7d11dcc808abfa291ecdd3f45ff44e3b549ffa01b126464d0/rfc3986_validator-0.1.1.tar.gz", hash = "sha256:3d44bde7921b3b9ec3ae4e3adca370438eccebc676456449b145d533b240d055", size = 6760, upload-time = "2019-10-28T16:00:19.144Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/9e/51/17023c0f8f1869d8806b979a2bffa3f861f26a3f1a66b094288323fba52f/rfc3986_validator-0.1.1-py2.py3-none-any.whl", hash = "sha256:2f235c432ef459970b4306369336b9d5dbdda31b510ca1e327636e01f528bfa9", size = 4242, upload-time = "2019-10-28T16:00:13.976Z" },
+]
+
+[[package]]
 name = "rich"
 version = "15.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -5920,6 +5943,29 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/58/15/8b3609fd3830ef7b27b655beb4b4e9c62313a4e8da8c676e142cc210d58e/shellingham-1.5.4.tar.gz", hash = "sha256:8dbca0739d487e5bd35ab3ca4b36e11c4078f3a234bfce294b0a0291363404de", size = 10310, upload-time = "2023-10-24T04:13:40.426Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/e0/f9/0595336914c5619e5f28a1fb793285925a8cd4b432c9da0a987836c7f822/shellingham-1.5.4-py2.py3-none-any.whl", hash = "sha256:7ecfff8f2fd72616f7481040475a65b2bf8af90a56c89140852d1120324e8686", size = 9755, upload-time = "2023-10-24T04:13:38.866Z" },
+]
+
+[[package]]
+name = "simplejson"
+version = "4.3.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/8c/c1/33e537d655a55e983c247cd794378d8206228621f1420f889f4643315adc/simplejson-4.3.0.tar.gz", hash = "sha256:ffe34ab51a0d37e6d1c661a5672df00d2d5e18804e38eac07abffb83fa5ec3d7", size = 133254, upload-time = "2026-11-10T20:57:37.642Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/97/76/9e69db62288d375779ad079304c20b5435471bdc7732fdb7d2f3b26ad429/simplejson-4.3.0-cp312-cp312-macosx_10_13_universal2.whl", hash = "sha256:5e296777639050bfb159608da7dc54b45465d80aa13588b5599cc062db327ec3", size = 126384, upload-time = "2026-11-10T20:55:14.918Z" },
+    { url = "https://files.pythonhosted.org/packages/85/f1/2ad71ae5d1c141846825e510919e1e3c93f61ff258fd31b28b691df69522/simplejson-4.3.0-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:3c25d28c8dbaaa78b7d2bbd16826e2a4379012d2d36336a3f3ad728ac8afbe60", size = 103951, upload-time = "2026-11-10T20:55:16.162Z" },
+    { url = "https://files.pythonhosted.org/packages/44/49/39414fa25222825ef896de8e22466a15894a59d9466d57f60a363fed217b/simplejson-4.3.0-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:68688bc6c6bceec938c4e0f2e713b734ee5d0c74a387166ea1f367954a5a31fb", size = 103781, upload-time = "2026-11-10T20:55:17.402Z" },
+    { url = "https://files.pythonhosted.org/packages/c9/e4/da953f0f6202c0f080a6b3e3e906a8bb7eb885615eacff28b9877d5eddf5/simplejson-4.3.0-cp312-cp312-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:ce5726e85a8462580b3c3f5098e9bcaa2d10dfd28233451aad5638a9d16b6d1c", size = 213516, upload-time = "2026-11-10T20:55:18.771Z" },
+    { url = "https://files.pythonhosted.org/packages/9a/a0/dbbb03b7b69b8b2e4f48772d5f5669cf38b380c6f41cad10359841825a65/simplejson-4.3.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:213ce37252f42ff591a8e802c634185a37d1fc79a8356afab5b8271343dd6678", size = 211464, upload-time = "2026-11-10T20:55:20.209Z" },
+    { url = "https://files.pythonhosted.org/packages/65/11/6dfffa2ef7065495e90f9b6e595ab20d6bfe351477b1db80da2421b53203/simplejson-4.3.0-cp312-cp312-manylinux2014_ppc64le.manylinux_2_17_ppc64le.manylinux_2_28_ppc64le.whl", hash = "sha256:2a11b3766568f68ac8812d69efebd3f86943033839df8f9b4118632121fa9dcc", size = 219167, upload-time = "2026-11-10T20:55:21.637Z" },
+    { url = "https://files.pythonhosted.org/packages/6a/9f/56cce14e5529c9b2073892ebe0cf412c258403b594b595b8bb6b4eeab63e/simplejson-4.3.0-cp312-cp312-manylinux_2_31_riscv64.manylinux_2_39_riscv64.whl", hash = "sha256:f87895427f71420a89a7e30c1841caf64bc4b3ac446dad6779f108e27871630c", size = 202177, upload-time = "2026-11-10T20:55:23.059Z" },
+    { url = "https://files.pythonhosted.org/packages/df/94/59c2768db0d777da4a30a2f0ff7c40f3db201bbed353d9c9755cfb25c842/simplejson-4.3.0-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:e8dec35d0f0b5392effa503792e513452c45da0e7b2123ab5c8dd302e5a9ecc2", size = 207996, upload-time = "2026-11-10T20:55:24.484Z" },
+    { url = "https://files.pythonhosted.org/packages/36/65/4a3d0f2270736b34aa1ef52a47364043a8aa3692443f8ca104d8866085ed/simplejson-4.3.0-cp312-cp312-musllinux_1_2_ppc64le.whl", hash = "sha256:63c9ccb71fe3c3e82a4fdf4286aa3e93d5715c4631064b34318ed7e65b16073a", size = 216273, upload-time = "2026-11-10T20:55:25.893Z" },
+    { url = "https://files.pythonhosted.org/packages/9c/29/d176fb26b0f25a54a83cbdc168bdf012451b4e9ae8b99750d688c89134af/simplejson-4.3.0-cp312-cp312-musllinux_1_2_riscv64.whl", hash = "sha256:17ff86ff3a5536d32d61d321c16005efa62ba3803baa9a6b6e13da6fd4fa6db2", size = 200008, upload-time = "2026-11-10T20:55:27.292Z" },
+    { url = "https://files.pythonhosted.org/packages/35/1a/79fd898ddcba5042e06603996168d096c60ff52ebb814c0fcae1c0eb3f71/simplejson-4.3.0-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:8c33feae0878de0350a30c89212c58b2c2d027f1efef56d25fed4b036d58e62c", size = 210635, upload-time = "2026-11-10T20:55:28.777Z" },
+    { url = "https://files.pythonhosted.org/packages/eb/ed/7d0108585c92d51e4e09a1f7299df1b4bdb61ee417d71079423c0a9c815a/simplejson-4.3.0-cp312-cp312-win32.whl", hash = "sha256:1acbbbfc6756bcf155cbeb44d6fa7d54ebdd0f155fd624f7acbb5eea067992a1", size = 100604, upload-time = "2026-11-10T20:55:30.171Z" },
+    { url = "https://files.pythonhosted.org/packages/4a/7b/a47f2219d5c7044021094d3cc4488628ee7d66b4a23fe25897fc34467553/simplejson-4.3.0-cp312-cp312-win_amd64.whl", hash = "sha256:57c2a1d1264ad11de34579d52563a6500a22ec582dff9930bb1ac6777dd881c4", size = 102558, upload-time = "2026-11-10T20:55:31.526Z" },
+    { url = "https://files.pythonhosted.org/packages/7f/f0/a3163ee6c27e47c3f8322903f790e23dec4bf96b8a18e0e9c887ef670dda/simplejson-4.3.0-cp312-cp312-win_arm64.whl", hash = "sha256:db1179662393bd11118a881d9879b08d08436e6171d6a48452e26663709e9ec6", size = 103587, upload-time = "2026-11-10T20:55:32.86Z" },
+    { url = "https://files.pythonhosted.org/packages/e7/d0/4e7cb7326ac0fd56d226e61a7a4cdf98b071aded443cfcd730c19f357650/simplejson-4.3.0-py3-none-any.whl", hash = "sha256:48d5d79d723300b49f18bbd88d786c0410cc58b869c121024a132e2e49f9cf35", size = 80711, upload-time = "2026-11-10T20:57:36.379Z" },
 ]
 
 [[package]]

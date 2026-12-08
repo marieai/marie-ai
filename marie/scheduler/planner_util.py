@@ -65,12 +65,18 @@ def query_plan_work_items(work_info: WorkInfo) -> tuple[QueryPlan, list[WorkInfo
         base_id=work_info.id,
         metadata=work_info.data.get("metadata", {}),
     )
-    plan = query_planner(planner_info)
+    event_plan = getattr(work_info, '_event_plan', None)
+    plan = event_plan if event_plan is not None else query_planner(planner_info)
     plan_to_yaml(plan)
 
     sorted_nodes = topological_sort(plan)
     job_levels = compute_job_levels(sorted_nodes, plan)
 
+    # Children persist the compiled operators, not another copy of the plan.
+    template = work_info
+    if event_plan is not None:
+        template = work_info.model_copy()
+        template._event_plan = None
     dag_nodes = []
     node_dict = {node.task_id: node for node in plan.nodes}
 
@@ -81,7 +87,7 @@ def query_plan_work_items(work_info: WorkInfo) -> tuple[QueryPlan, list[WorkInfo
 
     for i, task_id in enumerate(sorted_nodes):
         node = node_dict.get(task_id)
-        wi = copy.deepcopy(work_info)
+        wi = copy.deepcopy(template)
         wi.id = node.task_id
         wi.job_level = job_levels[task_id]
 

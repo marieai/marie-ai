@@ -1,0 +1,129 @@
+# Run the Marie event bus
+
+The gateway commits each accepted CloudEvent to PostgreSQL and returns a receipt. A worker matches committed events against subscriptions on the tenant's default bus. Each matching target gets its own delivery, retry history and receipt. A subscription can start another DAG, create a review, admit an agent, call a receiver or log the event identity. [Target and workflow guide](event-bus-targets.md)
+
+## Enable the shared deployment
+
+Enable the bus in the gateway's existing `with:` block. The scheduler installs the numbered PostgreSQL schemas, including 106–111 for the event log, routing and runtime registries. The default gateway leaves the bus disabled.
+
+```yaml
+event_bus:
+  enabled: true
+```
+
+Use the shared database containing `marie_runtime.organization`, `marie_runtime.tenant` and Studio's identity tables in `marie_studio`. Grants bind existing Studio key IDs to active tenants. Gateways and workers read registrations from `marie_runtime`. A new tenant, source, target or key takes effect on subsequent requests without a gateway restart. For signed webhooks, provide the same deployment-level wrapping key to the provisioning process, gateways and delivery workers. [Signing credentials and rotation](event-bus-targets.md#webhook-signing-credentials)
+
+In Marie Studio on `sass-org`, open **Automation → Event subscriptions** at `/automation/event-subscriptions` and select an active tenant. Active organization owners and administrators can manage subscriptions, tenant-owned log and HTTPS destinations, incoming webhooks and application access, and inspect delivery history. Use the gateway API for redrive, skip and replay. Studio calls the gateway from its server with the **existing Fabric gateway connection**. Give that connection's deployment service key (`mas_`) the `event-management` scope in its gateway auth entry. Omit organization, tenant and workspace fields on this service key. This scope lets the service forward the signed-in user's identity. The gateway separately verifies that user's active organization membership and owner or administrator role on each management request. Grant the scope once per management service connection. Direct publishers and workflow submitters use Studio-issued API keys with database grants. [Gateway credential configuration](gateway-authentication.md)
+
+If a test installation used per-tenant event keys, sources or targets in YAML, enroll those applications and registrations in the database when upgrading. Keep the original source URIs and destination aliases, and review the destination and input mapping on each existing subscription. The gateway rejects the obsolete configuration at startup.
+
+## Enroll an application
+
+Issue a service or user API key in Studio for an active member of the tenant's organization. Open **Automation → Event subscriptions → Application access**, select the active tenant, then choose **Grant access**. Select the Studio key by name, enable `events:publish`, and add an exact source such as `urn:marie:tenant:22222222-2222-4222-8222-222222222222:extraction`. Use the selected tenant's UUID in the URI. Save the grant. The application can publish immediately using its existing bearer. The access screen never displays the bearer.
+
+Use the same tab to edit, revoke or restore a tenant grant. Studio revocation stops every key bound to that principal and keeps its saved permissions and source list. **Restore** reapplies that complete policy. Edit it after restoration if permissions need to change. A platform operator's revocation locks the principal until an operator explicitly runs `grant` for it again. Keys attached to one principal during rotation share its policy. Workspace-bound keys stay on their original provisioning path. A new publisher may choose exact sources in its own `urn:marie:tenant:<tenant UUID>:` namespace. It can also use an exact URI already reserved to that tenant for direct publication, or a source within an active HTTP(S) subtree that a platform operator has authorized for the tenant. Native submitters need `events:emit` and an operator-registered workflow source for the same principal. One principal can hold both `events:publish` and `events:emit`. Include its exact registered workflow URIs alongside its direct sources or HTTP(S) subtrees. A workflow URI only authorizes the corresponding native submission. Direct HTTP publication still requires an external URI. When granting both scopes through the CLI, register the workflow source first so the grant writer can distinguish it from a new direct source. [Register workflow publication](event-bus-targets.md#publish-when-a-named-dag-node-succeeds)
+
+For automation or an initial allocation on an external domain, run the trusted operator CLI from the Marie-AI Python environment. Select the scheduler database through normal libpq settings, such as a configured `PGSERVICE`. Use the Studio API **key ID**, the existing tenant UUID and an application principal UUID. Retain the principal UUID for subsequent updates.
+
+```bash
+ORG=11111111-1111-4111-8111-111111111111
+TENANT=22222222-2222-4222-8222-222222222222
+KEY_ID=33333333-3333-4333-8333-333333333333
+PRINCIPAL=44444444-4444-4444-8444-444444444444
+SOURCE="urn:marie:tenant:$TENANT:extraction"
+
+python -m marie.events.manage_access grant \
+  --principal-id "$PRINCIPAL" --key-id "$KEY_ID" --tenant-id "$TENANT" \
+  --scope events:publish --source "$SOURCE"
+```
+
+`grant` sets the complete policy for that principal. Use `--source` for an exact URI or `--source-subtree` for an HTTP(S) origin and path prefix matched on path-segment boundaries. Each source belongs to one tenant and producer kind. Use distinct source URIs for API publication, provider webhooks and native workflow facts. An optional `--workspace-id` restricts publication to an active Studio workspace and limits the grant to `events:publish` and/or `events:emit`. Key enablement, membership, workspace and tenant status are checked when authorizing requests.
+
+For rotation, issue a replacement Studio key to the same user and organization, bind it to the existing principal, move the caller to the new key, then remove the old binding. To stop all keys on the principal and lock Studio reactivation, run `revoke`. To disable additional principals previously granted access under the same subtree, revoke them individually. Source ownership records remain attached to the original tenant and producer kind when a credential is revoked. These commands operate on IDs and take no bearer secret.
+
+```bash
+python -m marie.events.manage_access bind --principal-id "$PRINCIPAL" --key-id "$NEW_KEY_ID"
+python -m marie.events.manage_access unbind --key-id "$KEY_ID"
+python -m marie.events.manage_access revoke --principal-id "$PRINCIPAL"
+```
+
+## Publish and inspect a delivery
+
+Before publishing, open **Event subscriptions** in Studio. Add a log destination with alias `audit` and create a subscription matching `{"type":["ai.marie.extracted.v1"]}`. Select the `audit` destination and enable the subscription. Each organization can have up to 300 subscriptions across its tenants. Disabling a subscription preserves its place in that quota.
+
+From the application client, set `GATEWAY` to the gateway HTTPS base URL, set `SOURCE` to the exact URI authorized above and use the bearer value of its Studio-issued key. The example reads the bearer silently and passes the header to curl over stdin.
+
+```bash
+GATEWAY=https://gateway.example
+SOURCE=urn:marie:tenant:22222222-2222-4222-8222-222222222222:extraction
+read -rs -p 'Application Studio API key: ' event_token
+echo
+event_api() {
+  printf 'Authorization: Bearer %s\n' "$event_token" |
+    curl --fail-with-body --silent --show-error --header @- "$@"
+}
+
+event=$(jq -nc --arg source "$SOURCE" '{
+  specversion:"1.0",id:"invoice-7.v3",source:$source,type:"ai.marie.extracted.v1",
+  subject:"invoice-7",data:{revision:3}
+}')
+receipt=$(event_api -H 'Content-Type: application/cloudevents+json' \
+  --data "$event" "$GATEWAY/api/events/put")
+jq . <<<"$receipt"
+```
+
+The receipt includes the producer's `source` and `id`, Marie's `event_id` UUID, the integer `event_log_id` and a status. Repeat the request to get `duplicate` with the same identifiers. Reusing the occurrence with changed content returns HTTP 409. In Studio, inspect the subscription's deliveries. API consumers can inspect `GET /api/events/events/{event_id}` or `GET /api/events/rules/{rule_id}/deliveries` with a principal granted `events:read`.
+
+The gateway accepts structured UTF-8 CloudEvents 1.0 JSON with object-valued or absent `data`, up to 256 KiB per event. Send an array of up to 100 events with `application/cloudevents-batch+json`. Inspect each member's status and index. Invalid members and identity conflicts can coexist with accepted members. Unauthorized sources cause HTTP 403 and roll back the entire request. On HTTP 429 honor `Retry-After` and retry with the original IDs. The initial organization quota is 100 new events per second with a burst of 500.
+
+## Receive a provider webhook
+
+In Studio, register an incoming webhook for the tenant. Give it an alias, event type, stable provider ID path (for example `$.id`), object data path (for example `$.document`) and a shared signing key. Studio assigns the tenant source URI and returns the registration ID. The operator CLI also supports provider-specific source URIs. [Operator registration commands](event-bus-targets.md#register-incoming-and-outgoing-webhooks)
+
+The provider posts its raw JSON to `/api/events/webhooks/{registration_id}` with header `X-Marie-Signature: sha256=<lowercase hex HMAC-SHA256 of the exact body>`. The signed body `{"id":"scan-7","document":{"revision":3}}` produces an event with `id="scan-7"` and `data={"revision":3}`. Use a provider ID that survives retries.
+
+## Retry, redrive and replay
+
+Each rule can fan out to one to five independently configured targets. The default is one initial call plus up to nine retries and a maximum retry age of 86,400 seconds. Configure `retry.max_retries` and `retry.max_age_seconds` on a target. The retry clock starts at the first target attempt. Redriving opens a new window at the operator request. Transient failures back off with jitter. Permanent errors such as an invalid input transform can go directly to the dead-letter list. Receivers should record the delivery ID alongside their side effect because a worker can lose its acknowledgement after the receiver accepts the call.
+
+With a `subject`, an ordered target serializes live deliveries for the same source and subject. A dead delivery blocks that lane by default. A tenant suspension also holds delivery. Events accepted before the suspension keep their matches and become eligible after reactivation. Other subjects and targets can proceed. Set `on_dead: skip` if later deliveries should proceed automatically.
+
+| Operation | Request | Result |
+| --- | --- | --- |
+| Inspect a failure | `GET /api/events/dead-letters`, then `GET /api/events/deliveries/{delivery_id}` | Inspect the target, error, retry limit and recorded attempts. |
+| Retry a repaired target | `POST /api/events/dead-letters/redrive` with `{"delivery_id":"<UUID>","request_id":"repair-17"}` | Reopens the same delivery with a fresh retry budget and its previous attempt history. |
+| Release a blocked lane | `POST /api/events/dead-letters/skip` with the delivery ID and a new operator request ID | Records the disposition and releases later events in that lane. |
+| Preview historical matches | `POST /api/events/rules/{rule_id}/replay` with `{"from":100,"to":200,"dry_run":true}` | Counts matches and returns a sample. The range is inclusive. Use two log positions or two timestamps with offsets. |
+| Run a replay | POST to the same replay endpoint with `{"from":100,"to":200,"request_id":"rebuild-17"}`, then `GET /api/events/replays/{id}` | Uses the selected rule revision. An intentional replay creates fresh delivery IDs. Set `dedupe_against_original:true` to fill gaps in live delivery creation. |
+
+Retry an operator action using its original request ID if the response was lost. Disabling a rule stops new live matches until it is enabled again. Use an explicit range replay to cover the interval. Rule enable/disable does not implement a subscriber pause cursor.
+
+## Keep the active event log small
+
+PostgreSQL `LISTEN/NOTIFY` wakes the matcher and delivery worker after commit. Pending work and delivery leases live in tables. On restart, reconnection or a missed notification, the worker polls for outstanding work. The default fallback interval is one second. The listener requires a session-preserving database connection.
+
+The scheduler registers a bounded SQL job in the existing `pg_cron` coordinator. By default it moves eligible bus events older than seven days from `marie_scheduler.event_log` into `marie_scheduler.event_log_archive`, up to 10,000 rows per minute. An unmatched event becomes eligible after matching finishes. Unfinished deliveries, unresolved dead letters and affected active replays hold their events in the active log. Event lookup, duplicate detection and replay continue across the move. Scheduler jobs have their own lifecycle.
+
+At the default schedule, the archive can move at most 10,000 rows per minute even when every batch finishes on time. For a sustained 500 newly eligible events per second, 30,000 rows become eligible each minute. Shorten the schedule and measure maintenance duration, backlog and scheduler latency at the expected volume.
+
+Run a single maintenance batch in the scheduler database with this query.
+
+```sql
+SELECT marie_scheduler.event_bus_archive(now() - interval '7 days', 10000);
+```
+
+On an existing large installation, schema 106 replaces the source B-tree with a hash index and the scheduler installer takes table locks. Rehearse the upgrade against a representative copy and measure the lock window. The migration includes the name of the hash index that can be built concurrently before upgrading.
+
+Set `archive.enabled: false` or explicitly set `event_bus.enabled: false` and restart the gateway to remove this schedule. This release retains the archive and delivery history indefinitely. Provision space for both. Existing addressed sensor events keep their independent cleanup policy.
+
+## Verify an installation
+
+Publish the same occurrence twice. Inspect one event ID, one live delivery and the duplicate receipt. For workflow and agent qualification, use a registered planner, an active reviewer account and the target fabric's deployed executor. Exercise incoming and outgoing signing with your actual receiver. Test the Studio owner/admin workflow with a real session.
+
+Run PostgreSQL integration tests from the Marie-AI checkout against a disposable local server. Substitute its port for 55432. The fixtures create and drop temporary databases.
+
+```bash
+MARIE_EVENT_BUS_TEST_PORT=55432 .venv/bin/python -m pytest tests/events
+```
+
+Existing Studio and sensor streams continue to write addressed events. Before enrolling a large existing Studio stream, verify its cursor handles PostgreSQL's 64-bit event log position.
