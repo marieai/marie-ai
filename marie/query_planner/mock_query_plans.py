@@ -254,7 +254,7 @@ if __name__ == "__main__":
             plan = planner_func(planner_info)
 
             # Dump to JSON
-            plan_dict = plan.model_dump()  # safe dict representation
+            plan_dict = plan.model_dump(mode="json")
             out_path = output_dir / f"{plan_name}.json"
             with out_path.open("w", encoding="utf-8") as fh:
                 json.dump(plan_dict, fh, ensure_ascii=False, indent=2)

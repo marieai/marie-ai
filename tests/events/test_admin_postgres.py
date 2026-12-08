@@ -1,0 +1,143 @@
+from __future__ import annotations
+
+import base64
+import json
+import os
+import secrets
+import subprocess
+import sys
+from uuid import uuid4
+
+import psycopg
+from psycopg.conninfo import conninfo_to_dict
+
+from tests.events.studio_identity import install_studio_identity, seed_studio_key
+
+
+def test_operator_registration_commands(event_database, tmp_path):
+    dsn, org, tenant = event_database
+    with psycopg.connect(dsn) as conn:
+        install_studio_identity(conn)
+        _, key_id, _ = seed_studio_key(conn, org)
+    db = conninfo_to_dict(dsn)
+    env = dict(
+        os.environ,
+        PGHOST=db['host'],
+        PGPORT=db['port'],
+        PGDATABASE=db['dbname'],
+        PGUSER=db['user'],
+        MARIE_EVENT_WEBHOOK_MASTER_KEY=base64.urlsafe_b64encode(
+            os.urandom(32)
+        ).decode(),
+    )
+    source = f'urn:test:{tenant}:workflow'
+    principal = str(uuid4())
+    secret = secrets.token_urlsafe(32)
+
+    def invoke(module, args, data=None, pass_fds=()):
+        result = subprocess.run(
+            [sys.executable, '-m', module, *args],
+            input=data,
+            capture_output=True,
+            text=True,
+            env=env,
+            pass_fds=pass_fds,
+            check=True,
+        )
+        assert secret not in result.stdout + result.stderr
+        return json.loads(result.stdout) if result.stdout.strip() else None
+
+    def admin(*args, data=None, pass_fds=()):
+        return invoke(
+            'marie.events.admin',
+            ['--organization-id', str(org), '--tenant-id', str(tenant), *args],
+            data,
+            pass_fds,
+        )
+
+    def spec_file(name, spec):
+        path = tmp_path / (name + '.json')
+        path.write_text(json.dumps(spec))
+        return str(path)
+
+    invoke(
+        'marie.events.manage_access',
+        [
+            'grant',
+            '--key-id',
+            str(key_id),
+            '--principal-id',
+            principal,
+            '--tenant-id',
+            str(tenant),
+            '--scope',
+            'events:emit',
+            '--source',
+            source,
+        ],
+    )
+    workflow = {
+        'source': source,
+        'queue': 'extract',
+        'planner': 'extract',
+        'node': 'extract',
+        'publisher_principal_id': principal,
+        'type': 'test.extracted',
+        'input_path': '$.output',
+    }
+    registration = admin(
+        'source', 'put', 'extract', '-', '--kind', 'workflow', data=json.dumps(workflow)
+    )
+    assert registration == admin(
+        'source', 'put', 'extract', '-', '--kind', 'workflow', data=json.dumps(workflow)
+    )
+
+    target = spec_file(
+        'target', {'type': 'http', 'url': 'https://receiver.example/events'}
+    )
+    signed = admin(
+        'target', 'put', 'receiver', target, '--signing-key-fd', '0', data=secret + '\n'
+    )
+    assert signed == admin('target', 'put', 'receiver', target)
+    assert admin('target', 'disable', 'receiver')['enabled'] is False
+    assert admin('target', 'list')[0]['enabled'] is False
+    assert admin('target', 'enable', 'receiver')['enabled'] is True
+
+    provider = {
+        'source': f'https://events.example/{tenant}/scanner',
+        'type': 'test.scan',
+        'id_path': '$.id',
+        'data_path': '$.document',
+    }
+    with (tmp_path / 'descriptor').open('w+') as key_file:
+        key_file.write(secret)
+        key_file.seek(0)
+        fd = key_file.fileno()
+        hook = admin(
+            'source',
+            'put',
+            'scanner',
+            '-',
+            '--kind',
+            'webhook',
+            '--signing-key-fd',
+            str(fd),
+            data=json.dumps(provider),
+            pass_fds=(fd,),
+        )
+    assert admin('source', 'disable', hook['id'])['enabled'] is False
+    assert admin('source', 'list', '--kind', 'webhook')[0]['enabled'] is False
+    assert admin('source', 'enable', hook['id'])['enabled'] is True
+    assert {r['id'] for r in admin('source', 'list')} == {
+        registration['id'],
+        hook['id'],
+    }
+
+    with psycopg.connect(dsn) as conn:
+        for table in ('event_source_registration', 'event_target_registration'):
+            sql = psycopg.sql.SQL(
+                'SELECT signing_ciphertext FROM marie_runtime.{} WHERE signing_ciphertext IS NOT NULL'
+            ).format(psycopg.sql.Identifier(table))
+            (cipher,) = conn.execute(sql).fetchone()
+            assert len(cipher) > len(secret) and secret.encode() not in cipher
+    invoke('marie.events.manage_access', ['revoke', '--principal-id', principal])

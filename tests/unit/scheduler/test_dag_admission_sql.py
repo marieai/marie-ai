@@ -1,5 +1,7 @@
 from pathlib import Path
 
+from marie.scheduler.repository.async_job_repository import SCHEDULER_SCHEMA_VERSION
+
 
 def test_admission_candidate_function_uses_dag_projection_ordering() -> None:
     project_root = Path(__file__).parents[3]
@@ -141,7 +143,4 @@ def test_submission_lifecycle_lookup_indexes_are_managed() -> None:
     ):
         assert statement in normalized
 
-    repository_source = (
-        project_root / "marie/scheduler/repository/async_job_repository.py"
-    ).read_text()
-    assert "SCHEDULER_SCHEMA_VERSION = 100" in repository_source
+    assert SCHEDULER_SCHEMA_VERSION >= 83

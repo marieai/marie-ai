@@ -95,9 +95,9 @@ class QueryPlanRegistry:
     """Registry for query planner functions with wheel support and JSON-based planners."""
 
     _plans: Dict[str, Callable] = {}
-    _metadata: Dict[str, PlannerMetadata] = (
-        {}
-    )  # Store metadata for each planner (keyed by name)
+    _metadata: Dict[
+        str, PlannerMetadata
+    ] = {}  # Store metadata for each planner (keyed by name)
     _id_to_name: Dict[str, str] = {}  # Mapping from planner_id to name
     _external_modules_loaded: bool = False
     _init_result: Optional[Dict[str, Any]] = None
@@ -200,7 +200,7 @@ class QueryPlanRegistry:
 
                 # Convert QueryPlan to dict for storage
                 if hasattr(query_plan, 'model_dump'):
-                    plan_definition = query_plan.model_dump()
+                    plan_definition = query_plan.model_dump(mode="json")
                 elif hasattr(query_plan, 'dict'):
                     plan_definition = query_plan.dict()
 

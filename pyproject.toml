@@ -93,8 +93,11 @@ dependencies = [
     "nltk",
     "Wand",
     "Cython",
+    "cryptography>=44",
     "jsons",
     "jsonschema>=4.23.0,<5.0.0",
+    "rfc3986-validator>=0.1.1,<1",
+    "simplejson>=3.20,<5",
     "shapely",
     "psycopg[binary,pool]>=3.1.0",
     "pytest",
@@ -253,6 +256,7 @@ explicit = true
 
 [dependency-groups]
 gateway = [
+    "cryptography>=44",
     "aiofiles",
     "aiohttp",
     "aiostream",
@@ -270,6 +274,9 @@ gateway = [
     "httpx>=0.25.0",
     "json-repair",
     "jsonpath-ng",
+    "jsonschema>=4.23.0,<5.0.0",
+    "rfc3986-validator>=0.1.1,<1",
+    "simplejson>=3.20,<5",
     "numpy==2.3.5",
     "omegaconf==2.3.0",
     "openinference-instrumentation>=0.1.46",

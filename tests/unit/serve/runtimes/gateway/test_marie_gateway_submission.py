@@ -209,3 +209,47 @@ async def test_gateway_rejects_invalid_accepted_event_flag_before_submission(
 
     assert submitted == []
     assert response.parameters['status'] == 'error'
+
+
+@pytest.mark.asyncio
+async def test_event_registration_pins_workflow_identity_before_persistence() -> None:
+    from uuid import uuid4
+
+    gateway, submitted = build_gateway()
+    spec = dict(
+        queue='extract',
+        planner='invoices',
+        organization_id=str(uuid4()),
+        tenant_id=str(uuid4()),
+        workspace_id=None,
+        registration_id=str(uuid4()),
+        credential_id=str(uuid4()),
+    )
+    request = {'ref_id': 'doc-42', 'ref_type': 'invoice', 'run_config': {'revision': 7}}
+    admitted = await gateway._submit_event_workflow(spec, request)
+    assert admitted['job_id'] == submitted[0].id
+    data = submitted[0].data
+    assert (data['event_source_registration_id'], data['event_credential_id']) == (
+        spec['registration_id'],
+        spec['credential_id'],
+    )
+    assert data['metadata']['tenant_id'] == spec['tenant_id']
+    assert data['metadata']['planner'] == 'invoices' and data['run_config'] == {
+        'revision': 7
+    }
+    assert data['api_key'] == spec['credential_id']
+    await gateway.handle_job_submit_command(
+        {
+            **submission_message(),
+            'event_credential_id': spec['credential_id'],
+            'event_source_registration_id': spec['registration_id'],
+            'event_binding': 'invoices',
+            'event_origin': {'id': 'untrusted'},
+        }
+    )
+    assert not set(submitted[1].data) & {
+        'event_credential_id',
+        'event_source_registration_id',
+        'event_binding',
+        'event_origin',
+    }

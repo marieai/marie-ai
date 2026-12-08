@@ -57,7 +57,7 @@ from marie.storage.submission.types import SubmissionDocument
 from marie.utils.scheduler_trace import scheduler_trace
 
 DEFAULT_SCHEMA = "marie_scheduler"
-SCHEDULER_SCHEMA_VERSION = 110
+SCHEDULER_SCHEMA_VERSION = 111
 
 _WORK_INFO_COLUMNS = (
     "id, name, priority, state, retry_limit, start_after, "
@@ -191,6 +191,7 @@ class AsyncJobRepository:
         self._config = config
         self._pool = pool or AsyncPostgresConnectionPool()
         self._owns_pool = pool is None
+        self._event_bus_enabled = config.get('event_bus_enabled', False)
         self._closed = False
 
     async def initialize(self) -> None:
@@ -201,7 +202,7 @@ class AsyncJobRepository:
         )
 
     async def initialize_cron(self) -> None:
-        """Remove obsolete scheduler jobs in the configured pg_cron coordinator."""
+        """Reconcile scheduler maintenance in the configured pg_cron coordinator."""
         async with self._pool.acquire() as conn:
             coordinator = await conn.fetchval(
                 "SELECT current_setting('cron.database_name', true)"
@@ -226,11 +227,47 @@ class AsyncJobRepository:
                 connect_timeout=10,
             ) as control:
                 await control.execute(command, (self._config['database'],))
+                archive = self._config.get('event_bus_archive')
+                if archive is not None:
+                    await self._configure_event_archive(control, archive)
         except psycopg.Error as error:
             raise RuntimeFailToStart(
                 f'Failed to initialize scheduler cron jobs in coordinator {coordinator!r} '
                 f"for database {self._config['database']!r}: {error}"
             ) from error
+
+    async def _configure_event_archive(
+        self,
+        control: psycopg.AsyncConnection,
+        config: dict,
+    ) -> None:
+        """Schedule event-log maintenance in the scheduler database."""
+        database = self._config['database']
+        job = f"marie-event-archive-{database}"
+        if config.get('enabled', True) is False:
+            await control.execute(
+                'SELECT cron.unschedule(jobid) FROM cron.job WHERE jobname=%s AND database=%s',
+                (job, database),
+            )
+            return
+        days = config.get('active_days', 7)
+        size = config.get('batch_size', 10000)
+        if (
+            type(days) is not int
+            or days < 1
+            or type(size) is not int
+            or not 1 <= size <= 10000
+        ):
+            raise ValueError('Invalid event bus archive retention or batch size')
+        await control.execute(
+            'SELECT cron.schedule_in_database(%s, %s, %s, %s)',
+            (
+                job,
+                config.get('schedule', '* * * * *'),
+                f"SELECT marie_scheduler.event_bus_archive(now() - interval '{days} days', {size})",
+                database,
+            ),
+        )
 
     async def get_job_by_id(self, job_id: str) -> Optional[WorkInfo]:
         query = f"""
@@ -2252,6 +2289,18 @@ class AsyncJobRepository:
         allow_retry: bool = True,
         schema: str = DEFAULT_SCHEMA,
     ) -> tuple[bool, Optional[str]]:
+        emit_events = terminal_status == "SUCCEEDED" and self._event_bus_enabled
+        returning_event = (
+            ", job.dag_id, CASE WHEN job.data ?| ARRAY['event_binding','event_credential_id'] "
+            "THEN job.data END AS event_input"
+            if emit_events
+            else ""
+        )
+        select_event = (
+            ", (SELECT dag_id FROM transitioned), (SELECT event_input FROM transitioned)"
+            if emit_events
+            else ""
+        )
         if terminal_status == "SUCCEEDED":
             transition_ctes = f"""
                 transitioned AS (
@@ -2268,7 +2317,7 @@ class AsyncJobRepository:
                       AND job.state = %s::{schema}.job_state
                       AND job.run_owner = %s
                       AND job.run_attempt_id = %s::uuid
-                    RETURNING job.state::text AS final_state
+                    RETURNING job.state::text AS final_state{returning_event}
                 )
             """
             transition_params: tuple[Any, ...] = (
@@ -2505,7 +2554,7 @@ class AsyncJobRepository:
                     updated_on = NOW()
                 RETURNING existing.run_attempt_id
             )
-            SELECT outcome.accepted, outcome.final_state
+            SELECT outcome.accepted, outcome.final_state{select_event}
             FROM outcome
             JOIN audited ON TRUE
         """
@@ -2527,11 +2576,17 @@ class AsyncJobRepository:
         async with self._pool.acquire() as conn:
             acquired_at = time.perf_counter()
             sql_started = time.perf_counter()
-            row = await conn.fetchrow(
-                query,
-                *transition_params,
-                *audit_params,
-            )
+            if emit_events:
+                from marie.events.emissions import emit_workflow_completion
+
+                async with conn.transaction():
+                    row = await conn.fetchrow(query, *transition_params, *audit_params)
+                    if row[0] and row[3]:
+                        await emit_workflow_completion(
+                            conn, queue_name, job_id, row[2], row[3], output_metadata
+                        )
+            else:
+                row = await conn.fetchrow(query, *transition_params, *audit_params)
             sql_ms = (time.perf_counter() - sql_started) * 1000.0
 
         accepted = bool(row[0])
@@ -2548,7 +2603,7 @@ class AsyncJobRepository:
             pool_wait_ms=(acquired_at - pool_wait_started) * 1000.0,
             sql_ms=sql_ms,
             commit_ms=None,
-            autocommit=True,
+            autocommit=not emit_events,
             total_ms=(time.perf_counter() - operation_started) * 1000.0,
         )
         return accepted, final_state
@@ -2988,7 +3043,7 @@ class AsyncJobRepository:
                     insert_dag(DEFAULT_SCHEMA),
                     dag_id,
                     dag_name,
-                    Jsonb(plan.model_dump()),
+                    Jsonb(plan.model_dump(mode="json")),
                     work_info.soft_sla,
                     work_info.hard_sla,
                     planner,

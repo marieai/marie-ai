@@ -149,10 +149,27 @@ class DagSubmissionService:
         )
         persistence_options = {}
         persist_callback = self._persist_submission_callback
-        if persist_callback is not None:
+        event_delivery = getattr(work_info, '_event_delivery', None)
+        event_approval = getattr(work_info, '_event_approval', None)
+        if (
+            persist_callback is not None
+            or event_delivery is not None
+            or event_approval is not None
+        ):
 
             async def in_transaction(connection: AsyncPostgresConnection) -> None:
-                await persist_callback(connection, work_info)
+                if persist_callback is not None:
+                    await persist_callback(connection, work_info)
+                if event_approval is not None:
+                    from marie.events.review import approved_input
+
+                    await approved_input(connection, event_approval)
+                if event_delivery is not None:
+                    from marie.events.targets import persist_execution_receipt
+
+                    await persist_execution_receipt(
+                        connection, event_delivery, work_info.id
+                    )
 
             persistence_options['transaction_callback'] = in_transaction
         new_key_added, new_dag_key = await self.repository.create_dag_with_jobs(

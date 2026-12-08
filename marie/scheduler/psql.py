@@ -852,7 +852,6 @@ class PostgreSQLJobScheduler(JobScheduler):
         """
         logger.info("Starting job scheduling agent")
         await self.repository.initialize()
-        await self.repository.initialize_cron()
         # Check if tables are installed and create if needed (delegate to repository)
         installed = await self.repository.is_installed(DEFAULT_SCHEMA)
         logger.info(f"Tables installed: {installed}")
@@ -860,6 +859,7 @@ class PostgreSQLJobScheduler(JobScheduler):
             await self.repository.create_tables(DEFAULT_SCHEMA)
 
         await self.repository.validate_durable_scheduler_schema(DEFAULT_SCHEMA)
+        await self.repository.initialize_cron()
 
         # Get defined queues from repository
         defined_queues = await self.repository.get_defined_queues(DEFAULT_SCHEMA)

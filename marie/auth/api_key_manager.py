@@ -1,8 +1,10 @@
 import re
 import secrets
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from marie.logging_core.predefined import default_logger as logger
+
+EVENT_MANAGEMENT_SCOPE = 'event-management'
 
 
 def str2bool(v):
@@ -107,6 +109,18 @@ class APIKeyManager:
             'runtime-routing-admin',
         }.intersection(scopes):
             raise ValueError('Delegated runtime operator access is unsupported')
+        if any(scope.startswith('events:') for scope in scopes):
+            raise ValueError(
+                'Event scopes must be provisioned in the shared event access registry'
+            )
+        if EVENT_MANAGEMENT_SCOPE in scopes and (
+            not key_conf['api_key'].startswith('mas_')
+            or any(
+                key_conf.get(field)
+                for field in ('organization_id', 'tenant_id', 'workspace_id')
+            )
+        ):
+            raise ValueError('Event management requires a deployment service key')
         cls._keys[key_conf["api_key"]] = {
             "name": key_conf["name"],
             "api_key": key_conf["api_key"],
@@ -114,6 +128,11 @@ class APIKeyManager:
             "scopes": tuple(scopes),
             "allowed_fabrics": tuple(fabrics),
         }
+
+    @classmethod
+    def can_delegate_event_management(cls, key: str) -> bool:
+        policy = cls._keys.get(key, {})
+        return cls.is_valid(key) and EVENT_MANAGEMENT_SCOPE in policy.get('scopes', ())
 
     @classmethod
     def can_observe_runtime(
