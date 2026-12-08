@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -9,7 +10,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from marie.query_planner.base import QueryPlan
+from marie.query_planner.base import Query, QueryPlan, QueryType
+from marie.query_planner.guardrail import GuardrailQueryDefinition
 from marie.scheduler.models import WorkInfo
 from marie.scheduler.repository import JobRepository
 from marie.scheduler.repository.async_job_repository import (
@@ -733,6 +735,35 @@ async def test_create_dag_with_jobs_uses_bounded_batch_statements(
     assert len(search_batch) == node_count
     assert [row["job_id"] for row in search_batch] == [job.id for job in jobs]
     assert search_batch[-1]["ref_id"] == f"document-{node_count}"
+
+
+@pytest.mark.asyncio
+async def test_create_dag_persists_guardrail_citation_as_json() -> None:
+    dag_id = "00000000-0000-4000-8000-000000000099"
+    job = build_dag_job(dag_id, 1)
+    reference = {
+        "tenantId": dag_id,
+        "indexId": dag_id,
+        "citation": {
+            "sourceId": "manual",
+            "itemId": "quality",
+            "sectionId": "1" * 64,
+            "indexedDagId": dag_id,
+            "sourceDigest": "2" * 64,
+        },
+    }
+    node = Query(
+        task_id=job.id,
+        query_str="check quality",
+        node_type=QueryType.GUARDRAIL,
+        definition=GuardrailQueryDefinition(procedure_reference=reference),
+    )
+    connection = FakeConnection(fetchrow=[(dag_id,)])
+    repository = build_repository(connection)
+    await repository.create_dag_with_jobs(dag_id, QueryPlan(nodes=[node]), [job], job)
+
+    stored = json.loads(json.dumps(connection.calls[0][2][2].obj))
+    assert stored["nodes"][0]["definition"]["procedure_reference"] == reference
 
 
 @pytest.mark.asyncio

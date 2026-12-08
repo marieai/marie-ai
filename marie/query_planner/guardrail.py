@@ -3,9 +3,12 @@ Guardrail/Validation node models for query plans.
 Supports inline quality evaluation during workflow execution with configurable metrics.
 """
 
+import hashlib
+import json
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -129,6 +132,29 @@ class GuardrailAggregationMode(str, Enum):
     WEIGHTED_AVERAGE = "weighted_average"
 
 
+Sha256Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
+class ProcedureTextCitation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sourceId: str = Field(min_length=1, max_length=1024)
+    itemId: str = Field(min_length=1, max_length=1024)
+    sectionId: Sha256Digest
+    indexedDagId: UUID
+    sourceDigest: Sha256Digest
+
+
+class ProcedureReference(BaseModel):
+    """Versioned KB text passage cited by the author of a guardrail."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tenantId: UUID
+    indexId: UUID
+    citation: ProcedureTextCitation
+
+
 class GuardrailExecutionSpec(BaseModel):
     upstream_node_ids: List[str] = Field(default_factory=list)
     input_source: str = ""
@@ -141,6 +167,18 @@ class GuardrailExecutionSpec(BaseModel):
     include_feedback: bool = True
     evaluation_timeout: int = Field(default=30, ge=1, le=300)
     params: Dict[str, Any] = Field(default_factory=dict)
+    procedure_reference: ProcedureReference | None = None
+
+    def rule_digest(self) -> str:
+        """Fingerprint the validated execution spec, including defaults and citation."""
+        encoded = json.dumps(
+            self.model_dump(mode="json"),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
 
 
 class GuardrailReportAsset(BaseModel):
@@ -182,6 +220,8 @@ class GuardrailRouteMetadata(BaseModel):
 
 
 class GuardrailEvaluationReport(BaseModel):
+    rule_digest: Sha256Digest | None = None
+    procedure_reference: ProcedureReference | None = None
     overall_passed: bool
     overall_score: float = Field(..., ge=0.0, le=1.0)
     individual_results: List[GuardrailResult] = Field(default_factory=list)
@@ -367,6 +407,7 @@ class GuardrailQueryDefinition(QueryDefinition):
     )
 
     params: dict = Field(default_factory=dict)
+    procedure_reference: ProcedureReference | None = None
 
     @field_validator("paths")
     @classmethod
@@ -408,4 +449,5 @@ class GuardrailQueryDefinition(QueryDefinition):
             include_feedback=self.include_feedback,
             evaluation_timeout=self.evaluation_timeout,
             params=self.params,
+            procedure_reference=self.procedure_reference,
         )
