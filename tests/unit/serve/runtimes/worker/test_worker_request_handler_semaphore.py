@@ -1,6 +1,6 @@
 import threading
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 
@@ -279,3 +279,32 @@ async def test_scheduler_managed_request_requires_complete_run_identity() -> Non
         )
 
     handler._sem_track.assert_not_called()
+
+
+def test_old_attempt_cannot_release_replacement_ticket() -> None:
+    handler = object.__new__(WorkerRequestHandler)
+    handler._sem_ticket_lock = threading.Lock()
+    handler._active_sem_tickets = {'job': {'run_attempt_id': 'B'}}
+    result = handler._sem_untrack('job', expected_attempt=('owner', 'A'))
+    assert not result.success
+    assert handler._active_sem_tickets == {'job': {'run_attempt_id': 'B'}}
+
+
+async def test_superseded_worker_cannot_start_after_adopting_its_slot() -> None:
+    handler = object.__new__(WorkerRequestHandler)
+    handler.logger = MagicMock()
+    handler.args = SimpleNamespace(name="worker/rep-0")
+    handler._deployment = 'worker'
+    handler._sem_default_ttl = 30
+    handler._set_deployment_status = MagicMock()
+    handler._request_attributes = MagicMock(return_value={})
+    handler._sem_track = MagicMock(return_value=True)
+    handler._sem_untrack = MagicMock()
+    handler._schedule_deployment_ready_after_terminal = MagicMock()
+    handler._job_info_client = SimpleNamespace(put_status=AsyncMock(return_value=None))
+    handler.is_dry_run = MagicMock(return_value=False)
+    with pytest.raises(RuntimeError, match="no longer active"):
+        await handler._record_started_job(
+            'job', [], {'run_owner': 'owner', 'run_attempt_id': 'A'}
+        )
+    handler._sem_untrack.assert_called_once_with('job', expected_attempt=('owner', 'A'))

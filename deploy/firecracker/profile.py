@@ -1,4 +1,4 @@
-"""Verify the deployment-signed image manifest before running an invoice worker."""
+"""Verify the deployment-signed image manifest before running an isolated agent worker."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ def load_profile(
     """Return the pinned profile after verifying its signature and asset digests."""
     raw = (directory / 'profile.json').read_bytes()
     if len(raw) > 8192 or hashlib.sha256(raw).hexdigest() != expected_digest:
-        raise ValueError('Invoice profile digest mismatch')
+        raise ValueError('Agent profile digest mismatch')
     key = Ed25519PublicKey.from_public_bytes(
         base64.b64decode(public_key, validate=True)
     )
@@ -38,7 +38,7 @@ def load_profile(
         'sdk_version',
         *(name + '_sha256' for name in assets),
     }:
-        raise ValueError('Invalid invoice profile fields')
+        raise ValueError('Invalid agent profile fields')
     url = urlsplit(profile['model_url'])
     if (
         not profile['model']
@@ -57,7 +57,7 @@ def load_profile(
             )
         )
     ):
-        raise ValueError('Invalid invoice model profile')
+        raise ValueError('Invalid agent model profile')
     for name in assets:
         digest = profile[name + '_sha256']
         if not re.fullmatch('[0-9a-f]{64}', digest):

@@ -32,6 +32,7 @@ dependencies = [
 memory = ["mem0ai>=2.0,<3"]
 openai = [
     "httpx>=0.25.0",
+    "python-dotenv>=1.2",
     "strands-agents[openai]>=1.69.0,<2",
 ]
 a2a = [
@@ -41,6 +42,7 @@ a2a = [
 dev = [
     "a2a-sdk>=0.3.9,<0.4",
     "httpx>=0.25.0",
+    "python-dotenv>=1.2",
     "strands-agents[openai]>=1.69.0,<2",
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",

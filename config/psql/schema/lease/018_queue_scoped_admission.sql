@@ -37,7 +37,6 @@ BEGIN
           SELECT 1
           FROM {schema}.job ready
           WHERE ready.dag_id = d.id
-            AND ready.policy IS DISTINCT FROM 'durable_invoice_review'
             AND ready.state IN ('created', 'retry')
             AND ready.start_after <= CURRENT_TIMESTAMP
       )
@@ -85,7 +84,6 @@ BEGIN
           SELECT 1
           FROM {schema}.job ready
           WHERE ready.dag_id = d.id
-            AND ready.policy IS DISTINCT FROM 'durable_invoice_review'
             AND ready.state IN ('created', 'retry')
             AND ready.start_after <= CURRENT_TIMESTAMP
       )

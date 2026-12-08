@@ -1,0 +1,13 @@
+{
+  "nodes": [
+    {
+      "task_id": "prepare",
+      "query_str": "Prepare invoice note",
+      "definition": {
+        "method": "EXECUTOR_ENDPOINT",
+        "endpoint": "invoice_proposal_executor://invoice/propose",
+        "params": {}
+      }
+    }
+  ]
+}

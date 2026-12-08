@@ -76,6 +76,8 @@ class SupervisorClient:
     attempt_id: str
     profile: str
     expected_uid: int = 0
+    run_owner: str | None = None
+    task_digest: str | None = None
 
     def cleaned(self) -> bool:
         """Read the persistent local teardown receipt after a transport or worker failure."""
@@ -124,6 +126,11 @@ class SupervisorClient:
                         'attempt': self.attempt_id,
                         'profile': self.profile,
                         'seconds': timeout,
+                        **(
+                            {'owner': self.run_owner, 'task_digest': self.task_digest}
+                            if self.run_owner is not None
+                            else {}
+                        ),
                     },
                     input_fd,
                 )
@@ -161,7 +168,7 @@ class Supervisor:
         worker_uid: int,
         profile: str,
         capacity: int,
-        verify: Callable[[str, str], bool | None],
+        verify: Callable[..., bool | None],
         launch: Callable[
             [str, int, float, int | None], AbstractContextManager[socket.socket]
         ],
@@ -169,9 +176,11 @@ class Supervisor:
         cleaned: Callable[[str], bool] | None = None,
         seal: Callable[[str], bool] | None = None,
         may_seal: Callable[[str, str], bool] | None = None,
+        claim: Callable[..., bool | None] | None = None,
     ) -> None:
         if not 1 <= capacity <= 128:
             raise ValueError('invalid capacity')
+        self.claim = claim
         self.worker_uid, self.profile = worker_uid, profile
         self.verify, self.launch, self.cleaned = verify, launch, cleaned
         self.lock = threading.Lock()
@@ -212,8 +221,23 @@ class Supervisor:
                     cleaned = self.seal(key)
                 _send(conn, {'cleaned': cleaned})
                 return
+            fields = {'op', 'job', 'attempt', 'profile', 'seconds'}
+            identity = (job, attempt)
+            if self.claim is not None:
+                fields.update(('owner', 'task_digest'))
+                owner = packet.get('owner')
+                task_digest = packet.get('task_digest')
+                if (
+                    not isinstance(owner, str)
+                    or not 0 < len(owner.encode()) <= 256
+                    or not isinstance(task_digest, str)
+                    or not re.fullmatch(r'[a-f0-9]{64}', task_digest)
+                    or fds
+                ):
+                    raise SupervisorError('invalid scheduled text attempt')
+                identity = (job, attempt, owner, task_digest)
             if (
-                set(packet) != {'op', 'job', 'attempt', 'profile', 'seconds'}
+                set(packet) != fields
                 or packet['op'] != 'acquire'
                 or type(packet['seconds']) not in (int, float)
                 or not 0 < packet['seconds'] <= 300
@@ -226,17 +250,17 @@ class Supervisor:
                     or not 0 < attrs.st_size <= 16 * 1024 * 1024
                 ):
                     raise SupervisorError('invalid input drive')
-            if not self.verify(job, attempt):
-                raise SupervisorError('unowned attempt')
             with self.lock:
                 if not self.slots:
                     raise SupervisorError('capacity exhausted')
                 slot = self.slots.pop()
+            if not (self.claim or self.verify)(*identity):
+                raise SupervisorError('unowned or spent attempt')
             deadline = time.monotonic() + packet['seconds']
             with self.launch(
                 key, slot, packet['seconds'], fds[0] if fds else None
             ) as guest:
-                if self.verify(job, attempt):
+                if self.verify(*identity):
                     _send(conn, {'op': 'acquired'}, guest.fileno())
                     last_confirmed = time.monotonic()
                     while time.monotonic() < deadline:
@@ -245,7 +269,7 @@ class Supervisor:
                         )[0]:
                             conn.recv(CONTROL_LIMIT)
                             break
-                        authority = self.verify(job, attempt)
+                        authority = self.verify(*identity)
                         if authority is True:
                             last_confirmed = time.monotonic()
                         elif (

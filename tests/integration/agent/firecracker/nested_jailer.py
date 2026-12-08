@@ -22,7 +22,6 @@ def open_jailed_worker(
     rootfs: Path,
     key: str,
     timeout: float,
-    input_fd: int,
     logs: Path,
 ) -> Iterator[socket.socket]:
     if not re.fullmatch('[a-f0-9]{64}', key):
@@ -74,7 +73,6 @@ def open_jailed_worker(
         for source, options in (
             (disk, 'snapshot=on'),
             (rootfs, 'readonly=on'),
-            (Path(f'/proc/self/fd/{input_fd}'), 'readonly=on'),
         ):
             args.extend(
                 [
@@ -88,7 +86,6 @@ def open_jailed_worker(
             stdin=subprocess.DEVNULL,
             stdout=console,
             stderr=subprocess.STDOUT,
-            pass_fds=(input_fd,),
         )
         try:
             deadline = time.monotonic() + min(25, timeout)

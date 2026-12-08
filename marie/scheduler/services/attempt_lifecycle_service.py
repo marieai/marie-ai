@@ -69,6 +69,10 @@ class AttemptLifecycleService:
 
         metadata = dict(output_metadata or {})
         if status == JobStatus.SUCCEEDED:
+            if isinstance(runtime_env, dict) and isinstance(
+                runtime_env.get('job_output'), dict
+            ):
+                metadata.update(runtime_env['job_output'])
             accepted = await self._complete(
                 job_id,
                 work_item,

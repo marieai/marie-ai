@@ -6,17 +6,19 @@ from pathlib import Path
 
 import pytest
 
+pytest.importorskip('marie_workflow_examples')
+
 
 def test_guest_rejects_pdf_without_text_before_model_request(tmp_path: Path) -> None:
+    from marie_workflow_examples.invoice.inputs import invoice_image
     from reportlab.pdfgen.canvas import Canvas
 
     from deploy.firecracker.runner import FirecrackerRunner
     from deploy.firecracker.transport import Channel
-    from marie.executor.agent.invoice_inputs import invoice_image
 
-    location = os.getenv('MARIE_FIRECRACKER_ASSETS')
+    location = os.getenv('MARIE_INVOICE_FIRECRACKER_ASSETS')
     if not location:
-        pytest.skip('build the KVM profile and set MARIE_FIRECRACKER_ASSETS')
+        pytest.skip('build the KVM profile and set MARIE_INVOICE_FIRECRACKER_ASSETS')
     assets = Path(location)
     source = tmp_path / 'scan.pdf'
     pdf = Canvas(str(source))

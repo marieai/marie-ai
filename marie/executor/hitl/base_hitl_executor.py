@@ -1,430 +1,413 @@
-"""
-Base HITL Executor with database interaction logic.
-"""
+"""Read and complete scheduler gates through Studio's assigned-user review queue."""
 
 import asyncio
-import json
 import os
-from datetime import datetime, timedelta
-from typing import Any, Dict, Optional
+from uuid import UUID, uuid5
 
-from psycopg.rows import dict_row
-from psycopg_pool import ConnectionPool
+from psycopg.types.json import Jsonb
 
 from marie.executor.marie_executor import MarieExecutor
-from marie.logging_core.logger import MarieLogger
+from marie.query_planner.hitl import (
+    HITL_DEFINITIONS,
+    HitlApprovalQueryDefinition,
+    HitlCorrectionQueryDefinition,
+    hitl_route,
+)
+from marie.query_planner.jsonpath_evaluator import JSONPathEvaluator
+from marie.storage.database.postgres_pool import (
+    AsyncPostgresConnection,
+    AsyncPostgresConnectionPool,
+)
+
+ReviewDefinition = HitlApprovalQueryDefinition | HitlCorrectionQueryDefinition
+
+
+def _automatic_result(spec: ReviewDefinition) -> dict | None:
+    if isinstance(spec, HitlApprovalQueryDefinition):
+        policy = spec.auto_approve or {}
+        confidence = spec.params.get('confidence')
+        if confidence is None:
+            confidence = (spec.params.get('context_data') or {}).get('confidence')
+        if (
+            policy.get('enabled') is True
+            and spec.approval_type == 'binary'
+            and type(confidence) in (float, int)
+            and 0 <= confidence <= 1
+            and confidence >= policy.get('confidence_threshold', 0.95)
+        ):
+            return {'decision': 'approve', 'auto_approved': True}
+    else:
+        policy = spec.auto_validate or {}
+        original = spec.params.get('original_data') or {}
+        scores = spec.params.get('field_confidences') or {}
+        threshold = policy.get('confidence_threshold', 0.9)
+        required = {f['key'] for f in spec.fields or [] if f.get('required')}
+        if (
+            policy.get('enabled') is True
+            and original
+            and required <= original.keys()
+            and not policy.get('exempt_fields')
+            and all(
+                type(scores.get(k)) in (int, float) and 0 <= threshold <= scores[k] <= 1
+                for k in original
+            )
+        ):
+            return {'corrected_data': original, 'auto_validated': True}
+    return None
 
 
 class BaseHitlExecutor(MarieExecutor):
-    """
-    Base executor for HITL operations with database interaction.
-
-    Provides common functionality for:
-    - Creating HITL requests in the database
-    - Polling for human responses
-    - Handling timeouts
-    - Managing request lifecycle
-    """
-
     def __init__(
         self,
-        db_config: Optional[Dict[str, Any]] = None,
-        poll_interval: int = 5,
-        max_poll_attempts: Optional[int] = None,
+        db_config: dict | None = None,
+        poll_interval: float = 5,
+        max_poll_attempts: int | None = None,
         **kwargs,
-    ):
-        """
-        Initialize base HITL executor.
-
-        Args:
-            db_config: Database configuration dict with keys:
-                - host: Database host (default: from env or localhost)
-                - port: Database port (default: from env or 5432)
-                - database: Database name (default: from env or marie_studio)
-                - user: Database user (default: from env or postgres)
-                - password: Database password (default: from env)
-            poll_interval: Seconds between polling for responses (default: 5)
-            max_poll_attempts: Maximum polling attempts before timeout (default: None = unlimited)
-            **kwargs: Additional executor arguments
-        """
+    ) -> None:
         super().__init__(**kwargs)
-        self.logger = MarieLogger(self.__class__.__name__)
-
-        # Database configuration from environment or defaults
-        self.db_config = db_config or self._get_default_db_config()
+        if poll_interval <= 0 or (
+            max_poll_attempts is not None and max_poll_attempts < 1
+        ):
+            raise ValueError(
+                'Expected a positive review polling interval and attempt count'
+            )
         self.poll_interval = poll_interval
         self.max_poll_attempts = max_poll_attempts
+        self.db_config = db_config
+        self.db_pool = AsyncPostgresConnectionPool()
+        self._pool_lock = asyncio.Lock()
+        self._jsonpath = None
 
-        # Database connection pool
-        self.db_pool = None
-        self._init_db_pool()
-
-        self.logger.info(f"HITL Executor initialized: {self.__class__.__name__}")
-        self.logger.info(
-            f"Database: {self.db_config['host']}:{self.db_config['port']}/{self.db_config['database']}"
-        )
-        self.logger.info(f"Poll interval: {self.poll_interval}s")
-
-    def _get_default_db_config(self) -> Dict[str, Any]:
-        """Get default database configuration from environment variables."""
-        # Parse DATABASE_URL if available
-        database_url = os.getenv("DATABASE_URL")
-        if database_url:
-            # Parse postgres://user:password@host:port/database
-            import re
-
-            match = re.match(
-                r"postgres(?:ql)?://([^:]+):([^@]+)@([^:]+):(\d+)/(.+)", database_url
-            )
-            if match:
-                user, password, host, port, database = match.groups()
-                return {
-                    "host": host,
-                    "port": int(port),
-                    "database": database,
-                    "user": user,
-                    "password": password,
-                }
-
-        # Fallback to individual env vars or defaults
-        return {
-            "host": os.getenv("MARIE_STUDIO_DB_HOST", "localhost"),
-            "port": int(os.getenv("MARIE_STUDIO_DB_PORT", "5432")),
-            "database": os.getenv("MARIE_STUDIO_DB_NAME", "marie_studio"),
-            "user": os.getenv("MARIE_STUDIO_DB_USER", "postgres"),
-            "password": os.getenv("MARIE_STUDIO_DB_PASSWORD", ""),
-        }
-
-    def _init_db_pool(self):
-        """Initialize database connection pool."""
-        try:
-            self.db_pool = ConnectionPool(
-                "",
-                min_size=1,
-                max_size=5,
-                open=True,
-                kwargs={
-                    "host": self.db_config["host"],
-                    "port": self.db_config["port"],
-                    "dbname": self.db_config["database"],
-                    "user": self.db_config["user"],
-                    "password": self.db_config["password"],
-                    "row_factory": dict_row,
-                },
-            )
-            self.logger.info("Database connection pool initialized")
-        except Exception as e:
-            self.logger.error(f"Failed to initialize database pool: {e}")
-            raise
-
-    def _get_db_connection(self):
-        """Get a database connection from the pool."""
-        return self.db_pool.getconn()
-
-    def _release_db_connection(self, conn):
-        """Release a database connection back to the pool."""
-        self.db_pool.putconn(conn)
-
-    async def create_hitl_request(
-        self,
-        dag_id: str,
-        job_id: str,
-        request_type: str,
-        title: str,
-        description: Optional[str],
-        priority: str,
-        context_data: Dict[str, Any],
-        config: Dict[str, Any],
-        timeout_seconds: Optional[int] = None,
-    ) -> str:
-        """
-        Create a HITL request in the database.
-
-        Args:
-            dag_id: DAG ID
-            job_id: Job ID
-            request_type: Type of request (approval, correction, router)
-            title: Request title
-            description: Request description
-            priority: Priority level (low, medium, high, critical)
-            context_data: Context data for the request
-            config: Request configuration (approval_type, fields, thresholds, etc.)
-            timeout_seconds: Timeout in seconds (optional)
-
-        Returns:
-            str: Request ID (UUID)
-        """
-        conn = self._get_db_connection()
-        try:
-            cursor = conn.cursor(row_factory=dict_row)
-
-            # Calculate timeout timestamp if provided
-            timeout_at = None
-            if timeout_seconds:
-                timeout_at = datetime.utcnow() + timedelta(seconds=timeout_seconds)
-
-            # Extract assigned users/roles from config
-            assigned_to = config.get("assigned_to", {})
-            assigned_user_ids = assigned_to.get("user_ids", [])
-            assigned_roles = assigned_to.get("roles", [])
-
-            # Insert HITL request
-            query = """
-                INSERT INTO marie_scheduler.hitl_requests (
-                    dag_id, job_id, request_type, title, description, priority,
-                    context_data, config, timeout_at, assigned_user_ids, assigned_roles,
-                    status, require_all_approval
+    async def _connect(self) -> None:
+        async with self._pool_lock:
+            if self.db_pool.is_initialized:
+                return
+            if self.db_config is None and os.environ.get('DATABASE_URL'):
+                await self.db_pool.initialize_dsn(os.environ['DATABASE_URL'])
+            else:
+                await self.db_pool.initialize(
+                    self.db_config
+                    or {
+                        'host': os.getenv('MARIE_STUDIO_DB_HOST', 'localhost'),
+                        'port': os.getenv('MARIE_STUDIO_DB_PORT', '5432'),
+                        'database': os.getenv('MARIE_STUDIO_DB_NAME', 'marie_studio'),
+                        'user': os.getenv('MARIE_STUDIO_DB_USER', 'postgres'),
+                        'password': os.getenv('MARIE_STUDIO_DB_PASSWORD', ''),
+                    }
                 )
-                VALUES (
-                    %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s,
-                    %s, %s
-                )
-                RETURNING id
-            """
 
-            require_all = config.get("require_all_approval", False)
+    async def aclose(self) -> None:
+        await self.db_pool.close()
+        await super().aclose()
 
-            cursor.execute(
-                query,
-                (
-                    dag_id,
-                    job_id,
-                    request_type,
-                    title,
-                    description,
-                    priority,
-                    json.dumps(context_data),
-                    json.dumps(config),
-                    timeout_at,
-                    assigned_user_ids,
-                    assigned_roles,
-                    "pending",
-                    require_all,
-                ),
-            )
-
-            result = cursor.fetchone()
-            request_id = result["id"]
-
-            conn.commit()
-            cursor.close()
-
-            self.logger.info(
-                f"Created HITL request: {request_id} (type: {request_type}, priority: {priority})"
-            )
-            return request_id
-
-        except Exception as e:
-            conn.rollback()
-            self.logger.error(f"Failed to create HITL request: {e}")
-            raise
-        finally:
-            self._release_db_connection(conn)
-
-    async def poll_for_response(
-        self,
-        request_id: str,
-        timeout_seconds: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        """
-        Poll for human response to a HITL request.
-
-        Args:
-            request_id: Request ID to poll
-            timeout_seconds: Maximum time to wait (optional)
-
-        Returns:
-            Dict with response data including:
-                - status: Request status (completed, timeout, cancelled)
-                - decision: Approval decision (if approval type)
-                - corrected_data: Corrected data (if correction type)
-                - feedback: User feedback
-                - responded_by: User ID who responded
-
-        Raises:
-            TimeoutError: If timeout is reached before response
-        """
-        start_time = datetime.utcnow()
-        poll_count = 0
-
+    async def review(self, parameters: dict, method: str) -> dict:
+        """Resolve the admitted node's policy and wait for a verified Studio decision."""
+        job = UUID(parameters['job_id'])
+        dag = UUID(parameters['dag_id'])
+        attempt = UUID(parameters['run_attempt_id'])
+        if UUID(parameters['node_task_id']) != job:
+            raise PermissionError('Node does not match the scheduled job')
+        route = hitl_route(method)
+        await self._connect()
+        polls = 0
         while True:
-            # Check max attempts
-            if self.max_poll_attempts and poll_count >= self.max_poll_attempts:
-                raise TimeoutError(
-                    f"Max poll attempts ({self.max_poll_attempts}) reached for request {request_id}"
-                )
-
-            # Check timeout
-            if timeout_seconds:
-                elapsed = (datetime.utcnow() - start_time).total_seconds()
-                if elapsed >= timeout_seconds:
-                    # Handle timeout
-                    return await self._handle_timeout(request_id)
-
-            # Poll database for response
-            conn = self._get_db_connection()
-            try:
-                cursor = conn.cursor(row_factory=dict_row)
-
-                # Get request status and latest response
-                query = """
-                    SELECT
-                        r.id,
-                        r.status,
-                        r.config,
-                        r.require_all_approval,
-                        resp.decision,
-                        resp.corrected_data,
-                        resp.feedback,
-                        resp.responded_by,
-                        resp.created_at as response_time
-                    FROM marie_scheduler.hitl_requests r
-                    LEFT JOIN marie_scheduler.hitl_responses resp ON r.id = resp.request_id
-                    WHERE r.id = %s
-                    ORDER BY resp.created_at DESC
-                    LIMIT 1
-                """
-
-                cursor.execute(query, (request_id,))
-                result = cursor.fetchone()
-                cursor.close()
-
-                if not result:
-                    raise ValueError(f"HITL request {request_id} not found")
-
-                status = result["status"]
-
-                # Check if request is completed
-                if status == "completed":
-                    self.logger.info(f"HITL request {request_id} completed")
-                    return {
-                        "status": "completed",
-                        "decision": result.get("decision"),
-                        "corrected_data": result.get("corrected_data"),
-                        "feedback": result.get("feedback"),
-                        "responded_by": result.get("responded_by"),
-                        "response_time": result.get("response_time"),
-                    }
-
-                # Check if request is cancelled
-                if status == "cancelled":
-                    self.logger.warning(f"HITL request {request_id} was cancelled")
-                    return {
-                        "status": "cancelled",
-                        "decision": None,
-                        "corrected_data": None,
-                        "feedback": "Request was cancelled",
-                    }
-
-                # Check if request is timeout
-                if status == "timeout":
-                    self.logger.warning(f"HITL request {request_id} timed out")
-                    return await self._handle_timeout(request_id)
-
-            finally:
-                self._release_db_connection(conn)
-
-            # Wait before next poll
-            poll_count += 1
+            async with self.db_pool.acquire() as conn:
+                async with conn.transaction():
+                    binding = await conn.fetchrow(
+                        """SELECT j.name, j.dependencies, j.data->'hitl_scope' AS scope,
+                                  (extract(epoch FROM j.created_on) * 1000000)::bigint AS generation,
+                                  j.data->'metadata'->'op_params'->'hitl' AS spec
+                           FROM marie_scheduler.job j
+                           JOIN marie_scheduler.job_attempt a ON (a.job_id,a.job_name,a.dag_id,a.run_attempt_id,a.run_owner)
+                              =(j.id,j.name,j.dag_id,j.run_attempt_id,j.run_owner)
+                           JOIN marie_runtime.tenant t ON t.id=(j.data->'hitl_scope'->>'tenant_id')::uuid
+                              AND t.organization_id=(j.data->'hitl_scope'->>'organization_id')::uuid AND t.status='active'
+                           WHERE j.id=%s AND j.dag_id=%s AND j.run_attempt_id=%s AND j.run_owner=%s
+                             AND j.state='active' AND j.run_lease_expires_at>clock_timestamp()
+                             AND a.terminal_at IS NULL AND a.recovery_at IS NULL AND a.executor=%s
+                             AND j.data->'metadata'->>'on'=%s
+                           FOR SHARE OF j,a,t""",
+                        job,
+                        dag,
+                        attempt,
+                        parameters['run_owner'],
+                        route.split('://')[0],
+                        route,
+                    )
+                    if (
+                        not binding
+                        or not binding['spec']
+                        or binding['spec'].get('method') != method
+                    ):
+                        raise PermissionError('No active scoped review attempt')
+                    spec = HITL_DEFINITIONS[method].model_validate(binding['spec'])
+                    spec.validate_params()
+                    spec = await self._resolve_input(conn, dag, binding, spec)
+                    generation = binding['generation']
+                    review_id = uuid5(dag, f'marie:scheduled-review:{job}:{generation}')
+                    row = await self._request(
+                        conn, review_id, job, dag, binding['scope'], generation, spec
+                    )
+                    result = await self._decision(conn, row, spec, binding['scope'])
+            if result is not None:
+                if result == 'timeout':
+                    raise TimeoutError('Human review expired')
+                return {'job_output': {'review_id': str(review_id), **result}}
+            polls += 1
+            if self.max_poll_attempts is not None and polls >= self.max_poll_attempts:
+                raise TimeoutError('Human review is still pending')
             await asyncio.sleep(self.poll_interval)
 
-    async def _handle_timeout(self, request_id: str) -> Dict[str, Any]:
-        """
-        Handle HITL request timeout.
-
-        Args:
-            request_id: Request ID that timed out
-
-        Returns:
-            Dict with timeout handling result
-        """
-        conn = self._get_db_connection()
-        try:
-            cursor = conn.cursor(row_factory=dict_row)
-
-            # Get request config to determine timeout strategy
-            cursor.execute(
-                "SELECT config FROM marie_scheduler.hitl_requests WHERE id = %s",
-                (request_id,),
+    async def _resolve_input(
+        self,
+        conn: AsyncPostgresConnection,
+        dag: UUID,
+        binding: dict,
+        spec: ReviewDefinition,
+    ) -> ReviewDefinition:
+        key = (
+            'context_data'
+            if isinstance(spec, HitlApprovalQueryDefinition)
+            else 'original_data'
+        )
+        if not spec.input_source or spec.params.get(key):
+            return spec
+        if not spec.input_source.startswith(
+            ('$.execution_results.', '$.execution_results[')
+        ):
+            raise ValueError(
+                'Review projection must select a completed dependency output'
             )
-            result = cursor.fetchone()
+        parents = await conn.fetch(
+            """SELECT id, output FROM marie_scheduler.job
+               WHERE dag_id=%s AND name=%s AND id=ANY(%s::uuid[]) AND state='completed'
+                 AND data->'hitl_scope'=%s AND output IS NOT NULL FOR SHARE""",
+            dag,
+            binding['name'],
+            binding['dependencies'] or [],
+            Jsonb(binding['scope']),
+        )
+        outputs = {str(p['id']): p['output'] for p in parents}
+        if self._jsonpath is None:
+            self._jsonpath = JSONPathEvaluator()
+        projected = self._jsonpath.evaluate(
+            spec.input_source, {'execution_results': outputs}
+        )
+        if not isinstance(projected, dict) or not projected:
+            raise ValueError('Review projection must resolve to one nonempty object')
+        return spec.model_copy(update={'params': {**spec.params, key: projected}})
 
-            if not result:
-                raise ValueError(f"Request {request_id} not found")
-
-            config = result["config"]
-            timeout_config = config.get("timeout", {})
-            strategy = timeout_config.get("strategy", "use_default")
-
-            self.logger.info(
-                f"Handling timeout for request {request_id} with strategy: {strategy}"
+    async def _request(
+        self,
+        conn: AsyncPostgresConnection,
+        review_id: UUID,
+        job: UUID,
+        dag: UUID,
+        scope: dict,
+        generation: int,
+        spec: ReviewDefinition,
+    ) -> dict:
+        kind = (
+            'approval'
+            if isinstance(spec, HitlApprovalQueryDefinition)
+            else 'correction'
+        )
+        policy = spec.model_dump(mode='json')
+        # Keep submitted fields separate from trusted Studio ownership/event keys.
+        review_input = spec.params.get('context_data') or {}
+        presentation = {'input': review_input} if review_input else {}
+        if 'confidence' in review_input:
+            presentation['confidence'] = review_input['confidence']
+        if spec.params.get('confidence') is not None:
+            presentation['confidence'] = spec.params['confidence']
+        if kind == 'correction':
+            presentation.update(
+                original=spec.params.get('original_data', {}),
+                fieldConfidences=spec.params.get('field_confidences', {}),
             )
-
-            # Update request status to timeout
-            cursor.execute(
-                """
-                UPDATE marie_scheduler.hitl_requests
-                SET status = 'timeout'
-                WHERE id = %s
-                """,
-                (request_id,),
+        context = {
+            **presentation,
+            'source_kind': 'scheduled_job',
+            'job_created_at_us': generation,
+            'organization_id': scope['organization_id'],
+            'tenant_id': scope['tenant_id'],
+            'workspace_id': scope.get('workspace_id'),
+            'job_id': str(job),
+            'dag_id': str(dag),
+        }
+        query = """SELECT *, timeout_at <= clock_timestamp() AS expired FROM marie_studio.hitl_request
+                   WHERE id=%s FOR UPDATE"""
+        row = await conn.fetchrow(query, review_id)
+        if row is None:
+            assignment = spec.assigned_to or {}
+            users = [UUID(str(uid)) for uid in assignment.get('user_ids', ())]
+            roles = assignment.get('roles') or []
+            members = await conn.fetch(
+                """SELECT user_id FROM marie_studio.organization_membership
+                   WHERE organization_id=%s::uuid AND status='active' AND (user_id=ANY(%s::uuid[]) OR role::text=ANY(%s::text[]))
+                   ORDER BY user_id FOR SHARE""",
+                scope['organization_id'],
+                users,
+                roles,
             )
-            conn.commit()
-            cursor.close()
-
-            # Return based on strategy
-            if strategy == "use_default":
-                default_option = config.get("default_option")
-                return {
-                    "status": "timeout",
-                    "decision": default_option,
-                    "corrected_data": None,
-                    "feedback": "Request timed out - using default option",
-                }
-            elif strategy == "use_original":
-                # For correction type - use original data
-                return {
-                    "status": "timeout",
-                    "decision": None,
-                    "corrected_data": config.get("context_data", {}).get(
-                        "original_data"
-                    ),
-                    "feedback": "Request timed out - using original data",
-                }
-            elif strategy == "fail":
-                raise TimeoutError(
-                    f"HITL request {request_id} timed out (strategy: fail)"
+            assigned = [entry['user_id'] for entry in members]
+            automatic = _automatic_result(spec)
+            if not set(users).issubset(assigned) or not assigned and automatic is None:
+                raise PermissionError(
+                    'Review requires active assigned organization members'
                 )
-            elif strategy == "skip_downstream":
-                return {
-                    "status": "timeout",
-                    "decision": "skip",
-                    "corrected_data": None,
-                    "feedback": "Request timed out - skipping downstream tasks",
-                }
-            else:
-                # Default behavior
-                return {
-                    "status": "timeout",
-                    "decision": None,
-                    "corrected_data": None,
-                    "feedback": f"Request timed out (unknown strategy: {strategy})",
-                }
+            duration = (
+                spec.timeout.get('duration_seconds')
+                if spec.timeout.get('enabled')
+                else None
+            )
+            if duration is not None and (type(duration) is not int or duration <= 0):
+                raise ValueError('Invalid review timeout')
+            await conn.execute(
+                """INSERT INTO marie_studio.hitl_request
+                   (id,job_id,dag_id,node_task_id,request_type,status,priority,assigned_user_ids,assigned_roles,
+                    require_all_approval,title,description,context_data,request_payload,approval_options,default_option,ui_config,
+                    timeout_at,timeout_strategy,escalate_user_ids,auto_approved,updated_at)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s::uuid[],%s::text[],%s,%s,%s,%s,%s,%s,%s,%s,
+                           clock_timestamp() + %s * interval '1 second',%s,'{}',%s,now())
+                   ON CONFLICT (id) DO NOTHING""",
+                review_id,
+                job,
+                dag,
+                str(job),
+                kind,
+                'auto_approved' if automatic else 'pending',
+                spec.priority,
+                assigned,
+                roles,
+                assignment.get('require_all_approval', False),
+                spec.title,
+                spec.description,
+                Jsonb(context),
+                Jsonb(policy),
+                Jsonb(spec.options) if kind == 'approval' and spec.options else None,
+                getattr(spec, 'default_option', None),
+                Jsonb(spec.ui) if spec.ui else None,
+                duration,
+                spec.timeout.get('strategy'),
+                bool(automatic),
+            )
+            row = await conn.fetchrow(query, review_id)
+        if (
+            row['job_id'],
+            row['dag_id'],
+            row['node_task_id'],
+            row['request_type'],
+            row['context_data'],
+            row['request_payload'],
+        ) != (job, dag, str(job), kind, context, policy):
+            raise PermissionError('Review identity conflicts with the scheduled node')
+        return row
 
-        except Exception as e:
-            conn.rollback()
-            self.logger.error(f"Failed to handle timeout for request {request_id}: {e}")
-            raise
-        finally:
-            self._release_db_connection(conn)
-
-    def close(self):
-        """Close database connections."""
-        if self.db_pool:
-            self.db_pool.close()
-            self.logger.info("Database connection pool closed")
-
-    def __del__(self):
-        """Cleanup on deletion."""
-        self.close()
+    async def _decision(
+        self,
+        conn: AsyncPostgresConnection,
+        row: dict,
+        spec: ReviewDefinition,
+        scope: dict,
+    ) -> dict | str | None:
+        status = row['status']
+        if status == 'auto_approved' and row['auto_approved']:
+            automatic = _automatic_result(spec)
+            if automatic:
+                return automatic
+        if status in ('pending', 'in_review') and row['expired']:
+            await conn.execute(
+                "UPDATE marie_studio.hitl_request SET status='timeout',updated_at=now() WHERE id=%s",
+                row['id'],
+            )
+            return 'timeout'
+        if status in ('pending', 'in_review'):
+            return None
+        if status == 'timeout':
+            return 'timeout'
+        if (
+            status != 'completed'
+            or not row['responded_at']
+            or row['timeout_at']
+            and row['responded_at'] > row['timeout_at']
+        ):
+            raise PermissionError('Review has no authorized completion')
+        responses = await conn.fetch(
+            """SELECT h.user_id,h.decision,h.corrected_data,h.selected_options,m.role::text AS role,
+                      (SELECT count(*) FROM marie_studio.hitl_response WHERE request_id=h.request_id) AS response_count
+               FROM marie_studio.hitl_response h JOIN marie_studio.organization_membership m ON m.user_id=h.user_id
+               WHERE h.request_id=%s AND m.organization_id=%s::uuid AND m.status='active'
+               ORDER BY h.created_at,h.id FOR SHARE OF h,m""",
+            row['id'],
+            scope['organization_id'],
+        )
+        summary = row['response_data'] or {}
+        if (
+            not responses
+            or len(responses) != responses[-1]['response_count']
+            or responses[-1]['user_id'] != row['responded_by']
+            or any(
+                responses[-1][key]
+                != summary.get(key, [] if key == 'selected_options' else None)
+                for key in ('decision', 'corrected_data', 'selected_options')
+            )
+        ):
+            raise PermissionError(
+                'Response does not match the Studio completion record'
+            )
+        assignment = spec.assigned_to or {}
+        users = {UUID(user) for user in assignment.get('user_ids', ())}
+        roles = set(assignment.get('roles', ()))
+        assigned = set(row['assigned_user_ids'])
+        responders = {r['user_id'] for r in responses}
+        if (
+            not users <= assigned
+            or not responders <= assigned
+            or any(
+                r['user_id'] not in users and r['role'] not in roles for r in responses
+            )
+        ):
+            raise PermissionError('Response is outside the scheduled assignment')
+        if assignment.get('require_all_approval') and responders != assigned:
+            raise PermissionError('Missing required reviewer responses')
+        if any(r['decision'] == 'reject' for r in responses):
+            raise PermissionError('Reviewer rejected the request')
+        if isinstance(spec, HitlApprovalQueryDefinition):
+            if spec.approval_type == 'binary':
+                if any(r['decision'] != 'approve' for r in responses):
+                    raise PermissionError('Expected an affirmative approval')
+                return {'decision': 'approve'}
+            options = {o['value'] for o in spec.options}
+            selections = [r['selected_options'] or [r['decision']] for r in responses]
+            for choices in selections:
+                if (
+                    not set(choices) <= options
+                    or len(choices) != len(set(choices))
+                    or spec.approval_type == 'single_choice'
+                    and len(choices) != 1
+                ):
+                    raise ValueError('Invalid approval selection')
+            choices = selections[-1]
+            if spec.approval_type == 'multi_choice':
+                selections = [sorted(selected) for selected in selections]
+            if assignment.get('require_all_approval') and any(
+                selection != selections[-1] for selection in selections
+            ):
+                raise ValueError('Reviewers did not agree on the selected options')
+            return {'decision': responses[-1]['decision'], 'selected_options': choices}
+        corrected = dict(spec.params.get('original_data') or {})
+        for response in responses:
+            patch = response['corrected_data']
+            if (
+                response['decision'] is not None
+                or not isinstance(patch, dict)
+                or not patch
+            ):
+                raise ValueError('Expected a nonempty Studio correction')
+            if spec.fields and not patch.keys() <= {
+                field['key'] for field in spec.fields
+            }:
+                raise ValueError('Correction contains an undeclared field')
+            corrected.update(patch)
+        return {'corrected_data': corrected}

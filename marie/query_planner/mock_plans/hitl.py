@@ -18,6 +18,7 @@ from .base import (
     Query,
     QueryPlan,
     QueryType,
+    SwitchQueryDefinition,
     increment_uuid7str,
     register_query_plan,
 )
@@ -92,7 +93,7 @@ def query_planner_mock_hitl_approval(planner_info: PlannerInfo, **kwargs) -> Que
                 "duration_seconds": 86400,  # 24 hours
                 "strategy": "use_default",
             },
-            assigned_to={"user_ids": [], "roles": ["finance_manager", "accountant"]},
+            assigned_to={"user_ids": [], "roles": ["admin"]},
             notifications={
                 "channels": ["email", "in_app"],
                 "on_request": True,
@@ -267,7 +268,7 @@ def query_planner_mock_hitl_correction(
                 "duration_seconds": 86400,
                 "strategy": "use_original",  # Use original extraction if timeout
             },
-            assigned_to={"user_ids": [], "roles": ["data_entry_clerk", "finance_team"]},
+            assigned_to={"user_ids": [], "roles": ["member"]},
             notifications={"channels": ["email", "in_app"], "on_request": True},
             ui={
                 "highlight_low_confidence": True,
@@ -419,12 +420,28 @@ def query_planner_mock_hitl_router(planner_info: PlannerInfo, **kwargs) -> Query
     )
     planner_info.current_id += 1
     nodes.append(hitl_router)
+    select_path = Query(
+        task_id=f"{increment_uuid7str(base_id, planner_info.current_id)}",
+        query_str="Select confidence route",
+        node_type=QueryType.SWITCH,
+        dependencies=[hitl_router.task_id],
+        definition=SwitchQueryDefinition(
+            switch_field="$.execution_results.*.routing_decision",
+            cases={
+                "auto_approve": [auto_process_id],
+                "human_review": [human_review_id],
+                "reject": [reject_id],
+            },
+        ),
+    )
+    planner_info.current_id += 1
+    nodes.append(select_path)
 
     # AUTO PROCESS PATH (High confidence)
     auto_process = Query(
         task_id=auto_process_id,
         query_str=f"{planner_info.current_id}: Auto Process (High Confidence)",
-        dependencies=[hitl_router.task_id],
+        dependencies=[select_path.task_id],
         node_type=QueryType.COMPUTE,
         definition=ExecutorEndpointQueryDefinition(
             endpoint="mock_executor_b://process/auto",
@@ -438,7 +455,7 @@ def query_planner_mock_hitl_router(planner_info: PlannerInfo, **kwargs) -> Query
     human_review = Query(
         task_id=human_review_id,
         query_str=f"{planner_info.current_id}: Human Review (Medium Confidence)",
-        dependencies=[hitl_router.task_id],
+        dependencies=[select_path.task_id],
         node_type=QueryType.COMPUTE,
         definition=ExecutorEndpointQueryDefinition(
             endpoint="mock_executor_c://review/human",
@@ -452,7 +469,7 @@ def query_planner_mock_hitl_router(planner_info: PlannerInfo, **kwargs) -> Query
     reject = Query(
         task_id=reject_id,
         query_str=f"{planner_info.current_id}: Reject (Low Confidence)",
-        dependencies=[hitl_router.task_id],
+        dependencies=[select_path.task_id],
         node_type=QueryType.COMPUTE,
         definition=ExecutorEndpointQueryDefinition(
             endpoint="mock_executor_d://reject/low_confidence",
@@ -566,12 +583,28 @@ def query_planner_mock_hitl_complete_workflow(
     )
     planner_info.current_id += 1
     nodes.append(router)
+    select_path = Query(
+        task_id=f"{increment_uuid7str(base_id, planner_info.current_id)}",
+        query_str="Select confidence route",
+        node_type=QueryType.SWITCH,
+        dependencies=[router.task_id],
+        definition=SwitchQueryDefinition(
+            switch_field="$.execution_results.*.routing_decision",
+            cases={
+                "auto_approve": [auto_process_id],
+                "human_review": [correction_id],
+                "reject": [reject_id],
+            },
+        ),
+    )
+    planner_info.current_id += 1
+    nodes.append(select_path)
 
     # HIGH CONFIDENCE PATH: Auto-process
     auto_process = Query(
         task_id=auto_process_id,
         query_str=f"{planner_info.current_id}: Auto Process",
-        dependencies=[router.task_id],
+        dependencies=[select_path.task_id],
         node_type=QueryType.COMPUTE,
         definition=ExecutorEndpointQueryDefinition(
             endpoint="mock_executor_b://process/auto",
@@ -585,11 +618,12 @@ def query_planner_mock_hitl_complete_workflow(
     correction = Query(
         task_id=correction_id,
         query_str=f"{planner_info.current_id}: HITL Correction",
-        dependencies=[router.task_id],
+        dependencies=[select_path.task_id],
         node_type=QueryType.COMPUTE,
         definition=HitlCorrectionQueryDefinition(
             endpoint="hitl/correction",
             title="Verify Invoice Data",
+            assigned_to={"roles": ["member"]},
             description="Please verify the extracted invoice fields",
             correction_type="structured",
             priority="high",
@@ -607,7 +641,10 @@ def query_planner_mock_hitl_complete_workflow(
                     "required": True,
                 },
             ],
-            params={"layout": layout},
+            params={
+                "layout": layout,
+                "original_data": {"invoice_number": "", "total_amount": 0},
+            },
         ),
     )
     planner_info.current_id += 1
@@ -621,6 +658,7 @@ def query_planner_mock_hitl_complete_workflow(
         definition=HitlApprovalQueryDefinition(
             endpoint="hitl/approval",
             title="Final Approval",
+            assigned_to={"roles": ["admin"]},
             description="Approve the corrected invoice for processing",
             approval_type="binary",
             priority="medium",
@@ -647,7 +685,7 @@ def query_planner_mock_hitl_complete_workflow(
     reject = Query(
         task_id=reject_id,
         query_str=f"{planner_info.current_id}: Reject Low Confidence",
-        dependencies=[router.task_id],
+        dependencies=[select_path.task_id],
         node_type=QueryType.COMPUTE,
         definition=ExecutorEndpointQueryDefinition(
             endpoint="mock_executor_d://reject",

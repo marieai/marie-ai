@@ -12,6 +12,7 @@ This guide covers the example agents included with Marie-AI. Run the commands fr
 |---------|-------------|----------|
 | `mcp_document_agent.py` | Discover and call an MCP tool | Document classification with AIMock or a live provider |
 | `agent_simple.py` | Basic tools demo | Learning fundamentals |
+| `agent_memory.py` | Recall preferences across fresh agent sessions with Mem0 | User-scoped long-term memory |
 | `resume_agent_approval.py` | Persist a pending tool approval and resume in a new process | Asynchronous invoice review |
 | `marie_agent_human_in_the_loop.py` | Pause and resume a standalone Marie agent | Review a proposed file edit |
 | `executor_mcp_human_in_the_loop.py` | Human approval before an executor calls MCP | Review a remote document classification request |
@@ -33,7 +34,7 @@ This guide covers the example agents included with Marie-AI. Run the commands fr
 
 ## Running Examples
 
-Install `marie-agent[openai]` in a Python 3.12 environment. Export `OPENAI_API_KEY` for your provider. For a self-hosted model, export `OPENAI_BASE_URL` with its OpenAI-compatible API base and use `--model` to select a served model that supports tool calls.
+Install `marie-agent[openai]` in a Python 3.12 environment. Set `OPENAI_API_KEY` in the checkout's `.env` file or your shell. For a self-hosted model, set `OPENAI_BASE_URL` to its OpenAI-compatible API base and use `--model` to select a served model that supports tool calls.
 
 ```bash
 # Task mode (single query)
@@ -76,7 +77,7 @@ def add(a: float, b: float) -> str:
 from strands import Agent
 
 from examples.agents.agent_simple import CounterTool, add
-from examples.agents.utils import create_model
+from marie.agent.cli import create_model
 
 agent = Agent(
     model=create_model(),
@@ -94,6 +95,19 @@ python examples/agents/agent_simple.py --task "What time is it?"
 python examples/agents/agent_simple.py --task "Increment counter by 5, then multiply by 2"
 python examples/agents/agent_simple.py --tui
 ```
+
+## Agent memory with Mem0
+
+Install the memory extra from the source checkout in your active Python 3.12 environment. The configured endpoint must serve both chat completions and embeddings. Use `OPENAI_MODEL` for the agent and Mem0 extraction. The default embedding model is `text-embedding-3-small` with 1536 dimensions. For another embedding model, set `OPENAI_EMBEDDING_MODEL` and `OPENAI_EMBEDDING_DIMENSIONS` to match it.
+
+```bash
+uv pip install ./packages/marie-instrumentation './packages/marie-agent[openai,memory]'
+python examples/agents/agent_memory.py --user alice "I prefer my invoice summaries in euros."
+python examples/agents/agent_memory.py --user alice "Which currency do I prefer for invoice summaries?"
+python examples/agents/agent_memory.py --user bob "Which currency do I prefer for invoice summaries?"
+```
+
+Each command starts a new agent. The first waits for Mem0 to extract and save Alice's preference. On the second, Strands retrieves the preference for Alice and supplies it to the model. On a fresh demo store, Bob's preference is unknown. The demo keeps Qdrant vectors and SQLite history under `~/.marie/agent-memory-demo`. Use the same `--store-dir` across runs, or choose a new directory to start over.
 
 ## Human approval before a tool call
 
@@ -337,7 +351,7 @@ Use a vision-capable model. The example's `file_prompt` helper reads the image i
 
 ```python
 from examples.agents.assistant_vision import create_vision_assistant
-from examples.agents.utils import file_prompt
+from marie.agent.cli import file_prompt
 
 agent = create_vision_assistant()
 print(agent(file_prompt("Describe this image", "photo.jpg")))
@@ -456,7 +470,7 @@ Configure the document tools with `MARIE_API_URL`, `MARIE_API_KEY`, and `MARIE_Q
 
 ```python
 from examples.agents.document_agent import init_document_agent
-from examples.agents.utils import file_prompt
+from marie.agent.cli import file_prompt
 
 agent = init_document_agent(use_planning=True)
 print(agent(file_prompt("Extract the invoice totals.", "invoice.pdf"), limits={"turns": 15}))
@@ -553,7 +567,7 @@ Each specialist's name and description become its tool interface. This two-agent
 from strands import Agent
 
 from examples.agents.multi_agent_router import calculator
-from examples.agents.utils import create_model
+from marie.agent.cli import create_model
 
 model = create_model()
 math_assistant = Agent(

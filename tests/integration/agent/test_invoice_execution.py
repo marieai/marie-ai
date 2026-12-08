@@ -3,42 +3,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from pathlib import Path
-from unittest.mock import AsyncMock
-from uuid import uuid4
 
 import pytest
-from docarray import DocList
 
-from marie.api import AssetKeyDoc
-from marie.executor.agent import AgentExecutor
 from marie.job.common import JobInfo, JobStatus
 from marie.job.gateway_job_distributor import GatewayJobDistributor
-from marie.query_planner.base import PlannerInfo
-
-
-def test_invoice_plan_uses_separate_dependent_and_does_not_accept_route_override():
-    from marie.query_planner.invoice_review_planner import invoice_review_plan
-
-    info = PlannerInfo(name='invoice_tool_review', base_id=str(uuid4()))
-    first, consumer = invoice_review_plan(info).nodes
-    assert consumer.dependencies == [first.task_id]
-    assert (
-        first.definition.endpoint == 'firecracker_agent_executor://agent/invoice-review'
-    )
-    assert consumer.definition.endpoint.endswith('/consume-invoice-review')
-    info.metadata = {'on': 'agent_executor://agent/execute'}
-    with pytest.raises(ValueError):
-        invoice_review_plan(info)
-
-
-def test_isolated_executor_never_routes_to_default():
-    distributor = GatewayJobDistributor(
-        deployment_nodes={'firecracker_agent_executor': [{'endpoint': '/default'}]}
-    )
-    with pytest.raises(RuntimeError):
-        distributor._resolve_endpoint(
-            'job', 'firecracker_agent_executor://agent/invoice-review'
-        )
 
 
 async def test_late_gateway_completion_preserves_successor(monkeypatch):
@@ -66,44 +35,11 @@ async def test_late_gateway_completion_preserves_successor(monkeypatch):
         await tasks[1]
 
 
-async def test_invoice_executor_only_accepts_job_locator():
-    runtime = AsyncMock()
-    runtime.execute.return_value = {'state': 'waiting_review'}
-    with AgentExecutor(
-        invoice_runtime=runtime, enable_conversation_store=False
-    ) as executor:
-        job = str(uuid4())
-
-        async def propagate(result, error):
-            if error:
-                raise error
-
-        args = dict(
-            docs=DocList[AssetKeyDoc](),
-            tracing_context=None,
-            completion_callback=propagate,
-        )
-        result = await executor.__acall__(
-            '/agent/invoice-review', parameters={'job_id': job}, **args
-        )
-        assert result[0].tags == {'state': 'waiting_review'}
-        runtime.execute.assert_awaited_once_with(job)
-        with pytest.raises(ValueError):
-            await executor.__acall__(
-                '/agent/invoice-review',
-                parameters={'job_id': job, 'tenant': 'fake'},
-                **args,
-            )
-    with AgentExecutor() as executor, pytest.raises(ValueError, match='isolated'):
-        await executor.__acall__(
-            '/agent/invoice-review', parameters={'job_id': job}, **args
-        )
-
-
 def test_verified_pdf_image_and_digest(tmp_path: Path):
     import subprocess
 
-    from marie.executor.agent.invoice_inputs import invoice_image
+    pytest.importorskip('marie_workflow_examples')
+    from marie_workflow_examples.invoice.inputs import invoice_image
 
     content = b'%PDF-1.4 fixture'
     source = tmp_path / 'invoice.pdf'

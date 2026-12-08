@@ -7,6 +7,7 @@ import asyncio
 import json
 from uuid import uuid4
 
+from dotenv import load_dotenv
 from marie.agent import Agent, openai_model, tool
 from strands.models import Model
 
@@ -55,6 +56,7 @@ async def print_event(event_type: str, payload: dict) -> None:
 
 
 async def main() -> None:
+    load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__)
     provider = parser.add_mutually_exclusive_group()
     provider.add_argument("--aimock-url", default="http://127.0.0.1:4010")

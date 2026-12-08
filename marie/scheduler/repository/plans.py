@@ -365,20 +365,11 @@ def cancel_jobs(schema: str, name: str, ids: list):
             WorkState.CREATED.value,
             WorkState.RETRY.value,
             WorkState.ACTIVE.value,
-            WorkState.WAITING_REVIEW.value,
-            WorkState.RESUME_READY.value,
         ]
     )
 
     return f"""
-    WITH isolated AS MATERIALIZED (
-      SELECT {schema}.cancel_invoice_workflow(dag_id) AS changed FROM (
-        SELECT DISTINCT dag_id FROM {schema}.job
-        WHERE name = {_literal(name)} AND id = ANY({ids_string}::uuid[])
-          AND policy = 'durable_invoice_review' AND state::text IN ('{nonterminal}')
-        ORDER BY dag_id
-      ) targets
-    ), results AS (
+    WITH results AS (
       UPDATE {schema}.job
       SET completed_on = now(),
           state = '{WorkState.CANCELLED.value}',
@@ -387,20 +378,18 @@ def cancel_jobs(schema: str, name: str, ids: list):
           run_owner = NULL,
           run_attempt_id = NULL,
           run_lease_expires_at = NULL
-      WHERE name = {_literal(name)} AND policy IS DISTINCT FROM 'durable_invoice_review'
+      WHERE name = {_literal(name)}
         AND id IN (SELECT UNNEST({ids_string}::uuid[]))
         AND state::text IN ('{nonterminal}')
       RETURNING 1
     )
-    SELECT COUNT(*) + COALESCE((SELECT SUM(changed) FROM isolated), 0) FROM results
+    SELECT COUNT(*) FROM results
     """
 
 
 def cancel_pending_jobs_for_dag(schema: str, dag_id: str, output: dict):
     return f"""
-    WITH isolated AS MATERIALIZED (
-      SELECT {schema}.cancel_invoice_workflow({_literal(dag_id)}::uuid) AS changed
-    ), results AS (
+    WITH results AS (
       UPDATE {schema}.job
       SET completed_on = now(),
           state = '{WorkState.CANCELLED.value}',
@@ -411,11 +400,10 @@ def cancel_pending_jobs_for_dag(schema: str, dag_id: str, output: dict):
           run_attempt_id = NULL,
           run_lease_expires_at = NULL
       WHERE dag_id = {_literal(dag_id)}::uuid
-        AND policy IS DISTINCT FROM 'durable_invoice_review'
-        AND state IN ('{WorkState.CREATED.value}', '{WorkState.RETRY.value}', 'waiting_review', 'resume_ready')
+        AND state IN ('{WorkState.CREATED.value}', '{WorkState.RETRY.value}')
       RETURNING id
     )
-    SELECT COUNT(*) + (SELECT changed FROM isolated) FROM results
+    SELECT COUNT(*) FROM results
     """
 
 
@@ -429,7 +417,6 @@ def resume_jobs(schema: str, name: str, ids: list):
           state = '{WorkState.CREATED.value}'
       WHERE name = {_literal(name)}
         AND id IN (SELECT UNNEST({ids_string}::uuid[]))
-        AND policy IS DISTINCT FROM 'durable_invoice_review'
         AND state = '{WorkState.CANCELLED.value}'
       RETURNING 1
     )

@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from marie.constants import __config_dir__, __default_extract_dir__
 from marie.query_planner.base import Query
 from marie.query_planner.guardrail import GuardrailQueryDefinition
+from marie.query_planner.hitl import HITL_DEFINITIONS, hitl_route
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -246,6 +247,17 @@ class JobMetadata(BaseModel):
         elif method == "MERGER_ENHANCED":
             # Enhanced merger that handles skipped branches
             executor_endpoint = endpoint if has_executor else "merger://control"
+        elif method in HITL_DEFINITIONS:
+            if not isinstance(task_definition, HITL_DEFINITIONS[method]):
+                raise ValueError(f"{method} requires its typed definition")
+            executor_endpoint = hitl_route(method)
+            if endpoint.lstrip("/") not in (
+                executor_endpoint,
+                executor_endpoint.split("://")[1],
+            ):
+                raise ValueError(f"{method} requires endpoint {executor_endpoint}")
+            task_definition.validate_params()
+            params = {"hitl": task_definition.model_dump(mode="json")}
         elif method == "GUARDRAIL":
             if not isinstance(task_definition, GuardrailQueryDefinition):
                 raise ValueError("GUARDRAIL method requires GuardrailQueryDefinition")

@@ -2,9 +2,11 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.util import find_spec
 from pathlib import Path
 from threading import Thread
 
@@ -78,26 +80,27 @@ def run_tool_example(
             self.end_headers()
             self.wfile.write(body.encode())
 
-    script = Path(__file__).resolve().parents[3] / "examples/agents" / script_name
+    source = Path(__file__).resolve().parents[3] / "examples/agents"
+    examples = tmp_path / "examples"
+    examples.mkdir()
+    script = shutil.copy(source / script_name, examples)
     with ThreadingHTTPServer(("127.0.0.1", 0), Endpoint) as server:
+        (tmp_path / ".env").write_text(
+            f"OPENAI_API_URL=http://127.0.0.1:{server.server_port}/v1\n"
+            "OPENAI_API_KEY=local-test\n"
+            "OPENAI_MODEL=smoke\n",
+            encoding="utf-8",
+        )
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(script),
-                    "--model",
-                    "smoke",
-                    "--task",
-                    task,
-                ],
+                [sys.executable, script, "--task", task],
                 cwd=tmp_path,
                 env={
-                    **os.environ,
-                    "OPENAI_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
-                    "OPENAI_API_KEY": "local-test",
-                    "PYTHON_DOTENV_DISABLED": "1",
+                    key: value
+                    for key, value in os.environ.items()
+                    if not key.startswith("OPENAI_") and key != "PYTHON_DOTENV_DISABLED"
                 },
                 input=stdin,
                 capture_output=True,
@@ -126,6 +129,61 @@ def test_simple_agent_executes_add(tmp_path: Path) -> None:
     )
     assert json.loads(content)["result"] == 8
     assert stdout.strip().splitlines()[-1] == "8"
+
+
+def test_simple_agent_runs_as_module() -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "examples.agents.agent_simple", "--help"],
+        cwd=Path(__file__).resolve().parents[3],
+        env={**os.environ, "PYTHON_DOTENV_DISABLED": "1"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--task" in result.stdout
+
+
+@pytest.mark.skipif(
+    not os.getenv("MARIE_AGENT_AIMOCK_URL") or find_spec("mem0") is None,
+    reason="Requires AIMock and the marie-agent memory extra",
+)
+def test_mem0_recalls_preferences_across_processes(tmp_path: Path) -> None:
+    script = Path(__file__).resolve().parents[3] / "examples/agents/agent_memory.py"
+    env = {
+        **os.environ,
+        "OPENAI_BASE_URL": os.environ["MARIE_AGENT_AIMOCK_URL"].rstrip("/") + "/v1",
+        "OPENAI_API_KEY": "unused",
+        "OPENAI_MODEL": "memory-demo",
+        "OPENAI_EMBEDDING_MODEL": "memory-embedding",
+        "OPENAI_EMBEDDING_DIMENSIONS": "3",
+        "MEM0_DIR": str(tmp_path / "mem0"),
+        "MEM0_TELEMETRY": "false",
+        "PYTHON_DOTENV_DISABLED": "1",
+    }
+    question = "Which currency do I prefer for invoice summaries?"
+    for user, message, expected in [
+        ("alice", "I prefer my invoice summaries in euros.", "Preference noted."),
+        ("alice", question, "Euros."),
+        ("bob", question, "Unknown."),
+    ]:
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "--store-dir",
+                str(tmp_path),
+                "--user",
+                user,
+                message,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip().endswith(expected), (result.stdout, result.stderr)
 
 
 @pytest.mark.parametrize("decision", ["y", "n"])

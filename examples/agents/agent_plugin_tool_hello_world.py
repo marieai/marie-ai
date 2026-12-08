@@ -35,9 +35,13 @@ import os
 from pathlib import Path
 from tempfile import mkdtemp
 
+from dotenv import load_dotenv
+
 from marie.executor.agent.tools.registry import resolve_executor_tools
 from marie.plugins.agent_tool import PluginTool
 from marie.plugins.daemon_client import PluginDaemonClient
+
+load_dotenv()
 
 # --- Tenant + signing (set to match the daemon you're talking to) ------------
 ORG_ID = os.getenv("MARIE_ORG_ID", "11111111-1111-1111-1111-111111111111")

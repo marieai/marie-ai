@@ -75,7 +75,7 @@ async def answer(
     return str(result)
 ```
 
-The manager retrieves memories for the current turn and sends new user and assistant text to Mem0 for extraction. `flush()` waits for pending writes before the request's manager is discarded.
+The manager retrieves memories for the current turn and sends new user and assistant text to Mem0 for extraction. `flush()` waits for pending writes before the request's manager is discarded. [Run the cross-session memory example](./examples.md#agent-memory-with-mem0).
 
 For a hosted Marie executor, configure `mem0.enabled: true` and provide the Mem0 client settings (such as `vector_store`, `llm`, and `embedder`) under `mem0`. Each request must supply its authenticated `organization_id` and `user_id`. The executor persists accepted output after its response guardrails have run.
 

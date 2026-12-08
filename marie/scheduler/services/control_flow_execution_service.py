@@ -770,7 +770,11 @@ class ControlFlowExecutionService:
                 work_info=work_item,
                 dag_plan=dag_plan,
                 branch_node=branch_node,
-                execution_results={},
+                execution_results=await self.repository.get_dependency_outputs(
+                    work_item.dag_id, work_item.name, branch_node.dependencies
+                )
+                if branch_node.dependencies
+                else {},
             )
 
             active_path_ids: list[str] = []

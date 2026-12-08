@@ -299,6 +299,26 @@ class CoordinationConfig(BaseModel):
     )
 
 
+class FirecrackerConfig(BaseModel):
+    """Deployment-pinned supervisor, image profile and turn limits for /agent/execute."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    supervisor_socket: Path
+    profile_dir: Path
+    profile_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    profile_public_key: str
+    timeout_seconds: float = Field(default=60, gt=0, le=300)
+    max_tokens: int = Field(default=2048, gt=0, le=8192)
+
+    @field_validator('supervisor_socket', 'profile_dir')
+    @classmethod
+    def absolute_path(cls, path: Path) -> Path:
+        if not path.is_absolute():
+            raise ValueError('Firecracker paths must be absolute')
+        return path
+
+
 class AgentConfig(BaseModel):
     """Main configuration for an agent.
 
@@ -351,6 +371,7 @@ class AgentConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    firecracker: FirecrackerConfig | None = None
     name: str = Field(default="agent", description="Agent name")
     description: str = Field(default="", description="Agent description")
     backend: Literal["openai"] = Field(
@@ -531,7 +552,7 @@ class AgentConfig(BaseModel):
             YAML string
         """
         # Convert to dict with serializable types
-        data = {"agent": self.model_dump(exclude_none=True)}
+        data = {"agent": self.model_dump(mode="json", exclude_none=True)}
 
         yaml_str = yaml.dump(data, default_flow_style=False, sort_keys=False)
 

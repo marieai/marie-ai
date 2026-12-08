@@ -5,6 +5,8 @@ on:
     paths: &agent_paths
       - 'packages/marie-agent/**'
       - 'packages/marie-instrumentation/**'
+      - 'packages/marie-workflow-examples/**'
+      - 'packages/marie-plugin-daemon/python_runtime/**'
       - 'examples/agents/**'
       - 'Dockerfiles/aimock/programmatic/agent-mcp.mjs'
       - 'Dockerfiles/aimock/programmatic/package*.json'
@@ -42,3 +44,14 @@ jobs:
           cd "$RUNNER_TEMP"
           standalone/bin/python -c "from importlib.util import find_spec; assert find_spec('marie.mem0') is None and find_spec('marie.engine') is None and find_spec('marie.executor') is None"
           standalone/bin/python -m pytest -q "$GITHUB_WORKSPACE/packages/marie-agent/tests"
+          uv pip install --python standalone/bin/python --find-links "$RUNNER_TEMP/wheels" 'marie-agent[memory]'
+          standalone/bin/python -m pytest -q "$GITHUB_WORKSPACE/packages/marie-agent/tests/test_standalone_example.py::test_mem0_recalls_preferences_across_processes"
+      - name: Test the installed invoice action
+        run: |
+          for package in marie-workflow-examples marie-plugin-daemon/python_runtime; do
+            uv build --wheel "packages/$package" --out-dir "$RUNNER_TEMP/invoice-wheels"
+          done
+          uv pip install --python "$RUNNER_TEMP/standalone/bin/python" "$RUNNER_TEMP"/invoice-wheels/*.whl
+          cd "$RUNNER_TEMP"
+          standalone/bin/python -m marie_workflow_examples.invoice.build_plugin invoice-note-v1.zip
+          standalone/bin/python -m pytest -q "$GITHUB_WORKSPACE/packages/marie-workflow-examples/tests/test_invoice_publication.py"

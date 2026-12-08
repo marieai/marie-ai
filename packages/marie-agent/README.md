@@ -13,10 +13,11 @@ environment.
 pip install 'marie-agent[openai]'
 ```
 
-Set `OPENAI_API_KEY` for your provider. For a self-hosted deployment, also set
+Set `OPENAI_API_KEY` in the checkout's `.env` file or export it in your shell.
+Exported variables take precedence. For a self-hosted deployment, also set
 `OPENAI_BASE_URL` to the API base, including `/v1` when your server expects it.
-Choose a served model that supports function calling. From the Marie AI source
-checkout, run the example with that model ID.
+Set `OPENAI_MODEL` to a served model that supports function calling, or pass
+its ID with `--model` when running the example.
 
 ```bash
 python examples/agents/agent_simple.py --model YOUR_MODEL_ID --task 'Add 5 and 3'
@@ -84,7 +85,7 @@ Marie deployments can also resolve named database tools and signed plugins
 through their executor configuration. The standalone A2A example uses the
 official client SDK, available with `marie-agent[a2a]`. Install
 `marie-agent[memory]` for Mem0 and pass a tenant-scoped `Mem0Store` to the
-Strands memory manager.
+Strands memory manager. [Run the Mem0 example across two agent sessions](../../docs/docs/agents/examples.md#agent-memory-with-mem0).
 
 ## Migrating Python callers
 

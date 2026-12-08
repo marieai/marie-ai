@@ -42,7 +42,7 @@ def database() -> Iterator[tuple[psycopg.Connection, str]]:
                 f'''
                 CREATE SCHEMA {schema};
                 CREATE TYPE {schema}.job_state AS ENUM
-                    ('created', 'retry', 'active', 'completed', 'cancelled', 'failed', 'waiting_review', 'resume_ready');
+                    ('created', 'retry', 'active', 'completed', 'cancelled', 'failed');
                 CREATE TABLE {schema}.job (
                     id uuid PRIMARY KEY DEFAULT gen_random_uuid(), dag_id uuid,
                     name text, state {schema}.job_state, started_on timestamptz,
@@ -51,10 +51,8 @@ def database() -> Iterator[tuple[psycopg.Connection, str]]:
                     retry_count int DEFAULT 0, retry_limit int DEFAULT 0,
                     retry_delay int DEFAULT 1, retry_backoff boolean DEFAULT false,
                     start_after timestamptz DEFAULT now(), keep_until timestamptz,
-                    expire_in interval, priority int, data jsonb, output jsonb, dead_letter text, policy text
+                    expire_in interval, priority int, data jsonb, output jsonb, dead_letter text
                 );
-                CREATE FUNCTION {schema}.cancel_invoice_workflow(uuid) RETURNS int
-                    LANGUAGE sql AS 'SELECT 0';
                 CREATE TABLE {schema}.dag (
                     id uuid PRIMARY KEY, name text, state {schema}.job_state,
                     started_on timestamptz, serialized_dag jsonb

@@ -49,7 +49,6 @@ BEGIN
       AND jd.job_id = j.id
   ) dep ON TRUE
   WHERE j.state IN ('created','retry')
-    AND j.policy IS DISTINCT FROM 'durable_invoice_review'
   ORDER BY j.dag_id, j.job_level, j.created_on;
 END;
 $$;

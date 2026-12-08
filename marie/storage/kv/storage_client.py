@@ -42,11 +42,14 @@ class StorageArea(abc.ABC):
         overwrite: bool,
         namespace: Optional[bytes],
         timeout: Optional[float] = None,
+        *,
+        expected_value: bytes | None = None,
     ) -> int:
         """
         Stores a value in the internal key-value store.
         :param key: the key to store
         :param value: the value to store
+        :param expected_value: when supplied, update only if the existing value matches
         :param overwrite: whether to overwrite an existing value
         :param namespace: the namespace to store the key in
         :param timeout: the timeout in seconds

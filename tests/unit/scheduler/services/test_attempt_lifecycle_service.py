@@ -89,6 +89,10 @@ async def test_success_uses_the_same_fenced_transition_for_each_source(
         run_owner="worker-1",
         run_attempt_id=ATTEMPT_ID,
         source=source,
+        runtime_env={
+            "job_output": {"document_revision": 3},
+            "output": "private response",
+        },
         output_metadata={"synced": source == "storage_sync"},
     )
 
@@ -103,7 +107,7 @@ async def test_success_uses_the_same_fenced_transition_for_each_source(
         gateway_instance_id="gateway-1",
         terminal_status=JobStatus.SUCCEEDED.value,
         source=source,
-        output_metadata={"synced": source == "storage_sync"},
+        output_metadata={"synced": source == "storage_sync", "document_revision": 3},
         schema="marie_scheduler",
     )
     assert context.work_item.state == WorkState.COMPLETED

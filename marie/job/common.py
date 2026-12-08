@@ -3,7 +3,7 @@ import json
 import time
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, Optional, Protocol, Union
 
 from marie.constants import JOB_INFO_KEY_PREFIX, KV_NAMESPACE_JOB
 from marie.storage.kv.storage_client import StorageArea
@@ -69,6 +69,52 @@ class JobStatus(str, Enum):
             True if this status is terminal, otherwise False.
         """
         return self.value in {"STOPPED", "SUCCEEDED", "FAILED"}
+
+
+class TerminalEventCallback(Protocol):
+    async def __call__(
+        self,
+        job_id: str,
+        status: JobStatus,
+        run_owner: str | None,
+        run_attempt_id: str | None,
+        source: str,
+        *,
+        has_job_output: bool = False,
+    ) -> bool: ...
+
+
+def get_job_attempt(
+    run_owner: str | None, run_attempt_id: str | None
+) -> tuple[str, str] | None:
+    """Return a complete scheduler attempt identity for a job status write."""
+    if run_owner is None and run_attempt_id is None:
+        return None
+    if (
+        not isinstance(run_owner, str)
+        or not run_owner
+        or not isinstance(run_attempt_id, str)
+        or not run_attempt_id
+    ):
+        raise ValueError("Incomplete durable run identity")
+    return run_owner, run_attempt_id
+
+
+def validate_job_output(value: Any) -> dict:
+    """Validate the JSON object persisted with a scheduled job's completion."""
+    if not isinstance(value, dict):
+        raise ValueError("An executor's job_output must be a JSON object")
+    if 'on_complete' in value or 'synced' in value:
+        raise ValueError("job_output contains a scheduler-owned field")
+    try:
+        encoded = json.dumps(
+            value, ensure_ascii=False, allow_nan=False, separators=(',', ':')
+        ).encode()
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError("job_output must be JSON serializable") from exc
+    if len(encoded) > 256 * 1024:
+        raise ValueError("job_output exceeds 256 KiB")
+    return value
 
 
 @dataclass
@@ -170,7 +216,7 @@ class JobInfo:
         return json_dict
 
     @classmethod
-    def from_json(cls, json_dict: Dict[str, Any]) -> None:
+    def from_json(cls, json_dict: Dict[str, Any]) -> "JobInfo":
         """Initialize this object from a JSON dictionary.
 
         Note that the runtime_env_json field is converted to a dictionary and
@@ -228,18 +274,22 @@ class JobInfoStorageClient:
         )
         return added_num == 1
 
-    async def get_info(self, job_id: str, timeout: int = 30) -> Optional[JobInfo]:
-        serialized_info = await self.storage.internal_kv_get(
+    async def _read_info(
+        self, job_id: str, timeout: int = 30
+    ) -> tuple[bytes | dict | None, JobInfo | None]:
+        value = await self.storage.internal_kv_get(
             self.JOB_DATA_KEY.format(job_id=job_id).encode(),
             namespace=KV_NAMESPACE_JOB,
             timeout=timeout,
         )
-        if serialized_info is None:
-            return None
-        elif isinstance(serialized_info, bytes):
-            return JobInfo.from_json(json.loads(serialized_info))
-        elif isinstance(serialized_info, dict):
-            return JobInfo.from_json(serialized_info)
+        if value is None:
+            return None, None
+        fields = json.loads(value) if isinstance(value, bytes) else dict(value)
+        return value, JobInfo.from_json(fields)
+
+    async def get_info(self, job_id: str, timeout: int = 30) -> Optional[JobInfo]:
+        _, info = await self._read_info(job_id, timeout)
+        return info
 
     async def delete_info(self, job_id: str, timeout: int = 30):
         await self.storage.internal_kv_del(
@@ -256,36 +306,55 @@ class JobInfoStorageClient:
         message: Optional[str] = None,
         jobinfo_replace_kwargs: Optional[Dict[str, Any]] = None,
         force: bool = False,
-    ) -> JobInfo:
-        """Puts or updates job status.  Sets end_time if status is terminal.
+        *,
+        expected_attempt: tuple[str, str] | None = None,
+    ) -> JobInfo | None:
+        """Update job status. Fenced updates return None for stale or terminal attempts."""
+        fields = dict(jobinfo_replace_kwargs or {}, status=status, message=message)
+        if expected_attempt is not None:
+            if len(expected_attempt) != 2 or get_job_attempt(*expected_attempt) is None:
+                raise ValueError("Incomplete durable run identity")
+            if 'run_attempt_id' in fields or 'run_owner' in fields:
+                raise ValueError(
+                    "A status update cannot replace its expected attempt identity"
+                )
 
-        Args:
-            force: If True, allows overriding a terminal status (e.g., for infrastructure errors)
-        """
-
-        old_info = await self.get_info(job_id)
-
-        if jobinfo_replace_kwargs is None:
-            jobinfo_replace_kwargs = dict()
-        jobinfo_replace_kwargs.update(status=status, message=message)
-        if old_info is not None:
-            if (
-                status != old_info.status
-                and old_info.status.is_terminal()
-                and not force
+        while True:
+            snapshot, old_info = await self._read_info(job_id)
+            if expected_attempt is not None and (
+                old_info is None
+                or (old_info.run_owner, old_info.run_attempt_id) != expected_attempt
+                or old_info.status.is_terminal()
             ):
-                assert False, "Attempted to change job status from a terminal state."
-            new_info = replace(old_info, **jobinfo_replace_kwargs)
-        else:
-            new_info = JobInfo(
-                entrypoint="Entrypoint not found.", **jobinfo_replace_kwargs
-            )
+                return None
+            if old_info is None:
+                new_info = JobInfo(entrypoint="Entrypoint not found.", **fields)
+            else:
+                if (
+                    status != old_info.status
+                    and old_info.status.is_terminal()
+                    and not force
+                ):
+                    raise AssertionError(
+                        "Attempted to change job status from a terminal state."
+                    )
+                new_info = replace(old_info, **fields)
 
-        if status.is_terminal():
-            new_info.end_time = int(time.time() * 1000)
-
-        await self.put_info(job_id, new_info)
-        return new_info
+            if status.is_terminal():
+                new_info.end_time = int(time.time() * 1000)
+            if expected_attempt is None:
+                await self.put_info(job_id, new_info)
+                return new_info
+            if await self.storage.internal_kv_put(
+                self.JOB_DATA_KEY.format(job_id=job_id).encode(),
+                json.dumps(new_info.to_json()).encode(),
+                True,
+                namespace=KV_NAMESPACE_JOB,
+                expected_value=snapshot
+                if isinstance(snapshot, bytes)
+                else json.dumps(snapshot).encode(),
+            ):
+                return new_info
 
     async def get_status(self, job_id: str) -> Optional[JobStatus]:
         job_info = await self.get_info(job_id)

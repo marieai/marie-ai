@@ -233,6 +233,7 @@ async def test_event_registration_pins_workflow_identity_before_persistence() ->
         spec['registration_id'],
         spec['credential_id'],
     )
+    assert data['hitl_scope'] == {k: spec[k] for k in ('organization_id', 'tenant_id')}
     assert data['metadata']['tenant_id'] == spec['tenant_id']
     assert data['metadata']['planner'] == 'invoices' and data['run_config'] == {
         'revision': 7
@@ -243,13 +244,39 @@ async def test_event_registration_pins_workflow_identity_before_persistence() ->
             **submission_message(),
             'event_credential_id': spec['credential_id'],
             'event_source_registration_id': spec['registration_id'],
+            'hitl_scope': {'tenant_id': 'forged'},
             'event_binding': 'invoices',
             'event_origin': {'id': 'untrusted'},
         }
     )
     assert not set(submitted[1].data) & {
+        'hitl_scope',
         'event_credential_id',
         'event_source_registration_id',
         'event_binding',
         'event_origin',
     }
+
+
+async def test_scheduled_review_scope_comes_from_enabled_key_policy(
+    monkeypatch,
+) -> None:
+    from uuid import uuid4
+
+    from marie.auth.api_key_manager import APIKeyManager, KeyGenerator
+
+    monkeypatch.setattr(APIKeyManager, "_keys", {})
+    key = KeyGenerator.generate_key('mas_')
+    scope = {
+        field: str(uuid4())
+        for field in ('organization_id', 'tenant_id', 'workspace_id')
+    }
+    APIKeyManager.add_key({'api_key': key, 'name': 'review scheduler', **scope})
+    gateway, submitted = build_gateway()
+    message = submission_message()
+    message.update(api_key=key, hitl_scope={'tenant_id': 'caller'})
+    message['metadata']['tenant_id'] = 'caller'
+    await gateway.handle_job_submit_command(message)
+    assert submitted[0].data['hitl_scope'] == scope
+    APIKeyManager._keys[key]['enabled'] = False
+    assert APIKeyManager.hitl_scope(key) is None

@@ -258,6 +258,11 @@ class SchedulerTargetDispatcher(TargetRegistry):
             'event_input': payload,
             **({'workspace_id': str(workspace_id)} if workspace_id else {}),
         }
+        work.data['hitl_scope'] = {
+            field: work.data['metadata'][field]
+            for field in ('organization_id', 'tenant_id', 'workspace_id')
+            if field in work.data['metadata']
+        }
         work.data['event_binding'] = target['binding']
         work.data['event_origin'] = {
             'source': event['source'],

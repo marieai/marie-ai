@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import os
 
+from dotenv import load_dotenv
 from marie.agent import Agent, openai_model
 from strands.tools.mcp import MCPClient
 from strands.vended_interventions.hitl import HumanInTheLoop
 
 
 def main() -> None:
+    load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--aimock-url", help="Use a local AIMock server for both model and tools"

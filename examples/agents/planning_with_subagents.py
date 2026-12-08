@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 
+from dotenv import load_dotenv
 from marie.agent import Agent, openai_model
 from strands.hooks import BeforeToolCallEvent
 from strands.models import Model
@@ -65,6 +66,7 @@ def plan_review(model: Model, mcp_url: str, task: str) -> str:
 
 
 if __name__ == "__main__":
+    load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__)
     provider = parser.add_mutually_exclusive_group()
     provider.add_argument("--aimock-url", default="http://127.0.0.1:4010")

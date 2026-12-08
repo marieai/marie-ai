@@ -14,6 +14,7 @@ from marie.query_planner.base import (
     Query,
     QueryPlan,
 )
+from marie.query_planner.hitl import HITL_DEFINITIONS
 from marie.query_planner.mapper import JobMetadata, has_mapper_config
 from marie.query_planner.planner import (
     PlannerInfo,
@@ -99,7 +100,11 @@ def query_plan_work_items(work_info: WorkInfo) -> tuple[QueryPlan, list[WorkInfo
 
         # Restore user's endpoint override when it targets the same executor.
         # Match on executor name only — the endpoint path is the user's choice.
-        if original_on and '://' in original_on:
+        if (
+            original_on
+            and '://' in original_on
+            and node.definition.method not in HITL_DEFINITIONS
+        ):
             planner_on = metadata.get('on', '')
             if '://' in planner_on:
                 original_executor = original_on.split('://', 1)[0]

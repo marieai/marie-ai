@@ -16,6 +16,17 @@ def assets() -> Path:
     return Path(location)
 
 
+@pytest.fixture
+def invoice_assets() -> Path:
+    pytest.importorskip('marie_workflow_examples')
+    location = os.getenv('MARIE_INVOICE_FIRECRACKER_ASSETS')
+    if not location:
+        pytest.skip(
+            'build the optional invoice profile and set MARIE_INVOICE_FIRECRACKER_ASSETS'
+        )
+    return Path(location)
+
+
 def test_real_guest_starts_a_native_model_turn_and_tears_down(
     assets: Path, tmp_path: Path
 ) -> None:
@@ -29,12 +40,24 @@ def test_real_guest_starts_a_native_model_turn_and_tears_down(
     )
     with runner.open(45) as connection:
         channel = Channel(connection)
-        assert channel.receive() == ('ready', 'boot', {'protocol': 1})
-        channel.send('start', 'turn', {'model': 'aimock', 'task': 'Read nonce 74917.'})
+        assert channel.receive() == (
+            'ready',
+            'boot',
+            {'protocol': 1, 'capability': 'text'},
+        )
+        channel.send(
+            'start',
+            'turn',
+            {
+                'system_message': 'Be concise.',
+                'model': 'aimock',
+                'task': 'Read nonce 74917.',
+            },
+        )
         kind, ident, args = channel.receive()
         assert kind == 'model_request'
         assert '74917' in str(args['messages'])
-        assert args['tools'][0]['function']['name'] == 'publish_invoice_note'
+        assert not args.get('tools')
         channel.send(
             'model_result',
             ident,
@@ -97,16 +120,16 @@ def model_turn(channel, url: str) -> dict:
 
 @pytest.mark.parametrize(('amount', 'approved'), [('117.80', True), ('209.93', False)])
 def test_native_invoice_interrupt_resumes_in_fresh_guest(
-    assets: Path, tmp_path: Path, aimock: str, amount: str, approved: bool
+    invoice_assets: Path, tmp_path: Path, aimock: str, amount: str, approved: bool
 ) -> None:
     import hashlib
 
+    from marie_workflow_examples.invoice.checkpoint import ReviewCheckpoint
+    from marie_workflow_examples.invoice.inputs import invoice_image
     from reportlab.pdfgen.canvas import Canvas
 
     from deploy.firecracker.runner import FirecrackerRunner
     from deploy.firecracker.transport import Channel
-    from marie.executor.agent.invoice_checkpoint import ReviewCheckpoint
-    from marie.executor.agent.invoice_inputs import invoice_image
 
     pdf = tmp_path / 'fixture.pdf'
     document = Canvas(str(pdf))
@@ -119,7 +142,10 @@ def test_native_invoice_interrupt_resumes_in_fresh_guest(
     runs = tmp_path / 'runs'
     runs.mkdir(mode=0o700)
     runner = FirecrackerRunner(
-        assets / 'firecracker', assets / 'kernel', assets / 'rootfs', runs
+        invoice_assets / 'firecracker',
+        invoice_assets / 'kernel',
+        invoice_assets / 'rootfs',
+        runs,
     )
     with runner.open(45, input_image=drive) as conn:
         origin = Channel(conn)
@@ -127,7 +153,11 @@ def test_native_invoice_interrupt_resumes_in_fresh_guest(
         origin.send(
             'start',
             'turn',
-            {'model': 'aimock', 'task': 'Review this invoice.', 'durable': True},
+            {
+                'model': 'aimock',
+                'task': 'Review this invoice.',
+                'durable': True,
+            },
         )
         body = model_turn(origin, aimock)
         assert '[Page 1]' in str(body['messages'])
@@ -197,7 +227,13 @@ def test_host_deadline_reaps_guest_blocked_in_model_call(
         channel = Channel(connection)
         assert channel.receive()[0] == 'ready'
         channel.send(
-            'start', 'turn', {'model': 'aimock', 'task': 'Wait for a response.'}
+            'start',
+            'turn',
+            {
+                'system_message': 'Be concise.',
+                'model': 'aimock',
+                'task': 'Wait for a response.',
+            },
         )
         assert channel.receive()[0] == 'model_request'
         connection.settimeout(15)
@@ -247,9 +283,19 @@ def test_worker_receives_connected_real_guest_fd_and_releases_blocked_turn(
                 40
             ) as connected:
                 channel = Channel(connected)
-                assert channel.receive() == ('ready', 'boot', {'protocol': 1})
+                assert channel.receive() == (
+                    'ready',
+                    'boot',
+                    {'protocol': 1, 'capability': 'text'},
+                )
                 channel.send(
-                    'start', 'turn', {'model': 'aimock', 'task': 'Block on the model.'}
+                    'start',
+                    'turn',
+                    {
+                        'system_message': 'Be concise.',
+                        'model': 'aimock',
+                        'task': 'Block on the model.',
+                    },
                 )
                 assert channel.receive()[0] == 'model_request'
             assert list(runs.iterdir()) == []

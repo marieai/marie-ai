@@ -1,13 +1,13 @@
-from collections.abc import Awaitable, Callable
 from typing import Any, Dict, Optional
 
-from marie.job.common import JobInfoStorageClient, JobStatus
+from marie.job.common import (
+    JobInfo,
+    JobInfoStorageClient,
+    JobStatus,
+    TerminalEventCallback,
+)
 from marie.job.event_publisher import EventPublisher
 from marie.storage.kv.storage_client import StorageArea
-
-TerminalEventCallback = Callable[
-    [str, JobStatus, Optional[str], Optional[str], str], Awaitable[bool]
-]
 
 
 class JobInfoStorageClientProxy(JobInfoStorageClient):
@@ -45,19 +45,35 @@ class JobInfoStorageClientProxy(JobInfoStorageClient):
         message: Optional[str] = None,
         jobinfo_replace_kwargs: Optional[Dict[str, Any]] = None,
         force: bool = False,
-    ) -> None:
+        *,
+        expected_attempt: tuple[str, str] | None = None,
+    ) -> JobInfo | None:
         job_info = await super().put_status(
-            job_id, status, message, jobinfo_replace_kwargs, force
+            job_id,
+            status,
+            message,
+            jobinfo_replace_kwargs,
+            force,
+            expected_attempt=expected_attempt,
         )
+        if job_info is None:
+            return
         if status.is_terminal() and self._terminal_event_callback is not None:
             await self._terminal_event_callback(
                 job_id,
                 status,
-                job_info.run_owner if job_info else None,
-                job_info.run_attempt_id if job_info else None,
+                job_info.run_owner,
+                job_info.run_attempt_id,
                 'job_info_proxy',
+                **(
+                    {'has_job_output': True}
+                    if status == JobStatus.SUCCEEDED
+                    and isinstance(job_info.runtime_env, dict)
+                    and isinstance(job_info.runtime_env.get('job_output'), dict)
+                    else {}
+                ),
             )
-            return
+            return job_info if expected_attempt is not None else None
         await self._event_publisher.publish(
             status,
             {
@@ -65,7 +81,8 @@ class JobInfoStorageClientProxy(JobInfoStorageClient):
                 "status": status,
                 "message": message,
                 "jobinfo_replace_kwargs": jobinfo_replace_kwargs,
-                "run_owner": job_info.run_owner if job_info else None,
-                "run_attempt_id": job_info.run_attempt_id if job_info else None,
+                "run_owner": job_info.run_owner,
+                "run_attempt_id": job_info.run_attempt_id,
             },
         )
+        return job_info if expected_attempt is not None else None

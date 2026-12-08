@@ -466,11 +466,10 @@ class DocumentReviewWorkflow:
         self.mode = mode
         self.llm = llm
         if mode == "live" and llm is None:
-            if __package__:
-                from .utils import create_model
-            else:
-                from utils import create_model
+            from dotenv import load_dotenv
+            from marie.agent.cli import create_model
 
+            load_dotenv()
             self.llm = create_model(model)
 
     async def run(self, request: WorkflowInput) -> DecisionEnvelope:

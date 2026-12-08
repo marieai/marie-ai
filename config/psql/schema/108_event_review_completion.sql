@@ -44,7 +44,7 @@ BEGIN
         'causationid',decision#>>'{origin,id}','causationsource',decision#>>'{origin,source}',
         'correlationid',COALESCE(decision#>>'{origin,correlationid}',NEW.id::text),
         'data',jsonb_build_object('review_id',NEW.id,'decision',decision->'decision',
-            'document_id',decision->'document_id','document_revision',decision->'document_revision')
+            'binding',decision->'binding','document_id',decision->'document_id','document_revision',decision->'document_revision')
     );
     SELECT status INTO receipt FROM {schema}.event_bus_publish((decision->>'organization_id')::uuid,
         (decision->>'tenant_id')::uuid, event, (decision->>'workspace_id')::uuid);

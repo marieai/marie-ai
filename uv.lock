@@ -2486,6 +2486,7 @@ dependencies = [
 [package.optional-dependencies]
 openai = [
     { name = "httpx" },
+    { name = "python-dotenv" },
     { name = "strands-agents", extra = ["openai"] },
 ]
 
@@ -2503,6 +2504,8 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.11.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23.0" },
+    { name = "python-dotenv", marker = "extra == 'dev'", specifier = ">=1.2" },
+    { name = "python-dotenv", marker = "extra == 'openai'", specifier = ">=1.2" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.11.0" },
     { name = "strands-agents", specifier = ">=1.69.0,<2" },
     { name = "strands-agents", extras = ["openai"], marker = "extra == 'dev'", specifier = ">=1.69.0,<2" },
@@ -2638,9 +2641,6 @@ dependencies = [
 [package.optional-dependencies]
 agent-a2a-server = [
     { name = "strands-agents", extra = ["a2a"] },
-]
-agent-reviews = [
-    { name = "pyjwt", extra = ["crypto"] },
 ]
 cu130 = [
     { name = "detectron2" },
@@ -2879,7 +2879,6 @@ requires-dist = [
     { name = "pycocotools", marker = "extra == 'cu130'" },
     { name = "pydantic", specifier = ">=2.11.0" },
     { name = "pydantic-settings", specifier = ">=2.0.0" },
-    { name = "pyjwt", extras = ["crypto"], marker = "extra == 'agent-reviews'", specifier = ">=2.13.0,<3" },
     { name = "pypdf4" },
     { name = "pytest" },
     { name = "python-dotenv" },
@@ -2924,7 +2923,7 @@ requires-dist = [
     { name = "watchdog" },
     { name = "websockets" },
 ]
-provides-extras = ["agent-reviews", "agent-a2a-server", "cu130"]
+provides-extras = ["agent-a2a-server", "cu130"]
 
 [package.metadata.requires-dev]
 dev = [

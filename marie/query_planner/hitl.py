@@ -56,6 +56,11 @@ class HitlApprovalQueryDefinition(QueryDefinition):
     method: str = "HITL_APPROVAL"
     endpoint: str = "hitl/approval"
 
+    input_source: Optional[str] = Field(
+        None,
+        description="JSONPath selecting one object from completed direct dependency outputs",
+    )
+
     # HITL Request Configuration
     title: str = Field(..., description="Title of the approval request")
     description: Optional[str] = Field(
@@ -206,6 +211,11 @@ class HitlCorrectionQueryDefinition(QueryDefinition):
 
     method: str = "HITL_CORRECTION"
     endpoint: str = "hitl/correction"
+
+    input_source: Optional[str] = Field(
+        None,
+        description="JSONPath selecting one object from completed direct dependency outputs",
+    )
 
     # HITL Request Configuration
     title: str = Field(..., description="Title of the correction request")
@@ -379,6 +389,19 @@ class HitlRouterQueryDefinition(QueryDefinition):
                     raise ValueError("Each rule must have 'field' and 'condition'")
                 if rule["condition"] not in valid_conditions:
                     raise ValueError(f"Invalid condition: {rule['condition']}")
+
+
+HITL_DEFINITIONS = {
+    "HITL_APPROVAL": HitlApprovalQueryDefinition,
+    "HITL_CORRECTION": HitlCorrectionQueryDefinition,
+    "HITL_ROUTER": HitlRouterQueryDefinition,
+}
+
+
+def hitl_route(method: str) -> str:
+    """Return the registered executor endpoint for a typed HITL node."""
+    kind = method.removeprefix("HITL_").lower()
+    return f"hitl_{kind}_executor://hitl/{kind}"
 
 
 __all__ = [

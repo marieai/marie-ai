@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from dotenv import load_dotenv
 from marie.agent import Agent, openai_model, tool
 from strands.session import SnapshotSessionManager
 from strands.storage import LocalFileStorage
@@ -29,6 +30,7 @@ def _session_lock(root: Path, session_id: str) -> Iterator[None]:
 
 
 def main() -> None:
+    load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--session-dir",

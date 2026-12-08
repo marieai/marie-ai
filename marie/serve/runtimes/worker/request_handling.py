@@ -32,7 +32,13 @@ from marie.constants import __default_endpoint__
 from marie.excepts import BadConfigSource, RuntimeTerminated
 from marie.helper import get_full_version, get_internal_ip
 from marie.importer import ImportExtensions
-from marie.job.common import RUNTIME_PARAMETER_KEYS, JobInfoStorageClient, JobStatus
+from marie.job.common import (
+    RUNTIME_PARAMETER_KEYS,
+    JobInfoStorageClient,
+    JobStatus,
+    get_job_attempt,
+    validate_job_output,
+)
 from marie.job.lease_cache import LeaseCache, is_poisoned_lease_client_error
 from marie.proto import jina_pb2
 from marie.serve.discovery.base import ConnectionState
@@ -643,13 +649,34 @@ class WorkerRequestHandler:
                 requests[0].nbytes, attributes=attributes
             )
 
+    @staticmethod
+    def _job_output(result: Any) -> dict | None:
+        if isinstance(result, dict) and "job_output" in result:
+            return validate_job_output(result["job_output"])
+        if isinstance(result, DocumentArray):
+            for document in result:
+                value = getattr(document, "job_output", None)
+                if value is not None:
+                    if len(result) != 1:
+                        raise ValueError("job_output requires a single document result")
+                    return validate_job_output(value)
+        return None
+
     def _set_result(self, requests, return_data, docs, http=False):
         # assigning result back to request
         if return_data is not None:
             if isinstance(return_data, DocumentArray):
                 docs = return_data
+                output = self._job_output(return_data)
+                if output is not None:
+                    params = requests[0].parameters
+                    params.setdefault(self._KEY_RESULT, {})[self.args.name] = {
+                        "job_output": output
+                    }
+                    requests[0].parameters = params
             # GB: Allow us to return list[dict] or dict
             elif isinstance(return_data, (dict, list)):
+                self._job_output(return_data)
                 params = requests[0].parameters
                 results_key = self._KEY_RESULT
 
@@ -808,6 +835,9 @@ class WorkerRequestHandler:
             host=get_ip_address(flush_cache=False),
         )
         await self._record_started_job(job_id, requests, params)
+        expected_attempt = get_job_attempt(
+            params.get("run_owner"), params.get("run_attempt_id")
+        )
 
         len_docs = len(requests[0].docs)  # TODO we can optimize here and access the
         if exec_endpoint in self._batchqueue_config:
@@ -899,10 +929,15 @@ class WorkerRequestHandler:
                         raised_exception,
                         additional_metadata,
                         return_data=return_data,
+                        expected_attempt=expected_attempt,
                     )
                 else:
                     await self._record_successful_job(
-                        job_id, requests, additional_metadata, return_data=return_data
+                        job_id,
+                        requests,
+                        additional_metadata,
+                        return_data=return_data,
+                        expected_attempt=expected_attempt,
                     )
 
                 self.logger.info(
@@ -942,8 +977,7 @@ class WorkerRequestHandler:
                 )
                 # Ensure semaphore cleanup happens properly during cancellation
                 try:
-                    # Clean up any active semaphore tickets to prevent orphaned leases in ETCD
-                    self._sem_untrack_all()
+                    self._sem_untrack(job_id, expected_attempt=expected_attempt)
                 except Exception as e:
                     self.logger.error(
                         f"Failed to cleanup semaphores during task cancellation: {e}"
@@ -1620,6 +1654,8 @@ class WorkerRequestHandler:
         e: Optional[Exception],
         metadata_attributes: Optional[Dict],
         return_data: Any = None,
+        *,
+        expected_attempt: tuple[str, str] | None = None,
     ) -> None:
         self.logger.info(f"[lifecycle] Recording job failure for {job_id} - {e}")
         if self.is_dry_run(requests):
@@ -1642,7 +1678,9 @@ class WorkerRequestHandler:
             deployment=self._deployment,
             terminal_status=JobStatus.FAILED.value,
         )
-        release_result = self._sem_untrack(job_id, release=True)
+        release_result = self._sem_untrack(
+            job_id, release=True, expected_attempt=expected_attempt
+        )
         release_fields = _semaphore_release_trace_fields(release_result)
         scheduler_trace(
             (
@@ -1683,6 +1721,7 @@ class WorkerRequestHandler:
                 await self._job_info_client.put_status(
                     job_id,
                     JobStatus.FAILED,
+                    expected_attempt=expected_attempt,
                     jobinfo_replace_kwargs={
                         "runtime_env": {
                             "attributes": request_attributes,
@@ -1769,9 +1808,10 @@ class WorkerRequestHandler:
                 self.logger.info(
                     f"[lifecycle] Recording RUNNING status for job {job_id}"
                 )
-                await self._job_info_client.put_status(
+                recorded = await self._job_info_client.put_status(
                     job_id,
                     JobStatus.RUNNING,
+                    expected_attempt=get_job_attempt(run_owner, run_attempt_id),
                     jobinfo_replace_kwargs={
                         "runtime_env": {
                             # "params": params,
@@ -1779,14 +1819,23 @@ class WorkerRequestHandler:
                         }
                     },
                 )
-                scheduler_trace(
-                    "executor_running_recorded",
-                    job_id=job_id,
-                    dag_id=dag_id,
-                    deployment=self._deployment,
-                )
             except Exception as e:
                 self.logger.error(f"Error recording job status RUNNING {job_id} : {e}")
+                return
+            if scheduler_managed and recorded is None:
+                self._sem_untrack(job_id, expected_attempt=(run_owner, run_attempt_id))
+                self._schedule_deployment_ready_after_terminal(
+                    job_id, dag_id, "stale_attempt"
+                )
+                raise RuntimeError(
+                    f"Run attempt {run_attempt_id} is no longer active for job {job_id}"
+                )
+            scheduler_trace(
+                "executor_running_recorded",
+                job_id=job_id,
+                dag_id=dag_id,
+                deployment=self._deployment,
+            )
 
     async def _record_successful_job(
         self,
@@ -1794,10 +1843,23 @@ class WorkerRequestHandler:
         requests: List["DataRequest"],
         metadata_attributes: Optional[Dict],
         return_data: Any = None,
+        *,
+        expected_attempt: tuple[str, str] | None = None,
     ):
         if self.is_dry_run(requests):
             self.logger.debug(
                 f"Dry run mode - skipping job success recording for {job_id}"
+            )
+            return
+        try:
+            output = self._job_output(return_data)
+        except ValueError as exc:
+            await self._record_failed_job(
+                job_id,
+                requests,
+                exc,
+                metadata_attributes,
+                expected_attempt=expected_attempt,
             )
             return
         dag_id = metadata_attributes.get("dag_id") if metadata_attributes else None
@@ -1815,7 +1877,9 @@ class WorkerRequestHandler:
             deployment=self._deployment,
             terminal_status=JobStatus.SUCCEEDED.value,
         )
-        release_result = self._sem_untrack(job_id, release=True)
+        release_result = self._sem_untrack(
+            job_id, release=True, expected_attempt=expected_attempt
+        )
         release_fields = _semaphore_release_trace_fields(release_result)
         scheduler_trace(
             (
@@ -1844,7 +1908,9 @@ class WorkerRequestHandler:
                     status=JobStatus.SUCCEEDED.value,
                 )
                 runtime_env = {'attributes': request_attributes}
-                if isinstance(return_data, DocumentArray):
+                if output is not None:
+                    runtime_env["job_output"] = output
+                elif isinstance(return_data, DocumentArray):
                     runtime_env['output'] = json.loads(return_data.to_json())
                 elif isinstance(return_data, (dict, list)):
                     reference = (
@@ -1862,7 +1928,8 @@ class WorkerRequestHandler:
                 await self._job_info_client.put_status(
                     job_id,
                     JobStatus.SUCCEEDED,
-                    jobinfo_replace_kwargs={'runtime_env': runtime_env},
+                    expected_attempt=expected_attempt,
+                    jobinfo_replace_kwargs={"runtime_env": runtime_env},
                 )
                 scheduler_trace(
                     "executor_success_recorded",
@@ -2527,6 +2594,8 @@ class WorkerRequestHandler:
         self,
         job_id: str,
         release: bool = True,
+        *,
+        expected_attempt: tuple[str, str] | None = None,
     ) -> SemaphoreReleaseResult:
         with self._sem_ticket_lock:
             meta = self._active_sem_tickets.get(job_id)
@@ -2539,6 +2608,13 @@ class WorkerRequestHandler:
                     success=False,
                     reason="not_tracked",
                     attempts=0,
+                )
+            if (
+                expected_attempt is not None
+                and meta.get("run_attempt_id") != expected_attempt[1]
+            ):
+                return SemaphoreReleaseResult(
+                    success=False, reason="stale_attempt", attempts=0
                 )
             if not release:
                 self._active_sem_tickets.pop(job_id, None)

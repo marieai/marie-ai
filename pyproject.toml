@@ -167,7 +167,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-agent-reviews = ["PyJWT[crypto]>=2.13.0,<3"]
 agent-a2a-server = ["strands-agents[a2a]>=1.69.0,<2"]
 cu130 = [
     "vllm==0.23.1rc1.dev737+g11840796b",

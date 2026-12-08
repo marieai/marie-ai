@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import re
 import select
-import shutil
 import socket
 from pathlib import Path
 
@@ -76,17 +75,11 @@ def main() -> None:
     runner = JailedRunner(Path('/assets'), state, 'marie-test', 30000, 30000)
     group = Path('/sys/fs/cgroup/marie-test') / key
     jail = state / 'jails' / 'firecracker' / key
-    # The input arrives as a read-only virtio block device. Production takes
-    # a regular fd from the worker, so hand the runner a private copy.
-    image = state / 'input.ext4'
-    with Path('/dev/vdc').open('rb') as source, image.open('xb') as dest:
-        shutil.copyfileobj(source, dest)
     with (
-        image.open('rb') as drive,
         open('/dev/vport0p1', 'r+b', buffering=0) as port,
         open('/dev/vport0p2', 'rb', buffering=0) as release,
     ):
-        with runner.open(key, 0, seconds, drive.fileno()) as guest:
+        with runner.open(key, 0, seconds, None) as guest:
             check_live_vmm(group, jail)
             port.write(b'JAILED\n')
             try:

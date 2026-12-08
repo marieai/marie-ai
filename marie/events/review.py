@@ -61,12 +61,16 @@ async def admit_review(pool, delivery_id, binding, event, payload, workspace_id)
             )
             if not existing:
                 job = await conn.fetchval(
-                    """SELECT 1 FROM marie_scheduler.job WHERE id=%s AND dag_id=%s AND state='completed'
-                       AND output @> (%s::jsonb - 'job_id' - 'dag_id')
-                       AND data->'metadata'->>'organization_id'=%s
-                       AND data->'metadata'->>'tenant_id'=%s
-                       AND (%s::text IS NULL OR data->'metadata'->>'workspace_id'=%s)
-                       FOR SHARE""",
+                    """SELECT 1 FROM marie_scheduler.job j
+                       CROSS JOIN LATERAL (SELECT COALESCE(j.data->'hitl_scope',
+                           CASE WHEN j.data ? 'event_binding'
+                                  OR j.data ?& ARRAY['event_source_registration_id','event_credential_id']
+                                THEN j.data->'metadata' END) AS scope) trusted
+                       WHERE j.id=%s AND j.dag_id=%s AND j.state='completed'
+                         AND j.output @> (%s::jsonb - 'job_id' - 'dag_id')
+                         AND trusted.scope->>'organization_id'=%s AND trusted.scope->>'tenant_id'=%s
+                         AND (%s::text IS NULL OR trusted.scope->>'workspace_id'=%s)
+                       FOR SHARE OF j""",
                     job_id,
                     dag_id,
                     Jsonb(payload, dumps=dumps),

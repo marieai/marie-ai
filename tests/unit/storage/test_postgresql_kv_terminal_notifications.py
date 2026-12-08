@@ -234,3 +234,25 @@ async def test_close_releases_sync_and_async_pools() -> None:
     assert storage._closed is True
     assert pool.closed is True
     assert storage.postgreSQL_pool.closed is True
+
+
+def test_notification_announces_only_presence_of_serialized_job_output() -> None:
+    from marie.job.common import JobInfo, JobStatus
+
+    info = JobInfo(
+        JobStatus.SUCCEEDED,
+        'executor://run',
+        runtime_env={'job_output': {'private': True}},
+    )
+    notification = _terminal_job_notification(
+        KV_NAMESPACE_JOB.decode(),
+        f'{JOB_INFO_KEY_PREFIX}job',
+        json.dumps(info.to_json()),
+    )
+    assert notification == {
+        'job_id': 'job',
+        'status': 'SUCCEEDED',
+        'run_owner': None,
+        'run_attempt_id': None,
+        'has_job_output': True,
+    }

@@ -1562,14 +1562,6 @@ class MarieServerGateway(CompositeServer):
                     submit_workflow=self._submit_event_workflow,
                 )
 
-            review_config = self.args.get('agent_reviews') or {}
-            if review_config.get('enabled') is True:
-                from marie.api.routes.agent_reviews import register_agent_review_routes
-
-                register_agent_review_routes(
-                    app, review_config, lambda: self.job_scheduler.repository._pool
-                )
-
             return app
 
         marie.helper.extend_rest_interface = _extend_rest_function
@@ -1922,6 +1914,7 @@ class MarieServerGateway(CompositeServer):
             return self.error_response(exc.category, None, silence_exceptions)
 
         reserved = {
+            'hitl_scope',
             'event_credential_id',
             'event_source_registration_id',
             'event_binding',
@@ -1934,6 +1927,17 @@ class MarieServerGateway(CompositeServer):
                 'registration_id'
             ]
         api_key = message["api_key"]
+        review_scope = (
+            {
+                key: event_registration[key]
+                for key in ('organization_id', 'tenant_id', 'workspace_id')
+                if event_registration.get(key)
+            }
+            if event_registration
+            else APIKeyManager.hitl_scope(api_key)
+        )
+        if review_scope:
+            message['hitl_scope'] = review_scope
 
         now = datetime.now(timezone.utc)
         submission_model = JobSubmissionModel(**message)

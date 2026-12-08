@@ -125,7 +125,7 @@ class GatewayJobDistributor(JobDistributor):
                 if node["endpoint"] == ep:
                     found = True
                     break
-            if not found and target != 'firecracker_agent_executor':
+            if not found:
                 for node in nodes:
                     if node["endpoint"] == __default_endpoint__:
                         ep = __default_endpoint__

@@ -14,8 +14,7 @@ FROM {schema}.dag d
 WHERE d.state IN ('created', 'active')
   AND d.id IN (SELECT DISTINCT j.dag_id
                FROM {schema}.job j
-               WHERE j.state IN ('created', 'retry')
-                 AND j.policy IS DISTINCT FROM 'durable_invoice_review')
+               WHERE j.state IN ('created', 'retry'))
   AND NOT EXISTS (
       SELECT 1
       FROM {schema}.job blocker

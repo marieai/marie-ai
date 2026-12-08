@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 
+from dotenv import load_dotenv
 from marie.agent import Agent, openai_model
 from marie.agent.tools.filesystem import FileWriteTool
 from strands.types.interrupt import InterruptResponseContent
@@ -12,6 +13,7 @@ from strands.vended_interventions.hitl import HumanInTheLoop
 
 
 def main() -> None:
+    load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=os.getenv("OPENAI_MODEL", "gpt-4o-mini"))
     parser.add_argument(

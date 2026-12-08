@@ -1,0 +1,14 @@
+apiVersion: marie.ai/v1alpha1
+kind: ExtensionPackage
+metadata:
+  id: ext.marie.invoice-note
+  author: marie
+  name: invoice-note
+  version: 1.0.0
+runtime:
+  type: python_source
+  language: python
+  version: "3.12"
+  entrypoint: main
+runtimePolicy:
+  networkPolicy: none

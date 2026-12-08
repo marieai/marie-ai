@@ -13,7 +13,7 @@ from marie.storage.database.postgres_pool import AsyncPostgresConnection
 
 
 @asynccontextmanager
-async def owned_database() -> (
+async def owned_database(*, install_schema: bool = True) -> (
     AsyncIterator[tuple[JobRepository, AsyncPostgresConnection, dict]]
 ):
     port = os.environ.get("MARIE_SCHEDULER_SQL_TEST_POSTGRES_PORT")
@@ -66,7 +66,8 @@ async def owned_database() -> (
                     database=database,
                 )
                 repository = JobRepository(config=config, pool=Pool())
-                await repository.create_tables()
+                if install_schema:
+                    await repository.create_tables()
                 yield repository, conn, config
         finally:
             await admin.execute(

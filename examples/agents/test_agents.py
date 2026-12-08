@@ -26,6 +26,10 @@ import os
 import sys
 from typing import List, Optional
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 # Test cases for each example
 TEST_CASES = {
     "agent_simple": {

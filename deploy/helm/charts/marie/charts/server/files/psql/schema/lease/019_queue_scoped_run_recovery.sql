@@ -35,7 +35,6 @@ AS $$
     j.run_lease_expires_at
   FROM {schema}.job j
   WHERE j.state = 'active'
-    AND j.policy IS DISTINCT FROM 'durable_invoice_review'
     AND (_queue_names IS NULL OR (
         array_ndims(_queue_names) = 1
         AND cardinality(_queue_names) > 0

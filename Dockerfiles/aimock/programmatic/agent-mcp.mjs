@@ -122,4 +122,26 @@ server.addFixture({
   }),
 });
 server.onToolResult(reviewNoteId, (request) => ({ content: toolResultText(request) }));
+const preference = "I prefer my invoice summaries in euros.";
+const memory = "Prefers invoice summaries in euros.";
+server.addFixture({
+  match: { endpoint: "embedding", model: "memory-embedding" },
+  response: { embedding: [1, 0, 0] },
+});
+server.addFixture({
+  match: { model: "memory-demo", responseFormat: "json_object" },
+  response: (request) => ({
+    content: JSON.stringify({ memory: toolResultText(request).includes(preference) ? [{ text: memory }] : [] }),
+  }),
+});
+server.addFixture({
+  match: { model: "memory-demo", userMessage: preference },
+  response: { content: "Preference noted." },
+});
+server.addFixture({
+  match: { model: "memory-demo", userMessage: "Which currency do I prefer for invoice summaries?" },
+  response: (request) => ({
+    content: JSON.stringify(request.messages).includes(memory) ? "Euros." : "Unknown.",
+  }),
+});
 console.log(`AIMock model and MCP server listening at ${await server.start()}`);

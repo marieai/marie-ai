@@ -318,7 +318,7 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
         "INSERT INTO marie_scheduler.job(id,dag_id,name,data,state,output) VALUES (%s,%s,'checks',%s,'completed',%s)",
         job,
         dag,
-        Jsonb({'metadata': {'organization_id': str(ORG), 'tenant_id': str(TENANT)}}),
+        Jsonb({'hitl_scope': {'organization_id': str(ORG), 'tenant_id': str(TENANT)}}),
         Jsonb({'document_id': 'd17', 'document_revision': 7}),
     )
     scope = {'organization_id': str(ORG), 'tenant_id': str(TENANT)}
@@ -404,6 +404,22 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
         assert row['rule_id'] == str(review_rule['id']) or str(row['rule_id']) == str(
             review_rule['id']
         )
+        if decision == 'approve':
+            # Native jobs admitted on next retain trusted event markers across this upgrade.
+            await pool.execute(
+                "UPDATE marie_scheduler.job SET data=%s WHERE id=%s",
+                Jsonb({'metadata': scope}),
+                job,
+            )
+            with pytest.raises(TargetRejected, match='Producing job unavailable'):
+                await dispatch(
+                    row['id'], row['target'], row['event'], row['input'], **scope
+                )
+            await pool.execute(
+                "UPDATE marie_scheduler.job SET data=%s WHERE id=%s",
+                Jsonb({'metadata': scope, 'event_binding': 'producer'}),
+                job,
+            )
         await router.deliver(row)
         receipt = await pool.fetchval(
             'SELECT receipt FROM marie_scheduler.event_delivery WHERE id=%s',
@@ -460,6 +476,7 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
         else:
             approved = await router.claim()
             assert approved['event']['data']['review_id'] == str(review)
+            assert approved['event']['data']['binding'] == 'review'
             with pytest.raises(TargetRejected):
                 await dispatch(
                     approved['id'],

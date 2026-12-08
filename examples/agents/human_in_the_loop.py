@@ -6,13 +6,10 @@ import argparse
 import json
 from pathlib import Path
 
+from dotenv import load_dotenv
+from marie.agent.cli import create_model
 from strands import Agent, tool
 from strands.vended_interventions.hitl import HumanInTheLoop
-
-if __package__:
-    from .utils import create_model
-else:
-    from utils import create_model
 
 
 @tool
@@ -25,6 +22,7 @@ def record_review_note(document_id: str, note: str) -> str:
 
 
 def main() -> None:
+    load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", help="OpenAI-compatible model ID")
     parser.add_argument(

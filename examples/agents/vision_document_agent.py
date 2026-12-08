@@ -33,6 +33,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import requests
+from dotenv import load_dotenv
+from marie.agent.cli import create_model, file_prompt, print_turn
 from marie.agent.patterns.document_patterns import (
     categorize_document_task,
     get_pattern_for_category,
@@ -40,10 +42,7 @@ from marie.agent.patterns.document_patterns import (
 )
 from strands import Agent, tool
 
-if __package__:
-    from .utils import create_model, file_prompt, print_turn
-else:
-    from utils import create_model, file_prompt, print_turn
+load_dotenv()
 
 
 # =============================================================================

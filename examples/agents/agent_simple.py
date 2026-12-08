@@ -61,13 +61,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from dotenv import load_dotenv
+from marie.agent.cli import create_model, file_prompt, print_turn
 from marie.agent.tools.base import AgentTool, ToolMetadata, ToolOutput
 from strands import Agent, tool
 
-if __package__:
-    from .utils import create_model, file_prompt, print_turn
-else:
-    from utils import create_model, file_prompt, print_turn
+load_dotenv()
 
 
 # =============================================================================

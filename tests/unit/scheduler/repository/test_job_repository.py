@@ -378,6 +378,8 @@ async def test_create_tables_includes_gateway_runtime_tables() -> None:
     assert "CREATE OR REPLACE FUNCTION marie_scheduler.event_bus_publish(" in schema_query
     # Scheduling runs against the pg_cron coordinator after schema provisioning.
     assert "cron.schedule_in_database(" not in schema_query
+    assert "CREATE TABLE IF NOT EXISTS marie_scheduler.invoice_" not in schema_query
+    assert "CREATE OR REPLACE FUNCTION marie_scheduler.cancel_external_workflow" not in schema_query
     assert "cron.schedule(" not in schema_query
 
 

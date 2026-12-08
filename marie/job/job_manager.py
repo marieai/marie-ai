@@ -13,6 +13,7 @@ from marie.job.common import (
     JobInfo,
     JobInfoStorageClient,
     JobStatus,
+    get_job_attempt,
 )
 from marie.job.desired_state_executor import DesiredStateExecutor
 from marie.job.event_publisher import EventPublisher
@@ -182,8 +183,8 @@ class JobManager:
             run_owner,
             run_attempt_id,
             'postgres_notify',
+            has_job_output=payload.get('has_job_output') is True,
         )
-        self._committed_terminal_events[job_id] = (status, run_attempt_id)
 
     async def _publish_terminal_event(
         self,
@@ -192,6 +193,8 @@ class JobManager:
         run_owner: Optional[str],
         run_attempt_id: Optional[str],
         source: str,
+        *,
+        has_job_output: bool = False,
     ) -> bool:
         signature = (status, run_attempt_id)
         if self._published_terminal_events.get(job_id) == signature:
@@ -217,6 +220,22 @@ class JobManager:
                     error = current_info.runtime_env.get('error')
                     if isinstance(error, dict):
                         jobinfo_replace_kwargs = {'runtime_env': {'error': dict(error)}}
+            elif status == JobStatus.SUCCEEDED and has_job_output:
+                info = await self._job_info_client.get_info(job_id)
+                if not (
+                    info
+                    and info.status == status
+                    and info.run_owner == run_owner
+                    and info.run_attempt_id == run_attempt_id
+                    and isinstance(info.runtime_env, dict)
+                    and isinstance(info.runtime_env.get('job_output'), dict)
+                ):
+                    raise ValueError(
+                        'Cannot publish output for a superseded or missing attempt'
+                    )
+                jobinfo_replace_kwargs = {
+                    'runtime_env': {'job_output': info.runtime_env['job_output']}
+                }
             await self.event_publisher.publish(
                 status,
                 {
@@ -244,8 +263,7 @@ class JobManager:
             run_attempt_id=run_attempt_id,
             source=source,
         )
-        if source == 'job_info_proxy':
-            self._committed_terminal_events[job_id] = signature
+        self._committed_terminal_events[job_id] = signature
         asyncio.get_running_loop().call_later(
             60.0,
             self._forget_terminal_publication,
@@ -344,6 +362,11 @@ class JobManager:
                 DEFAULT_JOB_START_TIMEOUT_SECONDS,
             )
         )
+        expected_attempt = (
+            get_job_attempt(initial_job_info.run_owner, initial_job_info.run_attempt_id)
+            if initial_job_info
+            else None
+        )
         is_alive = True
 
         while is_alive:
@@ -358,6 +381,13 @@ class JobManager:
                         job_info = await self._job_info_client.get_info(job_id)
                     else:
                         observation_source = 'fresh_submission'
+                    if (
+                        job_info
+                        and expected_attempt
+                        and (job_info.run_owner, job_info.run_attempt_id)
+                        != expected_attempt
+                    ):
+                        return
                     job_status = job_info.status if job_info is not None else None
                 if job_status is None:
                     self.logger.warning(
@@ -429,6 +459,7 @@ class JobManager:
                         await self._job_info_client.put_status(
                             job_id,
                             JobStatus.FAILED,
+                            expected_attempt=expected_attempt,
                             message=err_msg,
                         )
                         is_alive = False
@@ -454,6 +485,7 @@ class JobManager:
                         await self._job_info_client.put_status(
                             job_id,
                             JobStatus.FAILED,
+                            expected_attempt=expected_attempt,
                             message=(
                                 "Unexpected error occurred: "
                                 "failed to get job supervisor."
@@ -512,6 +544,7 @@ class JobManager:
                     await self._job_info_client.put_status(
                         job_id,
                         JobStatus.FAILED,
+                        expected_attempt=expected_attempt,
                         message=job_error_message,
                     )
                 else:
@@ -523,6 +556,7 @@ class JobManager:
                     await self._job_info_client.put_status(
                         job_id,
                         job_status,
+                        expected_attempt=expected_attempt,
                         message=job_error_message,
                     )
 
@@ -675,6 +709,7 @@ class JobManager:
                 submission_id,
                 JobStatus.FAILED,
                 message=f"Failed to start Job Supervisor actor: {e}.",
+                expected_attempt=get_job_attempt(run_owner, run_attempt_id),
             )
 
         return submission_id

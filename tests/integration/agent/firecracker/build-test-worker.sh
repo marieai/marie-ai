@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a disposable x86_64 worker disk for the jailed DAG acceptance test.
+# Build a disposable x86_64 worker disk for the generic text registration acceptance test.
 set -euo pipefail
 assets=$(realpath "${1:?usage: build-test-worker.sh ASSETS NEW_WORKER_DISK [KERNEL_RELEASE]}")
 disk=$(realpath -m "${2:?missing output disk}")
@@ -52,7 +52,7 @@ while read -r op path _; do
 done < "$stage/modules"
 cp "$here/worker-init.sh" "$root/init"
 chmod 755 "$root/init"
-# Include writable space for a second jailed kernel/rootfs and both input copies.
+# Include writable space for a second jailed kernel and rootfs.
 bytes=$(du -sb "$root" | cut -f1)
 truncate -s "$((bytes * 2 + 96 * 1024 * 1024))" "$stage/worker.ext4"
 mkfs.ext4 -q -F -d "$root" "$stage/worker.ext4"

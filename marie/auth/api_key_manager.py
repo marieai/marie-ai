@@ -1,6 +1,7 @@
 import re
 import secrets
 from typing import Any, Dict, Optional
+from uuid import UUID
 
 from marie.logging_core.predefined import default_logger as logger
 
@@ -121,12 +122,20 @@ class APIKeyManager:
             )
         ):
             raise ValueError('Event management requires a deployment service key')
+        review_scope = None
+        if key_conf.get('organization_id') and key_conf.get('tenant_id'):
+            review_scope = {
+                field: str(UUID(str(key_conf[field])))
+                for field in ('organization_id', 'tenant_id', 'workspace_id')
+                if key_conf.get(field)
+            }
         cls._keys[key_conf["api_key"]] = {
             "name": key_conf["name"],
             "api_key": key_conf["api_key"],
             "enabled": enabled,
             "scopes": tuple(scopes),
             "allowed_fabrics": tuple(fabrics),
+            "hitl_scope": review_scope,
         }
 
     @classmethod
@@ -157,6 +166,12 @@ class APIKeyManager:
             and 'runtime-routing-admin' in policy.get('scopes', ())
             and fabric_id in policy.get('allowed_fabrics', ())
         )
+
+    @classmethod
+    def hitl_scope(cls, key: str) -> dict[str, str] | None:
+        if cls.is_valid(key):
+            return cls._keys[key].get('hitl_scope')
+        return None
 
     @classmethod
     def key_name(cls, key: str) -> str | None:

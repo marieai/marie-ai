@@ -125,7 +125,7 @@ A successful fenced node transition and the projected event commit in the same t
 
 ## Human review and agents
 
-Register a `human_review` target with a Studio `assigned_user_id` and `title`. Map the committed `document_id`, integer `document_revision`, `dag_id` and `job_id` to the target. Include the reviewed fields and durable references in the producing node's completion output. Marie verifies the active reviewer membership, producing job ownership and values against that output before writing an approval request to `marie_studio.hitl_request`. The delivery receipt includes `review_id`. This requires the Studio review and membership tables in the scheduler database.
+Register a `human_review` target with a Studio `assigned_user_id` and `title`. Map the committed `document_id`, integer `document_revision`, `dag_id` and `job_id` to the target. Return the reviewed fields and durable references in the producing executor's explicit `job_output` object. The scheduler persists that object with the successful attempt. Marie verifies the active reviewer membership, producing job ownership and values against that output before writing an approval request to `marie_studio.hitl_request`. A producing job inherits review scope from its authenticated event registration or scoped gateway credential. Jobs submitted on the previous event-bus revision retain the scope of their original event admission. The delivery receipt includes `review_id`. This requires the Studio review and membership tables in the scheduler database.
 
 Register an `agent` with `queue`, `fabric_group_id`, a versioned `agent_ref` such as `field-suggestion@v2` and a matching `revision` of `v2`. Configure that exact route on the agent executor and pin its deployment artifact. The dispatcher submits an `agent_executor://agent/run` node with the delivery ID as its idempotency key. The scheduler receipt confirms admission. The agent runtime executes the tools and manages subsequent retries.
 
@@ -135,7 +135,7 @@ For an agent requiring human approval, set `approval_binding` to the registered 
 SELECT marie_scheduler.install_event_review_completion();
 ```
 
-Subscribe to `ai.marie.review.completed.v1` from `urn:marie:review:<organization UUID>:<tenant UUID>` with `data.decision` matching `approve`. Map `$.data` to the agent. The completion trigger checks the original delivery and receipt, current assignee and membership, final Studio response and immutable review payload. The agent adapter checks the evidence and document revision again before admission. Retain the delivery and ownership evidence for the lifetime of the review.
+Subscribe to `ai.marie.review.completed.v1` from `urn:marie:review:<organization UUID>:<tenant UUID>` with `data.decision` matching `approve` and `data.binding` matching the review alias. Map `$.data` to the agent. The completion trigger checks the original delivery and receipt, current assignee and membership, final Studio response and immutable review payload. The agent adapter checks the evidence and document revision again before admission. Retain the delivery and ownership evidence for the lifetime of the review.
 
 ## Register incoming and outgoing webhooks
 

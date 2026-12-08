@@ -26,7 +26,7 @@ os.setgroups([])
 os.setgid(65534)
 os.setuid(65534)
 os.chdir('/mnt/work')
-os.execve('/usr/local/bin/python3.12', ['/usr/local/bin/python3.12', '/opt/guest/guest.py'], {
+os.execve('/usr/local/bin/python3.12', ['/usr/local/bin/python3.12', '/opt/guest/entrypoint.py'], {
     'HOME': '/mnt/work', 'TMPDIR': '/tmp', 'PYTHONPATH': '/opt/wheels',
     'PYTHONDONTWRITEBYTECODE': '1', 'PYTHON_DOTENV_DISABLED': '1',
     'OTEL_SDK_DISABLED': 'true', 'AWS_EC2_METADATA_DISABLED': 'true',

@@ -162,3 +162,58 @@ async def test_record_failed_job_without_exception_publishes_error_details(
     assert runtime_env["error"]["type"] == expected_type
     assert runtime_env["error"]["message"] == expected_message
     assert runtime_env["error"]["filename"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    'output',
+    [
+        None,
+        [],
+        {'synced': True},
+        {'on_complete': {}},
+        {'text': 'é' * (128 * 1024)},
+        {'nan': float('nan')},
+    ],
+)
+def test_explicit_job_output_must_fit_the_scheduler_json_contract(output) -> None:
+    with pytest.raises(ValueError):
+        WorkerRequestHandler._job_output({'job_output': output})
+
+
+async def test_explicit_job_output_keeps_private_siblings_out_of_history() -> None:
+    handler = object.__new__(WorkerRequestHandler)
+    handler.logger = MarieLogger('test-explicit-output')
+    handler._deployment = 'worker-one'
+    handler._job_info_client = RecordingJobInfoClient()
+    handler._sem_untrack = lambda *_args, **_kwargs: True
+    handler._request_attributes = lambda _requests: {}
+    handler._schedule_deployment_ready_after_terminal = lambda **_kwargs: None
+    handler.is_dry_run = lambda _requests: False
+    await handler._record_successful_job(
+        'job',
+        [],
+        {},
+        return_data={
+            'job_output': {'record_id': '123'},
+            'private': 'example text',
+        },
+    )
+    assert handler._job_info_client.stored['job'].runtime_env == {
+        'attributes': {},
+        'job_output': {'record_id': '123'},
+    }
+
+
+@pytest.mark.skipif(not docarray_v2, reason='Typed documents require docarray v2')
+def test_multiple_documents_cannot_fall_back_to_persisting_explicit_output() -> None:
+    from docarray import BaseDoc
+
+    class ReturnedDoc(BaseDoc):
+        job_output: dict | None = None
+        text: str = ''
+
+    docs = DocumentArray[ReturnedDoc](
+        [ReturnedDoc(), ReturnedDoc(job_output={}, text='private')]
+    )
+    with pytest.raises(ValueError, match='single document'):
+        WorkerRequestHandler._job_output(docs)

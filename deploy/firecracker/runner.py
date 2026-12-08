@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-def vm_config(kernel: str, rootfs: str, invoice: str | None) -> dict:
+def vm_config(kernel: str, rootfs: str, input_drive: str | None) -> dict:
     drives = [
         {
             'drive_id': 'rootfs',
@@ -26,11 +26,11 @@ def vm_config(kernel: str, rootfs: str, invoice: str | None) -> dict:
             'is_read_only': True,
         }
     ]
-    if invoice is not None:
+    if input_drive is not None:
         drives.append(
             {
-                'drive_id': 'invoice',
-                'path_on_host': invoice,
+                'drive_id': 'input',
+                'path_on_host': input_drive,
                 'is_root_device': False,
                 'is_read_only': True,
             }

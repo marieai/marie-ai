@@ -130,7 +130,7 @@ class JailedRunner:
                 size = os.fstat(input_fd).st_size
                 if not 0 < size <= 16 * 1024 * 1024:
                     raise ValueError('invalid input image size')
-                with (root / 'invoice').open('xb') as dest:
+                with (root / 'input').open('xb') as dest:
                     offset = 0
                     while offset < size:
                         data = os.pread(input_fd, min(65536, size - offset), offset)
@@ -138,9 +138,9 @@ class JailedRunner:
                             raise ValueError('truncated input image')
                         dest.write(data)
                         offset += len(data)
-                (root / 'invoice').chmod(0o444)
+                (root / 'input').chmod(0o444)
             config = vm_config(
-                '/kernel', '/rootfs', '/invoice' if input_fd is not None else None
+                '/kernel', '/rootfs', '/input' if input_fd is not None else None
             )
             (root / 'config.json').write_text(json.dumps(config))
             (root / 'config.json').chmod(0o444)

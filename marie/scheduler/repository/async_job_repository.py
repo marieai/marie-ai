@@ -57,7 +57,7 @@ from marie.storage.submission.types import SubmissionDocument
 from marie.utils.scheduler_trace import scheduler_trace
 
 DEFAULT_SCHEMA = "marie_scheduler"
-SCHEDULER_SCHEMA_VERSION = 111
+SCHEDULER_SCHEMA_VERSION = 112
 
 _WORK_INFO_COLUMNS = (
     "id, name, priority, state, retry_limit, start_after, "
@@ -278,6 +278,22 @@ class AsyncJobRepository:
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(query, job_id)
         return self._record_to_work_info(row) if row else None
+
+    async def get_dependency_outputs(
+        self, dag_id: str, queue: str, dependencies: list[str]
+    ) -> dict[str, dict]:
+        if not dependencies:
+            return {}
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"""SELECT id, output FROM {DEFAULT_SCHEMA}.job
+                    WHERE dag_id = %s AND name = %s AND id = ANY(%s::uuid[])
+                      AND state = 'completed' AND output IS NOT NULL""",
+                dag_id,
+                queue,
+                dependencies,
+            )
+        return {str(job_id): output for job_id, output in rows}
 
     async def get_job_by_policy(self, ref_type: str, ref_id: str) -> Optional[WorkInfo]:
         query = f"""

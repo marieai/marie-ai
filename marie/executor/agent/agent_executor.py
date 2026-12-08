@@ -21,8 +21,6 @@ if TYPE_CHECKING:
     from marie.agent.memory import Mem0Store
     from strands.vended_plugins.skills import Skill
 
-    from marie.executor.agent.invoice_runtime import InvoiceRuntime
-
 from docarray import DocList
 from docarray.documents import TextDoc
 from marie.agent.guardrails.tool_hook import ToolGuardrails
@@ -37,7 +35,7 @@ from strands.vended_interventions.hitl import HumanInTheLoop
 
 from marie.api import AssetKeyDoc
 from marie.constants import DEFAULT_DAEMON_ADDR
-from marie.executor.agent.config import AgentConfig
+from marie.executor.agent.config import AgentConfig, FirecrackerConfig
 from marie.executor.agent.conversation import (
     ConversationStore,
     Scope,
@@ -56,8 +54,15 @@ from marie.executor.marie_executor import MarieExecutor
 from marie.logging_core.logger import MarieLogger
 from marie.plugins.embedded import EmbeddedPlugins
 from marie.runtime import requests
+from marie.serve.executors import __dry_run_endpoint__
 
 logger = MarieLogger("marie.executor.agent.agent_executor")
+
+
+class AgentPluginResultDoc(TextDoc):
+    """Plugin response with an optional projection for scheduler job history."""
+
+    job_output: dict[str, Any] | None = None
 
 
 class AgentResponseDoc(TextDoc):
@@ -120,9 +125,9 @@ class AgentExecutor(MarieExecutor):
         plugins: list[dict[str, Any]] | None = None,
         agent_routes: dict[str, dict[str, Any] | AgentPluginRoute] | None = None,
         plugin_daemon_addr: str = DEFAULT_DAEMON_ADDR,
-        invoice_runtime: "InvoiceRuntime | None" = None,
         model: Model | None = None,
         review_tool_call: Callable[[str], Awaitable[bool]] | str | None = None,
+        firecracker: dict[str, Any] | FirecrackerConfig | None = None,
         **kwargs: Any,
     ):
         """Initialize the AgentExecutor.
@@ -130,6 +135,7 @@ class AgentExecutor(MarieExecutor):
         Args:
             backend: OpenAI-compatible provider for existing YAML deployments
             backend_config: OpenAI inference and execution limit settings
+            firecracker: Signed image and node supervisor configuration for scheduled text tasks
             model: Optional native Strands model supplied by the deployment
             review_tool_call: Async reviewer callable, or its module:function deployment path
             tools: List of tool names, configs, or instances
@@ -152,11 +158,12 @@ class AgentExecutor(MarieExecutor):
                 **config.llm.model_dump(exclude_none=True),
                 "max_iterations": config.max_iterations,
             }
+            if config.firecracker is not None:
+                firecracker = config.firecracker
             tools = config.get_tool_list()
             system_message = config.system_message
 
         # Guardrail configuration is resolved after tool registration.
-        self._invoice_runtime = invoice_runtime
         self._config = config
         self._skills: dict[str, Skill] = {}
 
@@ -200,6 +207,67 @@ class AgentExecutor(MarieExecutor):
             raise ValueError(
                 f"Unsupported executor backend_config options: {sorted(unknown)}"
             )
+        self._execute_task = self._execute_local_task
+        self._firecracker = None
+        if firecracker is not None:
+            from marie.executor.agent.firecracker import FirecrackerExecution
+
+            allowed_routes = {'/agent/execute', '/status', __dry_run_endpoint__}
+            canonical = AgentExecutor.requests_by_class['AgentExecutor']
+            for route in allowed_routes:
+                if (
+                    route not in self.requests
+                    or self.requests[route].fn is not canonical[route].fn
+                ):
+                    raise ValueError(
+                        'Firecracker execution and health routes cannot be remapped'
+                    )
+            for route in self.requests.keys() - allowed_routes:
+                del self.requests[route]
+            if (
+                plugins
+                or agent_routes
+                or tools
+                or model is not None
+                or review_tool_call is not None
+            ):
+                raise ValueError(
+                    'Firecracker text workers require the signed model and cannot host tools or plugin routes'
+                )
+            if getattr(self, 'dynamic_batching', {}):
+                raise ValueError(
+                    'Firecracker workers require one request per scheduler attempt and cannot batch tasks'
+                )
+            if config is not None:
+                self._validate_isolated_config(config)
+            isolation = FirecrackerConfig.model_validate(firecracker)
+            self._firecracker = FirecrackerExecution(
+                isolation,
+                self._backend_config.get("api_key") or os.getenv("OPENAI_API_KEY"),
+                self._backend_config.get("temperature"),
+            )
+            fixed = {
+                'model': self._firecracker.profile['model'],
+                'max_tokens': isolation.max_tokens,
+                'timeout_seconds': isolation.timeout_seconds,
+                'max_retries': 0,
+                'stream': False,
+            }
+            for key, value in fixed.items():
+                if key in self._backend_config and self._backend_config[key] != value:
+                    raise ValueError(
+                        f'Firecracker deployment conflicts with backend_config.{key}'
+                    )
+            base_url = self._backend_config.get('base_url')
+            if (
+                base_url
+                and base_url.rstrip('/') + '/chat/completions'
+                != self._firecracker.profile['model_url']
+            ):
+                raise ValueError(
+                    'Firecracker deployment conflicts with backend_config.base_url'
+                )
+            self._execute_task = self._execute_isolated_task
         self._system_message = system_message
         self._tool_specs = tools or []
 
@@ -244,6 +312,18 @@ class AgentExecutor(MarieExecutor):
         self._after_chain: Optional["GuardrailChain"] = None
         self._tool_call_chain: Optional["GuardrailChain"] = None
 
+    @staticmethod
+    def _validate_isolated_config(config: AgentConfig) -> None:
+        if (
+            config.mem0.enabled
+            or config.mcp.enabled
+            or ('skills' in config.model_fields_set and config.skills.enabled)
+            or (config.guardrails and config.guardrails.tool_call)
+        ):
+            raise ValueError(
+                'Firecracker text workers cannot host local memory, MCP, skills or tool guardrails'
+            )
+
     def _preflight_plugins(self) -> None:
         """Start the plugin daemon at boot so a misconfiguration is reported
         here rather than on the first request. Failures are logged, never raised."""
@@ -284,7 +364,7 @@ class AgentExecutor(MarieExecutor):
                     else None
                 )
             skills = self._config.skills
-            if skills.enabled:
+            if skills.enabled and self._firecracker is None:
                 from strands.vended_plugins.skills import Skill
 
                 paths = [Path(path) for path in skills.skill_paths]
@@ -451,44 +531,6 @@ class AgentExecutor(MarieExecutor):
             )
         }
 
-    def _invoice_job(self, parameters: dict[str, Any]) -> str:
-        if self._invoice_runtime is None:
-            raise ValueError(
-                "Invoice review requires the isolated scheduler deployment"
-            )
-        if set(parameters) != {"job_id"}:
-            raise ValueError("Invoice routes accept only the scheduler job ID")
-        return str(uuid.UUID(parameters["job_id"]))
-
-    @requests(on="/agent/invoice-review")
-    async def invoice_review_endpoint(
-        self, docs: DocList[AssetKeyDoc], parameters: dict[str, Any], **kwargs: Any
-    ) -> DocList[AgentResponseDoc]:
-        """Claim and run one isolated invoice segment on the dedicated scheduler."""
-        job_id = self._invoice_job(parameters)
-        outcome = await self._invoice_runtime.execute(job_id)
-        return DocList[AgentResponseDoc](
-            [
-                AgentResponseDoc(
-                    text=outcome.get("agent_text", ""),
-                    tags={
-                        key: value
-                        for key, value in outcome.items()
-                        if key != "agent_text"
-                    },
-                )
-            ]
-        )
-
-    @requests(on="/agent/consume-invoice-review")
-    async def invoice_consumer_endpoint(
-        self, docs: DocList[AssetKeyDoc], parameters: dict[str, Any], **kwargs: Any
-    ) -> DocList[AgentResponseDoc]:
-        """Consume a scheduler-verified invoice disposition."""
-        job_id = self._invoice_job(parameters)
-        outcome = await self._invoice_runtime.consume(job_id)
-        return DocList[AgentResponseDoc]([AgentResponseDoc(text="", tags=outcome)])
-
     @requests(on="/agent/execute-reviewed")
     async def execute_reviewed_endpoint(
         self,
@@ -532,7 +574,90 @@ class AgentExecutor(MarieExecutor):
         **kwargs: Any,
     ) -> DocList[AgentResponseDoc]:
         """Execute one stateless agent task for a workflow node."""
-        return await self._execute(docs, parameters or {})
+        return await self._execute_task(docs, parameters or {})
+
+    async def _execute_local_task(
+        self, docs: DocList[TextDoc], parameters: dict[str, Any]
+    ) -> DocList[AgentResponseDoc]:
+        if not docs and 'content_items' not in parameters:
+            payload = parameters.get('payload')
+            op_params = payload.get('op_params') if isinstance(payload, dict) else None
+            if isinstance(op_params, dict) and 'task' in op_params:
+                task = op_params['task']
+                if not isinstance(task, str) or not task.strip():
+                    raise ValueError(
+                        'Scheduled agent task requires a single nonempty text input'
+                    )
+                docs = DocList[TextDoc]([TextDoc(text=task)])
+                if parameters.get('job_id') and not parameters.get('execution_id'):
+                    parameters = {**parameters, 'execution_id': parameters['job_id']}
+        return await self._execute(docs, parameters)
+
+    async def _execute_isolated_task(
+        self, docs: DocList[TextDoc], parameters: dict[str, Any]
+    ) -> DocList[AgentResponseDoc]:
+        from marie.executor.agent.firecracker import bounded_text
+
+        payload = parameters.get('payload')
+        op_params = payload.get('op_params') if isinstance(payload, dict) else None
+        if (
+            docs
+            or not isinstance(op_params, dict)
+            or set(op_params) != {'task'}
+            or any(
+                key in parameters
+                for key in (
+                    'content_items',
+                    'output_schema',
+                    'structured_output_retries',
+                    'skill_name',
+                    'max_iterations',
+                    'timeout_seconds',
+                    'seed',
+                )
+            )
+        ):
+            raise ValueError(
+                'Firecracker currently supports stateless scheduled text tasks only'
+            )
+        submitted_task = bounded_text(op_params['task'])
+        docs = DocList[TextDoc]([TextDoc(text=submitted_task)])
+        self._ensure_initialized()
+        execution_id = self._required_execution_id(parameters, 'job_id')
+        prompt, before, blocked = await self._run_before_guardrails(
+            docs, execution_id, parameters
+        )
+        if blocked is not None:
+            return blocked
+        started = time.monotonic()
+        answer = await self._firecracker.execute(
+            '\n'.join(block['text'] for block in prompt),
+            self._system_message
+            or self._backend_config.get(
+                'system_message', 'You are a helpful assistant.'
+            ),
+            parameters,
+            submitted_task=submitted_task,
+        )
+        answer, after, status = await self._run_after_guardrails(
+            answer, execution_id, parameters, {'iterations': 1, 'tool_calls_count': 0}
+        )
+        return DocList[AgentResponseDoc](
+            [
+                AgentResponseDoc(
+                    text=answer,
+                    tags={
+                        'execution_id': execution_id,
+                        'status': status or 'completed',
+                        'iterations': 1,
+                        'tool_calls': 0,
+                        'structured_output_attempts': 1,
+                        'duration_ms': (time.monotonic() - started) * 1000,
+                        'guardrails': {'before': before, 'after': after},
+                    },
+                )
+            ]
+        )
 
     async def _execute(
         self,
@@ -661,7 +786,7 @@ class AgentExecutor(MarieExecutor):
         docs: DocList[AssetKeyDoc],
         parameters: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
-    ) -> DocList[TextDoc]:
+    ) -> DocList[AgentPluginResultDoc]:
         """Run one deployment-allowlisted agent application action."""
         parameters = parameters or {}
         request = self._agent_plugin_request(parameters)
@@ -728,9 +853,10 @@ class AgentExecutor(MarieExecutor):
             request_id=invocation.request_id,
             trace_id=invocation.trace_id,
         )
-        return DocList[TextDoc](
+        return DocList[AgentPluginResultDoc](
             [
-                TextDoc(
+                AgentPluginResultDoc(
+                    job_output=invocation.result.get("job_output"),
                     text=response.model_dump_json(),
                 )
             ]
@@ -1245,8 +1371,11 @@ class AgentExecutor(MarieExecutor):
         Returns:
             Configured AgentExecutor
         """
+        if config.firecracker is not None:
+            cls._validate_isolated_config(config)
         instance = cls(
             backend=config.backend,
+            firecracker=config.firecracker,
             backend_config={
                 **config.llm.model_dump(exclude_none=True),
                 "max_iterations": config.max_iterations,

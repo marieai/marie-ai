@@ -27,7 +27,7 @@ _T = TypeVar('_T')
 
 def _terminal_job_notification(
     namespace: str, key: str, value: str
-) -> dict[str, str | None] | None:
+) -> dict[str, str | bool | None] | None:
     if namespace != KV_NAMESPACE_JOB.decode() or not key.startswith(
         JOB_INFO_KEY_PREFIX
     ):
@@ -47,7 +47,19 @@ def _terminal_job_notification(
 
     run_owner = job_info.get('run_owner')
     run_attempt_id = job_info.get('run_attempt_id')
+    runtime_env = job_info.get('runtime_env')
+    if isinstance(job_info.get('runtime_env_json'), str):
+        try:
+            runtime_env = json.loads(job_info['runtime_env_json'])
+        except ValueError:
+            runtime_env = None
+    has_output = (
+        status == 'SUCCEEDED'
+        and isinstance(runtime_env, dict)
+        and isinstance(runtime_env.get('job_output'), dict)
+    )
     return {
+        **({'has_job_output': True} if has_output else {}),
         'job_id': job_id,
         'status': status,
         'run_owner': run_owner if isinstance(run_owner, str) else None,
@@ -237,6 +249,8 @@ class PostgreSQLKV(PostgresqlMixin, StorageArea):
         overwrite: bool,
         namespace: Optional[bytes],
         timeout: Optional[float] = None,
+        *,
+        expected_value: bytes | None = None,
     ) -> int:
         self.logger.debug(
             f"internal_kv_put: {key!r}, {namespace!r}, {overwrite}, {value!r}"
@@ -247,36 +261,39 @@ class PostgreSQLKV(PostgresqlMixin, StorageArea):
             namespace = b"DEFAULT"
 
         async def put(connection: AsyncPostgresConnection) -> int:
-            uid = uuid7str()
-            shard = 0
-
             ns = namespace.decode()
             k = key.decode()
             v = value.decode()
             terminal_notification = _terminal_job_notification(ns, k, v)
 
-            insert_q = f"""
-                INSERT INTO {self.qualified_table} (id, namespace, key, value, shard, created_at, updated_at)
-                VALUES (%s, %s, %s, %s, %s, current_timestamp, current_timestamp)
-            """
-            params = [uid, ns, k, v, shard]
-
-            if overwrite:
-                insert_q += f"""
-                    ON CONFLICT (namespace, key)
-                    DO
-                    UPDATE SET value = %s, updated_at = current_timestamp
+            if expected_value is not None:
+                if not overwrite:
+                    return 0
+                query = f"""
+                    UPDATE {self.qualified_table}
+                    SET value = %s, updated_at = current_timestamp
+                    WHERE namespace = %s AND key = %s AND NOT is_deleted
+                      AND value = %s::jsonb
                 """
-                params.append(v)
+                params = [v, ns, k, expected_value.decode()]
             else:
-                insert_q += """
-                    ON CONFLICT (namespace, key) DO NOTHING
+                query = f"""
+                    INSERT INTO {self.qualified_table} (id, namespace, key, value, shard, created_at, updated_at)
+                    VALUES (%s, %s, %s, %s, %s, current_timestamp, current_timestamp)
                 """
+                params = [uuid7str(), ns, k, v, 0]
+                if overwrite:
+                    query += """
+                        ON CONFLICT (namespace, key) DO UPDATE
+                        SET value = EXCLUDED.value, updated_at = current_timestamp
+                    """
+                else:
+                    query += " ON CONFLICT (namespace, key) DO NOTHING"
 
-            insert_q += " RETURNING id"
+            query += " RETURNING id"
             notify_started: float | None = None
             async with connection.transaction():
-                row = await connection.fetchrow(insert_q, *params)
+                row = await connection.fetchrow(query, *params)
                 if row is None:
                     return 0
                 if terminal_notification is not None:

@@ -370,3 +370,35 @@ async def test_finalize_reuses_committed_terminal_status(monkeypatch) -> None:
         "job_supervisor_send_task_completed",
         "job_supervisor_terminal_status_cache_hit",
     ]
+
+
+@pytest.mark.parametrize('new_status', [JobStatus.PENDING, JobStatus.SUCCEEDED])
+async def test_delayed_supervisor_result_cannot_complete_or_publish_replacement(
+    new_status,
+) -> None:
+    supervisor = make_supervisor(asyncio.Event())
+    supervisor._job_info_client = SimpleNamespace(
+        get_info=AsyncMock(
+            return_value=JobInfo(
+                new_status, 'executor://run', run_owner='owner', run_attempt_id='B'
+            )
+        ),
+        put_status=AsyncMock(),
+    )
+    supervisor._terminal_event_callback = AsyncMock()
+    done = asyncio.get_running_loop().create_future()
+    done.set_result(
+        SimpleNamespace(
+            status=SimpleNamespace(code=jina_pb2.StatusProto.SUCCESS),
+            parameters={'__results__': {'executor': {'job_output': {'stale': True}}}},
+        )
+    )
+    supervisor._job_distributor.send_nowait = AsyncMock(return_value=done)
+    await supervisor._submit_job_in_background(
+        JobInfo(
+            JobStatus.PENDING, 'executor://run', run_owner='owner', run_attempt_id='A'
+        )
+    )
+    await asyncio.gather(*supervisor._active_tasks)
+    supervisor._job_info_client.put_status.assert_not_awaited()
+    supervisor._terminal_event_callback.assert_not_awaited()

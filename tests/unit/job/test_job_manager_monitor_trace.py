@@ -98,6 +98,46 @@ async def test_terminal_notification_publishes_and_wakes_monitor(monkeypatch) ->
     assert events[-1][0] == "job_terminal_event_publish_skipped"
 
 
+async def test_successful_attempt_publishes_only_explicit_job_output() -> None:
+    manager = object.__new__(JobManager)
+    manager._published_terminal_events = {}
+    manager._committed_terminal_events = {}
+    manager.event_publisher = SimpleNamespace(publish=AsyncMock())
+    info = JobInfo(
+        entrypoint='example://propose',
+        status=JobStatus.SUCCEEDED,
+        run_owner='owner',
+        run_attempt_id='attempt',
+        runtime_env={
+            'output': 'private worker content',
+            'job_output': {'document_revision': 7},
+        },
+    )
+    manager._job_info_client = SimpleNamespace(get_info=AsyncMock(return_value=info))
+    with pytest.raises(ValueError, match='superseded'):
+        await manager._publish_terminal_event(
+            'id',
+            JobStatus.SUCCEEDED,
+            'owner',
+            'old',
+            'postgres_notify',
+            has_job_output=True,
+        )
+    assert not manager._published_terminal_events
+    assert await manager._publish_terminal_event(
+        'id',
+        JobStatus.SUCCEEDED,
+        'owner',
+        'attempt',
+        'postgres_notify',
+        has_job_output=True,
+    )
+    payload = manager.event_publisher.publish.await_args.args[1]
+    assert payload['jobinfo_replace_kwargs'] == {
+        'runtime_env': {'job_output': {'document_revision': 7}}
+    }
+
+
 @pytest.mark.parametrize("source", ["job_info_proxy", "postgres_notify"])
 async def test_terminal_failure_event_preserves_structured_error(
     monkeypatch, source
@@ -333,12 +373,8 @@ async def test_duplicate_submit_preserves_existing_terminal_tracking() -> None:
     manager = object.__new__(JobManager)
     manager.logger = Mock()
     manager._job_info_client = SimpleNamespace(put_info=AsyncMock(return_value=False))
-    manager._published_terminal_events = {
-        'job-1': (JobStatus.SUCCEEDED, 'attempt-1')
-    }
-    manager._committed_terminal_events = {
-        'job-1': (JobStatus.SUCCEEDED, 'attempt-1')
-    }
+    manager._published_terminal_events = {'job-1': (JobStatus.SUCCEEDED, 'attempt-1')}
+    manager._committed_terminal_events = {'job-1': (JobStatus.SUCCEEDED, 'attempt-1')}
     manager._terminal_notifications = {'job-1': JobStatus.SUCCEEDED}
     manager._active_run_attempts = {'job-1': 'attempt-1'}
     manager._recover_running_jobs_event = asyncio.Event()

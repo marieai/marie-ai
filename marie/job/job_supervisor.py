@@ -1,6 +1,6 @@
 import asyncio
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from typing import Dict, List, Optional, Union
 from urllib.parse import urlparse
 
@@ -10,7 +10,15 @@ from docarray.documents import TextDoc
 from grpc.aio import AioRpcError
 
 from marie.helper import get_or_reuse_loop
-from marie.job.common import ActorHandle, JobInfo, JobInfoStorageClient, JobStatus
+from marie.job.common import (
+    ActorHandle,
+    JobInfo,
+    JobInfoStorageClient,
+    JobStatus,
+    TerminalEventCallback,
+    get_job_attempt,
+    validate_job_output,
+)
 from marie.job.desired_state_executor import DesiredStateExecutor
 from marie.job.event_publisher import EventPublisher
 from marie.job.job_distributor import JobDistributor
@@ -24,10 +32,22 @@ from marie.state.state_store import StatusStore
 from marie.types_core.request.data import DataRequest
 from marie.utils.scheduler_trace import scheduler_trace
 
-TerminalEventCallback = Callable[
-    [str, JobStatus, Optional[str], Optional[str], str], Awaitable[bool]
-]
 CommittedTerminalLookup = Callable[[str, Optional[str]], Optional[JobStatus]]
+
+
+def _response_job_output(response: DataRequest) -> dict | None:
+    parameters = getattr(response, "parameters", None) or {}
+    results = parameters.get("__results__", {})
+    output = None
+    if isinstance(results, dict):
+        for item in results.values():
+            if isinstance(item, dict) and "job_output" in item:
+                if output is not None:
+                    raise ValueError(
+                        "Multiple executors supplied output for a scheduled job"
+                    )
+                output = validate_job_output(item["job_output"])
+    return output
 
 
 class JobSupervisor:
@@ -176,6 +196,9 @@ class JobSupervisor:
             curr_info = await self._job_info_client.get_info(self._job_id)
         if curr_info is None:
             raise RuntimeError(f"Status could not be retrieved for job {self._job_id}.")
+        expected_attempt = get_job_attempt(
+            curr_info.run_owner, curr_info.run_attempt_id
+        )
         curr_status = curr_info.status
         curr_message = curr_info.message
         if curr_status == JobStatus.RUNNING:
@@ -210,6 +233,7 @@ class JobSupervisor:
             await self._job_info_client.put_status(
                 self._job_id,
                 JobStatus.RUNNING,
+                expected_attempt=expected_attempt,
                 jobinfo_replace_kwargs={
                     "driver_agent_http_address": driver_agent_http_address,
                     "driver_node_id": driver_node_id,
@@ -237,6 +261,7 @@ class JobSupervisor:
                             self._job_id,
                             JobStatus.FAILED,
                             message="Job submission timed out.",
+                            expected_attempt=expected_attempt,
                         )
         else:
             await self._submit_job_in_background(curr_info)
@@ -425,6 +450,13 @@ class JobSupervisor:
             self.logger.error("Ack wait error for %s/%s: %s", node, deployment_name, e)
 
     async def _submit_job_in_background(self, job_info: JobInfo) -> None:
+        expected_attempt = get_job_attempt(job_info.run_owner, job_info.run_attempt_id)
+
+        async def put_status(status: JobStatus, **kwargs) -> None:
+            if expected_attempt is not None:
+                kwargs["expected_attempt"] = expected_attempt
+            await self._job_info_client.put_status(self._job_id, status, **kwargs)
+
         start_time = time.monotonic()
 
         try:
@@ -495,6 +527,13 @@ class JobSupervisor:
                         current_info = await self._job_info_client.get_info(
                             self._job_id
                         )
+                        if (
+                            expected_attempt is not None
+                            and current_info is not None
+                            and (current_info.run_owner, current_info.run_attempt_id)
+                            != expected_attempt
+                        ):
+                            return
                         current_status = (
                             current_info.status if current_info is not None else None
                         )
@@ -523,7 +562,9 @@ class JobSupervisor:
                         )
                         return
 
-                    if response.status.code == jina_pb2.StatusProto.SUCCESS:
+                    if response.status.code == jina_pb2.StatusProto.SUCCESS or (
+                        expected_attempt is not None and current_status.is_terminal()
+                    ):
                         if current_status.is_terminal():
                             if not terminal_cache_hit:
                                 scheduler_trace(
@@ -540,6 +581,12 @@ class JobSupervisor:
                                     if current_info
                                     else None
                                 )
+                                runtime_env = getattr(current_info, 'runtime_env', None)
+                                has_output = (
+                                    current_status == JobStatus.SUCCEEDED
+                                    and isinstance(runtime_env, dict)
+                                    and isinstance(runtime_env.get('job_output'), dict)
+                                )
                                 if self._terminal_event_callback is not None:
                                     await self._terminal_event_callback(
                                         self._job_id,
@@ -547,6 +594,11 @@ class JobSupervisor:
                                         run_owner,
                                         run_attempt_id,
                                         'supervisor_finalize',
+                                        **(
+                                            {'has_job_output': True}
+                                            if has_output
+                                            else {}
+                                        ),
                                     )
                                 else:
                                     await self._event_publisher.publish(
@@ -555,15 +607,32 @@ class JobSupervisor:
                                             "job_id": self._job_id,
                                             "status": current_status,
                                             "message": f"Job {self._job_id} already completed with status {current_status}.",
-                                            "jobinfo_replace_kwargs": False,
+                                            "jobinfo_replace_kwargs": (
+                                                {
+                                                    "runtime_env": {
+                                                        "job_output": runtime_env[
+                                                            "job_output"
+                                                        ]
+                                                    }
+                                                }
+                                                if has_output
+                                                else False
+                                            ),
                                             "run_owner": run_owner,
                                             "run_attempt_id": run_attempt_id,
                                         },
                                     )
                         else:
-                            await self._job_info_client.put_status(
-                                self._job_id, JobStatus.SUCCEEDED
-                            )
+                            output = _response_job_output(response)
+                            if output is None:
+                                await put_status(JobStatus.SUCCEEDED)
+                            else:
+                                await put_status(
+                                    JobStatus.SUCCEEDED,
+                                    jobinfo_replace_kwargs={
+                                        "runtime_env": {"job_output": output}
+                                    },
+                                )
                     else:
                         # Failure path
                         exception_proto = response.status.exception
@@ -577,8 +646,7 @@ class JobSupervisor:
                                 f"(infrastructure error). Overriding to FAILED. "
                                 f"error_name = {error_name} \n{exception_proto}"
                             )
-                            await self._job_info_client.put_status(
-                                self._job_id,
+                            await put_status(
                                 JobStatus.FAILED,
                                 message=error_name,
                                 force=True,
@@ -589,14 +657,11 @@ class JobSupervisor:
                                 f"Job {self._job_id} failed (status was {current_status}). "
                                 f"error_name = {error_name} \n{exception_proto}"
                             )
-                            await self._job_info_client.put_status(
-                                self._job_id, JobStatus.FAILED, message=error_name
-                            )
+                            await put_status(JobStatus.FAILED, message=error_name)
                 except asyncio.CancelledError:
                     curr = await self._job_info_client.get_status(self._job_id)
                     if curr and not curr.is_terminal():
-                        await self._job_info_client.put_status(
-                            self._job_id,
+                        await put_status(
                             JobStatus.FAILED,
                             message="Submission cancelled",
                         )
@@ -604,8 +669,7 @@ class JobSupervisor:
                 except Exception as e:
                     curr = await self._job_info_client.get_status(self._job_id)
                     if curr and not curr.is_terminal():
-                        await self._job_info_client.put_status(
-                            self._job_id,
+                        await put_status(
                             JobStatus.FAILED,
                             message=(
                                 "Communication error with deployment"
@@ -625,9 +689,7 @@ class JobSupervisor:
             self.logger.error(
                 "Exception during job submission for %s: %s", self._job_id, e
             )
-            await self._job_info_client.put_status(
-                self._job_id, JobStatus.FAILED, message="Submission error"
-            )
+            await put_status(JobStatus.FAILED, message="Submission error")
             raise
 
     @staticmethod
