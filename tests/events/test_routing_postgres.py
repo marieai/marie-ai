@@ -68,9 +68,9 @@ async def bus(request):
             '102_shared_platform_registry.sql',
             '106_event_bus.sql',
             '107_event_routing.sql',
-            '112_event_scope.sql',
+            '113_event_scope.sql',
         ]:
-            if int(migration[:3]) > getattr(request, 'param', 112):
+            if hasattr(request, 'param') and int(migration[:3]) > request.param:
                 continue
             await pool.execute(
                 (schema / migration).read_text().replace('{schema}', 'marie_scheduler')
@@ -632,7 +632,7 @@ async def test_scope_upgrade_preserves_old_sensor_and_tenant_events(bus):
         "INSERT INTO marie_scheduler.event_log(source,payload) VALUES ('sensor','{}') RETURNING event_log_id"
     )
     upgrade = (
-        (bus.schema / '112_event_scope.sql')
+        (bus.schema / '113_event_scope.sql')
         .read_text()
         .replace('{schema}', 'marie_scheduler')
     )

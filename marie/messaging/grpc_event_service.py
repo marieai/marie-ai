@@ -105,10 +105,20 @@ class EventStreamServicer(event_stream_pb2_grpc.EventStreamServiceServicer):
                     if isinstance(item, tuple):
                         msg_type, data = item
                         if msg_type == "backpressure":
-                            yield self._build_backpressure_message(data)
+                            signal = await self.broker.stream_backpressure(
+                                connection_id, data
+                            )
+                            if signal is not None:
+                                yield self._build_backpressure_message(signal)
                         elif msg_type == "heartbeat":
                             yield data
                         elif msg_type == "confirm":
+                            confirm = data.subscription_confirm
+                            confirm.current_head = await self.broker.stream_replay_head(
+                                connection_id,
+                                confirm.subscription_id,
+                                confirm.current_head,
+                            )
                             yield data
                         elif msg_type == "unconfirm":
                             yield data
@@ -345,9 +355,11 @@ class EventStreamServicer(event_stream_pb2_grpc.EventStreamServiceServicer):
                 event=pb2.EventData(
                     id=envelope.event.id,
                     source=envelope.event.source,
-                    api_key=envelope.topic
-                    if envelope.event.scope in {"PLATFORM", "TENANT"}
-                    else "",
+                    api_key=(
+                        envelope.topic
+                        if envelope.event.scope in {"PLATFORM", "TENANT"}
+                        else ""
+                    ),
                     jobid=envelope.event.jobid,
                     event=envelope.event.event,
                     jobtag=envelope.event.jobtag,
