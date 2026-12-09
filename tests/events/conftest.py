@@ -15,7 +15,7 @@ TENANT = UUID('cadbfe90-7ab9-4aff-9c7e-f00d10020002')
 
 
 @pytest.fixture(scope='module')
-def event_database() -> Iterator[tuple[str, UUID, UUID]]:
+def event_database(request: pytest.FixtureRequest) -> Iterator[tuple[str, UUID, UUID]]:
     port = os.getenv('MARIE_EVENT_BUS_TEST_PORT')
     if not port:
         pytest.skip('Set MARIE_EVENT_BUS_TEST_PORT to a disposable local PostgreSQL')
@@ -46,7 +46,10 @@ def event_database() -> Iterator[tuple[str, UUID, UUID]]:
                     '111_event_source_registry.sql',
                     '113_event_scope.sql',
                     '114_messaging_event_targets.sql',
+                    '117_event_worker_fence.sql',
                 ):
+                    if hasattr(request, 'param') and int(name[:3]) > request.param:
+                        continue
                     conn.execute(
                         (SCHEMA / name)
                         .read_text()

@@ -29,6 +29,10 @@ BEGIN
 END
 $$;
 
+-- A replay of the numbered bundle must keep the native publisher installed by 116.
+DO $install_review_publisher$
+BEGIN
+    IF to_regprocedure('{schema}.publish_event_review_completion()') IS NULL THEN
 CREATE OR REPLACE FUNCTION {schema}.publish_event_review_completion()
 RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE decision jsonb; event jsonb; receipt text; depth integer;
@@ -52,6 +56,8 @@ BEGIN
     RETURN NEW;
 END
 $$;
+    END IF;
+END $install_review_publisher$;
 
 CREATE OR REPLACE FUNCTION {schema}.install_event_review_completion()
 RETURNS void LANGUAGE plpgsql AS $$
