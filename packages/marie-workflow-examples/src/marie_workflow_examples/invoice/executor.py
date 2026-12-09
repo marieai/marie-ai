@@ -20,8 +20,6 @@ class InvoiceProposalExecutor(MarieExecutor):
         payload = parameters['payload']
         return {
             'job_output': prepare(
-                payload['event_input'],
-                tenant=payload['tenant_id'],
-                workspace=payload.get('workspace_id'),
+                payload['event_input'], organization=payload['organization_id']
             )
         }

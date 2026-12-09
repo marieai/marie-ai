@@ -20,7 +20,7 @@ from tests.events.conftest import SCHEMA
 
 @pytest.fixture(scope='module')
 def suspension_database(event_database):
-    dsn, org, tenant = event_database
+    dsn, org = event_database
     with psycopg.connect(dsn, autocommit=True) as conn:
         for name in (
             '002_enums.sql',
@@ -48,24 +48,22 @@ def suspension_database(event_database):
                 updated_at timestamptz,response_data jsonb,responded_by uuid);
             SELECT marie_scheduler.install_event_review_completion();'''
         )
-        migration = SCHEMA / '120_suspended_review_completion.sql'
-        if migration.exists():
-            conn.execute(migration.read_text().replace('{schema}', 'marie_scheduler'))
-    return dsn, org, tenant
+        conn.execute(
+            (SCHEMA / '120_suspended_review_completion.sql')
+            .read_text()
+            .replace('{schema}', 'marie_scheduler')
+        )
+    return dsn, org
 
 
 @pytest.fixture
 async def runtime(suspension_database):
-    dsn, _, _ = suspension_database
-    org, tenant = uuid4(), uuid4()
+    dsn, _ = suspension_database
+    org = uuid4()
     with psycopg.connect(dsn) as conn:
         conn.execute(
             "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES (%s,'Review',%s,%s)",
             (org, str(org), uuid4()),
-        )
-        conn.execute(
-            "INSERT INTO marie_runtime.tenant(id,organization_id,name,slug) VALUES (%s,%s,'Tenant',%s)",
-            (tenant, org, str(tenant)),
         )
     cfg = conninfo_to_dict(dsn)
     pool = AsyncPostgresConnectionPool()
@@ -86,12 +84,24 @@ async def runtime(suspension_database):
         fabric_group_id='test',
     )
     try:
-        yield pool, dispatcher, {'organization_id': str(org), 'tenant_id': str(tenant)}
+        yield pool, dispatcher, {'organization_id': str(org)}
     finally:
         await pool.close()
 
 
-async def seed_wait(pool, scope, *, reason='human_approval', legacy=False):
+async def foreign_organization(pool):
+    """Add a second real organization that must not reach the first one's waits."""
+    other = uuid4()
+    await pool.execute(
+        "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES (%s,'Other',%s,%s)",
+        other,
+        str(other),
+        uuid4(),
+    )
+    return {'organization_id': str(other)}
+
+
+async def seed_wait(pool, scope, *, reason='human_approval'):
     job, dag, attempt, wait, session, member = [uuid4() for _ in range(6)]
     proposal = {
         'document_id': 'document-one',
@@ -100,7 +110,6 @@ async def seed_wait(pool, scope, *, reason='human_approval', legacy=False):
     }
     source = (
         f"urn:marie:review:{scope['organization_id']}"
-        + (f":{scope['tenant_id']}" if legacy else '')
         if reason == 'human_approval'
         else f"urn:test:external:{scope['organization_id']}"
     )
@@ -130,22 +139,15 @@ async def seed_wait(pool, scope, *, reason='human_approval', legacy=False):
     )
     await pool.execute(
         '''INSERT INTO marie_scheduler.job_suspension(
-        id,job_id,dag_id,session_id,run_attempt_id,run_owner,organization_id,legacy_checkpoint_context,
+        id,job_id,dag_id,session_id,run_attempt_id,run_owner,organization_id,
         reason,checkpoint,request_digest,wait_pattern,interrupt,proposal,expires_at)
-        VALUES(%s,%s,%s,%s,%s,'owner',%s,%s,%s,%s,%s,%s,'{}',%s,now()+interval '1 hour')''',
+        VALUES(%s,%s,%s,%s,%s,'owner',%s,%s,%s,%s,%s,'{}',%s,now()+interval '1 hour')''',
         wait,
         job,
         dag,
         session,
         attempt,
         scope['organization_id'],
-        (
-            Jsonb(
-                {'generation': 1, 'tenant_id': scope['tenant_id'], 'workspace_id': None}
-            )
-            if legacy
-            else None
-        ),
         reason,
         b'encrypted-private-session',
         'a' * 64,
@@ -165,7 +167,6 @@ async def seed_wait(pool, scope, *, reason='human_approval', legacy=False):
         'job_id': str(job),
         'dag_id': str(dag),
         'suspension_id': str(wait),
-        **({'generation': 1} if legacy else {}),
         'reason': reason,
         'session_id': str(session),
     }
@@ -182,7 +183,6 @@ async def review_delivery(pool, dispatcher, scope, data, member, *, source=None)
     router = EventRouter(pool, dispatcher)
     await router.save_rule(
         scope['organization_id'],
-        scope['tenant_id'],
         {
             'name': alias,
             'pattern': {
@@ -298,14 +298,11 @@ async def test_review_completion_does_not_wait_on_another_delivery_read_gate(run
         await asyncio.wait_for(vote(), 1.5)
 
 
-@pytest.mark.parametrize('with_tenant', [False, True])
 @pytest.mark.parametrize('decision', ['approve', 'reject'])
 async def test_native_review_event_carries_wait_identity_and_resumes_same_job(
-    runtime, decision, with_tenant
+    runtime, decision
 ):
     pool, dispatcher, scope = runtime
-    if not with_tenant:
-        scope = {**scope, 'tenant_id': None}
     data, member, _ = await seed_wait(pool, scope)
     router, row, review_binding = await review_delivery(
         pool, dispatcher, scope, data, member
@@ -328,7 +325,6 @@ async def test_native_review_event_carries_wait_identity_and_resumes_same_job(
     )
     await router.save_rule(
         scope['organization_id'],
-        scope['tenant_id'],
         {
             'name': alias,
             'pattern': {'type': ['ai.marie.review.completed.v1'], 'id': [str(request)]},
@@ -358,16 +354,21 @@ async def test_native_review_event_carries_wait_identity_and_resumes_same_job(
         "SELECT payload FROM marie_scheduler.event_log WHERE payload->>'id'=%s AND payload->>'type'='ai.marie.review.completed.v1'",
         str(request),
     )
-    assert event['data']['suspension_id'] == data['suspension_id']
-    assert 'generation' not in event['data']
+    assert event['source'] == f"urn:marie:review:{scope['organization_id']}"
+    assert event['data'] == {
+        'review_id': str(request),
+        'decision': decision,
+        'binding': review_binding,
+        'document_id': data['document_id'],
+        'document_revision': data['document_revision'],
+        'suspension_id': data['suspension_id'],
+    }
     if decision == 'approve':
         from marie.events.review import approved_input
 
         approval = (
             str(request),
             scope['organization_id'],
-            scope['tenant_id'],
-            None,
             review_binding,
             data['document_id'],
             data['document_revision'],
@@ -377,6 +378,8 @@ async def test_native_review_event_carries_wait_identity_and_resumes_same_job(
             assert await approved_input(conn, approval) == data
             with pytest.raises(TargetRejected):
                 await approved_input(conn, (*approval[:-1], 'urn:foreign:review'))
+            with pytest.raises(TargetRejected):
+                await approved_input(conn, (approval[0], str(uuid4()), *approval[2:]))
     while await router.match_pending():
         pass
     resumed = await router.claim()
@@ -433,7 +436,6 @@ async def resume_delivery(
     router = EventRouter(pool, dispatcher)
     await router.save_rule(
         scope['organization_id'],
-        scope['tenant_id'],
         {
             'name': alias,
             'pattern': {'source': [event['source']], 'id': [event['id']]},
@@ -464,7 +466,7 @@ async def resume_delivery(
 
 
 @pytest.mark.parametrize(
-    'violation', ['summary', 'stale_wait', 'foreign_scope', 'expired']
+    'violation', ['summary', 'stale_wait', 'foreign_organization', 'expired']
 )
 async def test_review_rejects_unpersisted_or_stale_proposals(runtime, violation):
     pool, dispatcher, scope = runtime
@@ -473,7 +475,7 @@ async def test_review_rejects_unpersisted_or_stale_proposals(runtime, violation)
         data['summary'] = 'Unpersisted instructions'
     elif violation == 'stale_wait':
         data['suspension_id'] = str(uuid4())
-    elif violation == 'foreign_scope':
+    elif violation == 'foreign_organization':
         await pool.execute(
             """UPDATE marie_scheduler.job SET data=jsonb_set(data,'{hitl_scope,organization_id}',to_jsonb(%s::uuid)) WHERE id=%s""",
             uuid4(),
@@ -556,7 +558,7 @@ async def test_resume_rejects_wrong_execution_scope_and_unrecorded_approval(
         review = str(uuid4())
         event = {
             'specversion': '1.0',
-            'source': f"urn:marie:review:{scope['organization_id']}:{scope['tenant_id']}",
+            'source': f"urn:marie:review:{scope['organization_id']}",
             'type': 'ai.marie.review.completed.v1',
             'id': review,
             'data': {
@@ -566,7 +568,6 @@ async def test_resume_rejects_wrong_execution_scope_and_unrecorded_approval(
                 'document_id': data['document_id'],
                 'document_revision': data['document_revision'],
                 'suspension_id': data['suspension_id'],
-                'generation': 1,
             },
         }
     if violation == 'stale_wait':
@@ -636,7 +637,7 @@ async def test_resume_and_delivery_receipt_rollback_together(runtime):
     )
 
 
-async def test_legacy_completed_review_keeps_exact_completion_data(runtime):
+async def test_completed_job_review_keeps_exact_completion_data(runtime):
     pool, dispatcher, scope = runtime
     data, member, _ = await seed_wait(pool, scope)
     data['job_id'] = str(uuid4())
@@ -700,52 +701,249 @@ async def test_numbered_migration_replay_preserves_resume_targets(runtime):
     assert target['type'] == 'resume'
 
 
-@pytest.mark.parametrize('tenant_context', [True, False])
-async def test_replayed_old_native_migration_cannot_remove_suspension_identity(
-    runtime, tenant_context
-):
+async def test_replayed_native_migration_keeps_suspension_identity(runtime):
     pool, dispatcher, scope = runtime
-    data, member, _ = await seed_wait(pool, scope, legacy=True)
-    org, original_tenant = scope['organization_id'], scope['tenant_id']
-    occurrence = scope if tenant_context else {**scope, 'tenant_id': None}
-    router, row, _ = await review_delivery(
-        pool,
-        dispatcher,
-        occurrence,
-        data,
-        member,
-        source=f'urn:marie:suspension:{org}:{original_tenant}',
-    )
+    data, member, _ = await seed_wait(pool, scope)
+    router, row, alias = await review_delivery(pool, dispatcher, scope, data, member)
     await router.deliver(row)
     await pool.execute(
         (SCHEMA / '116_native_review_completion.sql')
         .read_text()
         .replace('{schema}', 'marie_scheduler')
     )
-    try:
+    await pool.execute(
+        "INSERT INTO marie_studio.hitl_response(request_id,user_id,decision) VALUES(%s,%s,'reject')",
+        row['id'],
+        member,
+    )
+    await pool.execute(
+        "UPDATE marie_studio.hitl_request SET responded_by=%s,response_data='{\"decision\":\"reject\"}',status='completed' WHERE id=%s",
+        member,
+        row['id'],
+    )
+    event = await pool.fetchval(
+        "SELECT payload FROM marie_scheduler.event_log WHERE payload->>'id'=%s AND payload->>'type'='ai.marie.review.completed.v1'",
+        str(row['id']),
+    )
+    assert event['source'] == f"urn:marie:review:{scope['organization_id']}"
+    assert event['data'] == {
+        'review_id': str(row['id']),
+        'decision': 'reject',
+        'binding': alias,
+        'document_id': data['document_id'],
+        'document_revision': data['document_revision'],
+        'suspension_id': data['suspension_id'],
+    }
+
+
+async def completed_review(pool, dispatcher, scope, data, member, before_vote=None):
+    """Deliver the review of a wait and record its audited final vote."""
+    decision = 'approve'
+    router, row, alias = await review_delivery(pool, dispatcher, scope, data, member)
+    await router.deliver(row)
+    if before_vote:
+        await before_vote(str(row['id']))
+    await pool.execute(
+        'INSERT INTO marie_studio.hitl_response(request_id,user_id,decision) VALUES(%s,%s,%s)',
+        row['id'],
+        member,
+        decision,
+    )
+    await pool.execute(
+        "UPDATE marie_studio.hitl_request SET responded_by=%s,response_data=%s,status='completed' WHERE id=%s",
+        member,
+        Jsonb({'decision': decision}),
+        row['id'],
+    )
+    event = await pool.fetchval(
+        "SELECT payload FROM marie_scheduler.event_log WHERE payload->>'id'=%s AND payload->>'type'='ai.marie.review.completed.v1'",
+        str(row['id']),
+    )
+    return alias, event
+
+
+async def test_delivery_is_bound_to_its_owning_organization(runtime):
+    from marie.events.targets import lock_delivery_target, persist_execution_receipt
+
+    pool, dispatcher, scope = runtime
+    other = await foreign_organization(pool)
+    data, _, _ = await seed_wait(pool, scope, reason='external_event')
+    row = await resume_delivery(pool, dispatcher, scope, data)
+    # The same alias in another organization is a different registration.
+    await dispatcher.provision(
+        row['target']['binding'],
+        {'type': 'resume', 'queue': 'checks', 'fabric_group_id': 'test'},
+        **other,
+    )
+    with pytest.raises(TargetRejected):
+        await dispatcher(row['id'], row['target'], row['event'], row['input'], **other)
+    async with pool.acquire() as conn, conn.transaction():
+        with pytest.raises(TargetRejected, match='No active target admission'):
+            await lock_delivery_target(conn, row['id'], other['organization_id'])
+        with pytest.raises(TargetRejected, match='No active target admission'):
+            await persist_execution_receipt(
+                conn, (str(row['id']), other['organization_id']), str(uuid4())
+            )
+        await lock_delivery_target(conn, row['id'], scope['organization_id'])
+    assert await pool.fetchrow(
+        'SELECT d.receipt,s.resume_event FROM marie_scheduler.event_delivery d,'
+        'marie_scheduler.job_suspension s WHERE d.id=%s AND s.id=%s',
+        row['id'],
+        data['suspension_id'],
+    ) == (None, None)
+
+
+@pytest.mark.parametrize('reason', ['external_event', 'human_approval'])
+async def test_another_organization_cannot_resume_a_wait(runtime, reason):
+    pool, dispatcher, scope = runtime
+    other = await foreign_organization(pool)
+    data, member, _ = await seed_wait(pool, scope, reason=reason)
+    binding = event = None
+    if reason == 'human_approval':
+        # A genuine completion of this wait, replayed through the other organization.
+        binding, event = await completed_review(pool, dispatcher, scope, data, member)
+        await dispatcher.provision(
+            binding,
+            {'type': 'human_review', 'assigned_user_id': member, 'title': 'Review'},
+            **other,
+        )
+        event = {
+            **event,
+            'source': f"urn:marie:review:{other['organization_id']}",
+        }
+        event = {key: event[key] for key in ('source', 'type', 'id', 'data')}
+    row = await resume_delivery(
+        pool, dispatcher, other, data, approval_binding=binding, event=event
+    )
+    with pytest.raises(TargetRejected, match='Suspension unavailable'):
+        await dispatcher(row['id'], row['target'], row['event'], row['input'], **other)
+    assert await pool.fetchrow(
+        'SELECT s.state,s.resume_event,j.state::text,d.receipt '
+        'FROM marie_scheduler.job_suspension s JOIN marie_scheduler.job j ON j.id=s.job_id,'
+        'marie_scheduler.event_delivery d WHERE s.id=%s AND d.id=%s',
+        data['suspension_id'],
+        row['id'],
+    ) == ('waiting', None, 'suspended', None)
+
+
+@pytest.mark.parametrize('producer', ['suspension', 'completed_job'])
+async def test_another_organization_cannot_review_a_job(runtime, producer):
+    pool, dispatcher, scope = runtime
+    other = await foreign_organization(pool)
+    data, _, _ = await seed_wait(pool, scope)
+    outsider = uuid4()
+    await pool.execute(
+        "INSERT INTO marie_studio.organization_membership VALUES(%s,%s,'active')",
+        outsider,
+        other['organization_id'],
+    )
+    source = None
+    if producer == 'completed_job':
+        data = {
+            key: data[key]
+            for key in ('job_id', 'dag_id', 'document_id', 'document_revision')
+        }
+        data['job_id'] = str(uuid4())
         await pool.execute(
-            "INSERT INTO marie_studio.hitl_response(request_id,user_id,decision) VALUES(%s,%s,'reject')",
-            row['id'],
-            member,
+            "INSERT INTO marie_scheduler.job(id,dag_id,name,state,data,output) VALUES(%s,%s,'checks','completed',%s,%s)",
+            data['job_id'],
+            data['dag_id'],
+            Jsonb({'hitl_scope': scope}),
+            Jsonb(data),
         )
-        await pool.execute(
-            "UPDATE marie_studio.hitl_request SET responded_by=%s,response_data='{\"decision\":\"reject\"}',status='completed' WHERE id=%s",
-            member,
-            row['id'],
+    else:
+        source = f"urn:marie:suspension:{other['organization_id']}"
+    _, row, _ = await review_delivery(
+        pool, dispatcher, other, data, str(outsider), source=source
+    )
+    with pytest.raises(TargetRejected, match='unavailable in this organization'):
+        await dispatcher(row['id'], row['target'], row['event'], row['input'], **other)
+    assert (
+        await pool.fetchval(
+            'SELECT count(*) FROM marie_studio.hitl_request WHERE job_id=%s',
+            data['job_id'],
         )
-        event = await pool.fetchval(
-            "SELECT payload FROM marie_scheduler.event_log WHERE payload->>'id'=%s AND payload->>'type'='ai.marie.review.completed.v1'",
-            str(row['id']),
+        == 0
+    )
+
+
+async def test_review_requires_assignee_membership_in_owning_organization(runtime):
+    pool, dispatcher, scope = runtime
+    other = await foreign_organization(pool)
+    data, _, _ = await seed_wait(pool, scope)
+    outsider = uuid4()
+    await pool.execute(
+        "INSERT INTO marie_studio.organization_membership VALUES(%s,%s,'active')",
+        outsider,
+        other['organization_id'],
+    )
+    _, row, _ = await review_delivery(pool, dispatcher, scope, data, str(outsider))
+    with pytest.raises(TargetRejected, match='reviewer is unavailable'):
+        await dispatcher(row['id'], row['target'], row['event'], row['input'], **scope)
+    assert (
+        await pool.fetchval(
+            'SELECT count(*) FROM marie_studio.hitl_request WHERE id=%s', row['id']
         )
-        assert event['data']['suspension_id'] == data['suspension_id']
-        assert event['data']['generation'] == 1
-        assert event['source'] == f'urn:marie:review:{org}:{original_tenant}'
-    finally:
-        await pool.execute(
-            (SCHEMA / '120_suspended_review_completion.sql')
-            .read_text()
-            .replace('{schema}', 'marie_scheduler')
+        == 0
+    )
+
+
+async def test_resume_rejects_a_review_decided_under_another_binding(runtime):
+    pool, dispatcher, scope = runtime
+    data, member, _ = await seed_wait(pool, scope)
+    unrelated = 'review-' + uuid4().hex
+    alias = 'resume-' + uuid4().hex
+    router = EventRouter(pool, dispatcher)
+
+    async def subscribe(review_id):
+        await dispatcher.provision(
+            unrelated,
+            {'type': 'human_review', 'assigned_user_id': member, 'title': 'Review'},
+            **scope,
         )
+        await dispatcher.provision(
+            alias,
+            {
+                'type': 'resume',
+                'queue': 'checks',
+                'fabric_group_id': 'test',
+                'approval_binding': unrelated,
+            },
+            **scope,
+        )
+        await router.save_rule(
+            scope['organization_id'],
+            {
+                'name': alias,
+                'pattern': {
+                    'type': ['ai.marie.review.completed.v1'],
+                    'id': [review_id],
+                },
+                'targets': [
+                    {
+                        'type': 'resume',
+                        'binding': alias,
+                        'id': alias,
+                        'input_path': '$.data',
+                    }
+                ],
+            },
+        )
+
+    await completed_review(pool, dispatcher, scope, data, member, subscribe)
+    while await router.match_pending():
+        pass
+    row = await router.claim()
+    assert row is not None and row['target']['binding'] == alias
+    with pytest.raises(TargetRejected, match='binding and organization'):
+        await dispatcher(row['id'], row['target'], row['event'], row['input'], **scope)
+    assert (
+        await pool.fetchval(
+            'SELECT resume_event FROM marie_scheduler.job_suspension WHERE id=%s',
+            data['suspension_id'],
+        )
+        is None
+    )
 
 
 async def test_resume_cannot_substitute_an_event_outside_its_durable_delivery(runtime):
@@ -774,16 +972,14 @@ def test_runtime_wait_sources_cannot_be_granted_or_configured_as_webhooks(prefix
     from marie.events.access import EventGrant, validate_event_policy
     from marie.events.webhook_sources import WebhookSource
 
-    source = prefix + 'tenant'
+    source = prefix + str(uuid4())
     with pytest.raises(ValueError):
-        validate_event_policy({'events:publish'}, {source}, set(), None)
+        validate_event_policy({'events:publish'}, {source}, set())
     grant = EventGrant(
         uuid4(),
         uuid4(),
         uuid4(),
         uuid4(),
-        uuid4(),
-        None,
         frozenset({'events:publish'}),
         frozenset({source}),
         frozenset(),
@@ -793,7 +989,6 @@ def test_runtime_wait_sources_cannot_be_granted_or_configured_as_webhooks(prefix
         WebhookSource.from_config(
             {
                 'organization_id': str(uuid4()),
-                'tenant_id': str(uuid4()),
                 'source': source,
                 'type': 'test.ready',
                 'id_path': '$.id',
@@ -813,17 +1008,14 @@ async def test_runtime_wait_sources_reject_external_publish_and_registration(
     )
 
     pool, _, scope = runtime
-    source = prefix + scope['organization_id'] + ':' + scope['tenant_id']
+    source = prefix + scope['organization_id']
     async with pool.acquire() as conn:
         with pytest.raises(PermissionError):
-            await authorize_external_sources(
-                conn, scope['organization_id'], scope['tenant_id'], [source]
-            )
+            await authorize_external_sources(conn, scope['organization_id'], [source])
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             await conn.execute(
-                'SELECT marie_scheduler.event_bus_lock_sources(%s,%s,%s,true)',
+                'SELECT marie_scheduler.event_bus_lock_sources(%s,%s,true)',
                 scope['organization_id'],
-                scope['tenant_id'],
                 [source],
             )
         with pytest.raises(PermissionError):

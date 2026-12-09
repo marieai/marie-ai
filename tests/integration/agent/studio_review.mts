@@ -5,8 +5,8 @@ import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const [checkout, requestId, userId, decision] = process.argv.slice(2);
-assert.ok(checkout && requestId && userId && decision);
+const [checkout, requestId, userId, decision, organizationId] = process.argv.slice(2);
+assert.ok(checkout && requestId && userId && decision && organizationId);
 const load = (path: string) => import(pathToFileURL(resolve(checkout, path)).href);
 const require = createRequire(resolve(checkout, 'packages/api/package.json'));
 const express = require('express');
@@ -29,7 +29,7 @@ const server = app.listen(0, '127.0.0.1');
 try {
   await once(server, 'listening');
   const manifest = await waitpoint.createManifest(requestId, {
-    userId, userName: 'Fixture reviewer', userEmail: 'reviewer@example.invalid',
+    organizationId, userId, userName: 'Fixture reviewer', userEmail: 'reviewer@example.invalid',
   });
   const url = `http://127.0.0.1:${server.address().port}/waitpoints/${requestId}/complete`;
   const vote = (value: string, token: string | null = manifest.publicAccessToken) => fetch(url, {

@@ -1883,9 +1883,7 @@ class MarieServerGateway(CompositeServer):
             'name': registration['queue'],
             'metadata': {
                 'organization_id': registration['organization_id'],
-                'tenant_id': registration['tenant_id'],
-                'project_id': registration['tenant_id'],
-                'workspace_id': registration['workspace_id'],
+                'project_id': registration['organization_id'],
                 'planner': registration['planner'],
                 'ref_type': body['ref_type'],
                 'ref_id': body['ref_id'],
@@ -1943,23 +1941,16 @@ class MarieServerGateway(CompositeServer):
             else APIKeyManager.job_event_scope(credential)
         )
         if scope is not None:
-            message['hitl_scope'] = {
-                k: str(v) for k, v in asdict(scope).items() if v is not None
-            }
+            message['hitl_scope'] = {'organization_id': str(scope.organization_id)}
 
         now = datetime.now(timezone.utc)
         submission_model = JobSubmissionModel(**message)
         metadata = submission_model.metadata
         if scope is not None:
             metadata['organization_id'] = str(scope.organization_id)
-            if scope.tenant_id is None:
-                metadata.pop('tenant_id', None)
-            else:
-                metadata['tenant_id'] = str(scope.tenant_id)
-            if scope.workspace_id is None:
-                metadata.pop('workspace_id', None)
-            else:
-                metadata['workspace_id'] = str(scope.workspace_id)
+            # The credential vouches for its organization only.
+            metadata.pop('tenant_id', None)
+            metadata.pop('workspace_id', None)
         fabric_group_id = self.llm_dispatch_runtime.config.fabric_group_id
         if fabric_group_id:
             metadata['fabric_group_id'] = fabric_group_id

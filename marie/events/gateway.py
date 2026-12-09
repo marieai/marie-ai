@@ -50,9 +50,29 @@ _TRACER = trace.get_tracer(__name__)
 @dataclass(frozen=True)
 class _Access:
     router: EventRouter
-    owner: tuple[UUID, UUID | None]
+    organization_id: UUID
     operator: str
     grant: EventGrant | None = None
+
+
+_OWNER_SELECTORS = {
+    'organization_id',
+    'tenant_id',
+    'workspace_id',
+    'delegated_tenant_id',
+    'tenant_filter',
+    'legacy_use_scope',
+}
+
+
+def _check_request_owner(request: Request) -> None:
+    if _OWNER_SELECTORS.intersection(request.query_params) or any(
+        header in request.headers
+        for header in ('x-marie-studio-tenant', 'x-marie-studio-workspace')
+    ):
+        raise HTTPException(
+            400, 'Event ownership comes from the authenticated organization'
+        )
 
 
 async def _body(request: Request, limit: int) -> bytes:
@@ -71,6 +91,10 @@ async def _object(request: Request) -> dict[str, Any]:
         raise HTTPException(400, 'Invalid JSON') from exc
     if not isinstance(obj, dict):
         raise HTTPException(400, 'Expected a JSON object')
+    if _OWNER_SELECTORS.intersection(obj):
+        raise HTTPException(
+            400, 'Event ownership comes from the authenticated organization'
+        )
     return obj
 
 
@@ -78,16 +102,7 @@ async def _save_rule(
     request: Request, access: _Access, rule_id: UUID | None = None
 ) -> Response:
     body = await _object(request)
-    workspace = body.pop('workspace_id', None)
-    if workspace is not None:
-        if access.grant is None:
-            raise ValueError('Workspace is a Studio grouping')
-        workspace = str(UUID(str(workspace)))
-    return _result(
-        await access.router.save_rule(
-            *access.owner, body, rule_id, workspace_id=workspace
-        )
-    )
+    return _result(await access.router.save_rule(access.organization_id, body, rule_id))
 
 
 def _request_id(body: dict[str, Any]) -> str:
@@ -148,36 +163,23 @@ def register_event_routes(
                         org = UUID(
                             request.headers.get('x-marie-studio-organization', '')
                         )
-                        tenant_header = request.headers.get('x-marie-studio-tenant')
-                        tenant = UUID(tenant_header) if tenant_header else None
                     except ValueError as exc:
                         raise HTTPException(403, 'Invalid Studio context') from exc
-                    if scope == EVENT_MANAGEMENT_SCOPE and tenant is None:
-                        raise HTTPException(
-                            400, 'A tenant is required to manage application grants'
-                        )
-                    if scope != EVENT_MANAGEMENT_SCOPE and tenant is not None:
-                        raise HTTPException(
-                            400, 'Use organization context for event management'
-                        )
                     active = await router.pool.fetchval(
                         """
                         SELECT EXISTS(SELECT FROM marie_studio.organization_membership m
                         JOIN marie_studio."user" u ON u.id=m.user_id
                         WHERE m.organization_id=$1 AND m.user_id=$2 AND m.status='active'
-                        AND m.role IN ('owner','admin') AND u.is_active
-                        AND ($3::uuid IS NULL OR EXISTS (SELECT FROM marie_runtime.tenant t
-                            WHERE t.organization_id=m.organization_id AND t.id=$3 AND t.status='active')))
+                        AND m.role IN ('owner','admin') AND u.is_active)
                         """,
                         org,
                         actor,
-                        tenant,
                     )
                     if not active:
                         raise HTTPException(
                             403, 'Active organization administrator required'
                         )
-                    yield _Access(router, (org, tenant), f'studio:{actor}')
+                    admitted = _Access(router, org, f'studio:{actor}')
                 else:
                     if scope == EVENT_MANAGEMENT_SCOPE:
                         raise HTTPException(403, 'Studio administrator access required')
@@ -190,12 +192,18 @@ def register_event_routes(
                         )
                     if scope not in grant.scopes:
                         raise HTTPException(403, 'Missing event permission')
-                    yield _Access(
+                    if 'x-marie-studio-organization' in request.headers:
+                        raise HTTPException(
+                            400, 'Organization is bound to the event credential'
+                        )
+                    admitted = _Access(
                         router,
-                        (grant.organization_id, grant.tenant_id),
+                        grant.organization_id,
                         str(grant.principal_id),
                         grant,
                     )
+                _check_request_owner(request)
+                yield admitted
             except LookupError as exc:
                 raise HTTPException(404, 'Event bus resource not found') from exc
             except PermissionError as exc:
@@ -245,16 +253,17 @@ def register_event_routes(
                 )
                 if (
                     grant is None
+                    or grant.organization_id != access.organization_id
                     or grant.principal_id != access.grant.principal_id
                     or not all(grant.allows(source) for source in sources)
                 ):
                     raise HTTPException(
                         403, 'Source is outside the active publish grant'
                     )
-                await authorize_external_sources(conn, *access.owner, sorted(sources))
-                results = await publish_entries(
-                    conn, *access.owner, entries, workspace_id=grant.workspace_id
+                await authorize_external_sources(
+                    conn, access.organization_id, sorted(sources)
                 )
+                results = await publish_entries(conn, access.organization_id, entries)
             span.set_attribute('messaging.batch.message_count', len(entries))
             for result in results:
                 _PUBLISHED.add(1, {'status': result['status']})
@@ -284,9 +293,7 @@ def register_event_routes(
                 [result] = await publish_entries(
                     conn,
                     binding.organization_id,
-                    binding.tenant_id,
                     [entry],
-                    workspace_id=binding.workspace_id,
                 )
         except ValueError as error:
             raise HTTPException(400, str(error)) from error
@@ -319,7 +326,11 @@ def register_event_routes(
             grant = await resolve_event_actor(
                 conn, access.grant.credential_id, 'events:emit'
             )
-            if grant is None or grant.principal_id != access.grant.principal_id:
+            if (
+                grant is None
+                or grant.organization_id != access.organization_id
+                or grant.principal_id != access.grant.principal_id
+            ):
                 raise PermissionError('Workflow credential revoked')
             registration = await admit_workflow_event_source(
                 conn, registration_id, grant
@@ -328,16 +339,12 @@ def register_event_routes(
 
     @routes.get('/targets')
     async def targets(
-        workspace_id: UUID | None = None,
         include_disabled: bool = False,
         access: _Access = read_access,
     ) -> Response:
-        org, tenant = access.owner
         return _result(
             await access.router.dispatch.list_targets(
-                organization_id=org,
-                tenant_id=tenant,
-                workspace_id=workspace_id,
+                organization_id=access.organization_id,
                 include_disabled=include_disabled,
             )
         )
@@ -348,19 +355,13 @@ def register_event_routes(
         request: Request,
         access: _Access = authorize('events:targets:write'),
     ) -> Response:
-        org, tenant = access.owner
         body = await _object(request)
-        workspace = body.pop('workspace_id', None)
-        if workspace is not None and access.grant is None:
-            raise ValueError('Workspace is a Studio grouping')
         secret = body.pop('signing_secret', None)
         return _result(
             await access.router.dispatch.provision(
                 alias,
                 body,
-                organization_id=org,
-                tenant_id=tenant,
-                workspace_id=workspace,
+                organization_id=access.organization_id,
                 signing_secret=secret,
                 self_service=True,
             )
@@ -373,31 +374,22 @@ def register_event_routes(
         access: _Access = authorize('events:targets:write'),
     ) -> Response:
         body = await _object(request)
-        if (
-            set(body) - {'workspace_id', 'enabled'}
-            or type(body.get('enabled')) is not bool
-        ):
-            raise ValueError('Expected enabled and optional workspace_id')
-        if body.get('workspace_id') is not None and access.grant is None:
-            raise ValueError('Workspace is a Studio grouping')
-        org, tenant = access.owner
+        if set(body) != {'enabled'} or type(body['enabled']) is not bool:
+            raise ValueError('Expected enabled')
         return _result(
             await access.router.dispatch.set_enabled(
                 alias,
                 body['enabled'],
-                organization_id=org,
-                tenant_id=tenant,
-                workspace_id=body.get('workspace_id'),
+                organization_id=access.organization_id,
                 self_service=True,
             )
         )
 
     @routes.get('/sources')
     async def sources(access: _Access = read_access) -> Response:
-        org, tenant = access.owner
         async with access.router.pool.acquire() as conn:
             return _result(
-                await list_sources(conn, organization_id=org, tenant_id=tenant)
+                await list_sources(conn, organization_id=access.organization_id)
             )
 
     @routes.put('/sources/webhook/{alias}')
@@ -406,11 +398,7 @@ def register_event_routes(
         request: Request,
         access: _Access = authorize('events:sources:write'),
     ) -> Response:
-        org, tenant = access.owner
         body = await _object(request)
-        workspace = body.pop('workspace_id', None)
-        if workspace is not None and access.grant is None:
-            raise ValueError('Workspace is a Studio grouping')
         secret = body.pop('signing_secret', None)
         async with access.router.pool.acquire() as conn, conn.transaction():
             registration_id = await provision_source(
@@ -418,9 +406,7 @@ def register_event_routes(
                 alias,
                 'webhook',
                 body,
-                organization_id=org,
-                tenant_id=tenant,
-                workspace_id=workspace,
+                organization_id=access.organization_id,
                 signing_secret=secret,
                 self_service=True,
             )
@@ -445,8 +431,7 @@ def register_event_routes(
                 conn,
                 registration_id,
                 body['enabled'],
-                organization_id=access.owner[0],
-                tenant_id=access.owner[1],
+                organization_id=access.organization_id,
                 self_service=True,
             )
         if not found:
@@ -466,17 +451,15 @@ def register_event_routes(
     async def event(event_id: UUID, access: _Access = read_access) -> Any:
         # Return the stored JSON text to retain exact decimal values from the producer.
         raw = await access.router.pool.fetchval(
-            '''SELECT row_to_json(e)::text FROM marie_scheduler.event_bus_receipt r
-               CROSS JOIN LATERAL marie_scheduler.event_bus_lookup(r.organization_id,r.tenant_id,r.event_id) e
-               WHERE r.organization_id=$1 AND ($2::uuid IS NULL OR r.tenant_id=$2) AND r.event_id=$3''',
-            *access.owner,
+            'SELECT row_to_json(e)::text FROM marie_scheduler.event_bus_lookup($1,$2) e',
+            access.organization_id,
             event_id,
         )
         if raw is None:
             raise LookupError
         record = loads(raw)
         record['deliveries'] = await access.router.deliveries(
-            *access.owner, event_id=event_id
+            access.organization_id, event_id=event_id
         )
         return _result(record)
 
@@ -486,11 +469,11 @@ def register_event_routes(
 
     @routes.get('/rules')
     async def rules(access: _Access = read_access) -> Any:
-        return _result(await access.router.list_rules(*access.owner))
+        return _result(await access.router.list_rules(access.organization_id))
 
     @routes.get('/rules/{rule_id}')
     async def rule(rule_id: UUID, access: _Access = read_access) -> Any:
-        return _result(await access.router.get_rule(*access.owner, rule_id))
+        return _result(await access.router.get_rule(access.organization_id, rule_id))
 
     @routes.put('/rules/{rule_id}')
     async def update(
@@ -500,18 +483,18 @@ def register_event_routes(
 
     @routes.delete('/rules/{rule_id}')
     async def delete(rule_id: UUID, access: _Access = rule_access) -> Any:
-        return _result(await access.router.delete_rule(*access.owner, rule_id))
+        return _result(await access.router.delete_rule(access.organization_id, rule_id))
 
     @routes.post('/rules/{rule_id}/enable')
     async def enable(rule_id: UUID, access: _Access = rule_access) -> Any:
         return _result(
-            await access.router.set_rule_enabled(*access.owner, rule_id, True)
+            await access.router.set_rule_enabled(access.organization_id, rule_id, True)
         )
 
     @routes.post('/rules/{rule_id}/disable')
     async def disable(rule_id: UUID, access: _Access = rule_access) -> Any:
         return _result(
-            await access.router.set_rule_enabled(*access.owner, rule_id, False)
+            await access.router.set_rule_enabled(access.organization_id, rule_id, False)
         )
 
     @routes.get('/rules/{rule_id}/deliveries')
@@ -519,12 +502,14 @@ def register_event_routes(
         rule_id: UUID, limit: int = 100, access: _Access = read_access
     ) -> Any:
         return _result(
-            await access.router.deliveries(*access.owner, rule_id, limit=limit)
+            await access.router.deliveries(access.organization_id, rule_id, limit=limit)
         )
 
     @routes.get('/deliveries/{delivery_id}')
     async def delivery(delivery_id: UUID, access: _Access = read_access) -> Any:
-        return _result(await access.router.delivery_detail(*access.owner, delivery_id))
+        return _result(
+            await access.router.delivery_detail(access.organization_id, delivery_id)
+        )
 
     @routes.get('/dead-letters')
     async def dead_letters(
@@ -532,7 +517,7 @@ def register_event_routes(
     ) -> Any:
         return _result(
             await access.router.deliveries(
-                *access.owner, rule_id, dead_only=True, limit=limit
+                access.organization_id, rule_id, dead_only=True, limit=limit
             )
         )
 
@@ -541,7 +526,7 @@ def register_event_routes(
         body = await _object(request)
         return _result(
             await access.router.redrive(
-                *access.owner,
+                access.organization_id,
                 body.get('delivery_id'),
                 operator=access.operator,
                 request_id=_request_id(body),
@@ -553,7 +538,7 @@ def register_event_routes(
         body = await _object(request)
         return _result(
             await access.router.skip(
-                *access.owner,
+                access.organization_id,
                 body.get('delivery_id'),
                 operator=access.operator,
                 request_id=_request_id(body),
@@ -565,12 +550,16 @@ def register_event_routes(
         rule_id: UUID, request: Request, access: _Access = recovery_access
     ) -> Any:
         return _result(
-            await access.router.replay(*access.owner, rule_id, await _object(request))
+            await access.router.replay(
+                access.organization_id, rule_id, await _object(request)
+            )
         )
 
     @routes.get('/replays/{replay_id}')
     async def replay_status(replay_id: UUID, access: _Access = read_access) -> Any:
-        return _result(await access.router.get_replay(*access.owner, replay_id))
+        return _result(
+            await access.router.get_replay(access.organization_id, replay_id)
+        )
 
     register_access_routes(routes, authorize(EVENT_MANAGEMENT_SCOPE))
     app.include_router(routes)

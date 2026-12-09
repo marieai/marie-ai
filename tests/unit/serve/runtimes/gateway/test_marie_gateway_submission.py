@@ -139,17 +139,9 @@ async def test_gateway_can_publish_optional_accepted_event(
     from marie.auth.api_key_manager import APIKeyManager, KeyGenerator
 
     token = KeyGenerator.generate_key('mas_')
-    org, tenant, workspace = uuid4(), uuid4(), uuid4()
+    org = uuid4()
     monkeypatch.setattr(APIKeyManager, '_keys', {})
-    APIKeyManager.add_key(
-        dict(
-            name='submit',
-            api_key=token,
-            organization_id=org,
-            tenant_id=tenant,
-            workspace_id=workspace,
-        )
-    )
+    APIKeyManager.add_key(dict(name='submit', api_key=token, organization_id=org))
     monkeypatch.setenv('MARIE_GATEWAY_PUBLISH_ACCEPTED_EVENT', 'true')
     message = submission_message()
     message['metadata'].update(organization_id=str(uuid4()), tenant_id=str(uuid4()))
@@ -157,12 +149,9 @@ async def test_gateway_can_publish_optional_accepted_event(
     response = await gateway.handle_job_submit_command(message)
     assert response.parameters['job_id'] == submitted[0].id
     assert submitted[0]._publish_accepted_event is True
-    assert submitted[0]._job_event_scope == gateway_module.JobEventScope(
-        org, tenant, workspace
-    )
+    assert submitted[0]._job_event_scope == gateway_module.JobEventScope(org)
     assert submitted[0].data['metadata']['organization_id'] == str(org)
-    assert submitted[0].data['metadata']['tenant_id'] == str(tenant)
-    assert submitted[0].data['metadata']['workspace_id'] == str(workspace)
+    assert 'tenant_id' not in submitted[0].data['metadata']
     assert token not in str(submitted[0].data)
 
 
@@ -172,7 +161,7 @@ async def test_disabled_event_bus_keeps_scoped_work_executable(monkeypatch):
 
     gateway, submitted = build_gateway()
     gateway.event_router = None
-    scope = gateway_module.JobEventScope(uuid4(), uuid4())
+    scope = gateway_module.JobEventScope(uuid4())
     monkeypatch.setattr(
         gateway_module.APIKeyManager, 'job_event_scope', lambda _: scope
     )
@@ -223,8 +212,6 @@ async def test_event_registration_pins_workflow_identity_before_persistence() ->
         queue='extract',
         planner='invoices',
         organization_id=str(uuid4()),
-        tenant_id=str(uuid4()),
-        workspace_id=None,
         registration_id=str(uuid4()),
         credential_id=str(uuid4()),
     )
@@ -236,8 +223,10 @@ async def test_event_registration_pins_workflow_identity_before_persistence() ->
         spec['registration_id'],
         spec['credential_id'],
     )
-    assert data['hitl_scope'] == {k: spec[k] for k in ('organization_id', 'tenant_id')}
-    assert data['metadata']['tenant_id'] == spec['tenant_id']
+    assert data['hitl_scope'] == {'organization_id': spec['organization_id']}
+    assert data['metadata']['organization_id'] == spec['organization_id']
+    assert data['metadata']['project_id'] == spec['organization_id']
+    assert not {'tenant_id', 'workspace_id'} & set(data['metadata'])
     assert data['metadata']['planner'] == 'invoices' and data['run_config'] == {
         'revision': 7
     }
@@ -273,10 +262,7 @@ async def test_scheduled_review_scope_comes_from_enabled_key_policy(
 
     monkeypatch.setattr(APIKeyManager, "_keys", {})
     key = KeyGenerator.generate_key('mas_')
-    scope = {
-        field: str(uuid4())
-        for field in ('organization_id', 'tenant_id', 'workspace_id')
-    }
+    scope = {'organization_id': str(uuid4())}
     APIKeyManager.add_key({'api_key': key, 'name': 'review scheduler', **scope})
     gateway, submitted = build_gateway()
     message = submission_message()
@@ -284,6 +270,8 @@ async def test_scheduled_review_scope_comes_from_enabled_key_policy(
     message['metadata']['tenant_id'] = 'caller'
     await gateway.handle_job_submit_command(message)
     assert submitted[0].data['hitl_scope'] == scope
+    assert 'tenant_id' not in submitted[0].data['metadata']
+    assert APIKeyManager.hitl_scope(key) == scope
     APIKeyManager._keys[key]['enabled'] = False
     assert APIKeyManager.hitl_scope(key) is None
 
@@ -307,3 +295,22 @@ async def test_organization_credential_admits_job_without_tenant(monkeypatch):
     assert submitted[0].data['hitl_scope'] == {'organization_id': org}
     assert 'tenant_id' not in submitted[0].data['metadata']
     assert 'workspace_id' not in submitted[0].data['metadata']
+
+
+async def test_registration_with_a_narrower_restriction_is_not_admitted():
+    from uuid import uuid4
+
+    gateway, submitted = build_gateway()
+    spec = dict(
+        queue='extract',
+        planner='invoices',
+        organization_id=str(uuid4()),
+        tenant_id=str(uuid4()),
+        registration_id=str(uuid4()),
+        credential_id=str(uuid4()),
+    )
+    with pytest.raises(ValueError, match='organization-wide'):
+        await gateway._submit_event_workflow(
+            spec, {'ref_id': 'doc-42', 'ref_type': 'invoice'}
+        )
+    assert submitted == []

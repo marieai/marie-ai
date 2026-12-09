@@ -119,7 +119,7 @@ async def test_suspension_notification_preserves_continuation_and_dependencies(
                 run_attempt_id=str(attempt),
                 source="job_event",
                 runtime_env=(
-                    {"job_suspension": {"id": wait["id"], "generation": 1}}
+                    {"job_suspension": {"id": wait["id"]}}
                     if notification == JobStatus.SUSPENDED
                     else None
                 ),

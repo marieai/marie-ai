@@ -9,7 +9,7 @@ import pytest
 from psycopg import Connection
 from psycopg.types.json import Jsonb
 
-from tests.events.conftest import ORG, TENANT
+from tests.events.conftest import ORG
 
 EVENT = {
     'specversion': '1.0',
@@ -20,16 +20,14 @@ EVENT = {
 
 
 @pytest.fixture(scope='module')
-def database(event_database: tuple[str, UUID, UUID]) -> str:
+def database(event_database: tuple[str, UUID]) -> str:
     return event_database[0]
 
 
-def publish(
-    conn: Connection, event: dict, org: UUID = ORG, tenant: UUID | None = TENANT
-) -> tuple:
+def publish(conn: Connection, event: dict, org: UUID | None = ORG) -> tuple:
     return conn.execute(
-        'SELECT * FROM marie_scheduler.event_bus_publish(%s,%s,%s)',
-        (org, tenant, Jsonb(event)),
+        'SELECT * FROM marie_scheduler.event_bus_publish(%s,%s)',
+        (org, Jsonb(event)),
     ).fetchone()
 
 
@@ -50,8 +48,8 @@ def test_receipt_compares_whole_envelope_and_preserves_accepted_form(
         assert publish(conn, {**retry, 'data': {'amount': 2}})[0] == 'conflict'
         assert publish(conn, {**EVENT, 'source': '/other'})[0] == 'accepted'
         row = conn.execute(
-            'SELECT payload, archived FROM marie_scheduler.event_bus_lookup(%s,%s,%s)',
-            (ORG, TENANT, accepted[1]),
+            'SELECT payload, archived FROM marie_scheduler.event_bus_lookup(%s,%s)',
+            (ORG, accepted[1]),
         ).fetchone()
         assert row == (
             {key: value for key, value in original.items() if key != 'subject'},
@@ -59,8 +57,8 @@ def test_receipt_compares_whole_envelope_and_preserves_accepted_form(
         )
         assert (
             conn.execute(
-                'SELECT * FROM marie_scheduler.event_bus_lookup(%s,%s,%s)',
-                (ORG, uuid4(), accepted[1]),
+                'SELECT * FROM marie_scheduler.event_bus_lookup(%s,%s)',
+                (uuid4(), accepted[1]),
             ).fetchone()
             is None
         )
@@ -74,23 +72,9 @@ def test_receipt_compares_whole_envelope_and_preserves_accepted_form(
 
 def test_scope_and_rollback(database: str) -> None:
     with psycopg.connect(database, autocommit=True) as conn:
-        for scope in [(UUID(int=0), TENANT), (None, None), (uuid4(), TENANT)]:
+        for org in (UUID(int=0), None, uuid4()):
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
-                publish(conn, EVENT, *scope)
-        with conn.transaction(force_rollback=True):
-            conn.execute(
-                "UPDATE marie_runtime.tenant SET status='suspended' WHERE id=%s",
-                (TENANT,),
-            )
-            with (
-                pytest.raises(psycopg.errors.InsufficientPrivilege),
-                conn.transaction(),
-            ):
-                publish(conn, EVENT)
-        org_event = {**EVENT, 'id': 'org-only'}
-        accepted = publish(conn, org_event, ORG, None)
-        assert accepted[0] == 'accepted'
-        assert publish(conn, org_event, ORG, None) == ('duplicate', *accepted[1:])
+                publish(conn, EVENT, org)
         original = {**EVENT, 'id': 'rolled-back'}
         with conn.transaction(force_rollback=True):
             old = publish(conn, original)
@@ -105,8 +89,8 @@ def test_concurrent_repeats_and_reverse_batches(database: str) -> None:
     def batch(entries: list[dict]) -> dict[str, tuple]:
         with psycopg.connect(database) as conn:
             conn.execute(
-                'SELECT marie_scheduler.event_bus_lock_entries(%s,%s,%s)',
-                (ORG, TENANT, Jsonb(entries)),
+                'SELECT marie_scheduler.event_bus_lock_entries(%s,%s)',
+                (ORG, Jsonb(entries)),
             )
             return {entry['id']: publish(conn, entry) for entry in entries}
 
@@ -124,21 +108,16 @@ def test_late_commit_retains_pending_work(database: str) -> None:
         psycopg.connect(database) as late,
         psycopg.connect(database, autocommit=True) as early,
     ):
-        other_org, other_tenant = uuid4(), uuid4()
+        other_org = uuid4()
         early.execute(
             "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES (%s,'Other','late-order',%s)",
             (other_org, uuid4()),
-        )
-        early.execute(
-            "INSERT INTO marie_runtime.tenant(id,organization_id,name,slug) VALUES (%s,%s,'Other','late-order')",
-            (other_tenant, other_org),
         )
         first = publish(late, {**EVENT, 'id': 'late'})
         second = publish(
             early,
             {**EVENT, 'id': 'early', 'source': '/other-org/late-order'},
             other_org,
-            other_tenant,
         )
         read = 'SELECT event_log_id FROM marie_scheduler.event_bus_pending WHERE event_log_id IN (%s,%s) ORDER BY event_log_id'
         ids = first[2], second[2]
@@ -178,14 +157,14 @@ def test_archive_eligibility_and_legacy_retention(database: str) -> None:
             (accepted[2],),
         )
         rule = conn.execute(
-            "INSERT INTO marie_scheduler.event_rule(organization_id,tenant_id,name) VALUES (%s,%s,'archive hold') RETURNING id",
-            (ORG, TENANT),
+            "INSERT INTO marie_scheduler.event_rule(organization_id,name) VALUES (%s,'archive hold') RETURNING id",
+            (ORG,),
         ).fetchone()[0]
         delivery = conn.execute(
             """INSERT INTO marie_scheduler.event_delivery
-               (rule_id,revision,target_id,organization_id,tenant_id,bus,event_id,event_log_id,run_scope,block_on_dead,event,target,input,status)
-               VALUES(%s,1,'sink',%s,%s,'default',%s,%s,'live',true,'{}','{}','{}','retrying') RETURNING id""",
-            (rule, ORG, TENANT, accepted[1], accepted[2]),
+               (rule_id,revision,target_id,organization_id,bus,event_id,event_log_id,run_scope,block_on_dead,event,target,input,status)
+               VALUES(%s,1,'sink',%s,'default',%s,%s,'live',true,'{}','{}','{}','retrying') RETURNING id""",
+            (rule, ORG, accepted[1], accepted[2]),
         ).fetchone()[0]
         assert conn.execute(archive).fetchone() == (0,)
         conn.execute(
@@ -202,35 +181,22 @@ def test_archive_eligibility_and_legacy_retention(database: str) -> None:
         assert conn.execute(archive).fetchone() == (1,)
         assert conn.execute(archive).fetchone() == (0,)
         assert conn.execute(
-            'SELECT event_log_id, archived FROM marie_scheduler.event_bus_lookup(%s,%s,%s)',
-            (ORG, TENANT, accepted[1]),
+            'SELECT event_log_id, archived FROM marie_scheduler.event_bus_lookup(%s,%s)',
+            (ORG, accepted[1]),
         ).fetchall() == [(accepted[2], True)]
         assert publish(conn, {**EVENT, 'id': 'move-me'}) == ('duplicate', *accepted[1:])
 
 
-def test_workspace_and_duplicate_when_bucket_empty(database: str) -> None:
-    workspace = uuid4()
-    event = {**EVENT, 'id': 'quota-and-workspace'}
+def test_duplicate_when_organization_bucket_empty(database: str) -> None:
+    event = {**EVENT, 'id': 'quota'}
     with psycopg.connect(database) as conn, conn.transaction(force_rollback=True):
-
-        def publish_in_scope(ws: UUID) -> tuple:
-            return conn.execute(
-                'SELECT * FROM marie_scheduler.event_bus_publish(%s,%s,%s,%s)',
-                (ORG, TENANT, Jsonb(event), ws),
-            ).fetchone()
-
-        accepted = publish_in_scope(workspace)
+        accepted = publish(conn, event)
         conn.execute(
             "UPDATE marie_scheduler.event_bus_quota SET tokens=0, refilled_at=now()+interval '1 hour' WHERE organization_id=%s",
             (ORG,),
         )
-        assert publish_in_scope(workspace) == ('duplicate', *accepted[1:])
-        assert publish_in_scope(uuid4())[0] == 'conflict'
-        assert publish(conn, event)[0] == 'conflict'
-        assert conn.execute(
-            'SELECT workspace_id FROM marie_scheduler.event_bus_lookup(%s,%s,%s)',
-            (ORG, TENANT, accepted[1]),
-        ).fetchone() == (workspace,)
+        assert publish(conn, event) == ('duplicate', *accepted[1:])
+        assert publish(conn, {**event, 'subject': 'changed'})[0] == 'conflict'
         with pytest.raises(psycopg.DatabaseError) as exc, conn.transaction():
             publish(conn, {**EVENT, 'id': 'over-budget'})
         assert exc.value.sqlstate == 'P0429'
@@ -318,8 +284,8 @@ def test_long_source_and_id_do_not_exceed_index_entry_size(database: str) -> Non
         assert accepted[0] == 'accepted'
         assert publish(conn, event) == ('duplicate', *accepted[1:])
         assert conn.execute(
-            'SELECT source FROM marie_scheduler.event_bus_lookup(%s,%s,%s)',
-            (ORG, TENANT, accepted[1]),
+            'SELECT source FROM marie_scheduler.event_bus_lookup(%s,%s)',
+            (ORG, accepted[1]),
         ).fetchone() == (source,)
 
 
@@ -327,31 +293,20 @@ def test_native_source_reused_within_organization_and_foreign_batch_rolled_back(
     database: str,
 ) -> None:
     with psycopg.connect(database) as conn:
-        other_tenant = uuid4()
-        conn.execute(
-            "INSERT INTO marie_runtime.tenant(id,organization_id,name,slug) VALUES (%s,%s,'Other','global-owner')",
-            (other_tenant, ORG),
-        )
         event = {**EVENT, 'source': '/owner-boundary'}
         accepted = publish(conn, event)
-        assert publish(conn, event, ORG, other_tenant)[0] == 'accepted'
-        foreign_org, foreign_tenant = uuid4(), uuid4()
+        foreign_org = uuid4()
         conn.execute(
             "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES (%s,'Foreign',%s,%s)",
             (foreign_org, str(foreign_org), uuid4()),
         )
-        conn.execute(
-            "INSERT INTO marie_runtime.tenant(id,organization_id,name,slug) VALUES (%s,%s,'Foreign',%s)",
-            (foreign_tenant, foreign_org, str(foreign_tenant)),
-        )
         with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
-            publish(conn, event, foreign_org, foreign_tenant)
+            publish(conn, event, foreign_org)
         with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
             conn.execute(
-                'SELECT marie_scheduler.event_bus_lock_entries(%s,%s,%s)',
+                'SELECT marie_scheduler.event_bus_lock_entries(%s,%s)',
                 (
                     foreign_org,
-                    foreign_tenant,
                     Jsonb([{'source': '/rollback-test'}, event]),
                 ),
             )

@@ -21,16 +21,11 @@ from marie.storage.database.postgres_pool import (
 )
 
 _TABLE = 'marie_runtime.event_target_registration'
-_TENANT = "(legacy_use_scope->>'tenant_id')::uuid"
-_WORKSPACE = "(legacy_use_scope->>'workspace_id')::uuid"
-_SCOPE = f'organization_id=$1 AND {_TENANT} IS NOT DISTINCT FROM $2::uuid AND {_WORKSPACE} IS NOT DISTINCT FROM $3::uuid AND alias=$4'
-_ACTIVE = """($2::uuid IS NULL OR EXISTS (SELECT FROM marie_runtime.tenant t WHERE t.id=$2
-    AND t.organization_id=b.organization_id AND t.status='active'))"""
-_DESCRIPTOR = f"""(jsonb_strip_nulls(jsonb_build_object('id',id,'alias',alias,'type',spec->>'type',
-    'organization_id',organization_id,'tenant_id',{_TENANT},
-    'enabled',enabled,'revision',revision,'binding_digest',binding_digest,'managed_by',managed_by,
+_SCOPE = 'organization_id=$1 AND alias=$2'
+_DESCRIPTOR = """jsonb_strip_nulls(jsonb_build_object('id',id,'alias',alias,'type',spec->>'type',
+    'organization_id',organization_id,'enabled',enabled,'revision',revision,'binding_digest',binding_digest,'managed_by',managed_by,
     'url',CASE WHEN managed_by<>'operator' THEN spec->>'url' END,
-    'timeout_seconds',CASE WHEN managed_by<>'operator' THEN spec->'timeout_seconds' END)) || jsonb_build_object('workspace_id',{_WORKSPACE}))"""
+    'timeout_seconds',CASE WHEN managed_by<>'operator' THEN spec->'timeout_seconds' END))"""
 MESSAGING_TRANSPORTS = frozenset({'native', 'rabbitmq', 'otel', 'grpc_stream'})
 _REQUIRED = {
     'messaging': {'transport'},
@@ -115,15 +110,8 @@ def _alias(value: str) -> str:
     return value
 
 
-def _binding(
-    spec: dict, org: UUID | str, tenant: UUID | str | None, workspace: UUID | str | None
-) -> dict:
-    return {
-        **spec,
-        'organization_id': _uuid(org),
-        'tenant_id': _uuid(tenant) if tenant is not None else None,
-        **({'workspace_id': _uuid(workspace)} if workspace is not None else {}),
-    }
+def _binding(spec: dict, org: UUID | str) -> dict:
+    return {**spec, 'organization_id': _uuid(org)}
 
 
 def validate_registration(spec: dict, *, self_service: bool = False) -> dict:
@@ -195,38 +183,17 @@ class TargetRegistry:
         spec: dict,
         *,
         organization_id: UUID | str,
-        tenant_id: UUID | str | None = None,
-        workspace_id: UUID | str | None = None,
         signing_secret: str | None = None,
         self_service: bool = False,
     ) -> dict:
-        if self_service and workspace_id is not None:
-            raise PermissionError(
-                'Workspace registrations require provisioning authority'
-            )
         alias = _alias(alias)
         org = _uuid(organization_id)
-        tenant = _uuid(tenant_id) if tenant_id is not None else None
-        workspace = _uuid(workspace_id) if workspace_id is not None else None
-        if workspace is not None and tenant is None:
-            raise ValueError('A private workspace restriction requires its tenant')
-        use_scope = (
-            {'tenant_id': tenant, **({'workspace_id': workspace} if workspace else {})}
-            if tenant
-            else None
-        )
         validated = validate_registration(spec, self_service=self_service)
         stable_id = uuid5(
             NAMESPACE_URL,
-            'marie:event-target:'
-            + dumps(
-                [org, tenant, workspace, alias] if tenant else [org, alias],
-                separators=(',', ':'),
-            ),
+            'marie:event-target:' + dumps([org, alias], separators=(',', ':')),
         )
-        manager = (
-            ('tenant' if tenant else 'organization') if self_service else 'operator'
-        )
+        manager = 'organization' if self_service else 'operator'
         if signing_secret is not None and (
             validated['type'] != 'http'
             or not isinstance(signing_secret, str)
@@ -241,37 +208,19 @@ class TargetRegistry:
                 f'{org}/{alias}',
             )
             stored_spec = await conn.fetchval(
-                """SELECT $3::jsonb::text FROM marie_runtime.organization o WHERE id=$2
-                    AND ($1::uuid IS NULL OR EXISTS (SELECT FROM marie_runtime.tenant
-                        WHERE id=$1 AND organization_id=o.id AND status='active' FOR SHARE))
-                    FOR SHARE OF o""",
-                tenant,
+                'SELECT $2::jsonb::text FROM marie_runtime.organization WHERE id=$1 FOR SHARE',
                 org,
                 Jsonb(validated, dumps=dumps),
             )
             if stored_spec is None:
-                raise LookupError('Organization or active tenant not found')
-            if await conn.fetchval(
-                f"""SELECT EXISTS (SELECT FROM {_TABLE} WHERE organization_id=$1 AND alias=$2
-                    AND (legacy_use_scope IS NULL) <> $3::boolean)""",
-                org,
-                alias,
-                tenant is None,
-            ):
-                raise PermissionError(
-                    'Destination alias has a different use restriction'
-                )
+                raise LookupError('Organization not found')
             # JSONB expands exponent notation when reading a stored number.
-            digest = _digest(_binding(loads(stored_spec), org, tenant, workspace))
+            digest = _digest(_binding(loads(stored_spec), org))
             old = await conn.fetchrow(
                 f"SELECT id,managed_by,signing_ciphertext FROM {_TABLE} WHERE {_SCOPE} FOR UPDATE",
                 org,
-                tenant,
-                workspace,
                 alias,
             )
-            if workspace is not None and old is None:
-                raise ValueError('Only an existing workspace restriction can be edited')
             if old is not None and isinstance(old, Mapping):
                 old = (old['id'], old['managed_by'], old['signing_ciphertext'])
             if old and self_service and old[1] != manager:
@@ -284,7 +233,6 @@ class TargetRegistry:
 
                     owner = dict(
                         organization_id=org,
-                        tenant_id=tenant,
                         registration_id=reg_id,
                         purpose='target',
                     )
@@ -305,8 +253,8 @@ class TargetRegistry:
                     raise ValueError('A new HTTPS target requires a signing secret')
             result = await conn.fetchval(
                 f'''INSERT INTO {_TABLE} AS b
-                (id,organization_id,legacy_use_scope,alias,spec,binding_digest,managed_by,signing_ciphertext)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(id) DO UPDATE
+                (id,organization_id,alias,spec,binding_digest,managed_by,signing_ciphertext)
+                VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO UPDATE
                 SET spec=EXCLUDED.spec,binding_digest=EXCLUDED.binding_digest,managed_by=EXCLUDED.managed_by,
                     signing_ciphertext=EXCLUDED.signing_ciphertext,
                     revision=b.revision + ((b.binding_digest,b.managed_by,b.signing_ciphertext)
@@ -316,7 +264,6 @@ class TargetRegistry:
                        THEN now() ELSE b.updated_at END RETURNING {_DESCRIPTOR}::text''',
                 reg_id,
                 org,
-                Jsonb(use_scope) if use_scope else None,
                 alias,
                 Jsonb(validated, dumps=dumps),
                 digest,
@@ -331,23 +278,15 @@ class TargetRegistry:
         enabled: bool,
         *,
         organization_id: UUID | str,
-        tenant_id: UUID | str | None = None,
-        workspace_id: UUID | str | None = None,
         self_service: bool = False,
     ) -> dict:
-        if self_service and workspace_id is not None:
-            raise PermissionError(
-                'Workspace registrations require provisioning authority'
-            )
         if type(enabled) is not bool:
             raise ValueError('enabled must be boolean')
         result = await self.pool.fetchval(
-            f'''UPDATE {_TABLE} AS b SET enabled=$5,revision=revision+(enabled<>$5)::integer,
-            updated_at=CASE WHEN enabled<>$5 THEN now() ELSE updated_at END WHERE {_SCOPE}
-            AND {_ACTIVE} AND (NOT $6::boolean OR managed_by<>'operator') RETURNING {_DESCRIPTOR}::text''',
+            f'''UPDATE {_TABLE} AS b SET enabled=$3,revision=revision+(enabled<>$3)::integer,
+            updated_at=CASE WHEN enabled<>$3 THEN now() ELSE updated_at END WHERE {_SCOPE}
+            AND (NOT $4::boolean OR managed_by<>'operator') RETURNING {_DESCRIPTOR}::text''',
             _uuid(organization_id),
-            _uuid(tenant_id) if tenant_id is not None else None,
-            _uuid(workspace_id) if workspace_id is not None else None,
             _alias(alias),
             enabled,
             self_service,
@@ -360,50 +299,25 @@ class TargetRegistry:
         self,
         *,
         organization_id: UUID | str,
-        tenant_id: UUID | str | None = None,
-        workspace_id: UUID | str | None = None,
         include_disabled: bool = False,
     ) -> list[dict]:
         if type(include_disabled) is not bool:
             raise ValueError('include_disabled must be boolean')
-        # A disabled workspace override masks a tenant default with the same alias.
         rows = await self.pool.fetch(
-            f'''SELECT {_DESCRIPTOR}::text AS item FROM
-            (SELECT DISTINCT ON(alias) * FROM {_TABLE} b WHERE organization_id=$1 AND (legacy_use_scope IS NULL OR {_TENANT}=$2::uuid)
-                AND ({_WORKSPACE} IS NULL OR {_WORKSPACE}=$3::uuid) AND {_ACTIVE}
-             ORDER BY alias,{_WORKSPACE} NULLS LAST) effective WHERE $4 OR enabled ORDER BY alias''',
+            f'''SELECT {_DESCRIPTOR}::text AS item FROM {_TABLE}
+                WHERE organization_id=$1 AND ($2 OR enabled) ORDER BY alias''',
             _uuid(organization_id),
-            _uuid(tenant_id) if tenant_id is not None else None,
-            _uuid(workspace_id) if workspace_id is not None else None,
             include_disabled,
         )
         return [
             loads(row['item'] if isinstance(row, Mapping) else row[0]) for row in rows
         ]
 
-    async def workspace_registered(
-        self,
-        org: UUID | str,
-        tenant: UUID | str,
-        workspace: UUID | str,
-        *,
-        conn: AsyncPostgresConnection | None = None,
-    ) -> bool:
-        return await (conn or self.pool).fetchval(
-            f'''SELECT EXISTS (SELECT FROM {_TABLE}
-            WHERE organization_id=$1 AND {_TENANT}=$2 AND {_WORKSPACE}=$3 AND enabled)''',
-            _uuid(org),
-            _uuid(tenant),
-            _uuid(workspace),
-        )
-
 
 async def resolve_registration(
     db: AsyncPostgresConnection | AsyncPostgresConnectionPool,
     target: dict,
     org: UUID | str,
-    tenant: UUID | str | None,
-    workspace: UUID | str | None,
     *,
     lock: bool = False,
     pinned: bool = False,
@@ -431,19 +345,15 @@ async def resolve_registration(
     from marie.events.pattern import validate_mapping
 
     validate_mapping(target)
+    if pinned and not (target.get('binding_id') and target.get('binding_digest')):
+        raise TargetRejected('Event delivery has no pinned registration')
     binding_id = target.get('binding_id') if pinned else None
     row = await db.fetchval(
-        f'''SELECT jsonb_build_object('id',id,'enabled',enabled,'tenant_id',{_TENANT},'workspace_id',{_WORKSPACE},
-        'spec',spec,'digest',binding_digest,'cipher',CASE WHEN $6::boolean THEN encode(signing_ciphertext,'hex') END)::text
-        FROM {_TABLE} b WHERE organization_id=$1 AND (legacy_use_scope IS NULL OR {_TENANT}=$2::uuid) AND alias=$3
-        AND ({_WORKSPACE} IS NULL OR {_WORKSPACE}=$4::uuid) AND ($5::uuid IS NULL OR id=$5)
-        AND ({_ACTIVE} OR (legacy_use_scope IS NULL AND $5::uuid IS NOT NULL
-            AND NOT EXISTS (SELECT FROM marie_runtime.tenant t WHERE t.id=$2 AND t.organization_id<>b.organization_id)))
-        ORDER BY {_WORKSPACE} NULLS LAST LIMIT 1 {"FOR SHARE OF b" if lock else ""}''',
+        f'''SELECT jsonb_build_object('id',id,'enabled',enabled,
+        'spec',spec,'digest',binding_digest,'cipher',CASE WHEN $4::boolean THEN encode(signing_ciphertext,'hex') END)::text
+        FROM {_TABLE} b WHERE {_SCOPE} AND ($3::uuid IS NULL OR id=$3) {"FOR SHARE OF b" if lock else ""}''',
         _uuid(org),
-        _uuid(tenant) if tenant is not None else None,
         _alias(target['binding']),
-        _uuid(workspace) if workspace is not None else None,
         _uuid(binding_id) if binding_id else None,
         pinned,
     )
@@ -454,17 +364,12 @@ async def resolve_registration(
         or record['spec']['type'] != target.get('type')
     ):
         raise TargetRejected('Event target is unavailable in this scope')
-    binding = _binding(record['spec'], org, record['tenant_id'], record['workspace_id'])
+    binding = _binding(record['spec'], org)
     digest = _digest(binding)
     if (
         record['digest'] != digest
         or target.get('binding_id', record['id']) != record['id']
-    ):
-        raise TargetRejected('Event target registration changed')
-    pinned_digest = target.get('binding_digest', digest)
-    if pinned_digest != digest and (
-        target.get('binding_id')
-        or pinned_digest != _digest({**binding, 'enabled': True})
+        or target.get('binding_digest', digest) != digest
     ):
         raise TargetRejected('Event target registration changed')
     fabric = binding.get('fabric_group_id')
@@ -489,7 +394,7 @@ async def resolve_registration(
         {
             **target,
             'binding_id': record['id'],
-            'binding_digest': pinned_digest if pinned else digest,
+            'binding_digest': digest,
             **({'delivery_fabric': fabric} if fabric else {}),
         },
         binding,

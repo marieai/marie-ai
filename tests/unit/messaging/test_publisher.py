@@ -1,5 +1,6 @@
+from dataclasses import fields
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -11,7 +12,7 @@ async def test_job_event_uses_explicit_owner_stable_identity_and_bounded_data(
     monkeypatch,
 ):
     conn, job = object(), str(uuid4())
-    owner = JobEventScope(uuid4(), uuid4(), uuid4())
+    owner = JobEventScope(uuid4())
     notify = AsyncMock()
     monkeypatch.setattr('marie.messaging.publisher.publish_organization', notify)
     await publish_job_event(conn, owner, job, 'extract', 'started', 4)
@@ -20,9 +21,7 @@ async def test_job_event_uses_explicit_owner_stable_identity_and_bounded_data(
     notify.assert_awaited_with(
         conn,
         organization_id=owner.organization_id,
-        tenant_id=owner.tenant_id,
-        workspace_id=owner.workspace_id,
-        source=f'urn:marie:job:{owner.organization_id}:{owner.tenant_id}',
+        source=f'urn:marie:job:{owner.organization_id}',
         id=f'{job}/started',
         type='extract.started',
         subject=job,
@@ -30,6 +29,23 @@ async def test_job_event_uses_explicit_owner_stable_identity_and_bounded_data(
         data={'job_id': job, 'status': 'started'},
         extensions={'mariedepth': 4},
     )
+
+
+def test_job_event_scope_is_an_organization_and_refuses_narrower_bindings():
+    org = uuid4()
+    assert JobEventScope.from_binding(
+        {'organization_id': str(org), 'tenant_id': None, 'workspace_id': None}
+    ) == JobEventScope(org)
+    assert [field.name for field in fields(JobEventScope)] == ['organization_id']
+    for binding in (
+        {'organization_id': org, 'tenant_id': uuid4()},
+        {'organization_id': org, 'workspace_id': uuid4()},
+        {'organization_id': UUID(int=0)},
+    ):
+        with pytest.raises(ValueError):
+            JobEventScope.from_binding(binding)
+    with pytest.raises(KeyError):
+        JobEventScope.from_binding({'tenant_id': None})
 
 
 @pytest.mark.asyncio
@@ -45,11 +61,9 @@ async def test_direct_document_request_reports_execution_in_credential_scope(
     from marie_server import rest_extension as rest
 
     token = KeyGenerator.generate_key('mau_')
-    org, tenant = uuid4(), uuid4()
+    org = uuid4()
     monkeypatch.setattr(APIKeyManager, '_keys', {})
-    APIKeyManager.add_key(
-        dict(name='direct', api_key=token, organization_id=org, tenant_id=tenant)
-    )
+    APIKeyManager.add_key(dict(name='direct', api_key=token, organization_id=org))
     handler = AsyncMock(return_value={'success': True})
     if failed:
         handler.side_effect = ValueError('processing failed')
@@ -78,10 +92,9 @@ async def test_direct_document_request_reports_execution_in_credential_scope(
     assert handler.await_count == 1
     assert result.get('status') == 'error' if failed else result == {'success': True}
     for call in publish.await_args_list:
-        assert (call.kwargs['organization_id'], call.kwargs['tenant_id']) == (
-            org,
-            tenant,
-        )
+        assert call.kwargs['organization_id'] == org
+        assert not {'tenant_id', 'workspace_id'} & set(call.kwargs)
+        assert call.kwargs['source'] == f'urn:marie:job:{org}'
         assert set(call.kwargs['data']) == {'job_id', 'status'}
         assert token not in str(call.kwargs) and 'private input' not in str(call.kwargs)
 

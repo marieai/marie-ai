@@ -106,8 +106,6 @@ class EventMessage:
     payload: Any
     scope: Optional[str] = None
     organization_id: Optional[str] = None
-    tenant_id: Optional[str] = None
-    workspace_id: Optional[str] = None
     fabric_group_id: Optional[str] = None
 
 

@@ -1,66 +1,15 @@
--- Tenant publishers keep their existing append contract. Addressed sensor
--- events remain outside the bus, with no scope or ownership.
-CREATE OR REPLACE FUNCTION {schema}.valid_event_owner(scope text, org uuid, tenant uuid, workspace uuid)
-RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
-    SELECT CASE scope
-        WHEN 'ORGANIZATION' THEN org IS NOT NULL AND tenant IS NULL
-        WHEN 'TENANT' THEN org IS NOT NULL AND tenant IS NOT NULL
-        WHEN 'PLATFORM' THEN org IS NULL AND tenant IS NULL AND workspace IS NULL
-        ELSE false END
-$$;
-
-ALTER TABLE {schema}.event_log ADD COLUMN IF NOT EXISTS scope text;
-UPDATE {schema}.event_log SET scope='TENANT' WHERE bus IS NOT NULL AND scope IS NULL;
-ALTER TABLE {schema}.event_log DROP CONSTRAINT IF EXISTS event_log_bus_scope;
-ALTER TABLE {schema}.event_log ADD CONSTRAINT event_log_bus_scope CHECK (
-    (bus IS NULL AND scope IS NULL AND organization_id IS NULL AND tenant_id IS NULL AND workspace_id IS NULL)
-    OR (bus IS NOT NULL AND bus='default' AND sensor_external_id IS NULL AND
-        {schema}.valid_event_owner(scope,organization_id,tenant_id,workspace_id))
-) NOT VALID;
-
-CREATE OR REPLACE FUNCTION {schema}.event_log_default_scope() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    NEW.scope := CASE WHEN NEW.tenant_id IS NULL THEN 'ORGANIZATION' ELSE 'TENANT' END;
-    RETURN NEW;
-END $$;
-DROP TRIGGER IF EXISTS event_log_default_scope ON {schema}.event_log;
-CREATE TRIGGER event_log_default_scope BEFORE INSERT ON {schema}.event_log
-    FOR EACH ROW WHEN (NEW.bus IS NOT NULL AND NEW.scope IS NULL)
-    EXECUTE FUNCTION {schema}.event_log_default_scope();
-
-DO $$
-DECLARE relation text;
-BEGIN
-    FOREACH relation IN ARRAY ARRAY['event_bus_receipt','event_log_archive','event_rule','event_delivery'] LOOP
-        EXECUTE format('ALTER TABLE {schema}.%I ADD COLUMN IF NOT EXISTS scope text NOT NULL DEFAULT ''TENANT'',
-            ALTER COLUMN organization_id DROP NOT NULL, ALTER COLUMN tenant_id DROP NOT NULL',relation);
-        IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid=to_regclass('{schema}.' || relation)
-                        AND conname='event_owner_scope') THEN
-            EXECUTE format('ALTER TABLE {schema}.%I ADD CONSTRAINT event_owner_scope
-                CHECK ({schema}.valid_event_owner(scope,organization_id,tenant_id,workspace_id))',relation);
-        END IF;
-    END LOOP;
-END $$;
-CREATE OR REPLACE TRIGGER event_receipt_organization_scope BEFORE INSERT ON {schema}.event_bus_receipt
-    FOR EACH ROW WHEN (NEW.organization_id IS NOT NULL AND NEW.tenant_id IS NULL AND NEW.scope='TENANT')
-    EXECUTE FUNCTION {schema}.event_log_default_scope();
-CREATE UNIQUE INDEX IF NOT EXISTS event_organization_receipt_identity ON {schema}.event_bus_receipt(organization_id,identity_digest)
-    WHERE scope='ORGANIZATION';
 CREATE UNIQUE INDEX IF NOT EXISTS event_platform_receipt_identity ON {schema}.event_bus_receipt(identity_digest)
     WHERE scope='PLATFORM';
 CREATE UNIQUE INDEX IF NOT EXISTS event_platform_rule_name ON {schema}.event_rule(name) WHERE scope='PLATFORM';
 
 CREATE INDEX IF NOT EXISTS event_platform_log_time ON {schema}.event_log(received_at DESC,event_log_id DESC)
     WHERE scope='PLATFORM';
-CREATE INDEX IF NOT EXISTS event_tenant_log_time ON {schema}.event_log(organization_id,tenant_id,received_at DESC,event_log_id DESC)
-    WHERE scope='TENANT';
+CREATE INDEX IF NOT EXISTS event_organization_log_time ON {schema}.event_log(organization_id,received_at DESC,event_log_id DESC)
+    WHERE scope='ORGANIZATION';
 CREATE INDEX IF NOT EXISTS event_platform_archive_time ON {schema}.event_log_archive(received_at DESC,event_log_id DESC)
     WHERE scope='PLATFORM';
 
 -- Only trusted deployment publishers may call this entry point.
--- Reuse the existing matcher shards, including pending events from early scope builds.
-UPDATE {schema}.event_bus_pending SET match_shard=match_shard-64 WHERE match_shard BETWEEN 64 AND 127;
-
 CREATE OR REPLACE FUNCTION {schema}.event_bus_publish_platform(envelope jsonb)
 RETURNS TABLE(status text,event_id uuid,event_log_id bigint) LANGUAGE plpgsql AS $$
 DECLARE
@@ -123,8 +72,8 @@ BEGIN
     ) candidate;
     -- Recheck after acquiring the locks, using a fresh READ COMMITTED snapshot.
     WITH archived AS (
-        INSERT INTO {schema}.event_log_archive(event_log_id,event_id,bus,organization_id,tenant_id,workspace_id,received_at,source,payload,scope)
-            SELECT l.event_log_id,l.event_id,l.bus,l.organization_id,l.tenant_id,l.workspace_id,l.received_at,l.source,l.payload,l.scope
+        INSERT INTO {schema}.event_log_archive(event_log_id,event_id,bus,organization_id,received_at,source,payload,scope)
+            SELECT l.event_log_id,l.event_id,l.bus,l.organization_id,l.received_at,l.source,l.payload,l.scope
             FROM {schema}.event_log l WHERE l.event_log_id=ANY(selected)
               AND l.bus='default' AND l.received_at < cutoff
               AND NOT EXISTS (SELECT FROM {schema}.event_bus_pending p WHERE p.event_log_id=l.event_log_id)

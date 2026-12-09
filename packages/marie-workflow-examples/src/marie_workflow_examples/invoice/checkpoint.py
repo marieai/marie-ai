@@ -251,23 +251,6 @@ class ReviewCheckpoint:
         )
         return self._open(checkpoint, aad, binding)
 
-    def restore_legacy(
-        self,
-        checkpoint: bytes,
-        owner_scope: str,
-        job: str,
-        input_digest: str,
-        profile: str,
-        *,
-        generation: int,
-        binding: tuple[str, str, str, str],
-    ) -> dict:
-        """Open retained checkpoints using the exact inputs originally authenticated."""
-        aad = canonical(
-            [SDK_VERSION, owner_scope, job, generation, input_digest, profile]
-        )
-        return self._open(checkpoint, aad, binding)
-
     def _open(
         self, checkpoint: bytes, aad: bytes, binding: tuple[str, str, str, str] | None
     ) -> dict:

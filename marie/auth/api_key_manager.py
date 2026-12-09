@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import re
 import secrets
-from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from marie.logging_core.predefined import default_logger as logger
@@ -111,7 +110,9 @@ class APIKeyManager:
             )
         ):
             raise ValueError('Invalid API key observability policy')
-        if (key_conf.get('organization_id') or key_conf.get('tenant_id')) and {
+        if any(
+            key_conf.get(k) for k in ('organization_id', 'tenant_id', 'workspace_id')
+        ) and {
             'runtime-observability',
             'runtime-routing-admin',
         }.intersection(scopes):
@@ -183,7 +184,7 @@ class APIKeyManager:
         scope = cls.job_event_scope(key)
         if scope is None:
             return None
-        return {k: str(v) for k, v in asdict(scope).items() if v is not None}
+        return {'organization_id': str(scope.organization_id)}
 
     @classmethod
     def key_name(cls, key: str) -> str | None:

@@ -11,11 +11,10 @@ from psycopg import sql
 
 SCHEMA = Path(__file__).resolve().parents[2] / 'config/psql/schema'
 ORG = UUID('cadbfe90-7ab9-4aff-9c7e-f00d10020001')
-TENANT = UUID('cadbfe90-7ab9-4aff-9c7e-f00d10020002')
 
 
 @pytest.fixture(scope='module')
-def event_database(request: pytest.FixtureRequest) -> Iterator[tuple[str, UUID, UUID]]:
+def event_database(request: pytest.FixtureRequest) -> Iterator[tuple[str, UUID]]:
     port = os.getenv('MARIE_EVENT_BUS_TEST_PORT')
     if not port:
         pytest.skip('Set MARIE_EVENT_BUS_TEST_PORT to a disposable local PostgreSQL')
@@ -46,8 +45,6 @@ def event_database(request: pytest.FixtureRequest) -> Iterator[tuple[str, UUID, 
                     '111_event_source_registry.sql',
                     '113_event_scope.sql',
                     '114_messaging_event_targets.sql',
-                    '117_event_worker_fence.sql',
-                    '122_organization_event_routing.sql',
                 ):
                     if hasattr(request, 'param') and int(name[:3]) > request.param:
                         continue
@@ -60,10 +57,6 @@ def event_database(request: pytest.FixtureRequest) -> Iterator[tuple[str, UUID, 
                     "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES (%s,'Org','test',%s)",
                     (ORG, uuid4()),
                 )
-                conn.execute(
-                    "INSERT INTO marie_runtime.tenant(id,organization_id,name,slug) VALUES (%s,%s,'Tenant','test')",
-                    (TENANT, ORG),
-                )
-            yield dsn, ORG, TENANT
+            yield dsn, ORG
         finally:
             admin.execute(sql.SQL('DROP DATABASE {}').format(sql.Identifier(db)))

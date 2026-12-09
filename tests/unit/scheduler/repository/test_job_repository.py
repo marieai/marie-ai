@@ -1242,27 +1242,7 @@ def test_run_lease_renewal_and_recovery_share_attempt_fence() -> None:
 async def test_schema_validation_requires_atomic_activation_contract() -> None:
     connection = FakeConnection(
         fetchval=[
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
-            True,
+            *([True] * 22),
             (
                 "run_attempt_id lease_owner = _run_owner INSERT INTO "
                 "marie_scheduler.job_attempt _gateway_instance_id "
@@ -1277,7 +1257,8 @@ async def test_schema_validation_requires_atomic_activation_contract() -> None:
 
     await repository.validate_durable_scheduler_schema()
 
-    validation_calls = connection.calls[3:]
+    assert "organization_id" in connection.calls[1][1]
+    validation_calls = connection.calls[4:]
 
     _, projection_query, projection_params = validation_calls[3]
     assert "SELECT COUNT(*) = 14" in projection_query

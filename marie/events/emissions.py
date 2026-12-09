@@ -55,39 +55,24 @@ async def admit_workflow_event_source(
     if not grant or 'events:emit' not in grant.scopes:
         raise PermissionError('An active native emitter is required')
     row = await conn.fetchrow(
-        """SELECT r.spec,r.source,r.legacy_use_scope
+        """SELECT r.spec,r.source
              FROM marie_runtime.event_source_registration r
             WHERE r.id=$1 AND r.organization_id=$2 AND r.kind='workflow'
-              AND (r.legacy_use_scope IS NULL OR (r.legacy_use_scope->>'tenant_id')::uuid=$3)
-              AND r.enabled AND EXISTS (SELECT FROM marie_runtime.tenant
-                WHERE id=$3 AND organization_id=$2 AND status='active' FOR SHARE) FOR SHARE OF r""",
+              AND r.enabled FOR SHARE OF r""",
         registration_id,
         grant.organization_id,
-        grant.tenant_id,
     )
     if not row:
         raise LookupError('Workflow source is unavailable')
-    config, source, restriction = row
-    workspace = (
-        UUID(restriction['workspace_id'])
-        if restriction and restriction.get('workspace_id')
-        else None
-    )
-    if not restriction:
-        workspace = grant.workspace_id
-    if (
-        config.get('publisher_principal_id') != str(grant.principal_id)
-        or not grant.allows(source)
-        or grant.workspace_id is not None
-        and workspace != grant.workspace_id
-    ):
+    config, source = row
+    if config.get('publisher_principal_id') != str(
+        grant.principal_id
+    ) or not grant.allows(source):
         raise PermissionError('Credential is outside the registered workflow scope')
     return dict(
         queue=config['queue'],
         planner=config['planner'],
         organization_id=str(grant.organization_id),
-        tenant_id=str(grant.tenant_id),
-        workspace_id=str(workspace) if workspace else None,
         credential_id=str(grant.credential_id),
         registration_id=str(registration_id),
     )
@@ -105,22 +90,14 @@ async def emit_workflow_completion(
     meta = data.get('metadata') or {}
     try:
         org = UUID(meta['organization_id'])
-        tenant = UUID(meta['tenant_id']) if meta.get('tenant_id') else None
-        workspace = UUID(meta['workspace_id']) if meta.get('workspace_id') else None
     except (KeyError, TypeError, ValueError, AttributeError):
         return
     registrations = await conn.fetch(
         """SELECT r.id,r.alias,r.source,r.spec FROM marie_runtime.event_source_registration r
             WHERE r.enabled AND r.kind='workflow' AND r.organization_id=$1
-              AND (r.legacy_use_scope IS NULL OR (r.legacy_use_scope->>'tenant_id')::uuid=$2)
-              AND (r.legacy_use_scope->>'workspace_id' IS NULL OR (r.legacy_use_scope->>'workspace_id')::uuid=$3)
-              AND r.spec->>'queue'=$4 AND r.spec->>'planner'=$5 AND r.spec->>'node'=$6
-              AND ($2::uuid IS NULL OR EXISTS (SELECT FROM marie_runtime.tenant
-                  WHERE id=$2 AND organization_id=$1 AND status='active' FOR SHARE))
+              AND r.spec->>'queue'=$2 AND r.spec->>'planner'=$3 AND r.spec->>'node'=$4
             ORDER BY r.id FOR SHARE OF r""",
         org,
-        tenant,
-        workspace,
         queue,
         meta.get('planner'),
         meta.get('name'),
@@ -146,9 +123,6 @@ async def emit_workflow_completion(
             if (
                 not grant
                 or grant.organization_id != org
-                or grant.tenant_id != tenant
-                or grant.workspace_id is not None
-                and grant.workspace_id != workspace
                 or registration.get('publisher_principal_id') != str(grant.principal_id)
                 or not grant.allows(source)
             ):
@@ -180,8 +154,6 @@ async def emit_workflow_completion(
         await publish_organization(
             conn,
             organization_id=org,
-            tenant_id=tenant,
-            workspace_id=workspace,
             source=source,
             type=registration['type'],
             id=identity,

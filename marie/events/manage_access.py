@@ -1,4 +1,4 @@
-"""Provision event delegations for existing Studio API keys using an operator DB connection."""
+"""Provision organization event grants for existing Studio API keys using an operator DB connection."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ def _bind_key(conn: Connection, principal_id: UUID, key_id: UUID) -> None:
         'SELECT marie_runtime.event_access_for_key(%s,NULL)', (key_id,)
     ).fetchone()[0]:
         raise ValueError(
-            'Studio key, user, membership, workspace or tenant is inactive or outside the grant'
+            'Studio key, user or organization membership is inactive or outside the grant'
         )
 
 
@@ -42,20 +42,17 @@ def set_grant(
     conn: Connection,
     principal_id: UUID,
     key_id: UUID,
-    tenant_id: UUID,
+    organization_id: UUID,
     *,
-    workspace_id: UUID | None = None,
     scopes: Iterable[str],
     sources: Iterable[str] = (),
     source_subtrees: Iterable[str] = (),
 ) -> None:
     """Replace an event policy and bind its initial Studio key in one transaction."""
     parameters = grant_parameters(
-        None,
-        tenant_id,
+        organization_id,
         key_id,
         principal_id,
-        workspace_id,
         scopes,
         sources,
         source_subtrees,
@@ -63,7 +60,7 @@ def set_grant(
     try:
         with conn.transaction():
             conn.execute(
-                'SELECT marie_runtime.put_event_access_grant(%s,%s,%s,%s,%s,%s,%s)',
+                'SELECT marie_runtime.put_event_access_grant(%s,%s,%s,%s,%s)',
                 parameters,
             )
     except psycopg.Error as exc:
@@ -98,8 +95,7 @@ def main() -> None:
         if name != 'revoke':
             command.add_argument('--key-id', type=UUID, required=True)
         if name == 'grant':
-            command.add_argument('--tenant-id', type=UUID, required=True)
-            command.add_argument('--workspace-id', type=UUID)
+            command.add_argument('--organization-id', type=UUID, required=True)
             command.add_argument(
                 '--scope', dest='scopes', action='append', required=True
             )

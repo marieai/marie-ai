@@ -41,20 +41,16 @@ _ATTEMPTS = _METER.create_counter('event_bus_delivery_attempts')
 _TARGET_SECONDS = _METER.create_histogram('event_bus_target_seconds', unit='s')
 _DB = 'marie_scheduler'
 _BATCH = 100
-_SCOPED_WORKER = """SELECT set_config('marie.scoped_event_worker','on',true),
-    set_config('marie.organization_event_worker','on',true)"""
-# Historical subscriptions stored the same tenant delegation in tenant_id.
-_DELEGATED_TENANT = 'COALESCE(r.delegated_tenant_id,r.tenant_id)'
 _RULE = f"""
-    SELECT r.id,r.organization_id,r.tenant_id,r.workspace_id,{_DELEGATED_TENANT} AS delegated_tenant_id,
+    SELECT r.id,r.organization_id,
            r.name,r.deleted,r.revision,r.created_at,r.updated_at,
-           v.enabled,v.pattern,v.targets,v.after_position,COALESCE(r.tenant_id,r.delegated_tenant_id,v.tenant_filter) AS tenant_filter,
+           v.enabled,v.pattern,v.targets,v.after_position,
            lower(r.scope) AS scope,'default' AS bus
     FROM {_DB}.event_rule r JOIN {_DB}.event_rule_revision v
     ON v.rule_id=r.id AND v.revision=r.revision"""
-_ACTIVE_OWNER = f"""EXISTS (SELECT FROM marie_runtime.organization o WHERE o.id=r.organization_id)
-    AND ({_DELEGATED_TENANT} IS NULL OR EXISTS (SELECT FROM marie_runtime.tenant t
-    WHERE t.id={_DELEGATED_TENANT} AND t.organization_id=r.organization_id AND t.status='active'))"""
+_ACTIVE_OWNER = (
+    'EXISTS (SELECT FROM marie_runtime.organization o WHERE o.id=r.organization_id)'
+)
 
 
 class PermanentDeliveryError(ValueError):
@@ -114,7 +110,7 @@ async def _org_gate(conn: AsyncPostgresConnection, org: RecordId) -> None:
 
 def _replay_range(low: Any, high: Any) -> tuple[str, Any, Any]:
     if type(low) is int and type(high) is int and 0 <= low <= high < 2**63:
-        predicate = 'e.event_log_id BETWEEN $4::bigint AND $5::bigint'
+        predicate = 'e.event_log_id BETWEEN $3::bigint AND $4::bigint'
     elif isinstance(low, str) and isinstance(high, str):
         try:
             low = datetime.fromisoformat(low)
@@ -125,7 +121,7 @@ def _replay_range(low: Any, high: Any) -> tuple[str, Any, Any]:
             raise ValueError(
                 'Replay timestamps must be ordered and include offsets'
             ) from error
-        predicate = 'e.received_at BETWEEN $4::timestamptz AND $5::timestamptz'
+        predicate = 'e.received_at BETWEEN $3::timestamptz AND $4::timestamptz'
     else:
         raise ValueError('Replay requires an inclusive position or timestamp range')
     return predicate, low, high
@@ -207,11 +203,10 @@ async def _revision(
     enabled: bool,
     pattern: dict,
     targets: list[dict],
-    tenant_filter: RecordId | None = None,
 ) -> None:
     await conn.execute(
-        f'''INSERT INTO {_DB}.event_rule_revision(rule_id,revision,after_position,enabled,pattern,targets,tenant_filter)
-        SELECT $1,$2,COALESCE(MAX(event_log_id),0),$4,$5,$6,$7 FROM {_DB}.event_bus_receipt
+        f'''INSERT INTO {_DB}.event_rule_revision(rule_id,revision,after_position,enabled,pattern,targets)
+        SELECT $1,$2,COALESCE(MAX(event_log_id),0),$4,$5,$6 FROM {_DB}.event_bus_receipt
         WHERE organization_id=$3 OR ($3::uuid IS NULL AND scope='PLATFORM')''',
         rule_id,
         revision,
@@ -219,7 +214,6 @@ async def _revision(
         enabled,
         Jsonb(pattern, dumps=dumps),
         Jsonb(targets, dumps=dumps),
-        tenant_filter,
     )
 
 
@@ -274,7 +268,6 @@ async def _apply_disposition(
         row['last_error'],
         row['exhausted_limit'],
     )
-    await conn.execute(_SCOPED_WORKER)
     await conn.execute(
         f'''UPDATE {_DB}.event_delivery SET status=$2, attempts=0,retry_started_at=now(),exhausted_limit=NULL,
         next_attempt_at=now(),completed_at=CASE WHEN $2='skipped' THEN now() ELSE NULL END WHERE id=$1''',
@@ -455,107 +448,48 @@ class EventRouter:
         self._stopped = True
         self._wake.set()
 
-    async def list_rules(
-        self, organization_id: RecordId, tenant_id: RecordId | None
-    ) -> list[dict]:
+    async def list_rules(self, organization_id: RecordId) -> list[dict]:
         return await _rows(
             self.pool,
             _RULE
-            + f' WHERE r.organization_id=$1 AND ($2::uuid IS NULL OR {_DELEGATED_TENANT}=$2) AND NOT r.deleted ORDER BY r.created_at,r.id',
+            + f' WHERE r.organization_id=$1 AND NOT r.deleted ORDER BY r.created_at,r.id',
             organization_id,
-            tenant_id,
         )
 
-    async def get_rule(
-        self, organization_id: RecordId, tenant_id: RecordId | None, rule_id: RecordId
-    ) -> dict:
+    async def get_rule(self, organization_id: RecordId, rule_id: RecordId) -> dict:
         return await _one(
             self.pool,
-            _RULE
-            + f' WHERE r.organization_id=$1 AND ($2::uuid IS NULL OR {_DELEGATED_TENANT}=$2) AND r.id=$3 AND NOT r.deleted',
+            _RULE + f' WHERE r.organization_id=$1 AND r.id=$2 AND NOT r.deleted',
             organization_id,
-            tenant_id,
             _uuid(rule_id),
         )
 
     async def save_rule(
         self,
         organization_id: RecordId,
-        tenant_id: RecordId | None,
         body: dict,
         rule_id: RecordId | None = None,
-        *,
-        workspace_id: RecordId | None = None,
     ) -> dict:
         async with self.pool.acquire() as conn, conn.transaction():
             await _org_gate(conn, organization_id)
-            existing = None
             if rule_id is not None:
-                existing = await _one(
+                await _one(
                     conn,
-                    _RULE + ' WHERE r.id=$1 AND r.organization_id=$2 AND NOT r.deleted'
-                    f' AND ($3::uuid IS NULL OR {_DELEGATED_TENANT}=$3)',
+                    _RULE + ' WHERE r.id=$1 AND r.organization_id=$2 AND NOT r.deleted',
                     _uuid(rule_id),
                     organization_id,
-                    tenant_id,
                 )
-            delegated_tenant = (
-                existing['delegated_tenant_id'] if existing else tenant_id
-            )
-            scope = existing['scope'].upper() if existing else 'ORGANIZATION'
-            if not isinstance(body, dict):
-                raise ValueError('Expected a subscription definition')
-            definition = dict(body)
-            tenant_filter = definition.pop(
-                'tenant_filter',
-                existing['tenant_filter'] if existing else delegated_tenant,
-            )
-            if tenant_filter is not None:
-                tenant_filter = _uuid(tenant_filter)
-            if delegated_tenant is not None and tenant_filter != _uuid(
-                delegated_tenant
-            ):
-                raise ValueError('Tenant delegation requires its own tenant filter')
-            # Only historical subscriptions carry a private workspace restriction.
-            legacy_workspace = existing['workspace_id'] if existing else None
-            if workspace_id is not None and _uuid(workspace_id) != legacy_workspace:
-                raise ValueError('Workspace is a Studio grouping')
-            workspace_id = legacy_workspace
-            if delegated_tenant is not None and definition.get('scope') in (
-                'tenant',
-                'TENANT',
-                'organization',
-                'ORGANIZATION',
-            ):
-                definition['scope'] = scope
-            name, enabled, pattern, inputs = _rule_definition(definition, scope)
-            if tenant_filter is not None:
-                active = await conn.fetchval(
-                    "SELECT id FROM marie_runtime.tenant WHERE id=$1 AND organization_id=$2 AND status='active' FOR SHARE",
-                    tenant_filter,
-                    organization_id,
-                )
-                if active is None:
-                    raise LookupError('Active tenant not found')
-            elif not await conn.fetchval(
+            name, enabled, pattern, inputs = _rule_definition(body, 'ORGANIZATION')
+            if not await conn.fetchval(
                 'SELECT id FROM marie_runtime.organization WHERE id=$1 FOR SHARE',
                 organization_id,
             ):
                 raise LookupError('Organization not found')
-            if (
-                workspace_id is not None
-                and not await self.dispatch.workspace_registered(
-                    organization_id, delegated_tenant, workspace_id, conn=conn
-                )
-            ):
-                raise PermissionError('No registered workspace in this tenant')
             resolved = []
             for candidate, policy in inputs:
                 binding = await self.dispatch.validate_target(
                     candidate,
                     organization_id=organization_id,
-                    tenant_id=tenant_filter,
-                    workspace_id=workspace_id,
                     conn=conn,
                 )
                 resolved.append({**binding, **policy})
@@ -567,10 +501,9 @@ class EventRouter:
                 if count >= 300:
                     raise ValueError('Organization rule quota reached')
                 rule_id = await conn.fetchval(
-                    f'''INSERT INTO {_DB}.event_rule(organization_id,delegated_tenant_id,name,scope)
-                    VALUES ($1,$2,$3,'ORGANIZATION') RETURNING id''',
+                    f'''INSERT INTO {_DB}.event_rule(organization_id,name,scope)
+                    VALUES ($1,$2,'ORGANIZATION') RETURNING id''',
                     organization_id,
-                    delegated_tenant,
                     name,
                 )
                 revision = 1
@@ -589,14 +522,12 @@ class EventRouter:
                 enabled,
                 pattern,
                 resolved,
-                tenant_filter,
             )
             return await _one(conn, _RULE + ' WHERE r.id=$1', rule_id)
 
     async def _change(
         self,
         org: RecordId,
-        tenant: RecordId | None,
         rule_id: RecordId,
         enabled: bool,
         deleted: bool,
@@ -605,11 +536,9 @@ class EventRouter:
             await _org_gate(conn, org)
             rule = await _one(
                 conn,
-                _RULE
-                + f' WHERE r.id=$1 AND r.organization_id=$2 AND ($3::uuid IS NULL OR {_DELEGATED_TENANT}=$3) AND NOT r.deleted',
+                _RULE + f' WHERE r.id=$1 AND r.organization_id=$2 AND NOT r.deleted',
                 _uuid(rule_id),
                 org,
-                tenant,
             )
             await conn.execute(
                 f'UPDATE {_DB}.event_rule SET deleted=$2,revision=revision+1,updated_at=clock_timestamp() WHERE id=$1',
@@ -624,21 +553,18 @@ class EventRouter:
                 enabled,
                 rule['pattern'],
                 rule['targets'],
-                rule['tenant_filter'],
             )
             return await _one(conn, _RULE + ' WHERE r.id=$1', rule_id)
 
     async def set_rule_enabled(
-        self, org: RecordId, tenant: RecordId | None, rule_id: RecordId, enabled: bool
+        self, org: RecordId, rule_id: RecordId, enabled: bool
     ) -> dict:
         if type(enabled) is not bool:
             raise ValueError('enabled must be boolean')
-        return await self._change(org, tenant, rule_id, enabled, False)
+        return await self._change(org, rule_id, enabled, False)
 
-    async def delete_rule(
-        self, org: RecordId, tenant: RecordId | None, rule_id: RecordId
-    ) -> dict:
-        return await self._change(org, tenant, rule_id, False, True)
+    async def delete_rule(self, org: RecordId, rule_id: RecordId) -> dict:
+        return await self._change(org, rule_id, False, True)
 
     async def _fanout(
         self, conn: AsyncPostgresConnection, event: dict, rule: dict, run_scope: str
@@ -659,16 +585,14 @@ class EventRouter:
                 payload, status, reason = None, 'dead', 'invalid_input_mapping'
             row = await conn.fetchval(
                 f'''INSERT INTO {_DB}.event_delivery
-                (rule_id,revision,target_id,organization_id,tenant_id,workspace_id,bus,event_id,event_log_id,
+                (rule_id,revision,target_id,organization_id,bus,event_id,event_log_id,
                  run_scope,order_key,block_on_dead,event,target,input,status,last_error,max_attempts,max_age_seconds,scope)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
                 ON CONFLICT(rule_id,target_id,event_id,run_scope) DO NOTHING RETURNING id''',
                 rule['id'],
                 rule['revision'],
                 target['id'],
                 event['organization_id'],
-                event['tenant_id'],
-                event['workspace_id'],
                 event['bus'],
                 event['event_id'],
                 event['event_log_id'],
@@ -705,7 +629,7 @@ class EventRouter:
                 return 0
             events = await _rows(
                 conn,
-                f'''SELECT e.scope,e.bus,e.organization_id,e.tenant_id,e.workspace_id,e.event_id,e.event_log_id,e.payload
+                f'''SELECT e.scope,e.bus,e.organization_id,e.event_id,e.event_log_id,e.payload
                 FROM {_DB}.event_bus_pending p JOIN {_DB}.event_log e USING(event_log_id)
                 WHERE p.match_shard=$1 ORDER BY p.event_log_id LIMIT {_BATCH} FOR UPDATE OF p''',
                 shard,
@@ -716,17 +640,12 @@ class EventRouter:
                     conn,
                     f'''SELECT r.id,v.revision,v.pattern,v.targets
                     FROM {_DB}.event_rule r CROSS JOIN LATERAL (
-                        SELECT * FROM {_DB}.event_rule_revision s WHERE s.rule_id=r.id AND s.after_position<$3
+                        SELECT * FROM {_DB}.event_rule_revision s WHERE s.rule_id=r.id AND s.after_position<$2
                         ORDER BY s.after_position DESC,s.revision DESC LIMIT 1
-                    ) v WHERE ((r.scope='PLATFORM' AND $5::text='PLATFORM')
-                        OR (r.organization_id=$1 AND ({_DELEGATED_TENANT} IS NULL
-                            OR {_DELEGATED_TENANT}=$2)))
-                    AND (v.tenant_filter IS NULL OR v.tenant_filter=$2)
-                    AND (r.workspace_id IS NULL OR r.workspace_id=$4) AND v.enabled''',
+                    ) v WHERE ((r.scope='PLATFORM' AND $3::text='PLATFORM')
+                        OR r.organization_id=$1) AND v.enabled''',
                     event['organization_id'],
-                    event['tenant_id'],
                     event['event_log_id'],
-                    event['workspace_id'],
                     event['scope'],
                 )
                 for rule in rules:
@@ -734,7 +653,6 @@ class EventRouter:
                         matches += 1
                         total += await self._fanout(conn, event, rule, 'live')
             if events:
-                await conn.execute(_SCOPED_WORKER)
                 await conn.execute(
                     f'DELETE FROM {_DB}.event_bus_pending WHERE event_log_id=ANY($1::bigint[])',
                     [e['event_log_id'] for e in events],
@@ -752,7 +670,6 @@ class EventRouter:
                 "SELECT pg_try_advisory_xact_lock(hashtextextended('marie:event-claim',0))"
             ):
                 return None
-            await conn.execute(_SCOPED_WORKER)
             await conn.execute(
                 f'''WITH expired AS (
                 UPDATE {_DB}.event_delivery SET status=CASE WHEN attempts>=max_attempts OR retry_deadline<=now()
@@ -772,14 +689,7 @@ class EventRouter:
                 WHERE d.status IN ('pending','retrying') AND d.next_attempt_at<=now()
                 AND (d.target->>'delivery_fabric' IS NULL OR d.target->>'delivery_fabric'=$1::text)
                 AND (d.scope='PLATFORM'
-                    OR EXISTS (SELECT FROM marie_runtime.tenant t WHERE t.organization_id=d.organization_id
-                        AND t.id=d.tenant_id AND t.status='active')
-                    OR EXISTS (SELECT FROM {_DB}.event_rule r
-                        JOIN marie_runtime.organization o ON o.id=r.organization_id
-                        WHERE r.id=d.rule_id AND r.scope='ORGANIZATION' AND r.delegated_tenant_id IS NULL
-                        AND (d.tenant_id IS NULL OR EXISTS (SELECT FROM marie_runtime.event_target_registration t
-                            WHERE t.organization_id=d.organization_id AND t.id=(d.target->>'binding_id')::uuid
-                            AND t.legacy_use_scope IS NULL))))
+                    OR EXISTS (SELECT FROM marie_runtime.organization o WHERE o.id=d.organization_id))
                 AND CASE WHEN d.scope='PLATFORM' THEN
                     (SELECT count(*) FROM {_DB}.event_delivery busy WHERE busy.scope='PLATFORM'
                         AND busy.target->>'delivery_fabric'=$1 AND busy.status='in_flight')
@@ -788,7 +698,6 @@ class EventRouter:
                 AND (d.order_key IS NULL OR NOT EXISTS (SELECT FROM {_DB}.event_delivery prior
                     WHERE (prior.rule_id,prior.target_id,prior.bus,prior.run_scope,prior.order_key)
                         =(d.rule_id,d.target_id,d.bus,d.run_scope,d.order_key)
-                    AND prior.tenant_id IS NOT DISTINCT FROM d.tenant_id
                     AND prior.event_log_id<d.event_log_id AND (prior.status IN ('pending','retrying','in_flight')
                     OR (prior.status='dead' AND prior.block_on_dead))))
                 ORDER BY d.next_attempt_at,d.event_log_id,d.id LIMIT 1 FOR UPDATE OF d SKIP LOCKED
@@ -821,7 +730,6 @@ class EventRouter:
         if not isinstance(code, (int, str)) or len(str(code)) > 64:
             code = None
         async with self.pool.acquire() as conn, conn.transaction():
-            await conn.execute(_SCOPED_WORKER)
             status = await conn.fetchval(
                 f'''UPDATE {_DB}.event_delivery SET status=CASE
                 WHEN $3::text IS NULL THEN 'succeeded'
@@ -870,8 +778,6 @@ class EventRouter:
                     row['event'],
                     row['input'],
                     organization_id=row['organization_id'],
-                    tenant_id=row['tenant_id'],
-                    workspace_id=row['workspace_id'],
                 )
         except Exception as exc:
             await self._finish(row, error=exc)
@@ -934,7 +840,6 @@ class EventRouter:
     async def deliveries(
         self,
         org: RecordId,
-        tenant: RecordId | None,
         rule_id: RecordId | None = None,
         *,
         dead_only: bool = False,
@@ -947,11 +852,10 @@ class EventRouter:
             f'''SELECT d.*, COALESCE((
             SELECT jsonb_agg(to_jsonb(a) ORDER BY number) FROM {_DB}.event_delivery_attempt a WHERE a.delivery_id=d.id
             ),'[]') AS attempt_history, COALESCE((SELECT jsonb_agg(to_jsonb(o) ORDER BY created_at)
-            FROM {_DB}.event_delivery_disposition o WHERE o.delivery_id=d.id),'[]') AS dispositions FROM {_DB}.event_delivery d WHERE organization_id=$1 AND ($2::uuid IS NULL OR tenant_id=$2)
-            AND ($3::uuid IS NULL OR rule_id=$3) AND (NOT $4::boolean OR status='dead')
-            AND ($6::uuid IS NULL OR event_id=$6) AND ($7::uuid IS NULL OR id=$7) ORDER BY created_at DESC,id LIMIT $5''',
+            FROM {_DB}.event_delivery_disposition o WHERE o.delivery_id=d.id),'[]') AS dispositions FROM {_DB}.event_delivery d WHERE organization_id=$1
+            AND ($2::uuid IS NULL OR rule_id=$2) AND (NOT $3::boolean OR status='dead')
+            AND ($5::uuid IS NULL OR event_id=$5) AND ($6::uuid IS NULL OR id=$6) ORDER BY created_at DESC,id LIMIT $4''',
             org,
-            tenant,
             _uuid(rule_id) if rule_id else None,
             dead_only,
             _limit(limit),
@@ -962,12 +866,8 @@ class EventRouter:
             record.pop('lease_token', None)
         return records
 
-    async def delivery_detail(
-        self, org: RecordId, tenant: RecordId | None, delivery_id: RecordId
-    ) -> dict:
-        records = await self.deliveries(
-            org, tenant, delivery_id=_uuid(delivery_id), limit=1
-        )
+    async def delivery_detail(self, org: RecordId, delivery_id: RecordId) -> dict:
+        records = await self.deliveries(org, delivery_id=_uuid(delivery_id), limit=1)
         if not records:
             raise LookupError('Delivery not found')
         return records[0]
@@ -975,7 +875,6 @@ class EventRouter:
     async def _disposition(
         self,
         org: RecordId,
-        tenant: RecordId | None,
         delivery_id: RecordId,
         action: str,
         operator: str | None,
@@ -985,43 +884,38 @@ class EventRouter:
             row = await _one(
                 conn,
                 f"""{_DELIVERY_FOR_UPDATE} JOIN {_DB}.event_rule r ON r.id=d.rule_id
-                WHERE d.id=$1 AND d.organization_id=$2 AND ($3::uuid IS NULL OR (d.tenant_id=$3 AND {_DELEGATED_TENANT}=$3))
+                WHERE d.id=$1 AND d.organization_id=$2
                 FOR UPDATE OF d""",
                 _uuid(delivery_id),
                 org,
-                tenant,
             )
             return await _apply_disposition(conn, row, action, operator, request_id)
 
     async def redrive(
         self,
         org: RecordId,
-        tenant: RecordId | None,
         delivery_id: RecordId,
         *,
         operator: str | None = None,
         request_id: str | None = None,
     ) -> dict:
         return await self._disposition(
-            org, tenant, delivery_id, 'pending', operator, request_id
+            org, delivery_id, 'pending', operator, request_id
         )
 
     async def skip(
         self,
         org: RecordId,
-        tenant: RecordId | None,
         delivery_id: RecordId,
         *,
         operator: str | None = None,
         request_id: str | None = None,
     ) -> dict:
         return await self._disposition(
-            org, tenant, delivery_id, 'skipped', operator, request_id
+            org, delivery_id, 'skipped', operator, request_id
         )
 
-    async def replay(
-        self, org: RecordId, tenant: RecordId | None, rule_id: RecordId, body: dict
-    ) -> dict:
+    async def replay(self, org: RecordId, rule_id: RecordId, body: dict) -> dict:
         if not isinstance(body, dict) or set(body) - {
             'from',
             'to',
@@ -1056,10 +950,9 @@ class EventRouter:
                 rule = await _one(
                     conn,
                     _RULE
-                    + f' WHERE r.id=$1 AND r.organization_id=$2 AND ($3::uuid IS NULL OR {_DELEGATED_TENANT}=$3) AND NOT r.deleted AND {_ACTIVE_OWNER}',
+                    + f' WHERE r.id=$1 AND r.organization_id=$2 AND NOT r.deleted AND {_ACTIVE_OWNER}',
                     _uuid(rule_id),
                     org,
-                    tenant,
                 )
                 position, matched, sample = 0, 0, []
                 while True:
@@ -1083,11 +976,10 @@ class EventRouter:
             previous = await _rows(
                 conn,
                 f'''SELECT p.* FROM {_DB}.event_replay p JOIN {_DB}.event_rule r ON p.rule_id=r.id
-                WHERE p.rule_id=$1 AND p.request_id=$2 AND r.organization_id=$3 AND ($4::uuid IS NULL OR {_DELEGATED_TENANT}=$4)''',
+                WHERE p.rule_id=$1 AND p.request_id=$2 AND r.organization_id=$3''',
                 rule_id,
                 request_id,
                 org,
-                tenant,
             )
             if previous:
                 if previous[0]['parameters'] != parameters:
@@ -1098,26 +990,24 @@ class EventRouter:
             rule = await _one(
                 conn,
                 _RULE
-                + f' WHERE r.id=$1 AND r.organization_id=$2 AND ($3::uuid IS NULL OR {_DELEGATED_TENANT}=$3) AND NOT r.deleted AND {_ACTIVE_OWNER}',
+                + f' WHERE r.id=$1 AND r.organization_id=$2 AND NOT r.deleted AND {_ACTIVE_OWNER}',
                 _uuid(rule_id),
                 org,
-                tenant,
             )
             replay_id = await conn.fetchval(
                 f'''INSERT INTO {_DB}.event_replay
                 (rule_id,request_id,parameters,revision,status,through_position)
                 SELECT $1,$2,$3,$4,'running',COALESCE(MAX(event_log_id),0)
-                FROM {_DB}.event_bus_receipt WHERE organization_id=$5 AND ($6::uuid IS NULL OR tenant_id=$6) RETURNING id''',
+                FROM {_DB}.event_bus_receipt WHERE organization_id=$5 RETURNING id''',
                 rule_id,
                 request_id,
                 Jsonb(parameters, dumps=dumps),
                 rule['revision'],
                 org,
-                rule['tenant_filter'],
             )
             await conn.execute("SELECT pg_notify('event_delivery','{}')")
         await self._advance_replay(replay_id)
-        return await self.get_replay(org, tenant, replay_id)
+        return await self.get_replay(org, replay_id)
 
     async def _replay_page(
         self,
@@ -1135,27 +1025,23 @@ class EventRouter:
         receipts = await _rows(
             conn,
             f'''SELECT e.event_log_id FROM {_DB}.event_bus_receipt r JOIN {_DB}.event_bus_readable e USING(event_log_id)
-            WHERE e.organization_id=$1 AND ($2::uuid IS NULL OR e.tenant_id=$2) AND e.bus='default'
-            AND e.event_log_id>$3 AND e.event_log_id<=$7 AND {predicate}
-            AND ($6::uuid IS NULL OR e.workspace_id=$6) ORDER BY e.event_log_id LIMIT {_BATCH}
+            WHERE e.organization_id=$1 AND e.bus='default'
+            AND e.event_log_id>$2 AND e.event_log_id<=$5 AND {predicate}
+            ORDER BY e.event_log_id LIMIT {_BATCH}
             {"FOR SHARE OF r" if lock else ""}''',
             rule['organization_id'],
-            rule['tenant_filter'],
             position,
             low,
             high,
-            rule['workspace_id'],
             high_water,
         )
         if not receipts:
             return []
         return await _rows(
             conn,
-            f'''SELECT e.*, r.scope FROM {_DB}.event_bus_readable e
-            JOIN {_DB}.event_bus_receipt r USING(event_log_id)
-            WHERE e.organization_id=$1 AND ($2::uuid IS NULL OR e.tenant_id=$2) AND e.event_log_id=ANY($3::bigint[]) ORDER BY e.event_log_id''',
+            f'''SELECT e.* FROM {_DB}.event_bus_readable e
+            WHERE e.organization_id=$1 AND e.event_log_id=ANY($2::bigint[]) ORDER BY e.event_log_id''',
             rule['organization_id'],
-            rule['tenant_filter'],
             [row['event_log_id'] for row in receipts],
         )
 
@@ -1163,7 +1049,7 @@ class EventRouter:
         async with self.pool.acquire() as conn, conn.transaction():
             pages = await _rows(
                 conn,
-                f'''SELECT p.*,r.organization_id,COALESCE(r.tenant_id,r.delegated_tenant_id,v.tenant_filter) AS tenant_filter,r.workspace_id,v.pattern,v.targets
+                f'''SELECT p.*,r.organization_id,v.pattern,v.targets
                 FROM {_DB}.event_replay p JOIN {_DB}.event_rule r ON r.id=p.rule_id
                 JOIN {_DB}.event_rule_revision v ON v.rule_id=r.id AND v.revision=p.revision
                 WHERE p.status='running' AND ($1::uuid IS NULL OR p.id=$1) AND {_ACTIVE_OWNER}
@@ -1206,25 +1092,21 @@ class EventRouter:
             return True
 
     async def list_replays(
-        self, org: RecordId, tenant: RecordId | None, rule_id: RecordId | None = None
+        self, org: RecordId, rule_id: RecordId | None = None
     ) -> list[dict]:
         return await _rows(
             self.pool,
             f'''SELECT p.* FROM {_DB}.event_replay p JOIN {_DB}.event_rule r ON p.rule_id=r.id
-            WHERE r.organization_id=$1 AND ($2::uuid IS NULL OR {_DELEGATED_TENANT}=$2) AND ($3::uuid IS NULL OR r.id=$3) ORDER BY p.created_at DESC LIMIT 100''',
+            WHERE r.organization_id=$1 AND ($2::uuid IS NULL OR r.id=$2) ORDER BY p.created_at DESC LIMIT 100''',
             org,
-            tenant,
             _uuid(rule_id) if rule_id else None,
         )
 
-    async def get_replay(
-        self, org: RecordId, tenant: RecordId | None, replay_id: RecordId
-    ) -> dict:
+    async def get_replay(self, org: RecordId, replay_id: RecordId) -> dict:
         return await _one(
             self.pool,
             f'''SELECT p.* FROM {_DB}.event_replay p JOIN {_DB}.event_rule r ON p.rule_id=r.id
-            WHERE r.organization_id=$1 AND ($2::uuid IS NULL OR {_DELEGATED_TENANT}=$2) AND p.id=$3''',
+            WHERE r.organization_id=$1 AND p.id=$2''',
             org,
-            tenant,
             _uuid(replay_id),
         )

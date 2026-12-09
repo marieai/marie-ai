@@ -20,8 +20,6 @@ from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 from marie.events.targets import TargetRejected
 from marie.events.transports import PublicResolver, send_grpc, send_webhook
 
-ORG, TENANT = str(uuid4()), str(uuid4())
-
 
 def test_public_registration_rejects_executable_fields():
     from marie.events.target_registry import validate_registration

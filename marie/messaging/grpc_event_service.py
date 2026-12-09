@@ -360,7 +360,7 @@ class EventStreamServicer(event_stream_pb2_grpc.EventStreamServiceServicer):
                     source=envelope.event.source,
                     api_key=(
                         envelope.topic
-                        if envelope.event.scope in {"PLATFORM", "TENANT"}
+                        if envelope.event.scope in {"PLATFORM", "ORGANIZATION"}
                         else ""
                     ),
                     jobid=envelope.event.jobid,

@@ -18,22 +18,16 @@ def test_suspended_work_is_not_terminal() -> None:
 
 
 async def seed_active(repo, conn):
-    org, tenant = uuid4(), uuid4()
+    org = uuid4()
     await conn.execute(
         "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES (%s,'Org',%s,%s)",
         org,
         str(org),
         uuid4(),
     )
-    await conn.execute(
-        "INSERT INTO marie_runtime.tenant(id,organization_id,name,slug) VALUES (%s,%s,'Tenant',%s)",
-        tenant,
-        org,
-        str(tenant),
-    )
     dag, jobs = await seed_dag(repo, conn, 'agent', children=2)
     job, child = jobs
-    scope = {'organization_id': str(org), 'tenant_id': str(tenant)}
+    scope = {'organization_id': str(org)}
     await conn.execute(
         "UPDATE marie_scheduler.job SET data=data || %s WHERE id=%s",
         Jsonb({'hitl_scope': scope}),
@@ -120,7 +114,7 @@ async def test_suspend_resume_preserves_identity_and_retry_budget_across_cycles(
             'SELECT started_on FROM marie_scheduler.job WHERE id=%s', job
         )
         attempts = {attempt}
-        for generation in (1, 2):
+        for cycle in (1, 2):
             args = request(job, attempt)
             wait = await store.suspend(**args)
             assert (
@@ -150,12 +144,10 @@ async def test_suspend_resume_preserves_identity_and_retry_budget_across_cycles(
                 == 'created'
             )
             await store.confirm_cleanup(wait['id'], run_attempt_id=str(attempt))
-            receipt = await store.resume(
-                wait['id'], event=wake(str(generation)), **scope
-            )
-            assert receipt['job_id'] == job
+            receipt = await store.resume(wait['id'], event=wake(str(cycle)), **scope)
+            assert receipt == {'suspension_id': wait['id'], 'job_id': job}
             assert (
-                await store.resume(wait['id'], event=wake(str(generation)), **scope)
+                await store.resume(wait['id'], event=wake(str(cycle)), **scope)
             ) == receipt
             assert (
                 await conn.fetchval(
@@ -320,17 +312,13 @@ async def test_acknowledge_requires_cleanup_and_returns_current_attempt_state() 
         )
 
 
-async def test_cleanup_and_expiration_are_possible_after_tenant_suspension() -> None:
+async def test_expiration_is_limited_to_the_requested_queues() -> None:
     from marie.scheduler.suspension import SuspensionStore
 
     async with owned_database() as (repo, conn, _):
-        job, _, _, attempt, scope = await seed_active(repo, conn)
+        job, _, _, attempt, _ = await seed_active(repo, conn)
         store = SuspensionStore(repo._pool)
         wait = await store.suspend(**request(job, attempt))
-        await conn.execute(
-            "UPDATE marie_runtime.tenant SET status='suspended' WHERE id=%s",
-            scope['tenant_id'],
-        )
         await store.confirm_cleanup(wait['id'], run_attempt_id=str(attempt))
         await conn.execute(
             "UPDATE marie_scheduler.job_suspension SET expires_at=now()-interval '1 second' WHERE id=%s",
@@ -492,6 +480,8 @@ async def test_timer_publishes_once_and_wakes_through_cloud_event_after_restart(
             "SELECT payload FROM marie_scheduler.event_log WHERE payload->>'type'='ai.marie.timer.elapsed.v1'"
         )
         assert event['data']['suspension_id'] == wait['id']
+        assert event['source'] == f"urn:marie:timer:{scope['organization_id']}"
+        assert 'generation' not in event['data']
         await store.resume(wait['id'], event=event, **scope)
         await store.confirm_cleanup(wait['id'], run_attempt_id=str(attempt))
         assert (
@@ -502,18 +492,11 @@ async def test_timer_publishes_once_and_wakes_through_cloud_event_after_restart(
         )
 
 
-async def test_organization_only_job_replaces_wait_and_reset_allows_bulk_pause() -> (
-    None
-):
+async def test_next_attempt_replaces_wait_and_reset_allows_bulk_pause() -> None:
     from marie.scheduler.suspension import SuspensionConflict, SuspensionStore
 
     async with owned_database() as (repo, conn, _):
-        job, dag, child, attempt, scope = await seed_active(repo, conn)
-        await conn.execute(
-            "UPDATE marie_scheduler.job SET data=data #- '{hitl_scope,tenant_id}' WHERE id=%s",
-            job,
-        )
-        owner = {'organization_id': scope['organization_id']}
+        job, dag, child, attempt, owner = await seed_active(repo, conn)
         store = SuspensionStore(repo._pool)
         first = await store.suspend(**request(job, attempt))
         event = wake('first')
@@ -553,37 +536,3 @@ async def test_organization_only_job_replaces_wait_and_reset_allows_bulk_pause()
             )
             == 2
         )
-
-
-async def test_tenant_deactivation_does_not_revoke_organization_continuation() -> None:
-    from marie.scheduler.suspension import SuspensionStore
-
-    async with owned_database() as (repo, conn, _):
-        job, _, _, attempt, scope = await seed_active(repo, conn)
-        await conn.execute(
-            "UPDATE marie_scheduler.job SET data=jsonb_set(data,'{hitl_scope,workspace_id}',to_jsonb(%s::text)) WHERE id=%s",
-            str(uuid4()),
-            job,
-        )
-        store = SuspensionStore(repo._pool)
-        wait = await store.suspend(**request(job, attempt))
-        assert await conn.fetchrow(
-            "SELECT tenant_id::text,workspace_id FROM marie_scheduler.event_log WHERE payload->>'id'=%s",
-            wait['id'],
-        ) == (scope['tenant_id'], None)
-        await conn.execute(
-            "UPDATE marie_runtime.tenant SET status='suspended' WHERE id=%s",
-            scope['tenant_id'],
-        )
-        await store.confirm_cleanup(wait['id'], run_attempt_id=str(attempt))
-        await store.resume(
-            wait['id'], event=wake(), organization_id=scope['organization_id']
-        )
-        current = await activate(conn, job)
-        loaded, _ = await store.load(
-            wait['id'],
-            organization_id=scope['organization_id'],
-            run_owner='owner',
-            run_attempt_id=str(current),
-        )
-        assert loaded['id'] == wait['id']

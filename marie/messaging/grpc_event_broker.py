@@ -340,16 +340,14 @@ class GrpcEventBroker:
         delivery_id = uuid.UUID(notification['delivery_id'])
         row = await self.scope_database.fetchval(
             """SELECT jsonb_build_object('event',d.event,'input',d.input,
-                       'org',d.organization_id,'tenant',d.tenant_id,'workspace',d.workspace_id,
+                       'org',d.organization_id,
                        'time',floor(extract(epoch from d.created_at)*1000)::bigint)::text
                  FROM marie_scheduler.event_delivery d
                 WHERE d.id=$1 AND d.target->>'type'='messaging'
-                  AND ((d.organization_id IS NULL AND d.tenant_id IS NULL
+                  AND ((d.organization_id IS NULL
                         AND d.scope='PLATFORM' AND d.target->>'binding'='grpc_stream')
-                       OR (d.scope='TENANT' AND EXISTS (SELECT FROM marie_runtime.event_target_registration t
+                       OR (d.scope='ORGANIZATION' AND EXISTS (SELECT FROM marie_runtime.event_target_registration t
                           WHERE t.organization_id=d.organization_id
-                            AND (t.legacy_use_scope IS NULL OR (t.legacy_use_scope->>'tenant_id')::uuid=d.tenant_id)
-                            AND (t.legacy_use_scope->>'workspace_id' IS NULL OR (t.legacy_use_scope->>'workspace_id')::uuid=d.workspace_id)
                             AND t.id::text=d.target->>'binding_id' AND t.alias=d.target->>'binding'
                             AND t.binding_digest=d.target->>'binding_digest' AND t.enabled
                             AND t.managed_by='operator' AND t.spec->>'type'='messaging'
@@ -360,11 +358,11 @@ class GrpcEventBroker:
             return
         record = loads(row)
         event = record['event']
-        scope = 'PLATFORM' if record['org'] is None else 'TENANT'
+        scope = 'PLATFORM' if record['org'] is None else 'ORGANIZATION'
         topic = (
             f"platform:{event.get('fabricgroupid', '')}"
             if scope == 'PLATFORM'
-            else f"tenant:{record['tenant']}"
+            else f"organization:{record['org']}"
         )
         msg = EventMessage(
             id=event['id'],
@@ -378,15 +376,16 @@ class GrpcEventBroker:
             payload=record['input'],
             scope=scope,
             organization_id=record['org'],
-            tenant_id=record['tenant'],
-            workspace_id=record['workspace'],
             fabric_group_id=event.get('fabricgroupid'),
         )
         await self.publish_event_message(msg)
 
     async def publish_event_message(self, msg: EventMessage) -> str:
         """Publish EventMessage to all matching subscriptions."""
-        if self.scope_database is not None and msg.scope not in {"PLATFORM", "TENANT"}:
+        if self.scope_database is not None and msg.scope not in {
+            "PLATFORM",
+            "ORGANIZATION",
+        }:
             raise ValueError("Live events require explicit ownership")
         async with self._lock:
             topic = msg.api_key
@@ -430,7 +429,7 @@ class GrpcEventBroker:
         self, token: str | None, topics: Set[str]
     ) -> EventGrant | None:
         if self.scope_database is not None and any(
-            topic == '*' or topic.startswith('tenant:') for topic in topics
+            topic == '*' or topic.startswith('organization:') for topic in topics
         ):
             return await resolve_event_grant(self.scope_database, token, 'events:read')
         return None
@@ -443,7 +442,8 @@ class GrpcEventBroker:
                 token, topic.removeprefix("platform:")
             )
         if self.scope_database is None:
-            return not topic.startswith("tenant:")
+            # The retired tenant namespace stays reserved so it cannot be reused.
+            return not topic.startswith(("organization:", "tenant:"))
         if topic == "*":
             policy = APIKeyManager.get_keys().get(token, {})
             if any(
@@ -451,25 +451,19 @@ class GrpcEventBroker:
                 for f in policy.get("allowed_fabrics", ())
             ):
                 return True
-        elif not topic.startswith("tenant:"):
+        elif not topic.startswith("organization:"):
             return False
-        return bool(grant and (topic == "*" or topic == f"tenant:{grant.tenant_id}"))
+        return bool(
+            grant and (topic == "*" or topic == f"organization:{grant.organization_id}")
+        )
 
     def _scope_allowed(
         self, token: str | None, msg: EventMessage, grant: EventGrant | None
     ) -> bool:
         if msg.scope == 'PLATFORM':
             return APIKeyManager.can_observe_runtime(token, msg.fabric_group_id)
-        if msg.scope == 'TENANT':
-            return bool(
-                grant
-                and str(grant.organization_id) == msg.organization_id
-                and str(grant.tenant_id) == msg.tenant_id
-                and (
-                    grant.workspace_id is None
-                    or str(grant.workspace_id) == msg.workspace_id
-                )
-            )
+        if msg.scope == 'ORGANIZATION':
+            return bool(grant and str(grant.organization_id) == msg.organization_id)
         return msg.scope is None and self._runtime_allowed(token, msg)
 
     def _can_deliver(
@@ -494,7 +488,7 @@ class GrpcEventBroker:
             return False
         grant = (
             await self._topic_grant(conn.api_key, {envelope.topic})
-            if envelope.event.scope == 'TENANT'
+            if envelope.event.scope == 'ORGANIZATION'
             else None
         )
         if (

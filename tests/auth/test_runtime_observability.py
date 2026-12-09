@@ -207,19 +207,17 @@ async def test_queued_envelope_is_reauthorized_before_serialization():
 
 
 @pytest.mark.asyncio
-async def test_tenant_fanout_and_redelivery_poll_without_grant_queries():
+async def test_organization_fanout_and_redelivery_poll_without_grant_queries():
     from uuid import uuid4
 
-    org, tenant, workspace = (str(uuid4()) for _ in range(3))
+    org = str(uuid4())
     token = 'mas_' + 'a' * 54
-    topic = f'tenant:{tenant}'
+    topic = f'organization:{org}'
     grant = dict(
         principal_id=org,
         credential_id=org,
         user_id=org,
         organization_id=org,
-        tenant_id=tenant,
-        workspace_id=workspace,
         scopes=['events:read'],
         sources=[],
         source_subtrees=[],
@@ -257,14 +255,14 @@ async def test_tenant_fanout_and_redelivery_poll_without_grant_queries():
         status='',
         timestamp=1,
         payload={},
-        scope='TENANT',
+        scope='ORGANIZATION',
         organization_id=org,
-        tenant_id=tenant,
-        workspace_id=workspace,
     )
     for _ in range(5):
         await broker.publish_event_message(event)
-    await broker.publish_event_message(replace(event, workspace_id=str(uuid4())))
+    await broker.publish_event_message(
+        replace(event, organization_id=str(uuid4()), api_key=f'organization:{uuid4()}')
+    )
     await broker.start()
     try:
         await asyncio.sleep(0.015)

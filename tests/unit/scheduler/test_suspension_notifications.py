@@ -23,7 +23,7 @@ async def test_event_and_storage_repair_deliver_suspension_receipt() -> None:
     scheduler.attempt_lifecycle_service = SimpleNamespace(
         transition_terminal=transition
     )
-    runtime_env = {"job_suspension": {"id": JOB_ID, "generation": 1}}
+    runtime_env = {"job_suspension": {"id": JOB_ID}}
     await scheduler.handle_job_event(
         JobStatus.SUSPENDED.value,
         {
@@ -111,12 +111,11 @@ async def test_old_suspension_does_not_overwrite_newer_local_transition(
         None,
         {},
         {"job_suspension": {}},
-        {"job_suspension": {"id": "bad-id", "generation": 1}},
-        {"job_suspension": {"id": JOB_ID, "generation": True}},
-        {"job_suspension": {"id": JOB_ID, "generation": 0}},
-        {"job_suspension": {"id": JOB_ID, "generation": 1, "checkpoint": "private"}},
-        {"job_suspension": {"id": JOB_ID, "generation": 1}, "job_output": {}},
-        {"job_suspension": {"id": JOB_ID, "generation": 1}, "job_output": None},
+        {"job_suspension": {"id": "bad-id"}},
+        {"job_suspension": {"id": JOB_ID, "generation": 1}},
+        {"job_suspension": {"id": JOB_ID, "checkpoint": "private"}},
+        {"job_suspension": {"id": JOB_ID}, "job_output": {}},
+        {"job_suspension": {"id": JOB_ID}, "job_output": None},
     ],
 )
 async def test_invalid_suspension_receipt_cannot_release_capacity(

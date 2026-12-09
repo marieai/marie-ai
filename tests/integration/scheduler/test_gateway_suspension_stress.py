@@ -248,7 +248,7 @@ class WorkerBoundary:
                     proposal={'mode': mode},
                     wait_pattern={
                         'source': [
-                            'urn:stress:wake:' + row['data']['hitl_scope']['tenant_id']
+                            'urn:stress:wake:' + row['data']['hitl_scope']['organization_id']
                         ],
                         'type': ['test.stress.resume'],
                     },
@@ -262,9 +262,7 @@ class WorkerBoundary:
                     job, info, JobStatus.SUSPENDED, {'job_suspension': marker}
                 )
                 await self.event_publisher.join()
-                self.shared['waits'].append(
-                    {**wait, 'tenant_id': row['data']['hitl_scope']['tenant_id']}
-                )
+                self.shared['waits'].append(wait)
                 return
         await self.publish(
             job, info, JobStatus.SUCCEEDED, {'job_output': {'done': True}}
@@ -347,20 +345,14 @@ async def test_mixed_gateway_suspension_stress(
         try:
             scopes, keys = [], []
             for index in range(2):
-                org, tenant = uuid4(), uuid4()
+                org = uuid4()
                 await pool.execute(
                     "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES(%s,'Stress',%s,%s)",
                     org,
                     str(org),
                     uuid4(),
                 )
-                await pool.execute(
-                    "INSERT INTO marie_runtime.tenant(id,organization_id,name,slug) VALUES(%s,%s,'Stress',%s)",
-                    tenant,
-                    org,
-                    str(tenant),
-                )
-                scope = dict(organization_id=str(org), tenant_id=str(tenant))
+                scope = dict(organization_id=str(org))
                 scopes.append(scope)
                 key = KeyGenerator.generate_key('mas_')
                 APIKeyManager.add_key(dict(name='stress', api_key=key, **scope))
@@ -396,7 +388,6 @@ async def test_mixed_gateway_suspension_stress(
                 )
                 await router.save_rule(
                     scope['organization_id'],
-                    scope['tenant_id'],
                     dict(
                         name='resume',
                         pattern={'type': ['test.stress.resume']},
@@ -440,10 +431,10 @@ async def test_mixed_gateway_suspension_stress(
 
             dags = await asyncio.gather(*(submit(i) for i in range(count)))
             persisted_scopes = dict(await pool.fetch(
-                "SELECT dag_id::text, min(data->'hitl_scope'->>'tenant_id') FROM marie_scheduler.job GROUP BY dag_id"
+                "SELECT dag_id::text, min(data->'hitl_scope'->>'organization_id') FROM marie_scheduler.job GROUP BY dag_id"
             ))
             assert persisted_scopes == {
-                dag: scopes[index % 2]['tenant_id'] for index, dag in enumerate(dags)
+                dag: scopes[index % 2]['organization_id'] for index, dag in enumerate(dags)
             }
 
             async def waiting() -> bool:
@@ -478,11 +469,10 @@ async def test_mixed_gateway_suspension_stress(
             async def wake(wait: dict, *, foreign: bool = False) -> dict:
                 scope = {
                     'organization_id': wait['organization_id'],
-                    'tenant_id': wait['tenant_id'],
                 }
                 if foreign:
                     scope = next(
-                        s for s in scopes if s['tenant_id'] != wait['tenant_id']
+                        s for s in scopes if s['organization_id'] != wait['organization_id']
                     )
                 else:
                     shared['wakes'].setdefault(wait['id'], time.monotonic())
@@ -490,7 +480,7 @@ async def test_mixed_gateway_suspension_stress(
                     return await emit(
                         connection,
                         **scope,
-                        source='urn:stress:wake:' + scope['tenant_id'],
+                        source='urn:stress:wake:' + scope['organization_id'],
                         type='test.stress.resume',
                         id=('foreign-' if foreign else '') + wait['id'],
                         data={

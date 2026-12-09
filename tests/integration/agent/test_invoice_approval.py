@@ -28,7 +28,7 @@ from marie.executor.agent import AgentExecutor
 from marie.job.common import JobInfo, JobStatus
 from marie.job.gateway_job_distributor import GatewayJobDistributor
 from marie.serve.runtimes.worker.request_handling import WorkerRequestHandler
-from tests.events.conftest import ORG, SCHEMA, TENANT
+from tests.events.conftest import ORG, SCHEMA
 from tests.events.conftest import event_database as event_database
 from tests.events.test_targets_postgres import runtime as runtime
 from tests.integration.plugins.test_agent_executor_embedded import (
@@ -142,9 +142,9 @@ async def test_invoice_requires_final_approval_of_the_producing_revision(
 ):
     scheduler, pool, dispatch, _ = runtime
     member = uuid4()
-    registrations = manifest(ORG, None, member, 'checks', 'test')
+    registrations = manifest(ORG, member, 'checks', 'test')
     router = EventRouter(pool, dispatch)
-    owner = {'organization_id': str(ORG), 'tenant_id': str(TENANT)}
+    owner = {'organization_id': str(ORG)}
     await pool.execute(
         """
         CREATE SCHEMA IF NOT EXISTS marie_studio;
@@ -177,7 +177,7 @@ async def test_invoice_requires_final_approval_of_the_producing_revision(
             organization_id=ORG,
         )
     for rule in registrations['rules']:
-        await router.save_rule(ORG, None, rule)
+        await router.save_rule(ORG, rule)
     count_publications = "SELECT count(*) FROM marie_scheduler.job WHERE data->>'event_binding'='invoice-publish'"
 
     for revision, decision in enumerate(('reject', 'approve'), start=1):
@@ -192,8 +192,7 @@ async def test_invoice_requires_final_approval_of_the_producing_revision(
             await emit(
                 conn,
                 organization_id=ORG,
-                tenant_id=TENANT,
-                source=registrations['publisher']['source'],
+                    source=registrations['publisher']['source'],
                 type='example.invoice.submitted.v1',
                 id=str(uuid4()),
                 data=invoice,

@@ -27,7 +27,7 @@ from marie.events.gateway import register_event_routes
 from marie.events.manage_access import set_grant
 from marie.events.routing import EventRouter
 from marie.events.webhook_sources import provision_source
-from tests.events.conftest import ORG, SCHEMA, TENANT
+from tests.events.conftest import ORG, SCHEMA
 from tests.events.conftest import event_database as event_database
 from tests.events.studio_identity import install_studio_identity, seed_studio_key
 from tests.events.test_targets_postgres import runtime as runtime
@@ -88,7 +88,7 @@ async def test_cloud_events_invoice_uses_studio_http_decision(
         ddl,
     )
     assert len(statements) == 9, 'Studio HITL schema changed; inspect the generated DDL'
-    source = f'urn:marie:tenant:{TENANT}:invoice-submitted'
+    source = f'urn:marie:organization:{ORG}:invoice-submitted'
     with psycopg.connect(dsn) as conn:
         conn.execute('CREATE SCHEMA IF NOT EXISTS marie_studio')
         for statement in statements:
@@ -99,7 +99,7 @@ async def test_cloud_events_invoice_uses_studio_http_decision(
             conn,
             uuid4(),
             key_id,
-            TENANT,
+            ORG,
             scopes=['events:publish', 'events:read', 'events:rules:write'],
             sources=[source],
         )
@@ -109,9 +109,9 @@ async def test_cloud_events_invoice_uses_studio_http_decision(
         .replace('{schema}', 'marie_scheduler')
     )
     await pool.execute('SELECT marie_scheduler.install_event_review_completion()')
-    registrations = manifest(ORG, TENANT, reviewer, 'checks', 'test')
+    registrations = manifest(ORG, reviewer, 'checks', 'test')
     for name, spec in registrations['targets'].items():
-        await dispatch.provision(name, spec, organization_id=ORG, tenant_id=TENANT)
+        await dispatch.provision(name, spec, organization_id=ORG)
     async with pool.acquire() as conn:
         await provision_source(
             conn,
@@ -119,7 +119,6 @@ async def test_cloud_events_invoice_uses_studio_http_decision(
             'workflow',
             registrations['source'],
             organization_id=ORG,
-            tenant_id=TENANT,
         )
     monkeypatch.setattr(APIKeyManager, '_keys', {})
     router = EventRouter(pool, dispatch, poll_seconds=0.05)
@@ -218,6 +217,7 @@ async def test_cloud_events_invoice_uses_studio_http_decision(
                     str(review),
                     str(reviewer),
                     decision,
+                    str(ORG),
                     env=environment,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,

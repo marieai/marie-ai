@@ -246,7 +246,8 @@ async def _serve(settings: dict) -> None:
                         proposal={'fixture': True},
                         wait_pattern={
                             'source': [
-                                'urn:ha:wake:' + row['data']['hitl_scope']['tenant_id']
+                                'urn:ha:wake:'
+                                + row['data']['hitl_scope']['organization_id']
                             ],
                             'type': ['test.ha.resume'],
                         },
@@ -397,7 +398,6 @@ async def _serve(settings: dict) -> None:
         )
         await router.save_rule(
             scope['organization_id'],
-            scope['tenant_id'],
             {
                 'name': 'ha-resume',
                 'pattern': {'type': ['test.ha.resume']},

@@ -52,7 +52,6 @@ def _registration(options: argparse.Namespace) -> tuple[dict[str, Any], str | No
 
 
 async def _run(options: argparse.Namespace) -> dict | list:
-    owner = dict(organization_id=options.organization_id, tenant_id=options.tenant_id)
     if options.action == 'put':
         spec, secret = _registration(options)
     if options.resource == 'target':
@@ -60,31 +59,38 @@ async def _run(options: argparse.Namespace) -> dict | list:
         try:
             await pool.initialize_dsn('', min_size=1, max_size=1)
             registry = TargetRegistry(pool)
-            scope = dict(**owner, workspace_id=options.workspace_id)
             if options.action == 'list':
-                return await registry.list_targets(**scope, include_disabled=True)
+                return await registry.list_targets(
+                    organization_id=options.organization_id, include_disabled=True
+                )
             if options.action == 'put':
                 return await registry.provision(
-                    options.alias, spec, signing_secret=secret, **scope
+                    options.alias,
+                    spec,
+                    signing_secret=secret,
+                    organization_id=options.organization_id,
                 )
             return await registry.set_enabled(
-                options.alias, options.action == 'enable', **scope
+                options.alias,
+                options.action == 'enable',
+                organization_id=options.organization_id,
             )
         finally:
             await pool.close()
     async with await psycopg.AsyncConnection.connect('') as raw:
         conn = AsyncPostgresConnection(raw)
         if options.action == 'list':
-            return await list_sources(conn, kind=options.kind, **owner)
+            return await list_sources(
+                conn, kind=options.kind, organization_id=options.organization_id
+            )
         if options.action == 'put':
             registration_id = await provision_source(
                 conn,
                 options.alias,
                 options.kind,
                 spec,
-                workspace_id=options.workspace_id,
                 signing_secret=secret,
-                **owner,
+                organization_id=options.organization_id,
             )
             return {
                 'id': str(registration_id),
@@ -92,7 +98,9 @@ async def _run(options: argparse.Namespace) -> dict | list:
                 'kind': options.kind,
             }
         enabled = options.action == 'enable'
-        if not await set_source_enabled(conn, options.id, enabled, **owner):
+        if not await set_source_enabled(
+            conn, options.id, enabled, organization_id=options.organization_id
+        ):
             raise LookupError('Source registration not found')
         return {'id': str(options.id), 'enabled': enabled}
 
@@ -101,11 +109,6 @@ def main() -> None:
     """Manage registrations using PostgreSQL's standard connection settings."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--organization-id', required=True, type=UUID)
-    parser.add_argument(
-        '--tenant-id',
-        type=UUID,
-        help='Restrict use to this tenant for compatibility with private registrations',
-    )
     resources = parser.add_subparsers(dest='resource', required=True)
     for resource in ('target', 'source'):
         actions = resources.add_parser(resource).add_subparsers(
@@ -113,12 +116,6 @@ def main() -> None:
         )
         for action in ('put', 'list', 'enable', 'disable'):
             command = actions.add_parser(action)
-            if resource == 'target' or action == 'put':
-                command.add_argument(
-                    '--workspace-id',
-                    type=UUID,
-                    help='Select a historical workspace-restricted registration',
-                )
             if action == 'put':
                 command.add_argument('alias')
                 command.add_argument('spec', help='JSON file path, or - for stdin')

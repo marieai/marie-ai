@@ -14,7 +14,7 @@ from tests.events.studio_identity import install_studio_identity, seed_studio_ke
 
 @pytest.fixture
 async def access_db(event_database):
-    dsn, org, tenant = event_database
+    dsn, org = event_database
     with psycopg.connect(dsn) as connection:
         for name in ('109_event_access.sql', '111_event_source_registry.sql'):
             connection.execute(
@@ -24,20 +24,20 @@ async def access_db(event_database):
     pool = AsyncPostgresConnectionPool()
     await pool.initialize_dsn(dsn)
     try:
-        yield pool, dsn, org, tenant
+        yield pool, dsn, org
     finally:
         await pool.close()
 
 
 @pytest.mark.parametrize('key_type', ['mau', 'mas'])
 async def test_rotation_and_live_revocation(access_db, key_type):
-    pool, dsn, org, tenant = access_db
+    pool, dsn, org = access_db
     principal = uuid4()
     with psycopg.connect(dsn) as c:
         token, key, user = seed_studio_key(c, org, key_type=key_type)
         new_token, new_key, _ = seed_studio_key(c, org, user_id=user, key_type=key_type)
-        set_grant(c, principal, key, tenant, scopes=['events:read'])
-        set_grant(c, principal, key, tenant, scopes=['events:read'])
+        set_grant(c, principal, key, org, scopes=['events:read'])
+        set_grant(c, principal, key, org, scopes=['events:read'])
         bind_key(c, principal, new_key)
     grant = await resolve_event_grant(pool, token, 'events:read')
     assert (
@@ -61,27 +61,21 @@ async def test_rotation_and_live_revocation(access_db, key_type):
     assert await resolve_event_grant(pool, new_token) is None
 
 
-async def test_active_owner_membership_tenant_and_workspace(access_db):
-    pool, dsn, org, tenant = access_db
+async def test_active_key_user_and_organization_membership(access_db):
+    pool, dsn, org = access_db
     principal = uuid4()
-    workspace = uuid4()
     with psycopg.connect(dsn) as c:
         token, key, user = seed_studio_key(c, org)
-        c.execute(
-            "INSERT INTO marie_studio.workspace VALUES (%s,%s,%s,'user','active')",
-            (workspace, org, user),
-        )
         set_grant(
             c,
             principal,
             key,
-            tenant,
-            workspace_id=workspace,
+            org,
             scopes=['events:emit'],
             sources=['/claims/issue'],
         )
     grant = await resolve_event_grant(pool, token, 'events:emit')
-    assert grant.workspace_id == workspace and grant.allows('/claims/issue')
+    assert grant.organization_id == org and grant.allows('/claims/issue')
     for statement, reset, args in [
         (
             'UPDATE marie_studio."user" SET is_active=false WHERE id=%s',
@@ -92,16 +86,6 @@ async def test_active_owner_membership_tenant_and_workspace(access_db):
             "UPDATE marie_studio.organization_membership SET status='suspended' WHERE user_id=%s",
             "UPDATE marie_studio.organization_membership SET status='active' WHERE user_id=%s",
             (user,),
-        ),
-        (
-            "UPDATE marie_runtime.tenant SET status='suspended' WHERE id=%s",
-            "UPDATE marie_runtime.tenant SET status='active' WHERE id=%s",
-            (tenant,),
-        ),
-        (
-            "UPDATE marie_studio.workspace SET status='archived' WHERE id=%s",
-            "UPDATE marie_studio.workspace SET status='active' WHERE id=%s",
-            (workspace,),
         ),
     ]:
         with psycopg.connect(dsn) as c:
@@ -115,8 +99,8 @@ async def test_active_owner_membership_tenant_and_workspace(access_db):
     assert await resolve_event_grant(pool, token) is None
 
 
-async def test_indexed_source_grants_and_cross_tenant_rejection(access_db):
-    pool, dsn, org, tenant = access_db
+async def test_indexed_source_grants_and_cross_organization_rejection(access_db):
+    pool, dsn, org = access_db
     principal, key_source = uuid4(), 'https://issuer.example/marie/claims'
     with psycopg.connect(dsn) as c:
         token, key, _ = seed_studio_key(c, org)
@@ -124,23 +108,23 @@ async def test_indexed_source_grants_and_cross_tenant_rejection(access_db):
             c,
             principal,
             key,
-            tenant,
+            org,
             scopes=['events:publish'],
             sources=[key_source + '/exact'],
             source_subtrees=[key_source + '/native'],
         )
-        other_tenant = uuid4()
+        other_org = uuid4()
         c.execute(
-            "INSERT INTO marie_runtime.tenant(id,organization_id,name,slug) VALUES (%s,%s,'other',%s)",
-            (other_tenant, org, str(other_tenant)),
+            "INSERT INTO marie_runtime.organization(id,owner_id,name,slug) VALUES (%s,%s,'other',%s)",
+            (other_org, uuid4(), str(other_org)),
         )
-        _, other, _ = seed_studio_key(c, org)
-        with pytest.raises(ValueError, match='overlaps another tenant'):
+        _, other, _ = seed_studio_key(c, other_org)
+        with pytest.raises(ValueError, match='another organization'):
             set_grant(
                 c,
                 uuid4(),
                 other,
-                other_tenant,
+                other_org,
                 scopes=['events:publish'],
                 sources=[key_source + '/native/other'],
             )
@@ -148,7 +132,7 @@ async def test_indexed_source_grants_and_cross_tenant_rejection(access_db):
             c,
             uuid4(),
             other,
-            other_tenant,
+            other_org,
             scopes=['events:publish'],
             source_subtrees=[key_source + '/native-sibling'],
         )
@@ -165,10 +149,10 @@ async def test_indexed_source_grants_and_cross_tenant_rejection(access_db):
     assert not grant.allows(key_source + '/native/%2e%2e/admin')
 
 
-async def test_studio_roles_do_not_self_delegate_and_workspace_owner_is_enforced(
+async def test_studio_roles_do_not_self_delegate_and_key_owner_is_enforced(
     access_db,
 ):
-    pool, dsn, org, tenant = access_db
+    pool, dsn, org = access_db
     with psycopg.connect(dsn) as c:
         token, key, _ = seed_studio_key(c, org)
         c.execute(
@@ -177,30 +161,13 @@ async def test_studio_roles_do_not_self_delegate_and_workspace_owner_is_enforced
         )
     assert await resolve_event_grant(pool, token) is None
     with psycopg.connect(dsn) as c:
-        workspace = uuid4()
+        other = uuid4()
         c.execute(
-            "INSERT INTO marie_studio.workspace VALUES (%s,%s,%s,'user','active')",
-            (workspace, org, uuid4()),
+            "INSERT INTO marie_runtime.organization(id,owner_id,name,slug) VALUES (%s,%s,'other',%s)",
+            (other, uuid4(), str(other)),
         )
-        with pytest.raises(ValueError, match='outside the grant'):
-            set_grant(
-                c,
-                uuid4(),
-                key,
-                tenant,
-                workspace_id=workspace,
-                scopes=['events:emit'],
-                sources=['urn:tenant:local'],
-            )
-        with pytest.raises(ValueError, match='publishing only'):
-            set_grant(
-                c,
-                uuid4(),
-                key,
-                tenant,
-                workspace_id=workspace,
-                scopes=['events:targets:write'],
-            )
+        with pytest.raises(ValueError):
+            set_grant(c, uuid4(), key, other, scopes=['events:read'])
     assert await resolve_event_grant(pool, token) is None
 
 
@@ -209,11 +176,11 @@ async def test_resolver_works_with_read_only_credentials(access_db):
 
     from psycopg import sql
 
-    _, dsn, org, tenant = access_db
+    _, dsn, org = access_db
     with psycopg.connect(dsn) as c, c.transaction(force_rollback=True):
         token, key, _ = seed_studio_key(c, org)
         principal = uuid4()
-        set_grant(c, principal, key, tenant, scopes=['events:read'])
+        set_grant(c, principal, key, org, scopes=['events:read'])
         role = sql.Identifier('event_reader_' + uuid4().hex)
         c.execute(sql.SQL('CREATE ROLE {}').format(role))
         c.execute(
@@ -223,7 +190,7 @@ async def test_resolver_works_with_read_only_credentials(access_db):
         )
         c.execute(
             sql.SQL(
-                'GRANT SELECT ON marie_studio."user",marie_studio.api_key,marie_studio.organization_membership,marie_studio.workspace,marie_runtime.tenant,marie_runtime.event_access_grant,marie_runtime.event_access_source,marie_runtime.event_credential_binding TO {}'
+                'GRANT SELECT ON marie_studio."user",marie_studio.api_key,marie_studio.organization_membership,marie_runtime.event_access_grant,marie_runtime.event_access_source,marie_runtime.event_credential_binding TO {}'
             ).format(role)
         )
         c.execute(sql.SQL('SET LOCAL ROLE {}').format(role))
@@ -237,15 +204,16 @@ async def test_resolver_works_with_read_only_credentials(access_db):
 async def test_database_grant_refuses_scheduler_org_source(access_db):
     from psycopg.types.json import Jsonb
 
-    _, dsn, org, tenant = access_db
+    _, dsn, org = access_db
     with psycopg.connect(dsn) as c:
         _, key, _ = seed_studio_key(c, org)
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             c.execute(
-                "SELECT marie_runtime.put_event_access_grant(NULL,%s,%s,NULL,NULL,ARRAY['events:emit'],%s)",
+                "SELECT marie_runtime.put_event_access_grant(%s,%s,%s,ARRAY['events:emit'],%s)",
                 (
-                    tenant,
+                    org,
                     key,
+                    uuid4(),
                     Jsonb(
                         [
                             dict(

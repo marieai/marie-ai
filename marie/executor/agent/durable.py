@@ -220,32 +220,15 @@ class DurableFirecrackerExecution(FirecrackerExecution):
                 pending['tool_use_id'],
                 pending['arguments']['note'],
             )
-            legacy = prior.get('legacy_checkpoint_context')
-            if legacy is None:
-                previous = codec.restore(
-                    ciphertext,
-                    organization_id,
-                    session_binding,
-                    params['input_sha256'],
-                    self.config.profile_digest,
-                    suspension_id=prior['id'],
-                    binding=binding,
-                )
-            else:
-                original_scope = {
-                    'organization_id': organization_id,
-                    'tenant_id': legacy['tenant_id'],
-                    'workspace_id': legacy['workspace_id'],
-                }
-                previous = codec.restore_legacy(
-                    ciphertext,
-                    canonical(original_scope).decode(),
-                    session_binding,
-                    params['input_sha256'],
-                    self.config.profile_digest,
-                    generation=legacy['generation'],
-                    binding=binding,
-                )
+            previous = codec.restore(
+                ciphertext,
+                organization_id,
+                session_binding,
+                params['input_sha256'],
+                self.config.profile_digest,
+                suspension_id=prior['id'],
+                binding=binding,
+            )
             approved = prior['resume_event']['data']['decision'] == 'approve'
         runner = SupervisorClient(
             self.config.supervisor_socket,

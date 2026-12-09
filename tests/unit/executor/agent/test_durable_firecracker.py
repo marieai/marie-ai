@@ -85,7 +85,7 @@ def execution(tmp_path, monkeypatch):
         'input_sha256': hashlib.sha256(content).hexdigest(),
     }
     job_id, session, attempt = (str(uuid4()) for _ in range(3))
-    scope = {'organization_id': str(uuid4()), 'tenant_id': str(uuid4())}
+    scope = {'organization_id': str(uuid4())}
     job = {
         'id': job_id,
         'session_id': session,
@@ -634,36 +634,23 @@ async def test_symlink_input_cannot_escape_root(execution, tmp_path):
     assert phases == []
 
 
-async def test_upgrade_restores_retained_ciphertext_using_original_checkpoint_context(
-    execution,
-):
+async def test_checkpoint_sealed_for_an_integer_generation_is_rejected(execution):
+    from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     from marie_workflow_examples.invoice.checkpoint import canonical
 
     from tests.integration.agent.test_invoice_checkpoint import pending_snapshot
 
-    worker, store, _, job, parameters, _, frames, sent, _ = execution
+    worker, store, _, job, parameters, phases, _, _, _ = execution
     prior, _ = resumed(execution, approved=False)
-    scope = job['data']['hitl_scope']
-    original = {
-        'organization_id': scope['organization_id'],
-        'tenant_id': str(uuid4()),
-        'workspace_id': str(uuid4()),
-    }
-    prior['legacy_checkpoint_context'] = {
-        'generation': 2,
-        'tenant_id': original['tenant_id'],
-        'workspace_id': original['workspace_id'],
-    }
-    # Seal the retained snapshot using the released format independently of the new codec.
-    old_key = b'x' * 32
-    key_id = hashlib.sha256(b'marie-invoice-key-v1' + old_key).digest()[:8]
+    key = b'x' * 32
+    key_id = hashlib.sha256(b'marie-invoice-key-v1' + key).digest()[:8]
     nonce = bytes(range(12))
     aad = (
         canonical(
             [
                 '1.69.0',
-                canonical(original).decode(),
+                job['data']['hitl_scope']['organization_id'],
                 f"{job['id']}:{job['session_id']}",
                 2,
                 job['data']['metadata']['op_params']['input_sha256'],
@@ -672,12 +659,12 @@ async def test_upgrade_restores_retained_ciphertext_using_original_checkpoint_co
         )
         + key_id
     )
-    snapshot = pending_snapshot()
-    sealed = key_id + nonce + AESGCM(old_key).encrypt(nonce, canonical(snapshot), aad)
-    store.load.return_value = prior, sealed
-    frames.append(('terminal', 'turn', {'text': 'Denied'}))
-    result = await worker.execute(
-        'Read invoice', 'system', parameters, submitted_task='Read invoice'
+    sealed = (
+        key_id + nonce + AESGCM(key).encrypt(nonce, canonical(pending_snapshot()), aad)
     )
-    assert result == {'job_output': {'text': 'Denied', 'effects': []}}
-    assert sent[0][2]['snapshot'] == snapshot
+    store.load.return_value = prior, sealed
+    with pytest.raises(InvalidTag):
+        await worker.execute(
+            'Read invoice', 'system', parameters, submitted_task='Read invoice'
+        )
+    assert phases == []

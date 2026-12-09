@@ -44,8 +44,6 @@ class WorkerMessagingTargets:
         payload: Any,
         *,
         organization_id: UUID | str | None,
-        tenant_id: UUID | str | None,
-        workspace_id: UUID | str | None,
     ) -> dict:
         if name not in self.enabled:
             raise TargetRejected('Messaging transport unavailable')
@@ -58,16 +56,9 @@ class WorkerMessagingTargets:
         if organization_id is None:
             scope = 'PLATFORM'
             namespace = f"platform.{event['fabricgroupid']}"
-        elif tenant_id is None:
+        else:
             scope = 'ORGANIZATION'
             namespace = f'organization.{organization_id}'
-        else:
-            scope = 'TENANT'
-            namespace = '.'.join(
-                str(value)
-                for value in (organization_id, tenant_id, workspace_id)
-                if value is not None
-            )
         data = event.get('data') or {}
         timestamp = (
             int(datetime.fromisoformat(event['time'].upper()).timestamp() * 1000)
@@ -86,8 +77,6 @@ class WorkerMessagingTargets:
             payload=native_json(payload),
             scope=scope,
             organization_id=str(organization_id) if organization_id else None,
-            tenant_id=str(tenant_id) if tenant_id else None,
-            workspace_id=str(workspace_id) if workspace_id else None,
             fabric_group_id=(
                 event.get('fabricgroupid') if organization_id is None else None
             ),

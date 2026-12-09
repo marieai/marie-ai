@@ -19,10 +19,6 @@ def install_studio_identity(conn: Connection) -> None:
             role text NOT NULL DEFAULT 'member',
             PRIMARY KEY(organization_id,user_id)
         );
-        CREATE TABLE IF NOT EXISTS marie_studio.workspace (
-            id uuid PRIMARY KEY, organization_id uuid NOT NULL, owner_id uuid NOT NULL,
-            owner_type text NOT NULL, status text NOT NULL
-        );
         CREATE TABLE IF NOT EXISTS marie_studio.api_key (
             id uuid PRIMARY KEY, name varchar(255), key_hash varchar(255) NOT NULL UNIQUE, key_type text NOT NULL,
             user_id uuid NOT NULL, organization_id uuid NOT NULL, enabled boolean NOT NULL, roles text[] NOT NULL DEFAULT '{}'

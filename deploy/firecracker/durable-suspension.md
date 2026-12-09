@@ -75,7 +75,7 @@ Submit the node through a normal query plan with endpoint
 }
 ```
 
-The gateway stamps the authenticated organization. Events can also carry the tenant of the business record. The executor reads authoritative parameters from PostgreSQL;
+The gateway stamps the authenticated organization. The executor reads authoritative parameters from PostgreSQL;
 caller-provided scope and task overrides do not select checkpoint authority.
 The PDF path is relative to `input_root`; symlinks and traversal are rejected.
 Resume reads the authenticated snapshot, so it does not reopen the original PDF.
@@ -181,8 +181,7 @@ bridge and executor forwarding. It does not qualify a load balancer, PostgreSQL
 or etcd cluster failover, or privileged jailer confinement for the invoice flow.
 
 Apply the complete scheduler SQL bundle (through revision 121) before running
-these workers; gateway startup validates the required schema. The upgrade assigns
-sessions lazily to existing jobs and does not rewrite the job table. Do not roll
+these workers; gateway startup validates the required schema. Do not roll
 back to a gateway that does not understand `suspended` while durable waits remain.
 Deploy the matching Studio changes and regenerate its Prisma client from the
 updated schema through the normal Studio build. The scheduler SQL bundle owns

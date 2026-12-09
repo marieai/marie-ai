@@ -28,8 +28,6 @@ from marie.storage.database.postgres_pool import AsyncPostgresConnection
 @dataclass(frozen=True)
 class WebhookSource:
     organization_id: UUID
-    tenant_id: UUID | None
-    workspace_id: UUID | None
     source: str
     event_type: str
     id_path: str
@@ -40,16 +38,8 @@ class WebhookSource:
     @classmethod
     def from_config(cls, conf: dict, *, signing_secret: str) -> WebhookSource:
         org = UUID(str(conf['organization_id']))
-        tenant = (
-            UUID(str(conf['tenant_id'])) if conf.get('tenant_id') is not None else None
-        )
-        workspace = (
-            UUID(str(conf['workspace_id'])) if conf.get('workspace_id') else None
-        )
         source = cls(
             org,
-            tenant,
-            workspace,
             conf['source'],
             conf['type'],
             conf['id_path'],
@@ -57,11 +47,7 @@ class WebhookSource:
             conf.get('signature_header', 'X-Marie-Signature'),
             signing_secret,
         )
-        if (
-            not org.int
-            or (tenant and not tenant.int)
-            or (workspace and not workspace.int)
-        ):
+        if not org.int:
             raise ValueError('A webhook source requires a non-nil owner')
         if not valid_uri(source.source, absolute=True) or is_runtime_event_source(
             source.source
@@ -120,7 +106,6 @@ class WebhookSource:
 async def authorize_external_sources(
     conn: AsyncPostgresConnection,
     organization_id: UUID,
-    tenant_id: UUID,
     sources: list[str],
 ) -> None:
     """Reserve authorized external URIs under the same locks as the subsequent append."""
@@ -130,9 +115,8 @@ async def authorize_external_sources(
         raise PermissionError('Event source namespace is reserved')
     try:
         await conn.execute(
-            'SELECT marie_scheduler.event_bus_lock_sources($1,$2,$3::text[],true)',
+            'SELECT marie_scheduler.event_bus_lock_sources($1,$2::text[],true)',
             organization_id,
-            tenant_id,
             list(set(sources)),
         )
     except InsufficientPrivilege as error:
@@ -148,8 +132,6 @@ async def provision_source(
     spec: dict[str, Any],
     *,
     organization_id: UUID,
-    tenant_id: UUID | None = None,
-    workspace_id: UUID | None = None,
     signing_secret: str | None = None,
     self_service: bool = False,
 ) -> UUID:
@@ -160,34 +142,16 @@ async def provision_source(
         raise ValueError('Invalid event source alias')
     if not isinstance(spec, dict) or kind not in {'external', 'workflow', 'webhook'}:
         raise ValueError('Unknown event source specification')
-    owner = {
-        'organization_id': UUID(str(organization_id)),
-        'tenant_id': UUID(str(tenant_id)) if tenant_id is not None else None,
-    }
-    workspace_id = UUID(str(workspace_id)) if workspace_id is not None else None
-    if (
-        any(not v.int for v in owner.values() if v is not None)
-        or workspace_id is not None
-        and not workspace_id.int
-    ):
-        raise ValueError('Expected a non-nil registration owner')
-    if workspace_id is not None and tenant_id is None:
-        raise ValueError('A private workspace restriction requires its tenant')
-    restriction = (
-        {
-            'tenant_id': str(tenant_id),
-            **({'workspace_id': str(workspace_id)} if workspace_id else {}),
-        }
-        if tenant_id is not None
-        else None
-    )
+    organization_id = UUID(str(organization_id))
+    if not organization_id.int:
+        raise ValueError('Expected a non-nil organization ID')
     config = dict(spec)
     if self_service:
-        if kind != 'webhook' or 'source' in config or workspace_id is not None:
+        if kind != 'webhook' or 'source' in config:
             raise PermissionError(
-                'Self-service webhooks require a tenant-level scope and assigned source URI'
+                'Self-service webhooks require an assigned source URI'
             )
-        source = f'urn:marie:webhook:{tenant_id or organization_id}:{alias}'
+        source = f'urn:marie:webhook:{organization_id}:{alias}'
     else:
         source = config.pop('source', None)
         if not isinstance(source, str) or not valid_uri(source):
@@ -197,7 +161,7 @@ async def provision_source(
         ):
             raise PermissionError('Event source namespace is reserved')
     if kind == 'external':
-        if config or signing_secret is not None or tenant_id is not None:
+        if config or signing_secret is not None:
             raise ValueError(
                 'External registration requires an organization and source URI only'
             )
@@ -230,7 +194,7 @@ async def provision_source(
             ):
                 raise ValueError('Invalid webhook source fields')
             WebhookSource.from_config(
-                dict(config, source=source, workspace_id=workspace_id, **owner),
+                dict(config, source=source, organization_id=organization_id),
                 signing_secret='',
             )
     async with conn.transaction():
@@ -239,51 +203,24 @@ async def provision_source(
             'SELECT pg_advisory_xact_lock(hashtextextended($1,0))',
             f'event-source:{organization_id}:{alias}',
         )
-        if tenant_id is not None and not await conn.fetchval(
-            """SELECT EXISTS (SELECT FROM marie_runtime.tenant WHERE id=$1 AND organization_id=$2
-                 AND status='active' FOR SHARE)""",
-            tenant_id,
-            organization_id,
-        ):
-            raise LookupError('Active tenant not found')
-        if await conn.fetchval(
-            """SELECT EXISTS (SELECT FROM marie_runtime.event_source_registration
-               WHERE organization_id=$1 AND alias=$2
-                 AND ((legacy_use_scope IS NULL) <> $3::boolean OR ($3 AND kind<>$4)))""",
-            organization_id,
-            alias,
-            tenant_id is None,
-            kind,
-        ):
-            raise PermissionError(
-                'Source alias has a different identity or use restriction'
-            )
         existing = await conn.fetchrow(
-            """SELECT id, source, (legacy_use_scope->>'workspace_id')::uuid, self_service, signing_ciphertext
+            """SELECT id,kind,source,self_service,signing_ciphertext
                  FROM marie_runtime.event_source_registration
-                WHERE organization_id=%s AND (legacy_use_scope->>'tenant_id')::uuid IS NOT DISTINCT FROM %s::uuid AND kind=%s AND alias=%s FOR UPDATE""",
+                WHERE organization_id=$1 AND alias=$2 FOR UPDATE""",
             organization_id,
-            tenant_id,
-            kind,
             alias,
         )
         if existing:
-            if (existing[1], existing[2], existing[3]) != (
-                source,
-                workspace_id,
-                self_service,
-            ):
+            if (existing[1], existing[2], existing[3]) != (kind, source, self_service):
                 raise PermissionError('Existing source has a different identity')
             registration_id, ciphertext = existing[0], existing[4]
         else:
-            if workspace_id is not None:
-                raise ValueError('Only an existing workspace restriction can be edited')
             registration_id, ciphertext = uuid4(), None
         if kind == 'webhook':
             if signing_secret is not None:
                 ciphertext = seal(
                     signing_secret,
-                    **owner,
+                    organization_id=organization_id,
                     registration_id=registration_id,
                     purpose='source',
                 )
@@ -291,12 +228,11 @@ async def provision_source(
                 raise ValueError('Webhook registration requires a signing key')
         await conn.execute(
             """INSERT INTO marie_runtime.event_source_registration
-                       (id,organization_id,legacy_use_scope,alias,kind,source,spec,signing_ciphertext,self_service)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                       (id,organization_id,alias,kind,source,spec,signing_ciphertext,self_service)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
                 ON CONFLICT (id) DO UPDATE SET spec=EXCLUDED.spec, signing_ciphertext=EXCLUDED.signing_ciphertext""",
             registration_id,
             organization_id,
-            Jsonb(restriction) if restriction else None,
             alias,
             kind,
             source,
@@ -313,19 +249,17 @@ async def set_source_enabled(
     enabled: bool,
     *,
     organization_id: UUID,
-    tenant_id: UUID | None = None,
     self_service: bool = False,
 ) -> bool:
-    """Toggle one source by scoped ID; tenant-managed callers may only toggle their own webhooks."""
+    """Toggle one organization source, enforcing webhook management permissions."""
     return bool(
         await conn.fetchval(
             """UPDATE marie_runtime.event_source_registration SET enabled=$1
-            WHERE id=$2 AND organization_id=$3 AND (legacy_use_scope->>'tenant_id')::uuid IS NOT DISTINCT FROM $4::uuid
-              AND (NOT $5 OR self_service) RETURNING true""",
+            WHERE id=$2 AND organization_id=$3
+              AND (NOT $4 OR self_service) RETURNING true""",
             enabled,
             registration_id,
             organization_id,
-            tenant_id,
             self_service,
         )
     )
@@ -335,19 +269,17 @@ async def list_sources(
     conn: AsyncPostgresConnection,
     *,
     organization_id: UUID,
-    tenant_id: UUID | None = None,
     kind: str | None = None,
     self_service: bool = False,
 ) -> list[dict]:
     """List scoped source descriptors without signing credentials."""
     rows = await conn.fetch(
-        """SELECT jsonb_build_object('id',id,'alias',alias,'kind',kind,'source',source,'workspace_id',legacy_use_scope->>'workspace_id',
+        """SELECT jsonb_build_object('id',id,'alias',alias,'kind',kind,'source',source,
                                      'enabled',enabled,'self_service',self_service,'spec',spec)
              FROM marie_runtime.event_source_registration
-            WHERE organization_id=$1 AND (legacy_use_scope IS NULL OR (legacy_use_scope->>'tenant_id')::uuid=$2) AND ($3::text IS NULL OR kind=$3)
-              AND (NOT $4 OR self_service) ORDER BY kind,alias""",
+            WHERE organization_id=$1 AND ($2::text IS NULL OR kind=$2)
+              AND (NOT $3 OR self_service) ORDER BY kind,alias""",
         organization_id,
-        tenant_id,
         kind,
         self_service,
     )
@@ -359,22 +291,18 @@ async def load_webhook(
 ) -> WebhookSource | None:
     """Read an active provider and pin its registration through the containing publish transaction."""
     row = await conn.fetchrow(
-        """SELECT r.organization_id,(r.legacy_use_scope->>'tenant_id')::uuid,
-                  (r.legacy_use_scope->>'workspace_id')::uuid,r.source,r.spec,r.signing_ciphertext
+        """SELECT r.organization_id,r.source,r.spec,r.signing_ciphertext
              FROM marie_runtime.event_source_registration r
-            WHERE r.id=%s AND r.enabled AND r.kind='webhook' AND (r.legacy_use_scope IS NULL OR EXISTS (
-                SELECT FROM marie_runtime.tenant t WHERE t.organization_id=r.organization_id
-                  AND t.id=(r.legacy_use_scope->>'tenant_id')::uuid AND t.status='active' FOR SHARE))
+            WHERE r.id=$1 AND r.enabled AND r.kind='webhook'
             FOR SHARE OF r""",
         registration_id,
     )
     if not row:
         return None
-    org, tenant, workspace, source, config, ciphertext = row
+    org, source, config, ciphertext = row
     secret = unseal(
         ciphertext,
         organization_id=org,
-        tenant_id=tenant,
         registration_id=registration_id,
         purpose='source',
     )
@@ -382,8 +310,6 @@ async def load_webhook(
         dict(
             config,
             organization_id=org,
-            tenant_id=tenant,
-            workspace_id=workspace,
             source=source,
         ),
         signing_secret=secret,

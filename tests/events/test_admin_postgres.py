@@ -16,7 +16,7 @@ from tests.events.studio_identity import install_studio_identity, seed_studio_ke
 
 
 def test_operator_registration_commands(event_database, tmp_path):
-    dsn, org, tenant = event_database
+    dsn, org = event_database
     with psycopg.connect(dsn) as conn:
         install_studio_identity(conn)
         _, key_id, _ = seed_studio_key(conn, org)
@@ -31,7 +31,7 @@ def test_operator_registration_commands(event_database, tmp_path):
             os.urandom(32)
         ).decode(),
     )
-    source = f'urn:test:{tenant}:workflow'
+    source = f'urn:test:{org}:workflow'
     principal = str(uuid4())
     secret = secrets.token_urlsafe(32)
 
@@ -51,7 +51,7 @@ def test_operator_registration_commands(event_database, tmp_path):
     def admin(*args, data=None, pass_fds=()):
         return invoke(
             'marie.events.admin',
-            ['--organization-id', str(org), '--tenant-id', str(tenant), *args],
+            ['--organization-id', str(org), *args],
             data,
             pass_fds,
         )
@@ -69,8 +69,8 @@ def test_operator_registration_commands(event_database, tmp_path):
             str(key_id),
             '--principal-id',
             principal,
-            '--tenant-id',
-            str(tenant),
+            '--organization-id',
+            str(org),
             '--scope',
             'events:emit',
             '--source',
@@ -105,7 +105,7 @@ def test_operator_registration_commands(event_database, tmp_path):
     assert admin('target', 'enable', 'receiver')['enabled'] is True
 
     provider = {
-        'source': f'https://events.example/{tenant}/scanner',
+        'source': f'https://events.example/{org}/scanner',
         'type': 'test.scan',
         'id_path': '$.id',
         'data_path': '$.document',
@@ -158,8 +158,8 @@ def test_operator_registration_commands(event_database, tmp_path):
                 data=json.dumps(config),
             )
         assert (
-            failure.value.returncode == 1
-            and 'existing workspace' in failure.value.stderr
+            failure.value.returncode == 2
+            and 'unrecognized arguments' in failure.value.stderr
         )
 
     org_flags = ['--organization-id', str(org)]

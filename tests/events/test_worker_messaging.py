@@ -26,11 +26,11 @@ EVENT = {
     'time': '2026-01-01T00:00:00Z',
     'data': {'job_id': 'job-1', 'status': 'completed', 'api_key': 'impersonated'},
 }
-PLATFORM = dict(organization_id=None, tenant_id=None, workspace_id=None)
+PLATFORM = dict(organization_id=None)
 TARGET = {'id': 'audit', 'type': 'messaging', 'binding': 'native'}
 
 
-async def test_platform_journal_rejects_partial_scope_and_unpinned_tenant(tmp_path):
+async def test_platform_journal_rejects_wrong_fabric_and_unpinned_targets(tmp_path):
     journal = tmp_path / 'new-directory' / 'journal'
     dispatch = SchedulerTargetDispatcher(
         None,
@@ -53,15 +53,16 @@ async def test_platform_journal_rejects_partial_scope_and_unpinned_tenant(tmp_pa
         'PLATFORM',
     )
     with pytest.raises(TargetRejected, match='another fabric'):
-        await dispatch(delivery, pinned, {**EVENT, 'fabricgroupid': 'west'}, {}, **PLATFORM)
+        await dispatch(
+            delivery, pinned, {**EVENT, 'fabricgroupid': 'west'}, {}, **PLATFORM
+        )
     for target, scope in (
         (TARGET, PLATFORM),
         ({**pinned, 'delivery_fabric': 'west'}, PLATFORM),
         ({**pinned, 'binding': 'psql'}, PLATFORM),
         ({**pinned, 'type': 'log'}, PLATFORM),
         ({**pinned, 'binding_digest': 'x'}, PLATFORM),
-        (TARGET, {**PLATFORM, 'tenant_id': uuid4()}),
-        (TARGET, dict(organization_id=uuid4(), tenant_id=uuid4())),
+        (TARGET, dict(organization_id=uuid4())),
     ):
         with pytest.raises(TargetRejected):
             await dispatch(delivery, target, EVENT, EVENT, **scope)
@@ -87,8 +88,8 @@ async def test_live_handoff_only_sends_delivery_identity():
 async def test_operator_binding_uses_trusted_scope_and_propagates_rejection(
     monkeypatch,
 ):
-    scope = dict(organization_id=uuid4(), tenant_id=uuid4(), workspace_id=uuid4())
-    domain = '.'.join(map(str, scope.values()))
+    scope = dict(organization_id=uuid4())
+    domain = f"organization.{scope['organization_id']}"
     factory = Mock()
     monkeypatch.setattr('marie.messaging.rabbit_handler.BlockingPikaClient', factory)
     registry = WorkerMessagingTargets(
@@ -128,11 +129,15 @@ def test_retired_postgres_tracking_is_not_a_destination():
 
 def test_https_otlp_endpoint_uses_tls(monkeypatch):
     exporter = Mock()
-    monkeypatch.setattr('marie.messaging.otel_toast_handler._DeliveryLogExporter', exporter)
+    monkeypatch.setattr(
+        'marie.messaging.otel_toast_handler._DeliveryLogExporter', exporter
+    )
     OTELToastHandler({'endpoint': 'https://collector.example:4317'})
     assert exporter.call_args.kwargs['insecure'] is False
     with pytest.raises(ValueError, match='TLS'):
-        OTELToastHandler({'endpoint': 'https://collector.example:4317', 'insecure': True})
+        OTELToastHandler(
+            {'endpoint': 'https://collector.example:4317', 'insecure': True}
+        )
 
 
 async def test_otlp_waits_for_collector_and_propagates_partial_rejection():
@@ -173,10 +178,13 @@ async def test_organization_occurrence_journal_records_trusted_scope(tmp_path):
     targets = WorkerMessagingTargets(None, {'native': NativeToastHandler(str(path))})
     org = uuid4()
     await targets.deliver(
-        'native', str(uuid4()), EVENT, {'tenant_id': 'body-tenant'},
-        organization_id=org, tenant_id=None, workspace_id=None,
+        'native',
+        str(uuid4()),
+        EVENT,
+        {'organization_id': 'untrusted'},
+        organization_id=org,
     )
     logged = json.loads(json.loads(path.read_text())['event'])
     assert logged['scope'] == 'ORGANIZATION'
-    assert logged['organization_id'] == str(org) and logged['tenant_id'] is None
+    assert logged['organization_id'] == str(org)
     assert logged['api_key'] == f'organization.{org}'

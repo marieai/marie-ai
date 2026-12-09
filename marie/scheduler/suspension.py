@@ -61,9 +61,7 @@ def _owner(record: dict, organization_id: str) -> None:
 
 
 def _source(kind: str, record: dict) -> str:
-    uri = f'urn:marie:{kind}:{record["organization_id"]}'
-    legacy = record.get('legacy_checkpoint_context')
-    return f'{uri}:{legacy["tenant_id"]}' if legacy else uri
+    return f'urn:marie:{kind}:{record["organization_id"]}'
 
 
 class SuspensionStore:
@@ -279,38 +277,21 @@ class SuspensionStore:
                 f"SELECT (to_jsonb(s)-'checkpoint')::text FROM {_TABLE} s WHERE id=%s",
                 ident,
             )
-            await self._emit(conn, record, job, 'suspended', data=proposal)
+            await self._emit(conn, record, 'suspended', data=proposal)
             return record
 
     async def _emit(
         self,
         conn: AsyncPostgresConnection,
         record: dict,
-        job: dict,
         phase: str,
         *,
         data: dict | None = None,
     ) -> None:
         timer = phase == 'timer'
-        scope = job['data']['hitl_scope']
-        legacy = record.get('legacy_checkpoint_context')
-        context = legacy or scope
-        tenant_id = context.get('tenant_id')
-        if tenant_id is not None:
-            tenant_id = await conn.fetchval(
-                'SELECT id FROM marie_runtime.tenant WHERE id=%s AND organization_id=%s FOR KEY SHARE',
-                tenant_id,
-                record['organization_id'],
-            )
         await publish_organization(
             conn,
             organization_id=UUID(record['organization_id']),
-            tenant_id=tenant_id,
-            workspace_id=(
-                UUID(legacy['workspace_id'])
-                if legacy and legacy.get('workspace_id')
-                else None
-            ),
             source=_source('timer' if timer else 'suspension', record),
             type='ai.marie.timer.elapsed.v1' if timer else f'ai.marie.job.{phase}.v1',
             id=(
@@ -326,7 +307,6 @@ class SuspensionStore:
                 'dag_id': record['dag_id'],
                 'session_id': record['session_id'],
                 'suspension_id': record['id'],
-                **({'generation': legacy['generation']} if legacy else {}),
                 'reason': record['reason'],
             },
         )
@@ -358,7 +338,7 @@ class SuspensionStore:
             "UPDATE marie_scheduler.dag SET state='created' WHERE id=%s AND state='suspended'",
             job['dag_id'],
         )
-        await self._emit(conn, record, job, 'resumed')
+        await self._emit(conn, record, 'resumed')
         if dag_state != 'suspended':
             await conn.execute(
                 "SELECT pg_notify('dag_state_changed',json_build_object('dag_id',%s::text,'state',%s::text,'op','UPDATE')::text)",
@@ -389,8 +369,6 @@ class SuspensionStore:
         *,
         event: dict,
         organization_id: str,
-        tenant_id: str | None = None,
-        workspace_id: str | None = None,
         connection: AsyncPostgresConnection | None = None,
     ) -> dict:
         """Record an authorized event once and ready the existing job after cleanup."""
@@ -409,8 +387,6 @@ class SuspensionStore:
                 record, job, dag_state, now = await self._wait(conn, suspension_id)
                 _owner(record, organization_id)
                 receipt = {'suspension_id': record['id'], 'job_id': record['job_id']}
-                if legacy := record['legacy_checkpoint_context']:
-                    receipt['generation'] = legacy['generation']
                 if record['resume_event'] is not None:
                     if not await conn.fetchval(
                         f'SELECT resume_event=%s::jsonb FROM {_TABLE} WHERE id=%s',
@@ -452,10 +428,8 @@ class SuspensionStore:
         suspension_id: str,
         *,
         organization_id: str,
-        tenant_id: str | None = None,
         run_owner: str,
         run_attempt_id: str,
-        workspace_id: str | None = None,
     ) -> tuple[dict, bytes]:
         """Read a checkpoint only for the current, leased authorized continuation."""
         async with self.pool.acquire() as conn, conn.transaction():
@@ -550,8 +524,6 @@ class SuspensionStore:
         name: str,
         arguments: dict,
         organization_id: str,
-        tenant_id: str | None = None,
-        workspace_id: str | None = None,
     ) -> dict:
         """Publish an approved tool artifact once, atomically with its replay receipt."""
         async with self.pool.acquire() as conn, conn.transaction():
@@ -584,11 +556,8 @@ class SuspensionStore:
                 'session_id': record['session_id'],
                 'name': name,
                 'arguments': pending['arguments'],
+                'suspension_id': record['id'],
             }
-            if legacy := record['legacy_checkpoint_context']:
-                receipt['generation'] = legacy['generation']
-            else:
-                receipt['suspension_id'] = record['id']
             prior = await _read_record(
                 conn,
                 'SELECT receipt::text FROM marie_scheduler.job_tool_effect WHERE job_id=%s AND session_id=%s AND tool_use_id=%s',
@@ -748,7 +717,7 @@ class SuspensionStore:
                     or datetime.fromisoformat(record['expires_at']) <= now
                 ):
                     continue
-                await self._emit(conn, record, job, 'timer')
+                await self._emit(conn, record, 'timer')
                 await conn.execute(
                     f'UPDATE {_TABLE} SET timer_emitted_at=clock_timestamp() WHERE id=%s',
                     ident,

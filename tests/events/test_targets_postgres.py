@@ -20,7 +20,7 @@ from marie.scheduler.psql import PostgreSQLJobScheduler
 from marie.scheduler.repository.async_job_repository import AsyncJobRepository
 from marie.scheduler.services.dag_submission_service import DagSubmissionService
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
-from tests.events.conftest import ORG, SCHEMA, TENANT
+from tests.events.conftest import ORG, SCHEMA
 
 
 @pytest.fixture
@@ -113,7 +113,6 @@ async def runtime(event_database, monkeypatch):
                         'input_template': {'revision': '<revision>'},
                     },
                     organization_id=ORG,
-                    tenant_id=TENANT,
                 )
             scheduler.submit_job = DagSubmissionService(
                 repository=scheduler.repository,
@@ -127,7 +126,7 @@ async def runtime(event_database, monkeypatch):
             monkeypatch.setattr(
                 'marie.scheduler.planner_util.plan_to_yaml', lambda _: None
             )
-            grant = {'organization_id': str(ORG), 'tenant_id': str(TENANT)}
+            grant = {'organization_id': str(ORG)}
             targets = {
                 'validate': {
                     'type': 'dag',
@@ -168,7 +167,6 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
     ]:
         await router.save_rule(
             ORG,
-            TENANT,
             {
                 'name': binding,
                 'pattern': {'type': [pattern]},
@@ -186,7 +184,6 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
         await emit(
             conn,
             organization_id=ORG,
-            tenant_id=TENANT,
             source='/uploads',
             type=trigger,
             id=trigger,
@@ -198,7 +195,7 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
         )
     assert await router.match_pending()
     row = await router.claim()
-    scope = dict(organization_id=ORG, tenant_id=TENANT)
+    scope = dict(organization_id=ORG)
     with monkeypatch.context() as patch:
         patch.setattr(
             scheduler.repository,
@@ -224,10 +221,10 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
     await router._finish(row, first)
     dag_id = first['execution_id']
     assert await pool.fetchrow(
-        'SELECT event_organization_id,event_tenant_id,event_workspace_id,event_depth '
+        'SELECT event_organization_id,event_depth '
         'FROM marie_scheduler.dag WHERE id=%s',
         UUID(dag_id),
-    ) == (ORG, TENANT, None, 1)
+    ) == (ORG, 1)
 
     async def phases():
         return await pool.fetch(
@@ -237,7 +234,12 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
         )
 
     assert await phases() == [
-        ('checks.scheduled', {'job_id': dag_id, 'status': 'scheduled'}, 'TENANT', 1)
+        (
+            'checks.scheduled',
+            {'job_id': dag_id, 'status': 'scheduled'},
+            'ORGANIZATION',
+            1,
+        )
     ]
     repo = scheduler.repository
     with monkeypatch.context() as patch:
@@ -265,6 +267,10 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
         meta['organization_id'] == str(ORG)
         and meta['event_input']['organization_id'] == 'untrusted'
     )
+    assert not {'tenant_id', 'project_id', 'workspace_id'} & set(meta)
+    assert await pool.fetchval(
+        "SELECT data->'hitl_scope' FROM marie_scheduler.job WHERE id=%s", job_id
+    ) == {'organization_id': str(ORG)}
     attempt = uuid4()
     await pool.execute(
         "UPDATE marie_scheduler.job SET state='active',run_owner='test',run_attempt_id=%s WHERE id=%s",
@@ -326,13 +332,10 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
     await pool.execute(
         "UPDATE marie_scheduler.job SET state='completed' WHERE dag_id=%s", UUID(dag_id)
     )
-    # Execution facts commit even if publication is throttled or the admitted tenant is suspended.
+    # Execution facts commit even if publication is throttled.
     await pool.execute(
         "UPDATE marie_scheduler.event_bus_quota SET tokens=0, refilled_at=now()+interval '1 hour' WHERE organization_id=%s",
         ORG,
-    )
-    await pool.execute(
-        "UPDATE marie_runtime.tenant SET status='suspended' WHERE id=%s", TENANT
     )
     try:
         for _ in range(2):
@@ -350,9 +353,6 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
         )
     finally:
         await pool.execute(
-            "UPDATE marie_runtime.tenant SET status='active' WHERE id=%s", TENANT
-        )
-        await pool.execute(
             "UPDATE marie_scheduler.event_bus_quota SET tokens=burst_size,refilled_at=now() WHERE organization_id=%s",
             ORG,
         )
@@ -362,15 +362,45 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
         await dispatcher(row['id'], row['target'], row['event'], row['input'], **scope)
         == first
     )
-    with pytest.raises(TargetRejected):
-        await dispatcher(
-            row['id'],
-            row['target'],
-            row['event'],
-            row['input'],
-            organization_id=uuid4(),
-            tenant_id=TENANT,
+    # The same alias and plan registered by another organization cannot claim it.
+    other = uuid4()
+    await pool.execute(
+        "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES (%s,'Other',%s,%s)",
+        other,
+        str(other),
+        uuid4(),
+    )
+    spec = await pool.fetchval(
+        "SELECT spec FROM marie_runtime.event_target_registration WHERE organization_id=%s AND alias='validate'",
+        ORG,
+    )
+    await dispatcher.provision('validate', spec, organization_id=other)
+    foreign = await dispatcher.validate_target(
+        {'id': 'validate', 'type': 'dag', 'binding': 'validate'},
+        organization_id=other,
+    )
+    assert foreign['binding_id'] != row['target']['binding_id']
+    for organization, target in (
+        (other, row['target']),
+        (other, foreign),
+        (ORG, foreign),
+        (uuid4(), row['target']),
+    ):
+        with pytest.raises(TargetRejected):
+            await dispatcher(
+                row['id'],
+                target,
+                row['event'],
+                row['input'],
+                organization_id=organization,
+            )
+    assert (
+        await pool.fetchval(
+            "SELECT count(*) FROM marie_scheduler.job WHERE data#>>'{metadata,organization_id}'=%s",
+            str(other),
         )
+        == 0
+    )
 
 
 @pytest.mark.asyncio
@@ -404,10 +434,10 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
         "INSERT INTO marie_scheduler.job(id,dag_id,name,data,state,output) VALUES (%s,%s,'checks',%s,'completed',%s)",
         job,
         dag,
-        Jsonb({'hitl_scope': {'organization_id': str(ORG), 'tenant_id': str(TENANT)}}),
+        Jsonb({'hitl_scope': {'organization_id': str(ORG)}}),
         Jsonb({'document_id': 'd17', 'document_revision': 7}),
     )
-    scope = {'organization_id': str(ORG), 'tenant_id': str(TENANT)}
+    scope = {'organization_id': str(ORG)}
     dispatch = SchedulerTargetDispatcher(scheduler, pool, fabric_group_id='test')
     await dispatch.provision(
         'review',
@@ -434,7 +464,6 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
     source = str(uuid4())
     review_rule = await router.save_rule(
         ORG,
-        TENANT,
         {
             'name': 'review',
             'pattern': {'type': [source]},
@@ -450,7 +479,6 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
     )
     agent_rule = await router.save_rule(
         ORG,
-        TENANT,
         {
             'name': 'approved agent',
             'pattern': {
@@ -479,7 +507,6 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
             await emit(
                 conn,
                 organization_id=ORG,
-                tenant_id=TENANT,
                 source='/doc',
                 type=source,
                 id=str(uuid4()),
@@ -492,19 +519,23 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
             review_rule['id']
         )
         if decision == 'approve':
-            # Native jobs admitted on next retain trusted event markers across this upgrade.
-            await pool.execute(
-                "UPDATE marie_scheduler.job SET data=%s WHERE id=%s",
-                Jsonb({'metadata': scope}),
-                job,
-            )
-            with pytest.raises(TargetRejected, match='Producing job unavailable'):
-                await dispatch(
-                    row['id'], row['target'], row['event'], row['input'], **scope
+            # Only the ownership stamped at admission authorizes a producing job.
+            for untrusted in (
+                {'metadata': scope, 'event_binding': 'producer'},
+                {'hitl_scope': {'organization_id': str(uuid4())}, 'metadata': scope},
+            ):
+                await pool.execute(
+                    "UPDATE marie_scheduler.job SET data=%s WHERE id=%s",
+                    Jsonb(untrusted),
+                    job,
                 )
+                with pytest.raises(TargetRejected, match='Producing job unavailable'):
+                    await dispatch(
+                        row['id'], row['target'], row['event'], row['input'], **scope
+                    )
             await pool.execute(
                 "UPDATE marie_scheduler.job SET data=%s WHERE id=%s",
-                Jsonb({'metadata': scope, 'event_binding': 'producer'}),
+                Jsonb({'hitl_scope': scope}),
                 job,
             )
         await router.deliver(row)
@@ -543,7 +574,7 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
         assert (
             await pool.fetchval(
                 "SELECT count(*) FROM marie_scheduler.event_bus_receipt WHERE source=%s AND ce_id=%s",
-                f'urn:marie:review:{ORG}:{TENANT}',
+                f'urn:marie:review:{ORG}',
                 str(review),
             )
             == 0
@@ -565,24 +596,18 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
         try:
             with pytest.raises(psycopg.DatabaseError) as throttled:
                 await pool.execute(
-                    "SELECT * FROM marie_scheduler.event_bus_publish(%s,%s,%s)",
+                    "SELECT * FROM marie_scheduler.event_bus_publish(%s,%s)",
                     ORG,
-                    TENANT,
                     Jsonb(
                         {
                             'specversion': '1.0',
-                            'source': f'urn:marie:review:{ORG}:{TENANT}',
+                            'source': f'urn:marie:review:{ORG}',
                             'type': 'ai.marie.review.completed.v1',
                             'id': str(review),
                         }
                     ),
                 )
             assert throttled.value.sqlstate == 'P0429'
-            if decision == 'approve':
-                await pool.execute(
-                    "UPDATE marie_runtime.tenant SET status='suspended' WHERE id=%s",
-                    TENANT,
-                )
             for status in ('completed', 'in_review', 'completed', 'completed'):
                 await pool.execute(
                     "UPDATE marie_studio.hitl_request SET status=%s WHERE id=%s",
@@ -594,7 +619,7 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
                     "SELECT count(*) FROM marie_scheduler.event_bus_receipt r "
                     "JOIN marie_scheduler.event_bus_pending p USING(event_log_id) "
                     "WHERE r.source=%s AND r.ce_id=%s",
-                    f'urn:marie:review:{ORG}:{TENANT}',
+                    f'urn:marie:review:{ORG}',
                     str(review),
                 )
                 == 1
@@ -606,13 +631,7 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
                 )
                 == 0
             )
-            if decision == 'approve':
-                assert await router.match_pending()
-                assert await router.claim() is None
         finally:
-            await pool.execute(
-                "UPDATE marie_runtime.tenant SET status='active' WHERE id=%s", TENANT
-            )
             await pool.execute(
                 "UPDATE marie_scheduler.event_bus_quota SET tokens=burst_size,refilled_at=now() WHERE organization_id=%s",
                 ORG,
@@ -660,7 +679,6 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
         ('native', True),
         ('http', False),
         ('other_source', False),
-        ('other_tenant', False),
         ('other_organization', False),
         ('other_key', False),
         ('revoked', False),
@@ -680,7 +698,7 @@ async def test_native_publish_grant_on_fenced_job_completion(
 
     scheduler, pool, _, name = runtime
     source = f'/native/{uuid4()}'
-    owner = {'organization_id': str(ORG), 'tenant_id': str(TENANT)}
+    owner = {'organization_id': str(ORG)}
     principal = uuid4()
     async with pool.acquire() as conn:
         registration_id = await provision_source(
@@ -699,22 +717,15 @@ async def test_native_publish_grant_on_fenced_job_completion(
                 'input_path': '$.output',
             },
             organization_id=ORG,
-            tenant_id=TENANT,
         )
     with psycopg.connect(event_database[0]) as conn:
         install_studio_identity(conn)
-        issued_org, issued_tenant = ORG, TENANT
+        issued_org = ORG
         if policy == 'other_organization':
             issued_org = uuid4()
             conn.execute(
                 "INSERT INTO marie_runtime.organization (id,name,slug,owner_id) VALUES(%s,'Org',%s,%s)",
                 (issued_org, str(issued_org), uuid4()),
-            )
-        if policy in ('other_tenant', 'other_organization'):
-            issued_tenant = uuid4()
-            conn.execute(
-                "INSERT INTO marie_runtime.tenant(id,organization_id,name,slug) VALUES (%s,%s,'Tenant',%s)",
-                (issued_tenant, issued_org, str(issued_tenant)),
             )
         token, credential, _ = seed_studio_key(conn, issued_org)
         scopes = {'events:publish' if policy == 'http' else 'events:emit'}
@@ -723,7 +734,7 @@ async def test_native_publish_grant_on_fenced_job_completion(
         else:
             sources = {source if policy != 'other_source' else '/unrelated'}
         set_grant(
-            conn, principal, credential, issued_tenant, scopes=scopes, sources=sources
+            conn, principal, credential, issued_org, scopes=scopes, sources=sources
         )
     async with pool.acquire() as conn, conn.transaction():
         grant = await resolve_event_grant(conn, token, 'events:emit')
@@ -733,7 +744,6 @@ async def test_native_publish_grant_on_fenced_job_completion(
                 queue='checks',
                 planner=name,
                 **owner,
-                workspace_id=None,
                 credential_id=str(credential),
                 registration_id=str(registration_id),
             )
@@ -746,7 +756,7 @@ async def test_native_publish_grant_on_fenced_job_completion(
     if policy == 'disabled':
         async with pool.acquire() as conn:
             assert await set_source_enabled(
-                conn, registration_id, False, organization_id=ORG, tenant_id=TENANT
+                conn, registration_id, False, organization_id=ORG
             )
     job, dag, attempt = uuid4(), uuid4(), uuid4()
     await pool.execute(

@@ -28,6 +28,6 @@ with:
 
 Restart the service after changing its configuration. Give each client the credential with its intended permissions.
 
-For event subscription management, assign the `event-management` scope to Studio's existing Runtime Fabric service connection. It lets the gateway accept the signed-in user's identity from that service. Organization owners and administrators enroll applications and register destinations for their tenants in Studio. [Event bus setup](event-bus.md#enable-the-shared-deployment)
+For event subscription management, assign the `event-management` scope to Studio's existing Runtime Fabric service connection. It lets the gateway accept the signed-in user's identity from that service. Organization owners and administrators enroll applications and register destinations in Studio. [Event bus setup](event-bus.md#enable-the-shared-deployment)
 
-For a regular job containing a scheduled HITL gate, configure `organization_id` and `tenant_id` on its gateway API key. Both are UUIDs. Add `workspace_id` for a workspace-scoped key. The gateway stamps the job with that scope at admission. Jobs admitted through a verified CloudEvents registration inherit its scope. [HITL deployment](docs/guides/hitl.md)
+For a regular job containing a scheduled HITL gate, configure the organization UUID in `organization_id` on its gateway API key. The gateway stamps the job with that scope at admission. Jobs admitted through a verified CloudEvents registration inherit its scope. [HITL deployment](docs/guides/hitl.md)

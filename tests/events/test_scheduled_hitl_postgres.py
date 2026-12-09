@@ -21,7 +21,7 @@ from tests.events.conftest import SCHEMA
 
 @pytest.fixture(scope="module")
 def review_db(event_database):
-    dsn, org, tenant = event_database
+    dsn, org = event_database
     with psycopg.connect(dsn) as conn:
         for name in (
             '002_enums.sql',
@@ -73,7 +73,7 @@ def review_db(event_database):
                 selected_options text[] DEFAULT '{}', created_at timestamptz DEFAULT now());
         """
         )
-    yield dsn, org, tenant
+    yield dsn, org
 
 
 def worker_database(dsn: str) -> dict:
@@ -87,13 +87,21 @@ def worker_database(dsn: str) -> dict:
     )
 
 
-def schedule(conn, org, tenant, definition):
+def foreign_organization(conn):
+    """Add a second real organization whose jobs and members must stay separate."""
+    other = uuid4()
+    conn.execute(
+        "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES (%s,'Other',%s,%s)",
+        (other, str(other), uuid4()),
+    )
+    return other
+
+
+def schedule(conn, org, definition):
     job, dag, attempt = uuid4(), uuid4(), uuid4()
     spec = definition.model_dump(mode="json")
     route = hitl_route(definition.method)
     scope = {'organization_id': str(org)}
-    if tenant is not None:
-        scope['tenant_id'] = str(tenant)
     data = {'hitl_scope': scope, 'metadata': {'on': route, 'op_params': {'hitl': spec}}}
     conn.execute(
         """INSERT INTO marie_scheduler.job(id,name,dag_id,state,run_attempt_id,run_owner,run_lease_expires_at,data)
@@ -120,7 +128,6 @@ def schedule(conn, org, tenant, definition):
     "action",
     [
         "approve",
-        "organization_approve",
         "reject",
         "correction",
         "choice",
@@ -133,7 +140,7 @@ def schedule(conn, org, tenant, definition):
 async def test_studio_response_unlocks_only_authenticated_current_job(
     review_db, action
 ):
-    dsn, org, tenant = review_db
+    dsn, org = review_db
     db_config = worker_database(dsn)
     reviewer = uuid4()
     cls = HitlApprovalExecutor
@@ -179,9 +186,7 @@ async def test_studio_response_unlocks_only_authenticated_current_job(
             "INSERT INTO marie_studio.organization_membership VALUES (%s,%s,'member','active')",
             (org, reviewer),
         )
-        args = schedule(
-            conn, org, None if action == 'organization_approve' else tenant, definition
-        )
+        args = schedule(conn, org, definition)
         attempts = [
             asyncio.create_task(route(docs=DocList[TextDoc](), parameters=args))
             for _ in range(2)
@@ -245,7 +250,7 @@ async def test_studio_response_unlocks_only_authenticated_current_job(
                     (responder, Jsonb(response), review_id),
                 )
             results = await asyncio.gather(*attempts, return_exceptions=True)
-            if action in ('approve', 'organization_approve', 'correction', 'choice'):
+            if action in ('approve', 'correction', 'choice'):
                 assert results[0] == results[1]
                 output = results[0]['job_output']
                 assert output['review_id'] == str(review_id)
@@ -270,10 +275,20 @@ async def test_studio_response_unlocks_only_authenticated_current_job(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "invalid", ["scope", "tenant", "dag", "assignee", "node", "route", "owner"]
+    "invalid",
+    [
+        "scope",
+        "organization",
+        "unknown_organization",
+        "dag",
+        "assignee",
+        "node",
+        "route",
+        "owner",
+    ],
 )
 async def test_no_request_created_from_untrusted_dispatch_data(review_db, invalid):
-    dsn, org, tenant = review_db
+    dsn, org = review_db
     reviewer = uuid4()
     definition = HitlApprovalQueryDefinition(
         title='Review', assigned_to={'user_ids': [str(reviewer)]}
@@ -288,9 +303,9 @@ async def test_no_request_created_from_untrusted_dispatch_data(review_db, invali
                 "INSERT INTO marie_studio.organization_membership VALUES (%s,%s,'member','active')",
                 (uuid4() if invalid == 'assignee' else org, reviewer),
             )
-            args = schedule(conn, org, tenant, definition)
+            args = schedule(conn, org, definition)
             # Application parameters cannot replace server admission or planner policy.
-            args['hitl_scope'] = {'organization_id': str(org), 'tenant_id': str(tenant)}
+            args['hitl_scope'] = {'organization_id': str(org)}
             args['payload']['op_params']['hitl']['auto_approve'] = {
                 'enabled': True,
                 'confidence_threshold': 0,
@@ -300,10 +315,14 @@ async def test_no_request_created_from_untrusted_dispatch_data(review_db, invali
                     "UPDATE marie_scheduler.job SET data=data-'hitl_scope' WHERE id=%s",
                     (args['job_id'],),
                 )
-            elif invalid == 'tenant':
+            elif invalid in ('organization', 'unknown_organization'):
+                # The reviewer belongs to the dispatching organization, not the job's.
+                other = (
+                    foreign_organization(conn) if invalid == 'organization' else uuid4()
+                )
                 conn.execute(
-                    "UPDATE marie_scheduler.job SET data=jsonb_set(data,'{hitl_scope,tenant_id}',to_jsonb(%s::text)) WHERE id=%s",
-                    (str(uuid4()), args['job_id']),
+                    "UPDATE marie_scheduler.job SET data=jsonb_set(data,'{hitl_scope,organization_id}',to_jsonb(%s::text)) WHERE id=%s",
+                    (str(other), args['job_id']),
                 )
             elif invalid == 'route':
                 conn.execute(
@@ -328,7 +347,7 @@ async def test_no_request_created_from_untrusted_dispatch_data(review_db, invali
 
 @pytest.mark.asyncio
 async def test_retry_inherits_studio_review_and_deadline(review_db):
-    dsn, org, tenant = review_db
+    dsn, org = review_db
     reviewer = uuid4()
     definition = HitlApprovalQueryDefinition(
         title='Review', assigned_to={'user_ids': [str(reviewer)]}
@@ -342,7 +361,7 @@ async def test_retry_inherits_studio_review_and_deadline(review_db):
             "INSERT INTO marie_studio.organization_membership VALUES(%s,%s,'admin','active')",
             (org, reviewer),
         )
-        args = schedule(conn, org, tenant, definition)
+        args = schedule(conn, org, definition)
         try:
             with pytest.raises(TimeoutError, match='pending'):
                 await executor.approval(DocList[TextDoc](), parameters=args)
@@ -394,7 +413,7 @@ async def test_retry_inherits_studio_review_and_deadline(review_db):
 async def test_review_projects_only_declared_input_from_completed_scoped_parent(
     review_db, kind
 ):
-    dsn, org, tenant = review_db
+    dsn, org = review_db
     db_config = worker_database(dsn)
     reviewer = uuid4()
     common = dict(
@@ -415,11 +434,12 @@ async def test_review_projects_only_declared_input_from_completed_scoped_parent(
                 "INSERT INTO marie_studio.organization_membership VALUES(%s,%s,'member','active')",
                 (org, reviewer),
             )
-            args = schedule(conn, org, tenant, definition)
+            args = schedule(conn, org, definition)
             parent = uuid4()
             scope = {
-                'organization_id': str(org),
-                'tenant_id': str(uuid4() if kind == 'foreign_scope' else tenant),
+                'organization_id': str(
+                    foreign_organization(conn) if kind == 'foreign_scope' else org
+                )
             }
             conn.execute(
                 """INSERT INTO marie_scheduler.job(id,name,dag_id,state,data,output)
@@ -484,7 +504,7 @@ async def test_review_projects_only_declared_input_from_completed_scoped_parent(
 async def test_operator_lifecycle_is_scoped_to_ordinary_review_generation(
     review_db, terminal
 ):
-    dsn, org, tenant = review_db
+    dsn, org = review_db
     worker = HitlApprovalExecutor(
         db_config=worker_database(dsn),
         max_poll_attempts=1,
@@ -499,7 +519,7 @@ async def test_operator_lifecycle_is_scoped_to_ordinary_review_generation(
                 "INSERT INTO marie_studio.organization_membership VALUES(%s,%s,'member','active')",
                 (org, reviewer),
             )
-            args = schedule(conn, org, tenant, definition)
+            args = schedule(conn, org, definition)
             with pytest.raises(TimeoutError, match='pending'):
                 await worker.approval(DocList[TextDoc](), parameters=args)
             (old,) = conn.execute(

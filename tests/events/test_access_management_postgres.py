@@ -19,10 +19,9 @@ from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 from tests.events.studio_identity import install_studio_identity, seed_studio_key
 
 
-async def test_studio_manages_only_tenant_level_grants(event_database, monkeypatch):
-    dsn, org, tenant = event_database
-    second, org_b, tenant_b, workspace = [uuid4() for _ in range(4)]
-    protected_principal, other_principal = uuid4(), uuid4()
+async def test_studio_manages_organization_grants(event_database, monkeypatch):
+    dsn, org = event_database
+    org_b, foreign_principal = uuid4(), uuid4()
     with psycopg.connect(dsn) as conn:
         install_studio_identity(conn)
         token, key, actor = seed_studio_key(conn, org)
@@ -35,28 +34,8 @@ async def test_studio_manages_only_tenant_level_grants(event_database, monkeypat
             "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES (%s,'Other','other',%s)",
             (org_b, uuid4()),
         )
-        for args in ((second, org, 'second'), (tenant_b, org_b, 'foreign')):
-            conn.execute(
-                "INSERT INTO marie_runtime.tenant(id,organization_id,slug,name) VALUES (%s,%s,%s,'Other')",
-                args,
-            )
         _, foreign, _ = seed_studio_key(conn, org_b)
-        _, other, _ = seed_studio_key(conn, org)
-        _, scoped, _ = seed_studio_key(conn, org, user_id=actor)
-        conn.execute(
-            "INSERT INTO marie_studio.workspace VALUES (%s,%s,%s,'user','active')",
-            (workspace, org, actor),
-        )
-        set_grant(
-            conn,
-            protected_principal,
-            scoped,
-            tenant,
-            workspace_id=workspace,
-            scopes=['events:emit'],
-            sources=['urn:test:workspace'],
-        )
-        set_grant(conn, other_principal, other, second, scopes=['events:read'])
+        set_grant(conn, foreign_principal, foreign, org_b, scopes=['events:read'])
     monkeypatch.setattr(APIKeyManager, '_keys', {})
     service = KeyGenerator.generate_key('mas_')
     APIKeyManager.add_key(
@@ -66,7 +45,6 @@ async def test_studio_manages_only_tenant_level_grants(event_database, monkeypat
         'Authorization': 'Bearer ' + service,
         'X-Marie-Studio-Organization': str(org),
         'X-Marie-Studio-User': str(actor),
-        'X-Marie-Studio-Tenant': str(tenant),
     }
     pool = AsyncPostgresConnectionPool()
     settings = conninfo_to_dict(dsn)
@@ -114,7 +92,7 @@ async def test_studio_manages_only_tenant_level_grants(event_database, monkeypat
                     f'access/keys/{key_id}', json=policy, headers=headers
                 )
 
-            source = f'urn:marie:tenant:{tenant}:extraction'
+            source = f'urn:marie:organization:{org}:extraction'
             policy = {
                 'scopes': ['events:publish'],
                 'sources': [source],
@@ -153,7 +131,7 @@ async def test_studio_manages_only_tenant_level_grants(event_database, monkeypat
             ).status_code == 403
 
             for forbidden in (
-                dict(policy, sources=[f'urn:marie:tenant:{second}:private']),
+                dict(policy, sources=[f'urn:marie:organization:{org_b}:private']),
                 dict(policy, sources=['https://unverified.example/scanner']),
                 dict(
                     policy, sources=[], source_subtrees=['https://unverified.example']
@@ -165,17 +143,14 @@ async def test_studio_manages_only_tenant_level_grants(event_database, monkeypat
             ):
                 assert (await put(key, forbidden)).status_code == 403
             assert (await put(foreign, policy)).status_code == 404
-            assert (await put(other, policy)).status_code == 409
-            assert (await put(scoped, policy)).status_code == 409
-            for protected in (protected_principal, other_principal):
-                assert (
-                    await client.post(f'access/{protected}/revoke', headers=headers)
-                ).status_code == 404
+            assert (
+                await client.post(f'access/{foreign_principal}/revoke', headers=headers)
+            ).status_code == 404
             assert (await client.get('access', headers=headers)).json()['grants'] == [
                 initial
             ]
 
-            native_source = f'https://workflow.example/{tenant}/native'
+            native_source = f'https://workflow.example/{org}/native'
             async with pool.acquire() as conn:
                 workflow_id = await provision_source(
                     conn,
@@ -191,7 +166,6 @@ async def test_studio_manages_only_tenant_level_grants(event_database, monkeypat
                         input_path='$.output',
                     ),
                     organization_id=org,
-                    tenant_id=tenant,
                 )
             native_policy = dict(scopes=['events:emit'], sources=[native_source])
             assert (await put(key, native_policy)).status_code == 200
@@ -210,7 +184,7 @@ async def test_studio_manages_only_tenant_level_grants(event_database, monkeypat
             assert (await put(key, mixed)).status_code == 200
             # Both CLI and Studio retain the native producer kind on a mixed grant.
             with psycopg.connect(dsn) as conn:
-                set_grant(conn, principal, key, tenant, **mixed)
+                set_grant(conn, principal, key, org, **mixed)
             for occurrence, expected_status in ((source, 200), (native_source, 403)):
                 published = await client.post(
                     'put',
@@ -248,7 +222,7 @@ async def test_studio_manages_only_tenant_level_grants(event_database, monkeypat
                     conn,
                     uuid4(),
                     supervisor,
-                    tenant,
+                    org,
                     scopes=['events:publish'],
                     source_subtrees=['https://EXAMPLE.test/verified'],
                 )
@@ -278,7 +252,7 @@ async def test_studio_manages_only_tenant_level_grants(event_database, monkeypat
             assert await resolve_event_grant(pool, token) is None
             assert await resolve_event_grant(pool, replacement_token) is None
 
-            # A tenant loses the policy only through an explicit edit after restoration.
+            # An organization loses the policy only through an explicit edit after restoration.
             assert (
                 await put(replacement, {'scopes': ['events:read']})
             ).status_code == 409
@@ -306,7 +280,7 @@ async def test_studio_manages_only_tenant_level_grants(event_database, monkeypat
                 ).fetchone() == (True,)
                 revoke_grant(conn, UUID(supervisor_id))
             assert (await put(supervisor, supervised)).status_code == 403
-            # Tenant revocation cannot downgrade an operator lock.
+            # Organization revocation cannot downgrade an operator lock.
             assert (
                 await client.post(f'access/{supervisor_id}/revoke', headers=headers)
             ).status_code == 200
@@ -321,7 +295,7 @@ async def test_studio_manages_only_tenant_level_grants(event_database, monkeypat
                 is True
             )
             with psycopg.connect(dsn) as conn:
-                set_grant(conn, UUID(supervisor_id), supervisor, tenant, **supervised)
+                set_grant(conn, UUID(supervisor_id), supervisor, org, **supervised)
             assert (await put(supervisor, supervised)).status_code == 200
     finally:
         await pool.close()

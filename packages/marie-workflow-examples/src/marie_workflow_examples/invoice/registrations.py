@@ -8,15 +8,11 @@ from uuid import UUID
 from marie.events.target_registry import _digest
 
 
-def manifest(
-    org: UUID, tenant: UUID | None, reviewer: UUID, queue: str, fabric: str
-) -> dict:
+def manifest(org: UUID, reviewer: UUID, queue: str, fabric: str) -> dict:
     """Build the three bindings, named-node emission, and matching subscriptions."""
     plan = json.loads(files(__package__).joinpath('plan.json').read_text())
-    submitted = f'urn:marie:tenant:{tenant}:invoice-submitted'
-    if tenant is None:
-        submitted = f'urn:example:invoice:{org}:submitted'
-    proposed = f'urn:example:invoice:{tenant or org}:proposed'
+    submitted = f'urn:marie:organization:{org}:invoice-submitted'
+    proposed = f'urn:example:invoice:{org}:proposed'
     targets = {
         'invoice-producer': {
             'type': 'dag',
@@ -41,8 +37,7 @@ def manifest(
         },
     }
     output = (
-        'tenant_id',
-        'workspace_id',
+        'organization_id',
         'document_id',
         'document_revision',
         'note',
@@ -67,15 +62,7 @@ def manifest(
     for target, origin, event_type in [
         ('invoice-producer', submitted, 'example.invoice.submitted.v1'),
         ('invoice-review', proposed, source['type']),
-        (
-            'invoice-publish',
-            (
-                f'urn:marie:review:{org}:{tenant}'
-                if tenant
-                else {'prefix': f'urn:marie:review:{org}'}
-            ),
-            'ai.marie.review.completed.v1',
-        ),
+        ('invoice-publish', f'urn:marie:review:{org}', 'ai.marie.review.completed.v1'),
     ]:
         pattern = {'source': [origin], 'type': [event_type]}
         if target == 'invoice-publish':
@@ -84,7 +71,6 @@ def manifest(
             {
                 'name': target,
                 'pattern': pattern,
-                **({'tenant_filter': str(tenant)} if tenant else {}),
                 'targets': [
                     {
                         'id': target,
@@ -105,7 +91,6 @@ def manifest(
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--tenant', type=UUID, help='Limit this example to one tenant')
     for option in ('org', 'reviewer'):
         parser.add_argument('--' + option, type=UUID, required=True)
     parser.add_argument('--queue', required=True)

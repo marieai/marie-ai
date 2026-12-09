@@ -6,7 +6,7 @@ description: Real-time event streaming with gRPC bidirectional streaming
 
 # gRPC Event Streaming
 
-Use the bidirectional gRPC stream to receive event-bus deliveries for an authorized tenant, workspace or platform fabric.
+Use the bidirectional gRPC stream to receive event-bus deliveries for an authorized organization or platform fabric.
 
 ## Features
 
@@ -59,17 +59,17 @@ toast:
       max_redelivery_attempts: 5
 ```
 
-For tenant events, an operator provisions a messaging target in the tenant's registry. For example, the following spec binds an alias to the stream on the `east` fabric.
+For organization events, an operator provisions a messaging target in the organization's registry. For example, the following spec binds an alias to the stream on the `east` fabric.
 
 ```json
 {"type": "messaging", "transport": "grpc_stream", "fabric_group_id": "east"}
 ```
 
-Select this alias as a rule target, for example `{"id":"live","type":"messaging","binding":"tenant-stream"}` for an alias named `tenant-stream`. The default event payload is the CloudEvent's `data`. A rule input mapping can select a different payload. For platform occurrences, the gateway installs the configured platform subscription for its fabric.
+Select this alias as a rule target, for example `{"id":"live","type":"messaging","binding":"organization-stream"}` for an alias named `organization-stream`. The default event payload is the CloudEvent's `data`. A rule input mapping can select a different payload. For platform occurrences, the gateway installs the configured platform subscription for its fabric.
 
 | Topic | Required bearer |
 |-------|-----------------|
-| `tenant:<tenant UUID>` | An active Studio credential with `events:read` for the same organization and tenant. A workspace-scoped grant receives events in that workspace. |
+| `organization:<organization UUID>` | An active Studio credential with `events:read` for the same organization. |
 | `platform:<fabric ID>` | An active deployment credential with `runtime-observability` and that fabric in `allowed_fabrics`. |
 
 The `*` topic covers events the bearer can read. Exact topics and wildcard subscriptions use the same ownership checks.
@@ -179,12 +179,12 @@ grpcurl -plaintext localhost:51001 describe marieai.events.EventStreamService
 
 ### Subscribe to Events
 
-Set `TENANT_ID` to the tenant UUID and `EVENT_TOKEN` to its event-read credential. Query the gateway’s topic buffer on a local connection.
+Set `ORGANIZATION_ID` to the organization UUID and `EVENT_TOKEN` to its event-read credential. Query the gateway’s topic buffer on a local connection.
 
 ```bash
 # Get replay buffer for a topic
 grpcurl -plaintext \
-  -d "{\"topic\":\"tenant:${TENANT_ID}\",\"from_sequence_num\":0,\"max_events\":10}" \
+  -d "{\"topic\":\"organization:${ORGANIZATION_ID}\",\"from_sequence_num\":0,\"max_events\":10}" \
   -H "authorization: Bearer ${EVENT_TOKEN}" \
   localhost:51001 marieai.events.EventStreamService/GetReplayBuffer
 ```
@@ -213,7 +213,7 @@ async def test_subscription():
         await stream.write(pb2.ClientMessage(
             subscribe=pb2.SubscribeRequest(
                 subscription_id='test-sub-1',
-                topics=[f"tenant:{os.environ['TENANT_ID']}"],
+                topics=[f"organization:{os.environ['ORGANIZATION_ID']}"],
             )
         ))
 
@@ -251,7 +251,7 @@ asyncio.run(test_subscription())
 
 ### Authentication Failures
 
-Supply `authorization: Bearer <token>` in gRPC metadata. For a tenant stream, check the current Studio event-read grant and its workspace scope. For a platform stream, check the deployment credential's fabric and runtime observability scope.
+Supply `authorization: Bearer <token>` in gRPC metadata. For a organization stream, check the current Studio event-read grant for the organization. For a platform stream, check the deployment credential's fabric and runtime observability scope.
 
 ### Events missing from a subscription
 
@@ -326,4 +326,4 @@ Supply `authorization: Bearer <token>` in gRPC metadata. For a tenant stream, ch
 
 ## Migration from SSE
 
-Enable the gRPC transport and select a scoped rule binding. Connect a bidirectional gRPC client with an authorized bearer and subscribe to the tenant or platform topic. Acknowledge each live event using its `ack_id` and use `sequence_num` to resume within the gateway’s replay window.
+Enable the gRPC transport and select a scoped rule binding. Connect a bidirectional gRPC client with an authorized bearer and subscribe to the organization or platform topic. Acknowledge each live event using its `ack_id` and use `sequence_num` to resume within the gateway’s replay window.

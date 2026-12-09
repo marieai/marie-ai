@@ -168,7 +168,7 @@ class AgentBoundary(WorkerBoundary):
 
 
 async def studio_vote(
-    checkout: Path, environment: dict, review: str, reviewer: str, decision: str
+    checkout: Path, environment: dict, review: str, reviewer: str, decision: str, organization_id: str
 ) -> None:
     process = await asyncio.create_subprocess_exec(
         str(checkout / "packages/api/node_modules/.bin/tsx"),
@@ -179,6 +179,7 @@ async def studio_vote(
         str(review),
         str(reviewer),
         decision,
+        organization_id,
         env=environment,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -376,18 +377,12 @@ async def test_gateway_agent_native_multicycle_review(
             ddl.stdout,
         )
         assert len(statements) == 9
-        org, tenant = uuid4(), uuid4()
+        org = uuid4()
         await pool.execute(
             "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES(%s,'Native',%s,%s)",
             org,
             str(org),
             uuid4(),
-        )
-        await pool.execute(
-            "INSERT INTO marie_runtime.tenant(id,organization_id,name,slug) VALUES(%s,%s,'Native',%s)",
-            tenant,
-            org,
-            str(tenant),
         )
         with psycopg.connect(dsn) as studio:
             studio.execute("CREATE SCHEMA IF NOT EXISTS marie_studio")
@@ -483,7 +478,7 @@ async def test_gateway_agent_native_multicycle_review(
             node.start()
             try:
                 await scheduler.start()
-                scope = dict(organization_id=str(org), tenant_id=str(tenant))
+                scope = dict(organization_id=str(org))
                 dispatch = SchedulerTargetDispatcher(
                     scheduler, pool, fabric_group_id="native"
                 )
@@ -513,7 +508,6 @@ async def test_gateway_agent_native_multicycle_review(
                 ]:
                     await router.save_rule(
                         str(org),
-                        str(tenant),
                         dict(
                             name=name,
                             pattern={"type": [event_type]},
@@ -600,7 +594,7 @@ async def test_gateway_agent_native_multicycle_review(
                     router_task = None
                     await scheduler.stop()
                     await studio_vote(
-                        checkout, environment, str(review), str(reviewer), decision
+                        checkout, environment, str(review), str(reviewer), decision, str(org)
                     )
                     assert not live and list(runs.iterdir()) == []
                     assert (

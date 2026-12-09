@@ -76,7 +76,7 @@ def test_signed_profile_rejects_modified_asset(tmp_path):
     (tmp_path / 'profile.json').write_bytes(raw)
     (tmp_path / 'profile.sig').write_bytes(base64.b64encode(key.sign(raw)))
     pin = hashlib.sha256(raw).hexdigest()
-    assert load_profile(tmp_path, pin, pub) == data
+    assert load_profile(tmp_path, pin, pub) == {**data, 'capability': 'text'}
     (tmp_path / 'kernel').write_bytes(b'changed')
     with pytest.raises(ValueError, match='kernel'):
         load_profile(tmp_path, pin, pub)

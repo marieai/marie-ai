@@ -90,9 +90,8 @@ async def test_worker_suspension_closes_attempt_without_success_or_private_outpu
     'result',
     [
         {'job_suspension': None},
-        {'job_suspension': {'id': 'not-a-uuid', 'generation': 1}},
-        {'job_suspension': {**MARKER, 'generation': 0}},
-        {'job_suspension': {**MARKER, 'generation': True}},
+        {'job_suspension': {'id': 'not-a-uuid'}},
+        {'job_suspension': {**MARKER, 'generation': 1}},
         {'job_suspension': {**MARKER, 'checkpoint': 'private'}},
         {'job_suspension': MARKER, 'job_output': {}},
     ],
@@ -278,7 +277,7 @@ async def test_supervisor_republishes_committed_suspension_without_callback():
         {},
         {'job_suspension': None},
         {'job_suspension': MARKER, 'job_output': {}},
-        {'job_suspension': {**MARKER, 'generation': 0}},
+        {'job_suspension': {**MARKER, 'generation': 1}},
     ],
 )
 async def test_status_store_rejects_invalid_suspension_before_commit(runtime_env):

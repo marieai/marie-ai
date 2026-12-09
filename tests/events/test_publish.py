@@ -79,15 +79,8 @@ def test_static_gateway_key_cannot_supply_event_scope(monkeypatch):
         )
 
 
-@pytest.mark.parametrize(
-    'scope', ['events:read', 'events:rules:write', 'events:deliveries:write']
-)
-def test_workspace_credentials_cannot_be_configured_for_tenant_management(scope):
-    from uuid import uuid4
-
+def test_publish_policy_requires_registered_sources():
     from marie.events.access import validate_event_policy
 
-    with pytest.raises(
-        ValueError, match='Workspace event credentials support publishing only'
-    ):
-        validate_event_policy({scope}, set(), set(), uuid4())
+    with pytest.raises(ValueError, match='registered source'):
+        validate_event_policy({'events:publish'}, set(), set())

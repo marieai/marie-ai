@@ -104,25 +104,21 @@ def seed_credentials(config):
     ) as conn:
         install_studio_identity(conn)
         for _ in range(2):
-            org, tenant = uuid4(), uuid4()
+            org = uuid4()
             conn.execute(
                 "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES(%s,'HA qualification',%s,%s)",
                 (org, str(org), uuid4()),
-            )
-            conn.execute(
-                "INSERT INTO marie_runtime.tenant(id,organization_id,name,slug) VALUES(%s,%s,'HA qualification',%s)",
-                (tenant, org, str(tenant)),
             )
             token, key, _ = seed_studio_key(conn, org)
             set_grant(
                 conn,
                 uuid4(),
                 key,
-                tenant,
+                org,
                 scopes=['events:publish'],
-                sources=['urn:ha:wake:' + str(tenant)],
+                sources=['urn:ha:wake:' + str(org)],
             )
-            scopes.append({'organization_id': str(org), 'tenant_id': str(tenant)})
+            scopes.append({'organization_id': str(org)})
             tokens.append(token)
     return scopes, tokens
 
@@ -252,16 +248,16 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                     )
                     return payload['job_id']
 
-            async def wake(wait, target, *, wrong_tenant=False):
+            async def wake(wait, target, *, wrong_organization=False):
                 scope_index = next(
                     i
                     for i, scope in enumerate(scopes)
-                    if scope['tenant_id'] == wait['tenant_id']
+                    if scope['organization_id'] == wait['organization_id']
                 )
                 event = {
                     'specversion': '1.0',
                     'id': 'wake-' + wait['id'],
-                    'source': 'urn:ha:wake:' + wait['tenant_id'],
+                    'source': 'urn:ha:wake:' + wait['organization_id'],
                     'type': 'test.ha.resume',
                     'data': {
                         'suspension_id': wait['id'],
@@ -274,10 +270,12 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                     headers={
                         'Content-Type': 'application/cloudevents+json',
                         'Authorization': 'Bearer '
-                        + tokens[1 - scope_index if wrong_tenant else scope_index],
+                        + tokens[
+                            1 - scope_index if wrong_organization else scope_index
+                        ],
                     },
                 )
-                if wrong_tenant:
+                if wrong_organization:
                     assert reply.status_code == 403, reply.text
                     return
                 assert reply.status_code == 200, reply.text
@@ -295,7 +293,7 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
 
             async def waits_for(dags):
                 rows = await pool.fetchval(
-                    "SELECT coalesce(jsonb_agg((to_jsonb(s)-'checkpoint') || jsonb_build_object('tenant_id', j.data#>>'{hitl_scope,tenant_id}')),'[]'::jsonb) FROM marie_scheduler.job_suspension s JOIN marie_scheduler.job j ON j.id=s.job_id WHERE s.dag_id=ANY(%s::uuid[])",
+                    "SELECT coalesce(jsonb_agg(to_jsonb(s)-'checkpoint'),'[]'::jsonb) FROM marie_scheduler.job_suspension s WHERE s.dag_id=ANY(%s::uuid[])",
                     dags,
                 )
                 return rows if len(rows) == len(dags) else None
@@ -373,7 +371,7 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                     )
                 )
                 await no_errors()
-                await wake(initial_waits[0], 1, wrong_tenant=True)
+                await wake(initial_waits[0], 1, wrong_organization=True)
                 await asyncio.gather(
                     wake(initial_waits[0], 1), wake(initial_waits[0], 1)
                 )
@@ -496,13 +494,14 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                 assert all(0 <= n <= 4 for _, n in ticket_samples)
                 await checkpoint('final_drain')
                 rows = await pool.fetch(
-                    "SELECT dag_id::text,id::text,state::text,retry_count,session_id::text,data->'hitl_scope'->>'tenant_id' FROM marie_scheduler.job"
+                    "SELECT dag_id::text,id::text,state::text,retry_count,session_id::text,data->'hitl_scope'->>'organization_id' FROM marie_scheduler.job"
                 )
                 assert len(rows) == 3 * count and len({r[1] for r in rows}) == 3 * count
                 assert {row[1]: row[4] for row in rows} == identity_snapshot
                 assert len(set(initial + remaining)) == count
                 expected_scopes = {
-                    s['dag']: scopes[s['index'] % 2]['tenant_id'] for s in submissions
+                    s['dag']: scopes[s['index'] % 2]['organization_id']
+                    for s in submissions
                 }
                 assert all(row[5] == expected_scopes[row[0]] for row in rows)
                 assert not await pool.fetchval(
@@ -641,7 +640,7 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                     'reservation_observations': await pool.fetch('''SELECT DISTINCT ON(gateway,pid) gateway,pid,reservation_requests,reservation_denials,reservation_statuses
                         FROM public.ha_capacity ORDER BY gateway,pid,at DESC'''),
                     'stale_attempt_ticket_releases_rejected': 1,
-                    'cross_tenant_http_wakes_rejected': 1,
+                    'cross_organization_http_wakes_rejected': 1,
                     'final_tickets': 0,
                     'final_available_capacity': 4,
                     'final_active_dags_per_gateway': 0,

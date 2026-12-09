@@ -17,8 +17,6 @@ async def lock_suspension(
     conn: AsyncPostgresConnection,
     suspension_id: str,
     org: str,
-    tenant: str | None,
-    workspace: str | None,
 ) -> dict[str, Any]:
     """Lock the organization, DAG and job before examining the wait."""
     await conn.execute(
@@ -32,7 +30,7 @@ async def lock_suspension(
         org,
     )
     if not ids:
-        raise TargetRejected('Suspension unavailable in this scope')
+        raise TargetRejected('Suspension unavailable in this organization')
     await conn.fetchval(
         'SELECT id FROM marie_scheduler.dag WHERE id=%s FOR UPDATE', ids[1]
     )
@@ -41,7 +39,7 @@ async def lock_suspension(
     )
     record = await conn.fetchval(
         '''SELECT jsonb_build_object('id',s.id,'job_id',s.job_id,'dag_id',s.dag_id,
-            'session_id',s.session_id,'legacy',s.legacy_checkpoint_context,'reason',s.reason,'state',s.state,
+            'session_id',s.session_id,'reason',s.reason,'state',s.state,
             'proposal',s.proposal,'resume_event',s.resume_event,'unexpired',s.expires_at>clock_timestamp(),
             'job_state',j.state,'current_suspension_id',j.current_suspension_id,'job_session_id',j.session_id,
             'queue',j.name,'fabric_group_id',j.data#>>'{metadata,fabric_group_id}')
@@ -54,14 +52,6 @@ async def lock_suspension(
     )
     if not record:
         raise TargetRejected('Suspension job authority changed')
-    legacy = record['legacy']
-    if legacy and (
-        tenant is not None
-        and str(tenant) != legacy['tenant_id']
-        or workspace is not None
-        and str(workspace) != legacy['workspace_id']
-    ):
-        raise TargetRejected('Delivery differs from the original private wait context')
     return record
 
 
@@ -74,15 +64,12 @@ def suspension_marker(payload: Any) -> dict[str, Any]:
         raise TargetRejected('Invalid suspension reference') from None
 
 
-def wait_source(kind: str, organization_id: str, record: dict[str, Any]) -> str:
-    uri = f'urn:marie:{kind}:{organization_id}'
-    if legacy := record['legacy']:
-        return f"{uri}:{legacy['tenant_id']}"
-    return uri
+def wait_source(kind: str, organization_id: str) -> str:
+    return f'urn:marie:{kind}:{organization_id}'
 
 
 def wait_proposal(record: dict[str, Any]) -> dict[str, Any]:
-    proposal = {
+    return {
         **record['proposal'],
         'job_id': record['job_id'],
         'dag_id': record['dag_id'],
@@ -90,12 +77,9 @@ def wait_proposal(record: dict[str, Any]) -> dict[str, Any]:
         'reason': record['reason'],
         'session_id': record['session_id'],
     }
-    if legacy := record['legacy']:
-        proposal['generation'] = legacy['generation']
-    return proposal
 
 
-async def admit_review(pool, delivery_id, binding, event, payload, workspace_id):
+async def admit_review(pool, delivery_id, binding, event, payload):
     if not isinstance(payload, dict):
         raise TargetRejected(
             'Human review requires document and producing job references'
@@ -116,11 +100,8 @@ async def admit_review(pool, delivery_id, binding, event, payload, workspace_id)
         raise TargetRejected('Invalid human review references') from None
     assignee = UUID(str(binding['assigned_user_id']))
     org = binding['organization_id']
-    tenant = binding['tenant_id']
     context = {
         'organization_id': org,
-        'tenant_id': tenant,
-        'workspace_id': workspace_id and str(workspace_id),
         'delivery_id': delivery_id,
         'source': event['source'],
         'event_id': event['id'],
@@ -133,24 +114,20 @@ async def admit_review(pool, delivery_id, binding, event, payload, workspace_id)
     async with pool.acquire() as conn:
         async with conn.transaction():
             if marker:
-                record = await lock_suspension(
-                    conn, marker['id'], org, tenant, workspace_id
-                )
+                record = await lock_suspension(conn, marker['id'], org)
                 expected = wait_proposal(record)
-                if record['legacy']:
-                    context['generation'] = record['legacy']['generation']
                 if (
                     record['reason'] != 'human_approval'
                     or payload != expected
                     or event.get('data') != expected
                     or event.get('id') != marker['id']
-                    or event.get('source') != wait_source('suspension', org, record)
+                    or event.get('source') != wait_source('suspension', org)
                     or event.get('type') != 'ai.marie.job.suspended.v1'
                 ):
                     raise TargetRejected(
                         'Producing suspension does not match the public review proposal'
                     )
-            await lock_delivery_target(conn, delivery_id, org, tenant)
+            await lock_delivery_target(conn, delivery_id, org)
             # Keep assignment and producing-job authorization valid through the insert.
             member = await conn.fetchval(
                 """SELECT 1 FROM marie_studio.organization_membership
@@ -181,25 +158,19 @@ async def admit_review(pool, delivery_id, binding, event, payload, workspace_id)
                 else:
                     job = await conn.fetchval(
                         """SELECT 1 FROM marie_scheduler.job j
-                       CROSS JOIN LATERAL (SELECT COALESCE(j.data->'hitl_scope',
-                           CASE WHEN j.data ? 'event_binding'
-                                  OR j.data ?& ARRAY['event_source_registration_id','event_credential_id']
-                                THEN j.data->'metadata' END) AS scope) trusted
                        WHERE j.id=%s AND j.dag_id=%s AND j.state='completed'
                          AND j.output @> (%s::jsonb - 'job_id' - 'dag_id')
-                         AND trusted.scope->>'organization_id'=%s AND (trusted.scope->>'tenant_id') IS NOT DISTINCT FROM %s
-                         AND (%s::text IS NULL OR trusted.scope->>'workspace_id'=%s)
+                         AND j.data#>>'{hitl_scope,organization_id}'=%s
                        FOR SHARE OF j""",
                         job_id,
                         dag_id,
                         Jsonb(payload, dumps=dumps),
                         org,
-                        tenant,
-                        context['workspace_id'],
-                        context['workspace_id'],
                     )
                 if not job:
-                    raise TargetRejected('Producing job unavailable in review scope')
+                    raise TargetRejected(
+                        'Producing job unavailable in this organization'
+                    )
                 await conn.execute(
                     """INSERT INTO marie_studio.hitl_request
                         (id,job_id,dag_id,node_task_id,request_type,status,priority,title,assigned_user_ids,
@@ -233,12 +204,11 @@ async def admit_review(pool, delivery_id, binding, event, payload, workspace_id)
             receipt = {'delivery_id': delivery_id, 'review_id': delivery_id}
             confirmed = await conn.fetchval(
                 """UPDATE marie_scheduler.event_delivery SET receipt=%s::jsonb WHERE id=%s::uuid
-                   AND organization_id=%s::uuid AND tenant_id IS NOT DISTINCT FROM %s::uuid AND (status='in_flight' OR receipt=%s::jsonb)
+                   AND organization_id=%s::uuid AND (status='in_flight' OR receipt=%s::jsonb)
                    AND (receipt IS NULL OR receipt=%s::jsonb) RETURNING id""",
                 Jsonb(receipt),
                 delivery_id,
                 org,
-                tenant,
                 Jsonb(receipt),
                 Jsonb(receipt),
             )
@@ -253,10 +223,9 @@ async def validate_suspension_review(
     payload: dict[str, Any],
     record: dict[str, Any],
     binding: dict[str, Any],
-    workspace: str | None,
 ) -> None:
     """Verify both approval and denial against Studio's audited final vote."""
-    org, tenant = binding['organization_id'], binding['tenant_id']
+    org = binding['organization_id']
     try:
         review_id = str(UUID(str(payload['review_id'])))
     except (KeyError, TypeError, ValueError):
@@ -264,7 +233,7 @@ async def validate_suspension_review(
             'A recorded review is required to resume human approval'
         ) from None
     if (
-        event.get('source') != wait_source('review', org, record)
+        event.get('source') != wait_source('review', org)
         or event.get('id') != review_id
         or event.get('type') != 'ai.marie.review.completed.v1'
     ):
@@ -279,18 +248,13 @@ async def validate_suspension_review(
     decision = await conn.fetchval(
         'SELECT marie_scheduler.event_review_decision(%s::uuid)', review_id
     )
-    if not decision or (
-        decision['organization_id'],
-        decision['tenant_id'],
-        decision['workspace_id'],
-        decision['binding'],
-    ) != (
+    if not decision or (decision['organization_id'], decision['binding']) != (
         str(org),
-        str(tenant) if tenant else None,
-        str(workspace) if workspace else None,
         binding['approval_binding'],
     ):
-        raise TargetRejected('Final review is unavailable in this binding and scope')
+        raise TargetRejected(
+            'Final review is unavailable in this binding and organization'
+        )
     original = decision['data']
     expected_proposal = wait_proposal(record)
     expected_data = {
@@ -301,15 +265,13 @@ async def validate_suspension_review(
         'document_revision': decision['document_revision'],
         'suspension_id': record['id'],
     }
-    if legacy := record['legacy']:
-        expected_data['generation'] = legacy['generation']
     if (
         original != expected_proposal
         or event.get('data') != expected_data
         or payload != expected_data
         or decision['decision'] not in ('approve', 'reject')
         or decision['origin'].get('id') != record['id']
-        or decision['origin'].get('source') != wait_source('suspension', org, record)
+        or decision['origin'].get('source') != wait_source('suspension', org)
         or decision['origin'].get('type') != 'ai.marie.job.suspended.v1'
     ):
         raise TargetRejected(
@@ -317,10 +279,8 @@ async def validate_suspension_review(
         )
 
 
-async def approved_input(
-    conn, review: tuple[str, str, str | None, str | None, str, str, int, str]
-):
-    review_id, org, tenant, workspace, binding, document_id, revision, source = review
+async def approved_input(conn, review: tuple[str, str, str, str, int, str]):
+    review_id, org, binding, document_id, revision, source = review
     await conn.fetchrow(
         """SELECT r.id FROM marie_studio.hitl_request r JOIN marie_studio.organization_membership m
            ON m.organization_id=%s::uuid AND m.user_id=r.responded_by
@@ -331,13 +291,10 @@ async def approved_input(
     row = await conn.fetchval(
         """SELECT (decision->'data')::text FROM marie_scheduler.event_review_decision(%s::uuid) decision
            WHERE decision->>'decision'='approve' AND decision->>'organization_id'=%s
-             AND (decision->>'tenant_id') IS NOT DISTINCT FROM %s AND (decision->>'workspace_id') IS NOT DISTINCT FROM %s
              AND decision->>'binding'=%s AND decision->>'document_id'=%s
              AND (decision->>'document_revision')::integer=%s AND decision->>'completion_source'=%s""",
         review_id,
         org,
-        tenant,
-        workspace,
         binding,
         document_id,
         revision,

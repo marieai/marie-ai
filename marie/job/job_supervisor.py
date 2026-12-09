@@ -62,17 +62,7 @@ def _response_job_suspension(response: DataRequest) -> dict | None:
                 continue
             has_output = has_output or 'job_output' in item
             if 'job_suspension' in item:
-                raw_marker = item['job_suspension']
-                # Protobuf Struct transports every JSON number as a double.
-                if isinstance(raw_marker, dict):
-                    generation = raw_marker.get('generation')
-                    if (
-                        type(generation) is float
-                        and generation.is_integer()
-                        and abs(generation) <= 2**53 - 1
-                    ):
-                        raw_marker = {**raw_marker, 'generation': int(generation)}
-                marker = validate_job_suspension(raw_marker)
+                marker = validate_job_suspension(item['job_suspension'])
                 if suspension is not None and suspension != marker:
                     raise ValueError(
                         'Executors supplied conflicting job_suspension markers'

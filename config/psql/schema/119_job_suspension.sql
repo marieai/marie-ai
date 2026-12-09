@@ -13,7 +13,6 @@ CREATE TABLE IF NOT EXISTS {schema}.job_suspension (
     run_attempt_id uuid NOT NULL REFERENCES {schema}.job_attempt(run_attempt_id),
     run_owner text NOT NULL,
     organization_id uuid NOT NULL,
-    legacy_checkpoint_context jsonb,
     reason text NOT NULL CHECK (reason IN
         ('human_approval','external_event','timer','webhook','external_dependency','manual_pause')),
     state text NOT NULL DEFAULT 'waiting' CHECK (state IN ('waiting','resumed','cancelled','expired')),
@@ -36,32 +35,8 @@ CREATE TABLE IF NOT EXISTS {schema}.job_suspension (
     CHECK ((resume_event IS NULL)=(resumed_at IS NULL)),
     CHECK ((reason='timer')=(wake_at IS NOT NULL))
 );
--- Preserve the authenticated inputs of already-sealed checkpoints and reconnect
--- only the last live wait in the same session. Reset and terminal jobs stay clear.
 DO $$
 BEGIN
-    IF EXISTS (SELECT FROM pg_attribute WHERE attrelid='{schema}.job_suspension'::regclass
-               AND attname='generation' AND NOT attisdropped) THEN
-        DROP TRIGGER IF EXISTS durable_suspension_invalidation ON {schema}.job;
-        ALTER TABLE {schema}.job_suspension ADD COLUMN legacy_checkpoint_context jsonb;
-        UPDATE {schema}.job_suspension SET legacy_checkpoint_context=jsonb_build_object(
-            'generation',generation,'tenant_id',tenant_id,'workspace_id',workspace_id);
-        UPDATE {schema}.job j SET current_suspension_id=s.id
-        FROM {schema}.job_suspension s
-        WHERE j.id=s.job_id AND j.session_id=s.session_id AND j.suspension_generation=s.generation
-          AND j.state IN ('suspended','created','active','retry') AND s.state IN ('waiting','resumed');
-        ALTER TABLE {schema}.job_suspension DROP COLUMN generation,
-            DROP COLUMN tenant_id, DROP COLUMN workspace_id,
-            ADD FOREIGN KEY (organization_id) REFERENCES marie_runtime.organization(id);
-        BEGIN
-            ALTER TABLE {schema}.job DROP COLUMN suspension_generation RESTRICT;
-        EXCEPTION WHEN dependent_objects_still_exist THEN
-            -- Existing views can expose this column through SELECT *.
-            COMMENT ON COLUMN {schema}.job.suspension_generation IS
-                'Retired counter retained for dependent views. Use current_suspension_id.';
-            RAISE NOTICE 'Keeping retired job.suspension_generation for dependent objects';
-        END;
-    END IF;
     IF NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid='{schema}.job'::regclass
                    AND conname='job_current_suspension_fk') THEN
         ALTER TABLE {schema}.job ADD CONSTRAINT job_current_suspension_fk

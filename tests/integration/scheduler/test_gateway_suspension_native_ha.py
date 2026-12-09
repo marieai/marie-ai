@@ -446,7 +446,6 @@ async def test_native_wait_survives_gateway_sigkill(
         ]:
             await registration.save_rule(
                 scope["organization_id"],
-                scope["tenant_id"],
                 dict(
                     name=alias,
                     pattern={"type": [kind]},
@@ -629,7 +628,7 @@ async def test_native_wait_survives_gateway_sigkill(
                             json={
                                 "specversion": "1.0",
                                 "id": "survivor-probe",
-                                "source": "urn:ha:wake:" + scope["tenant_id"],
+                                "source": "urn:ha:wake:" + scope["organization_id"],
                                 "type": "test.native_ha.survivor",
                                 "data": {"alive": True},
                             },
@@ -692,7 +691,12 @@ async def test_native_wait_survives_gateway_sigkill(
                                 == settings[survivor]["name"]
                             )
                         await studio_vote(
-                            checkout, environment, str(review), str(reviewer), "approve"
+                            checkout,
+                            environment,
+                            str(review),
+                            str(reviewer),
+                            "approve",
+                            scope["organization_id"],
                         )
                         if generation == 1 and fault_phase == "after_effect":
 

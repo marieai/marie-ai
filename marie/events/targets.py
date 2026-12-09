@@ -1,4 +1,4 @@
-"""Dispatch a delivery to an operator-registered, scope-bound destination."""
+"""Dispatch a delivery to a destination registered by its organization."""
 
 from __future__ import annotations
 
@@ -41,44 +41,34 @@ def native_json(value: Any) -> Any:
     return value
 
 
-async def lock_delivery_target(conn, delivery_id, org, tenant) -> None:
+async def lock_delivery_target(conn, delivery_id, org) -> None:
+    """Hold the pinned registration of an in-flight delivery owned by ``org``."""
     row = await conn.fetchval(
-        """SELECT jsonb_build_object('target',target-'retry'-'on_dead'-'ordered','workspace_id',workspace_id)::text
-        FROM marie_scheduler.event_delivery WHERE id=$1 AND organization_id=$2 AND tenant_id IS NOT DISTINCT FROM $3::uuid AND status='in_flight'""",
+        """SELECT (target-'retry'-'on_dead'-'ordered')::text
+        FROM marie_scheduler.event_delivery WHERE id=$1 AND organization_id=$2 AND status='in_flight'""",
         delivery_id,
         org,
-        tenant,
     )
     if row is None:
         raise TargetRejected('No active target admission for this delivery')
-    delivery = loads(row)
-    await resolve_registration(
-        conn,
-        delivery['target'],
-        org,
-        tenant,
-        delivery['workspace_id'],
-        lock=True,
-        pinned=True,
-    )
+    await resolve_registration(conn, loads(row), org, lock=True, pinned=True)
 
 
 async def persist_execution_receipt(
-    conn, identity: tuple[str, str, str | None], execution_id: str
+    conn, identity: tuple[str, str], execution_id: str
 ) -> None:
-    delivery_id, org, tenant = identity
-    await lock_delivery_target(conn, delivery_id, org, tenant)
+    delivery_id, org = identity
+    await lock_delivery_target(conn, delivery_id, org)
     recorded = await conn.fetchval(
         """UPDATE marie_scheduler.event_delivery
            SET receipt=jsonb_build_object('execution_id',%s::text,'delivery_id',%s::text)
-           WHERE id=%s::uuid AND organization_id=%s::uuid AND tenant_id IS NOT DISTINCT FROM %s::uuid
+           WHERE id=%s::uuid AND organization_id=%s::uuid
              AND status='in_flight' AND (receipt IS NULL OR receipt->>'execution_id'=%s)
            RETURNING id""",
         execution_id,
         delivery_id,
         delivery_id,
         org,
-        tenant,
         execution_id,
     )
     if not recorded:
@@ -117,16 +107,12 @@ class SchedulerTargetDispatcher(TargetRegistry):
         target: dict,
         *,
         organization_id,
-        tenant_id=None,
-        workspace_id=None,
         conn=None,
     ) -> dict:
         resolved, binding = await resolve_registration(
             conn or self.pool,
             target,
             organization_id,
-            tenant_id,
-            workspace_id,
             lock=conn is not None,
             messaging_fabric=self.fabric,
         )
@@ -142,13 +128,9 @@ class SchedulerTargetDispatcher(TargetRegistry):
         payload,
         *,
         organization_id,
-        tenant_id,
-        workspace_id=None,
     ) -> dict:
         delivery_id = str(UUID(str(delivery_id)))
         if organization_id is None:
-            if tenant_id is not None or workspace_id is not None:
-                raise TargetRejected('Incomplete event delivery scope')
             if 'delivery_fabric' not in target:
                 raise TargetRejected('Platform delivery has no pinned fabric')
             await self.validate_platform_target(target)
@@ -160,8 +142,6 @@ class SchedulerTargetDispatcher(TargetRegistry):
                 event,
                 payload,
                 organization_id=None,
-                tenant_id=None,
-                workspace_id=None,
             )
         if 'binding_digest' not in target:
             raise TargetRejected('Event delivery has no pinned registration')
@@ -169,8 +149,6 @@ class SchedulerTargetDispatcher(TargetRegistry):
             self.pool,
             target,
             organization_id,
-            tenant_id,
-            workspace_id,
             pinned=True,
             messaging_fabric=self.fabric,
         )
@@ -180,9 +158,6 @@ class SchedulerTargetDispatcher(TargetRegistry):
             raise TargetRejected(
                 'Transformed input does not match the registered schema'
             )
-        # Registration ownership and the tenant carried by this delivery are independent.
-        signing_tenant = binding.get('tenant_id')
-        binding = {**binding, 'tenant_id': str(tenant_id) if tenant_id else None}
         kind = binding['type']
         if kind == 'messaging':
             return await self._messaging(binding['transport']).deliver(
@@ -191,17 +166,11 @@ class SchedulerTargetDispatcher(TargetRegistry):
                 event,
                 payload,
                 organization_id=organization_id,
-                tenant_id=tenant_id,
-                workspace_id=workspace_id,
             )
         if kind in {'job', 'dag', 'agent'}:
-            return await self._admit(
-                delivery_id, target, binding, event, payload, workspace_id
-            )
+            return await self._admit(delivery_id, target, binding, event, payload)
         if kind == 'resume':
-            return await self._resume(
-                delivery_id, binding, event, payload, workspace_id
-            )
+            return await self._resume(delivery_id, binding, event, payload)
         if kind == 'human_review':
             depth = event.get('mariedepth', 0)
             if type(depth) is not int or not 0 <= depth < 16:
@@ -214,7 +183,6 @@ class SchedulerTargetDispatcher(TargetRegistry):
                 binding,
                 event,
                 payload,
-                workspace_id,
             )
         if kind in {'http', 'grpc'}:
             from marie.events.transports import send_grpc, send_webhook
@@ -229,7 +197,6 @@ class SchedulerTargetDispatcher(TargetRegistry):
             secret = unseal(
                 binding.pop('_signing_ciphertext'),
                 organization_id=str(organization_id),
-                tenant_id=signing_tenant,
                 registration_id=target['binding_id'],
                 purpose='target',
             )
@@ -252,7 +219,6 @@ class SchedulerTargetDispatcher(TargetRegistry):
         binding: dict[str, Any],
         event: dict[str, Any],
         payload: Any,
-        workspace_id: str | None,
     ) -> dict[str, Any]:
         from psycopg.types.json import Jsonb
 
@@ -266,46 +232,35 @@ class SchedulerTargetDispatcher(TargetRegistry):
         if self.fabric != binding['fabric_group_id']:
             raise TargetRejected('Resume target requires a different scheduler fabric')
         marker = suspension_marker(payload)
-        org, tenant = binding['organization_id'], binding['tenant_id']
+        org = binding['organization_id']
         pool = self.scheduler.repository._pool
         async with pool.acquire() as conn, conn.transaction():
-            record = await lock_suspension(
-                conn, marker['id'], org, tenant, workspace_id
-            )
-            await lock_delivery_target(conn, delivery_id, org, tenant)
+            record = await lock_suspension(conn, marker['id'], org)
+            await lock_delivery_target(conn, delivery_id, org)
             delivered = await conn.fetchval(
                 '''SELECT event=%s::jsonb AND input=%s::jsonb FROM marie_scheduler.event_delivery
-                   WHERE id=%s::uuid AND organization_id=%s::uuid AND tenant_id IS NOT DISTINCT FROM %s::uuid
-                     AND workspace_id IS NOT DISTINCT FROM %s::uuid AND status='in_flight'
+                   WHERE id=%s::uuid AND organization_id=%s::uuid AND status='in_flight'
                    FOR UPDATE''',
                 Jsonb(event, dumps=dumps),
                 Jsonb(payload, dumps=dumps),
                 delivery_id,
                 org,
-                tenant,
-                workspace_id,
             )
             if not delivered:
                 raise TargetRejected('Resume event differs from its durable delivery')
             if (
-                (
-                    record['legacy']
-                    and payload.get('generation') != record['legacy']['generation']
-                )
-                or record['queue'] != binding['queue']
+                record['queue'] != binding['queue']
                 or record['fabric_group_id'] != binding['fabric_group_id']
             ):
                 raise TargetRejected(
-                    'Suspension does not match the registered execution scope'
+                    'Suspension does not match the registered queue and fabric'
                 )
             if record['reason'] == 'human_approval':
                 if not binding.get('approval_binding'):
                     raise TargetRejected(
                         'Human approval requires a registered review binding'
                     )
-                await validate_suspension_review(
-                    conn, event, payload, record, binding, workspace_id
-                )
+                await validate_suspension_review(conn, event, payload, record, binding)
             elif binding.get('approval_binding'):
                 raise TargetRejected(
                     'Review binding cannot resume another suspension reason'
@@ -322,20 +277,19 @@ class SchedulerTargetDispatcher(TargetRegistry):
             receipt = {**receipt, 'delivery_id': delivery_id}
             accepted = await conn.fetchval(
                 '''UPDATE marie_scheduler.event_delivery SET receipt=%s::jsonb
-                   WHERE id=%s::uuid AND organization_id=%s::uuid AND tenant_id IS NOT DISTINCT FROM %s::uuid
+                   WHERE id=%s::uuid AND organization_id=%s::uuid
                      AND status='in_flight' AND (receipt IS NULL OR receipt=%s::jsonb)
                    RETURNING id''',
                 Jsonb(receipt),
                 delivery_id,
                 org,
-                tenant,
                 Jsonb(receipt),
             )
             if not accepted:
                 raise TargetRejected('Resume delivery no longer accepts this receipt')
             return receipt
 
-    async def _admit(self, delivery_id, target, binding, event, payload, workspace_id):
+    async def _admit(self, delivery_id, target, binding, event, payload):
         from marie.sensors.daemon.worker import build_work_info
         from marie.sensors.types import RunRequest
 
@@ -356,11 +310,11 @@ class SchedulerTargetDispatcher(TargetRegistry):
             queue,
             None,
         )
-        identity = (delivery_id, binding['organization_id'], binding['tenant_id'])
+        identity = (delivery_id, binding['organization_id'])
         async with self.scheduler.repository._pool.acquire() as conn:
             recorded = await conn.fetchval(
                 """SELECT receipt FROM marie_scheduler.event_delivery WHERE id=%s::uuid
-                   AND organization_id=%s::uuid AND tenant_id IS NOT DISTINCT FROM %s::uuid""",
+                   AND organization_id=%s::uuid""",
                 *identity,
             )
         if recorded:
@@ -396,8 +350,6 @@ class SchedulerTargetDispatcher(TargetRegistry):
             work._event_approval = (
                 review_id,
                 identity[1],
-                identity[2],
-                str(workspace_id) if workspace_id else None,
                 approval_binding,
                 document,
                 revision,
@@ -410,30 +362,18 @@ class SchedulerTargetDispatcher(TargetRegistry):
         chain = event.get('mariedepth', 0)
         if type(chain) is not int or not 0 <= chain < 16:
             raise TargetRejected('Invalid or exhausted workflow event depth')
-        work._job_event_scope = JobEventScope.from_binding(
-            {**binding, 'workspace_id': workspace_id}
-        )
+        work._job_event_scope = JobEventScope.from_binding(binding)
         work._job_event_depth = chain + 1
         work.data['run_config'] = payload
         work.data['metadata'] = {
             'organization_id': binding['organization_id'],
-            **(
-                {'tenant_id': tenant, 'project_id': tenant}
-                if (tenant := binding['tenant_id'])
-                else {}
-            ),
             'fabric_group_id': binding['fabric_group_id'],
             'ref_type': 'event_delivery',
             'ref_id': delivery_id,
             'planner': planner,
             'event_input': payload,
-            **({'workspace_id': str(workspace_id)} if workspace_id else {}),
         }
-        work.data['hitl_scope'] = {
-            field: work.data['metadata'][field]
-            for field in ('organization_id', 'tenant_id', 'workspace_id')
-            if field in work.data['metadata']
-        }
+        work.data['hitl_scope'] = {'organization_id': binding['organization_id']}
         work.data['event_binding'] = target['binding']
         work.data['event_origin'] = {
             'source': event['source'],

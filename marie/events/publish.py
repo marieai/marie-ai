@@ -17,18 +17,14 @@ class EventConflict(ValueError):
 async def publish_entries(
     conn: AsyncPostgresConnection,
     organization_id: UUID,
-    tenant_id: UUID | None,
     entries: list[Entry],
-    *,
-    workspace_id: UUID | None = None,
 ) -> list[dict[str, Any]]:
     """Append validated members atomically; the caller owns the transaction."""
     valid = [entry.wire for entry in entries if entry.error is None]
     if valid:
         await conn.execute(
-            'SELECT marie_scheduler.event_bus_lock_entries($1, $2, $3::jsonb)',
+            'SELECT marie_scheduler.event_bus_lock_entries($1, $2::jsonb)',
             organization_id,
-            tenant_id,
             '[' + ','.join(valid) + ']',
         )
     results = []
@@ -37,11 +33,9 @@ async def publish_entries(
             results.append({'index': index, 'status': 'invalid', 'error': entry.error})
             continue
         row = await conn.fetchval(
-            'SELECT to_jsonb(receipt) FROM marie_scheduler.event_bus_publish($1, $2, $3::jsonb, $4) receipt',
+            'SELECT to_jsonb(receipt) FROM marie_scheduler.event_bus_publish($1, $2::jsonb) receipt',
             organization_id,
-            tenant_id,
             entry.wire,
-            workspace_id,
         )
         results.append(
             dict(
@@ -67,7 +61,7 @@ class _Occurrence(TypedDict):
 async def publish_platform(
     conn: AsyncPostgresConnection, **event: Unpack[_Occurrence]
 ) -> dict[str, Any]:
-    """Append a deployment-owned occurrence without tenant ownership."""
+    """Append a deployment-owned occurrence to the platform event bus."""
     return await emit(conn, scope='PLATFORM', **event)
 
 
@@ -75,36 +69,13 @@ async def publish_organization(
     conn: AsyncPostgresConnection,
     *,
     organization_id: UUID,
-    tenant_id: UUID | None = None,
-    workspace_id: UUID | None = None,
     **event: Unpack[_Occurrence],
 ) -> dict[str, Any]:
-    """Append an organization occurrence with any authenticated business context."""
+    """Append an organization occurrence to its event bus."""
     return await emit(
         conn,
         scope='ORGANIZATION',
         organization_id=organization_id,
-        tenant_id=tenant_id,
-        workspace_id=workspace_id,
-        **event,
-    )
-
-
-async def publish_tenant(
-    conn: AsyncPostgresConnection,
-    *,
-    organization_id: UUID,
-    tenant_id: UUID,
-    workspace_id: UUID | None = None,
-    **event: Unpack[_Occurrence],
-) -> dict[str, Any]:
-    """Append an occurrence owned by an active organization and tenant."""
-    return await emit(
-        conn,
-        scope='TENANT',
-        organization_id=organization_id,
-        tenant_id=tenant_id,
-        workspace_id=workspace_id,
         **event,
     )
 
@@ -112,31 +83,22 @@ async def publish_tenant(
 async def emit(
     conn: AsyncPostgresConnection,
     *,
-    scope: Literal['PLATFORM', 'TENANT', 'ORGANIZATION'] = 'TENANT',
+    scope: Literal['PLATFORM', 'ORGANIZATION'] = 'ORGANIZATION',
     organization_id: UUID | None = None,
-    tenant_id: UUID | None = None,
     source: str,
     type: str,
     id: str,
     data: dict[str, Any] | None = None,
     subject: str | None = None,
     correlationid: str | None = None,
-    workspace_id: UUID | None = None,
     extensions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Append one stable domain occurrence, joining any existing transaction."""
     if scope == 'PLATFORM':
-        if any(
-            owner is not None for owner in (organization_id, tenant_id, workspace_id)
-        ):
-            raise InvalidEvent(
-                'Platform events cannot have organization, tenant or workspace ownership'
-            )
-    elif scope == 'ORGANIZATION':
-        if organization_id is None:
-            raise InvalidEvent('Organization events require an organization')
-    elif scope != 'TENANT' or organization_id is None or tenant_id is None:
-        raise InvalidEvent('Tenant events require an organization and tenant')
+        if organization_id is not None:
+            raise InvalidEvent('Platform events cannot have organization ownership')
+    elif scope != 'ORGANIZATION' or organization_id is None:
+        raise InvalidEvent('Expected an organization event with an organization ID')
     event = {'specversion': '1.0', 'source': source, 'type': type, 'id': id}
     if data is not None:
         event.update(data=data, datacontenttype='application/json')
@@ -171,9 +133,7 @@ async def emit(
             )
             receipt = dict(row, index=0, source=source, id=id)
         else:
-            [receipt] = await publish_entries(
-                conn, organization_id, tenant_id, entries, workspace_id=workspace_id
-            )
+            [receipt] = await publish_entries(conn, organization_id, entries)
         if receipt['status'] == 'conflict':
             raise EventConflict('Event identity has conflicting content')
     return receipt

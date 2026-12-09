@@ -125,10 +125,6 @@ class BaseHitlExecutor(MarieExecutor):
                              AND j.state='active' AND j.run_lease_expires_at>clock_timestamp()
                              AND a.terminal_at IS NULL AND a.recovery_at IS NULL AND a.executor=%s
                              AND j.data->'metadata'->>'on'=%s
-                             AND (j.data#>>'{hitl_scope,tenant_id}' IS NULL OR EXISTS (
-                                 SELECT FROM marie_runtime.tenant t WHERE t.organization_id=org.id
-                                   AND t.id=(j.data#>>'{hitl_scope,tenant_id}')::uuid AND t.status='active'
-                                 FOR SHARE OF t))
                            FOR SHARE OF j,a,org""",
                         job,
                         dag,
@@ -233,8 +229,6 @@ class BaseHitlExecutor(MarieExecutor):
             'source_kind': 'scheduled_job',
             'job_created_at_us': generation,
             'organization_id': scope['organization_id'],
-            'tenant_id': scope.get('tenant_id'),
-            'workspace_id': scope.get('workspace_id'),
             'job_id': str(job),
             'dag_id': str(dag),
         }

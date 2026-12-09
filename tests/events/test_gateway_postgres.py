@@ -51,10 +51,10 @@ def test_studio_delegation_requires_a_deployment_service_key(
 
 
 @pytest.mark.asyncio
-async def test_publish_route_archive_replay_and_tenant_isolation(
+async def test_publish_route_archive_replay_and_organization_isolation(
     event_database, monkeypatch
 ):
-    dsn, org, tenant = event_database
+    dsn, org = event_database
     cfg = conninfo_to_dict(dsn)
     config = dict(
         hostname=cfg['host'],
@@ -72,7 +72,7 @@ async def test_publish_route_archive_replay_and_tenant_isolation(
             conn,
             uuid4(),
             key_id,
-            tenant,
+            org,
             scopes=[
                 'events:read',
                 'events:publish',
@@ -86,9 +86,7 @@ async def test_publish_route_archive_replay_and_tenant_isolation(
         await pool.initialize(config, row_factory=tuple_row, autocommit=True)
         ends.push_async_callback(pool.close)
         dispatch = SchedulerTargetDispatcher(None, pool)
-        await dispatch.provision(
-            'audit', {'type': 'log'}, organization_id=org, tenant_id=tenant
-        )
+        await dispatch.provision('audit', {'type': 'log'}, organization_id=org)
         router = EventRouter(pool, dispatch, poll_seconds=30)
         listener = NotificationService(config)
         listener.register_handler('event_bus', router.wake)
@@ -190,9 +188,7 @@ async def test_publish_route_archive_replay_and_tenant_isolation(
             rows = await completions(3)
             assert len({r['id'] for r in rows if r['event_id'] == eid}) == 2
             # A previously authorized target can be revoked between match and dispatch.
-            await dispatch.set_enabled(
-                'audit', False, organization_id=org, tenant_id=tenant
-            )
+            await dispatch.set_enabled('audit', False, organization_id=org)
             bounced = await put(dict(event, id='doc.failed'))
             assert bounced.json()['status'] == 'accepted'
             async with asyncio.timeout(6):
@@ -201,9 +197,7 @@ async def test_publish_route_archive_replay_and_tenant_isolation(
                 ):
                     await asyncio.sleep(0.025)
             failed_id = dead[0]['id']
-            await dispatch.set_enabled(
-                'audit', True, organization_id=org, tenant_id=tenant
-            )
+            await dispatch.set_enabled('audit', True, organization_id=org)
             recovery = {'delivery_id': failed_id, 'request_id': 'operator-repair-1'}
             redrive = await client.post(
                 '/api/events/dead-letters/redrive', json=recovery
@@ -232,12 +226,12 @@ async def test_publish_route_archive_replay_and_tenant_isolation(
             )
             other = uuid4()
             await pool.execute(
-                "INSERT INTO marie_runtime.tenant(id,organization_id,name,slug) VALUES ($1,$2,'Other','other')",
+                "INSERT INTO marie_runtime.organization(id,owner_id,name,slug) VALUES ($1,$2,'Other','other')",
                 other,
-                org,
+                uuid4(),
             )
             with psycopg.connect(dsn) as conn:
-                other_key, other_id, _ = seed_studio_key(conn, org)
+                other_key, other_id, _ = seed_studio_key(conn, other)
                 set_grant(conn, uuid4(), other_id, other, scopes=['events:read'])
             client.headers['Authorization'] = 'Bearer ' + other_key
             assert (await client.get('/api/events/events/' + eid)).status_code == 404
@@ -259,7 +253,7 @@ async def test_signed_provider_source_publishes_once(event_database, monkeypatch
 
     from marie.events.webhook_sources import provision_source
 
-    dsn, org, tenant = event_database
+    dsn, org = event_database
     address = conninfo_to_dict(dsn)
     pool = AsyncPostgresConnectionPool()
     secret = secrets.token_hex(32)
@@ -294,7 +288,6 @@ async def test_signed_provider_source_publishes_once(event_database, monkeypatch
                     data_path='$.record',
                 ),
                 organization_id=org,
-                tenant_id=tenant,
                 signing_secret=secret,
             )
         raw = (
@@ -321,9 +314,8 @@ async def test_signed_provider_source_publishes_once(event_database, monkeypatch
                 and duplicate.json()['status'] == 'duplicate'
             )
         record = await pool.fetchval(
-            'SELECT payload::text FROM marie_scheduler.event_bus_lookup($1,$2,$3)',
+            'SELECT payload::text FROM marie_scheduler.event_bus_lookup($1,$2)',
             org,
-            tenant,
             eid,
         )
         assert '945.00000000000000009' in record
@@ -340,7 +332,7 @@ async def test_studio_manages_subscriptions_on_running_gateways(
     import base64
     import secrets
 
-    dsn, org, tenant = event_database
+    dsn, org = event_database
     address = conninfo_to_dict(dsn)
     pool = AsyncPostgresConnectionPool()
     await pool.initialize(
@@ -383,23 +375,14 @@ async def test_studio_manages_subscriptions_on_running_gateways(
         with psycopg.connect(dsn) as conn:
             install_studio_identity(conn)
             token, key_id, user = seed_studio_key(conn, org)
-            tenant2 = uuid4()
-            conn.execute(
-                "INSERT INTO marie_runtime.tenant(id,organization_id,name,slug) VALUES (%s,%s,'Second','second-live')",
-                (tenant2, org),
-            )
-            set_grant(conn, uuid4(), key_id, tenant, scopes=['events:read'])
+            set_grant(conn, uuid4(), key_id, org, scopes=['events:read'])
 
-        def headers(t):
-            return {
-                'Authorization': 'Bearer ' + service,
-                'X-Marie-Studio-User': str(user),
-                'X-Marie-Studio-Organization': str(org),
-                'X-Marie-Studio-Tenant': str(t),
-            }
-
-        admin = headers(tenant)
-        del admin['X-Marie-Studio-Tenant']
+        admin = {
+            'Authorization': 'Bearer ' + service,
+            'X-Marie-Studio-User': str(user),
+            'X-Marie-Studio-Organization': str(org),
+        }
+        stale_context = {**admin, 'X-Marie-Studio-Tenant': str(uuid4())}
         first, second = clients
         assert (
             await first.get('/api/events/targets', headers=admin)
@@ -430,8 +413,32 @@ async def test_studio_manages_subscriptions_on_running_gateways(
         assert (
             await first.put(
                 '/api/events/targets/new-audit',
-                headers=headers(tenant2),
+                headers=stale_context,
                 json={'type': 'log'},
+            )
+        ).status_code == 400
+        for selector in ('tenant_id', 'workspace_id', 'tenant_filter'):
+            assert (
+                await second.get(
+                    '/api/events/targets',
+                    params={selector: str(uuid4())},
+                    headers={'Authorization': 'Bearer ' + token},
+                )
+            ).status_code == 400
+            assert (
+                await first.put(
+                    '/api/events/targets/new-audit',
+                    headers=admin,
+                    json={'type': 'log', selector: None},
+                )
+            ).status_code == 400
+        assert (
+            await second.get(
+                '/api/events/targets',
+                headers={
+                    'Authorization': 'Bearer ' + token,
+                    'X-Marie-Studio-Organization': str(uuid4()),
+                },
             )
         ).status_code == 400
         a = (await first.get('/api/events/targets', headers=admin)).json()
@@ -451,7 +458,7 @@ async def test_studio_manages_subscriptions_on_running_gateways(
         assert rule.status_code == 200, rule.text
         path = '/api/events/rules/' + rule.json()['id']
         assert (await second.get(path, headers=admin)).json()['name'] == 'Ops audit'
-        assert (await second.get(path, headers=headers(tenant2))).status_code == 400
+        assert (await second.get(path, headers=stale_context)).status_code == 400
         secret = secrets.token_hex(24)
         reply = await first.put(
             '/api/events/sources/webhook/scanner',

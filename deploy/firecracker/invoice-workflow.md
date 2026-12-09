@@ -82,9 +82,9 @@ jq '.source' invoice-registrations.json |
   registry source put invoice-proposed - --kind workflow
 ```
 
-In Studio, open **Automation → Event subscriptions** as an administrator of the organization. Create the three subscriptions from `invoice-registrations.json.rules`. For each one, use the generated name and event pattern, select its registered destination, and set its input path to `$.data`. Leave the tenant filter on **All tenants**. To change a subscription later, edit it by name.
+In Studio, open **Automation → Event subscriptions** as an administrator of the organization. Create the three subscriptions from `invoice-registrations.json.rules`. For each one, use the generated name and event pattern, select its registered destination, and set its input path to `$.data`. To change a subscription later, edit it by name.
 
-The proposal source projects the job and DAG IDs, tenant and workspace, document identity, revision, note and digest. The publication rule matches the authoritative review source, `invoice-review` binding and `approve` decision. The adapter reads back the approved snapshot, checks tenant, assignee, binding and revision, and presents that original data to the action. Keep each rule and both the producing job and delivery evidence for the lifetime of outstanding reviews. [Event target and source registration](../../docs/event-bus-targets.md)
+The proposal source projects the job and DAG IDs, organization, document identity, revision, note and digest. The publication rule matches the authoritative review source, `invoice-review` binding and `approve` decision. The adapter reads back the approved snapshot, checks organization, assignee, binding and revision, and presents that original data to the action. Keep each rule and both the producing job and delivery evidence for the lifetime of outstanding reviews. [Event target and source registration](../../docs/event-bus-targets.md)
 
 ## Submit an invoice and inspect the receipt
 
@@ -105,7 +105,7 @@ printf 'Authorization: Bearer %s\n' "$event_token" |
 unset event_token
 ```
 
-Open the assigned approval in Studio. It should show **Invoice INV-17 totals USD 119.25.** Verify the revision, then approve or reject. In the organization's subscriptions, inspect the delivery receipt on `invoice-publish`. Its `execution_id` identifies the admitted publication DAG. Inspect that job's `output` for `publication_id`, `note`, `proposal_sha256`, `source_job_id` and `source_dag_id`. A delivery retry recovers the same admission. A repeated executor attempt computes the same publication ID from the tenant, workspace, document, revision and approved note, and only the current attempt can complete the job. The example performs no external accounting or payment operation.
+Open the assigned approval in Studio. It should show **Invoice INV-17 totals USD 119.25.** Verify the revision, then approve or reject. In the organization's subscriptions, inspect the delivery receipt on `invoice-publish`. Its `execution_id` identifies the admitted publication DAG. Inspect that job's `output` for `publication_id`, `note`, `proposal_sha256`, `source_job_id` and `source_dag_id`. A delivery retry recovers the same admission. A repeated executor attempt computes the same publication ID from the organization, document, revision and approved note, and only the current attempt can complete the job. The example performs no external accounting or payment operation.
 
 ## Verify locally
 
