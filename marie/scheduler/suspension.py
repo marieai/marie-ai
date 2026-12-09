@@ -434,14 +434,32 @@ class SuspensionStore:
         run_attempt_id: str,
     ) -> tuple[dict, bytes]:
         """Read a checkpoint only for the current, leased authorized continuation."""
-        async with self.pool.acquire() as conn, conn.transaction():
-            record, job, dag_state, now = await self._wait(conn, suspension_id)
-            _owner(record, organization_id)
-            self._continuation(record, job, dag_state, now, run_owner, run_attempt_id)
+        async with self.locked_continuation(
+            suspension_id,
+            organization_id=organization_id,
+            run_owner=run_owner,
+            run_attempt_id=run_attempt_id,
+        ) as (conn, record):
             checkpoint = await conn.fetchval(
                 f'SELECT checkpoint FROM {_TABLE} WHERE id=%s', suspension_id
             )
             return record, bytes(checkpoint)
+
+    @asynccontextmanager
+    async def locked_continuation(
+        self,
+        suspension_id: str,
+        *,
+        organization_id: str,
+        run_owner: str,
+        run_attempt_id: str,
+    ) -> AsyncIterator[tuple[AsyncPostgresConnection, dict]]:
+        """Hold the current continuation's job and wait locks through the caller's transaction."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            record, job, dag_state, now = await self._wait(conn, suspension_id)
+            _owner(record, organization_id)
+            self._continuation(record, job, dag_state, now, run_owner, run_attempt_id)
+            yield conn, record
 
     @staticmethod
     def _continuation(
@@ -507,82 +525,7 @@ class SuspensionStore:
                 self._continuation(
                     record, job, dag_state, now, run_owner, run_attempt_id
                 )
-            job['effects'] = loads(
-                await conn.fetchval(
-                    "SELECT COALESCE(jsonb_agg(receipt ORDER BY created_at,id),'[]'::jsonb)::text FROM marie_scheduler.job_tool_effect WHERE job_id=%s AND session_id=%s",
-                    job['id'],
-                    job['session_id'],
-                )
-            )
             return job, record
-
-    async def publish_effect(
-        self,
-        suspension_id: str,
-        *,
-        run_owner: str,
-        run_attempt_id: str,
-        tool_use_id: str,
-        name: str,
-        arguments: dict,
-        organization_id: str,
-    ) -> dict:
-        """Publish an approved tool artifact once, atomically with its replay receipt."""
-        async with self.pool.acquire() as conn, conn.transaction():
-            record, job, dag_state, now = await self._wait(conn, suspension_id)
-            _owner(record, organization_id)
-            self._continuation(record, job, dag_state, now, run_owner, run_attempt_id)
-            pending = record['interrupt']
-            event = record['resume_event']
-            decision = event.get('data')
-            if (
-                record['reason'] != 'human_approval'
-                or event.get('source') != _source('review', record)
-                or event.get('type') != 'ai.marie.review.completed.v1'
-                or not isinstance(decision, dict)
-                or decision.get('decision') != 'approve'
-                or pending.get('tool_use_id') != tool_use_id
-                or pending.get('name') != name
-                or not await conn.fetchval(
-                    f"SELECT interrupt->'arguments'=%s::jsonb FROM {_TABLE} WHERE id=%s",
-                    Jsonb(arguments, dumps=dumps),
-                    suspension_id,
-                )
-            ):
-                raise SuspensionConflict(
-                    'Tool effect does not match the approved interrupted call'
-                )
-            receipt = {
-                'effect_id': str(uuid5(UUID(record['session_id']), tool_use_id)),
-                'job_id': job['id'],
-                'session_id': record['session_id'],
-                'name': name,
-                'arguments': pending['arguments'],
-                'suspension_id': record['id'],
-            }
-            prior = await _read_record(
-                conn,
-                'SELECT receipt::text FROM marie_scheduler.job_tool_effect WHERE job_id=%s AND session_id=%s AND tool_use_id=%s',
-                job['id'],
-                record['session_id'],
-                tool_use_id,
-            )
-            if prior is not None:
-                if prior != receipt:
-                    raise SuspensionConflict('Conflicting tool effect identity')
-                return prior
-            await conn.execute(
-                '''INSERT INTO marie_scheduler.job_tool_effect(id,suspension_id,job_id,session_id,run_attempt_id,tool_use_id,receipt)
-                VALUES (%s,%s,%s,%s,%s,%s,%s)''',
-                receipt['effect_id'],
-                suspension_id,
-                job['id'],
-                record['session_id'],
-                run_attempt_id,
-                tool_use_id,
-                Jsonb(receipt, dumps=dumps),
-            )
-            return receipt
 
     async def receipt(
         self,

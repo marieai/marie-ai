@@ -4,12 +4,12 @@ import hashlib
 
 from psycopg.types.json import Jsonb
 
+from tests.integration.scheduler._queue_consumer_harness import production_database
 from tests.integration.scheduler.test_durable_suspension import (
     request,
     seed_active,
     wake,
 )
-from tests.integration.scheduler.test_suspension_effects import production_database
 
 
 async def test_node_reconciles_only_positively_reaped_owned_suspensions() -> None:

@@ -6,16 +6,20 @@ from uuid import uuid4
 import psycopg
 import pytest
 from psycopg import sql
+from psycopg.conninfo import make_conninfo
 from psycopg.types.json import Jsonb
 
 from marie.scheduler.repository import JobRepository
-from marie.storage.database.postgres_pool import AsyncPostgresConnection
+from marie.storage.database.postgres_pool import (
+    AsyncPostgresConnection,
+    AsyncPostgresConnectionPool,
+)
 
 
 @asynccontextmanager
-async def owned_database(*, install_schema: bool = True) -> (
-    AsyncIterator[tuple[JobRepository, AsyncPostgresConnection, dict]]
-):
+async def owned_database(
+    *, install_schema: bool = True
+) -> AsyncIterator[tuple[JobRepository, AsyncPostgresConnection, dict]]:
     port = os.environ.get("MARIE_SCHEDULER_SQL_TEST_POSTGRES_PORT")
     if not port:
         pytest.skip(
@@ -75,6 +79,25 @@ async def owned_database(*, install_schema: bool = True) -> (
                     sql.Identifier(database)
                 )
             )
+
+
+@asynccontextmanager
+async def production_database() -> AsyncIterator[tuple]:
+    async with owned_database() as (repo, conn, config):
+        pool = AsyncPostgresConnectionPool()
+        await pool.initialize_dsn(
+            make_conninfo(
+                host=config['hostname'],
+                port=config['port'],
+                dbname=config['database'],
+                user=config['username'],
+            )
+        )
+        repo._pool = pool
+        try:
+            yield repo, conn, config
+        finally:
+            await pool.close()
 
 
 async def seed_dag(

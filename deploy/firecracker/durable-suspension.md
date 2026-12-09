@@ -6,10 +6,10 @@ The DAG, job and agent session keep their identities. Continuations receive new
 attempt and VM identities without consuming the retry budget. A genuine failed
 attempt still uses normal retry policy.
 
-The guest currently supports the reviewed `publish_invoice_note` tool. Its effect
-is a durable published artifact in `marie_scheduler.job_tool_effect`, committed
-with its replay receipt. This capability does not send payments or call arbitrary
-external tools. The underlying scheduler wait primitive also supports external
+The guest currently supports the reviewed `publish_invoice_note` tool. Its
+destination is `marie_workflow_examples.invoice_note`. Each row contains one
+approved note and its stable tool-call identity. Purging the DAG also removes
+its published notes. The underlying scheduler wait primitive also supports external
 events, timers, webhooks, external dependencies and manual pauses.
 
 ## Configure the worker
@@ -20,6 +20,20 @@ worker environment. Build the invoice image in an empty directory:
 ```bash
 deploy/firecracker/build-image.sh /tmp/marie-invoice-assets --invoice-example
 ```
+
+Install the example's note table once in the scheduler database after scheduler
+bootstrap. From the Marie-AI checkout, select the deployment's libpq service and run:
+
+```bash
+PGSERVICE=marie_scheduler psql -X -v ON_ERROR_STOP=1 \
+  -f packages/marie-workflow-examples/src/marie_workflow_examples/invoice/notes.sql
+```
+
+The same `notes.sql` ships in the workflow-examples wheel. Run it with a role
+that can create the example schema and reference `marie_scheduler.job`.
+If the invoice worker uses a separate database role, give it
+`USAGE` on `marie_workflow_examples` and `SELECT, INSERT` on `invoice_note`.
+Only deployments running this example need this step.
 
 Follow the [profile signing and supervisor setup](README.md). Include
 `"capability": "invoice"` in the signed `profile.json`, alongside its model,
@@ -114,8 +128,8 @@ emits the completion event in that transaction.
 
 The resume target verifies the decision and its binding to the current suspension.
 The executor restores the interrupted Strands call and supplies the decision.
-Approval lets the tool publish the reviewed note. Its `job_tool_effect` receipt
-lets a retry return the original result. Rejection resumes the agent with a denied
+Approval lets the tool publish the reviewed note. Its job, session and Strands
+tool-use ID identify the saved row. A retried call returns the same receipt. Rejection resumes the agent with a denied
 tool result and creates no artifact.
 
 A normal Strands tool returns its result directly. For a standalone example that
@@ -152,7 +166,7 @@ MARIE_SCHEDULER_SQL_TEST_POSTGRES_PORT=<port> \
 MARIE_EVENT_BUS_TEST_PORT=<port> \
 python -m pytest -q \
   tests/integration/scheduler/test_durable_suspension.py \
-  tests/integration/scheduler/test_suspension_effects.py \
+  tests/integration/agent/test_invoice_note_store.py \
   tests/integration/scheduler/test_suspension_upgrade.py \
   tests/events/test_suspension_targets_postgres.py \
   tests/integration/scheduler/test_gateway_suspension_stress.py
@@ -191,9 +205,7 @@ The HA harness bypasses deployment construction and uses a fixture JobManager
 bridge and executor forwarding. It does not qualify a load balancer, PostgreSQL
 or etcd cluster failover, or privileged jailer confinement for the invoice flow.
 
-Apply the complete scheduler SQL bundle (through revision 121) before running
-these workers; gateway startup validates the required schema. Do not roll
-back to a gateway that does not understand `suspended` while durable waits remain.
-Deploy the matching Studio changes and regenerate its Prisma client from the
-updated schema through the normal Studio build. The scheduler SQL bundle owns
-the suspension and tool-effect tables; they are excluded from Studio migrations.
+Apply the scheduler SQL bundle before starting the gateway. Startup validates
+the suspension schema. While durable waits remain, run a gateway version that
+supports `suspended`. Deploy the matching Studio changes and regenerate its
+Prisma client through the normal Studio build.

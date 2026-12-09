@@ -60,7 +60,16 @@ def test_invoice_worker_requires_signed_invoice_profile(
 
 
 @pytest.fixture
-def execution(tmp_path, monkeypatch):
+def invoice_notes(monkeypatch):
+    from marie_workflow_examples.invoice import notes
+
+    monkeypatch.setattr(notes, 'published_notes', AsyncMock(return_value=[]))
+    monkeypatch.setattr(notes, 'publish_note', AsyncMock())
+    return notes
+
+
+@pytest.fixture
+def execution(tmp_path, monkeypatch, invoice_notes):
     from marie_workflow_examples.invoice.checkpoint import ReviewCheckpoint
 
     from marie.executor.agent.durable import DurableFirecrackerExecution
@@ -91,7 +100,6 @@ def execution(tmp_path, monkeypatch):
         'session_id': session,
         'current_suspension_id': None,
         'data': {'hitl_scope': scope, 'metadata': {'op_params': params}},
-        'effects': [],
     }
     phases = []
     store = SimpleNamespace(
@@ -99,7 +107,7 @@ def execution(tmp_path, monkeypatch):
         suspend=AsyncMock(),
         confirm_cleanup=AsyncMock(),
         load=AsyncMock(),
-        publish_effect=AsyncMock(),
+        pool=object(),
     )
     wait = {'id': str(uuid4())}
 
@@ -238,6 +246,7 @@ async def test_suspension_marker_bypasses_final_text_guardrails(tmp_path, monkey
 
 
 def resumed(execution, approved=True):
+    from marie_workflow_examples.invoice import notes
 
     from tests.integration.agent.test_invoice_checkpoint import pending_snapshot
 
@@ -278,7 +287,7 @@ def resumed(execution, approved=True):
         'name': 'publish_invoice_note',
         'arguments': {'note': proposal.note},
     }
-    store.publish_effect.return_value = receipt
+    notes.publish_note.return_value = receipt
     frames[1:] = (
         [
             (
@@ -298,10 +307,11 @@ def resumed(execution, approved=True):
 
 async def test_approved_continuation_publishes_exact_call_and_returns_receipt(
     execution,
+    invoice_notes,
 ):
     from marie_workflow_examples.invoice.checkpoint import canonical
 
-    worker, store, _, _, parameters, phases, frames, sent, _ = execution
+    worker, store, _, job, parameters, phases, frames, sent, _ = execution
     prior, receipt = resumed(execution)
     frames.append(('terminal', 'turn', {'text': 'Published'}))
     result = await worker.execute(
@@ -314,26 +324,42 @@ async def test_approved_continuation_publishes_exact_call_and_returns_receipt(
         'tool-1',
         {'approved': True, 'result': canonical(receipt).decode()},
     )
-    assert store.publish_effect.await_args.args == (prior['id'],)
+    invoice_notes.publish_note.assert_awaited_once_with(
+        store,
+        prior['id'],
+        run_owner=parameters['run_owner'],
+        run_attempt_id=parameters['run_attempt_id'],
+        tool_use_id=prior['interrupt']['tool_use_id'],
+        note=prior['interrupt']['arguments']['note'],
+        organization_id=job['data']['hitl_scope']['organization_id'],
+    )
     assert phases == ['acquire', 'release']
     store.suspend.assert_not_awaited()
 
 
-async def test_denied_continuation_keeps_prior_effects_without_publishing(execution):
+async def test_denied_continuation_keeps_prior_effects_without_publishing(
+    execution, invoice_notes
+):
     worker, store, _, job, parameters, _, frames, sent, _ = execution
     resumed(execution, approved=False)
-    job['effects'] = [{'effect_id': 'earlier-publication'}]
+    previous = [{'effect_id': 'earlier-publication'}]
+    invoice_notes.published_notes.return_value = previous
     frames.append(('terminal', 'turn', {'text': 'Denied'}))
     result = await worker.execute(
         'Read invoice', 'system', parameters, submitted_task='Read invoice'
     )
-    assert result['job_output']['effects'] == job['effects']
+    invoice_notes.published_notes.assert_awaited_once_with(
+        store.pool, job['id'], job['session_id']
+    )
+    assert result['job_output']['effects'] == previous
     assert sent[0][2]['approved'] is False
-    store.publish_effect.assert_not_awaited()
+    invoice_notes.publish_note.assert_not_awaited()
 
 
 @pytest.mark.parametrize('mutation', ['denied', 'arguments', 'tool_use_id', 'name'])
-async def test_tool_effect_rejects_unapproved_guest_call(execution, mutation):
+async def test_tool_effect_rejects_unapproved_guest_call(
+    execution, invoice_notes, mutation
+):
     from deploy.firecracker.transport import ProtocolError
 
     worker, store, _, _, parameters, _, frames, _, _ = execution
@@ -348,7 +374,7 @@ async def test_tool_effect_rejects_unapproved_guest_call(execution, mutation):
         await worker.execute(
             'Read invoice', 'system', parameters, submitted_task='Read invoice'
         )
-    store.publish_effect.assert_not_awaited()
+    invoice_notes.publish_note.assert_not_awaited()
 
 
 async def test_second_suspend_rejects_forged_new_receipt(execution):

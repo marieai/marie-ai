@@ -19,6 +19,7 @@ import threading
 import time
 from contextlib import contextmanager
 from functools import partial
+from importlib.resources import files
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -93,9 +94,9 @@ def native_worker(pool, etcd, name: str, settings: dict):
         SupervisorClient, expected_uid=os.getuid()
     )
     if settings.get("crash_after_effect"):
-        from marie.scheduler.suspension import SuspensionStore
+        from marie_workflow_examples.invoice import notes
 
-        publish = SuspensionStore.publish_effect
+        publish = notes.publish_note
 
         async def pause_after_commit(store, suspension_id, **kwargs):
             receipt = await publish(store, suspension_id, **kwargs)
@@ -114,7 +115,7 @@ def native_worker(pool, etcd, name: str, settings: dict):
                 await asyncio.Event().wait()
             return receipt
 
-        SuspensionStore.publish_effect = pause_after_commit
+        notes.publish_note = pause_after_commit
     return NativeWorker(pool, etcd, name, settings)
 
 
@@ -353,6 +354,9 @@ async def test_native_wait_survives_gateway_sigkill(
     await asyncio.to_thread(tickets.set_capacity, "agent_executor", 1)
     processes = []
     async with owned_database() as (_, conn, config):
+        await conn.execute(
+            files("marie_workflow_examples.invoice").joinpath("notes.sql").read_text()
+        )
         await install_ha_tables(conn)
         await conn.execute(
             """CREATE TABLE public.native_ha_barrier(
@@ -682,7 +686,7 @@ async def test_native_wait_survives_gateway_sigkill(
                             assert holder.run_attempt_id == barrier["attempt_id"]
                             assert (
                                 await pool.fetchval(
-                                    "SELECT count(*) FROM marie_scheduler.job_tool_effect WHERE id=%s AND run_attempt_id=%s",
+                                    "SELECT count(*) FROM marie_workflow_examples.invoice_note WHERE id=%s AND run_attempt_id=%s",
                                     barrier["effect_id"],
                                     barrier["attempt_id"],
                                 )
@@ -753,7 +757,7 @@ async def test_native_wait_survives_gateway_sigkill(
                     )
                     assert (
                         await pool.fetchval(
-                            "SELECT count(*) FROM marie_scheduler.job_tool_effect WHERE job_id=%s",
+                            "SELECT count(*) FROM marie_workflow_examples.invoice_note WHERE job_id=%s",
                             job,
                         )
                         == 2
@@ -792,7 +796,7 @@ async def test_native_wait_survives_gateway_sigkill(
                     if barrier:
                         assert (
                             await pool.fetchval(
-                                "SELECT count(*) FROM marie_scheduler.job_tool_effect WHERE id=%s AND run_attempt_id=%s",
+                                "SELECT count(*) FROM marie_workflow_examples.invoice_note WHERE id=%s AND run_attempt_id=%s",
                                 barrier["effect_id"],
                                 barrier["attempt_id"],
                             )

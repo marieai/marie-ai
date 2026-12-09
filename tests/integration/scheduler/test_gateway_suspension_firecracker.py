@@ -19,6 +19,7 @@ import threading
 import time
 from contextlib import contextmanager
 from functools import partial
+from importlib.resources import files
 from pathlib import Path
 from selectors import EVENT_READ, DefaultSelector
 from uuid import uuid4
@@ -340,6 +341,9 @@ async def test_gateway_agent_native_multicycle_review(
             live.remove(identity)
 
     async with owned_database() as (_, conn, config):
+        await conn.execute(
+            files("marie_workflow_examples.invoice").joinpath("notes.sql").read_text()
+        )
         pool = AsyncPostgresConnectionPool()
         await pool.initialize(
             dict(config, min_connections=2, max_connections=8),
@@ -624,14 +628,14 @@ async def test_gateway_agent_native_multicycle_review(
                     == 2
                 )
                 assert await pool.fetchval(
-                    "SELECT count(*) FROM marie_scheduler.job_tool_effect WHERE job_id=%s",
+                    "SELECT count(*) FROM marie_workflow_examples.invoice_note WHERE job_id=%s",
                     ids[1],
                 ) == decisions.count("approve")
                 assert len(lost_effects) == int(lose_receipt)
                 if lost_effects:
                     assert (
                         await pool.fetchval(
-                            "SELECT count(*) FROM marie_scheduler.job_tool_effect WHERE id=%s AND job_id=%s",
+                            "SELECT count(*) FROM marie_workflow_examples.invoice_note WHERE id=%s AND job_id=%s",
                             lost_effects[0],
                             ids[1],
                         )

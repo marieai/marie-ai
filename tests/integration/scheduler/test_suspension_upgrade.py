@@ -10,6 +10,7 @@ from tests.integration.scheduler.test_durable_suspension import (
     activate,
     request,
     seed_active,
+    wake,
 )
 
 
@@ -71,10 +72,39 @@ async def test_purge_removes_terminal_suspension_history() -> None:
         )
 
 
+async def test_scheduler_can_execute_and_resume_without_invoice_storage() -> None:
+    async with owned_database() as (repo, conn, _):
+        await repo.validate_durable_scheduler_schema()
+        assert (
+            await conn.fetchval("SELECT to_regclass('marie_scheduler.job_tool_effect')")
+            is None
+        )
+        assert (
+            await conn.fetchval(
+                "SELECT to_regclass('marie_workflow_examples.invoice_note')"
+            )
+            is None
+        )
+        job, _, _, attempt, scope = await seed_active(repo, conn)
+        store = SuspensionStore(repo._pool)
+        job_data, prior = await store.execution(
+            job, run_owner='owner', run_attempt_id=str(attempt)
+        )
+        assert job_data['id'] == job and prior is None
+        wait = await store.suspend(**request(job, attempt))
+        await store.confirm_cleanup(wait['id'], run_attempt_id=str(attempt))
+        await store.resume(wait['id'], event=wake(), **scope)
+        current = await activate(conn, job)
+        _, prior = await store.execution(
+            job, run_owner='owner', run_attempt_id=str(current)
+        )
+        assert prior['id'] == wait['id']
+
+
 @pytest.mark.parametrize(
     'change',
     [
-        'DROP TABLE marie_scheduler.job_tool_effect',
+        'DROP TABLE marie_scheduler.job_suspension CASCADE',
         'ALTER TABLE marie_scheduler.job DROP COLUMN current_suspension_id CASCADE',
     ],
 )
@@ -132,8 +162,6 @@ async def test_expired_wait_cancels_pending_dag_jobs_and_can_be_purged() -> None
 
 
 async def test_reinstall_preserves_live_wait_and_reset_job() -> None:
-    from tests.integration.scheduler.test_durable_suspension import wake
-
     async with owned_database() as (repo, conn, _):
         job, _, _, attempt, scope = await seed_active(repo, conn)
         store = SuspensionStore(repo._pool)

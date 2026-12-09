@@ -4034,9 +4034,9 @@ class AsyncJobRepository:
     ) -> None:
         checks = (
             (
-                "SELECT count(*)=2 FROM information_schema.tables WHERE table_schema=%s AND table_name IN ('job_suspension','job_tool_effect')",
-                (schema,),
-                f"{schema} durable suspension tables are missing",
+                "SELECT to_regclass(%s) IS NOT NULL",
+                (f"{schema}.job_suspension",),
+                f"{schema}.job_suspension is missing",
             ),
             (
                 """SELECT EXISTS (SELECT FROM information_schema.columns WHERE table_schema=%s

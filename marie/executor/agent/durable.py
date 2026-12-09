@@ -150,6 +150,7 @@ class DurableFirecrackerExecution(FirecrackerExecution):
         self, task: str, system_message: str, parameters: dict, *, submitted_task: str
     ) -> dict:
         from marie_workflow_examples.invoice.checkpoint import canonical
+        from marie_workflow_examples.invoice.notes import published_notes
 
         from deploy.firecracker.supervisor import SupervisorClient
 
@@ -230,6 +231,7 @@ class DurableFirecrackerExecution(FirecrackerExecution):
                 binding=binding,
             )
             approved = prior['resume_event']['data']['decision'] == 'approve'
+        effects = await published_notes(store.pool, job_id, job['session_id'])
         runner = SupervisorClient(
             self.config.supervisor_socket,
             job_id,
@@ -255,7 +257,7 @@ class DurableFirecrackerExecution(FirecrackerExecution):
                     outcome, effects, current_effect = await self._turn(
                         Channel(connection),
                         task,
-                        job,
+                        effects,
                         prior,
                         previous,
                         approved,
@@ -361,7 +363,7 @@ class DurableFirecrackerExecution(FirecrackerExecution):
         self,
         channel: Channel,
         task: str,
-        job: dict,
+        effects: list[dict],
         prior: dict | None,
         previous: dict | None,
         approved: bool,
@@ -369,6 +371,7 @@ class DurableFirecrackerExecution(FirecrackerExecution):
         parameters: dict,
         organization_id: str,
     ) -> tuple[dict, list[dict], dict | None]:
+        from marie_workflow_examples.invoice import notes
         from marie_workflow_examples.invoice.checkpoint import canonical
 
         if await asyncio.to_thread(channel.receive) != (
@@ -392,7 +395,6 @@ class DurableFirecrackerExecution(FirecrackerExecution):
         await asyncio.to_thread(
             channel.send, 'resume' if previous is not None else 'start', 'turn', start
         )
-        effects = list(job.get('effects', []))
         current_effect = None
         seen = set()
         for _ in range(32):
@@ -428,11 +430,13 @@ class DurableFirecrackerExecution(FirecrackerExecution):
                     raise ProtocolError(
                         'Tool request differs from the approved interrupted call'
                     )
-                current_effect = await store.publish_effect(
+                current_effect = await notes.publish_note(
+                    store,
                     prior['id'],
                     run_owner=parameters['run_owner'],
                     run_attempt_id=parameters['run_attempt_id'],
-                    **body,
+                    tool_use_id=body['tool_use_id'],
+                    note=body['arguments']['note'],
                     organization_id=organization_id,
                 )
                 if current_effect not in effects:
