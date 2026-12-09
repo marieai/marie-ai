@@ -879,3 +879,32 @@ async def test_platform_operator_recovers_ordered_deliveries_only_on_its_fabric(
         'SELECT request_id,action,actor FROM marie_scheduler.event_delivery_disposition WHERE delivery_id=$1 ORDER BY created_at',
         head['id'],
     ) == [('repair', 'pending', 'postgres'), ('release', 'skipped', 'postgres')]
+
+
+async def test_platform_delivery_limit_is_per_fabric(bus):
+    from marie.events.publish import publish_platform
+
+    for fabric, count in [('east', 21), ('west', 1)]:
+        await PlatformSubscriptions(bus.pool, fabric).seed(['native'])
+        async with bus.pool.acquire() as conn:
+            for n in range(count):
+                await publish_platform(
+                    conn,
+                    source='/gateway',
+                    type='gateway.status',
+                    id=f'{fabric}-{n}',
+                    subject=f'node-{n}',
+                    extensions={'fabricgroupid': fabric},
+                    data={'revision': n},
+                )
+    while await bus.router.match_pending():
+        pass
+
+    bus.dispatch.fabric = 'east'
+    for _ in range(20):
+        row = await bus.router.claim()
+        assert row['target']['delivery_fabric'] == 'east'
+    assert await bus.router.claim() is None
+    bus.dispatch.fabric = 'west'
+    west = await bus.router.claim()
+    assert west and west['target']['delivery_fabric'] == 'west'
