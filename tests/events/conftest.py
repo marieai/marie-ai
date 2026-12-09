@@ -47,6 +47,7 @@ def event_database(request: pytest.FixtureRequest) -> Iterator[tuple[str, UUID, 
                     '113_event_scope.sql',
                     '114_messaging_event_targets.sql',
                     '117_event_worker_fence.sql',
+                    '122_organization_event_routing.sql',
                 ):
                     if hasattr(request, 'param') and int(name[:3]) > request.param:
                         continue

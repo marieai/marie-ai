@@ -105,7 +105,7 @@ def native_worker(pool, etcd, name: str, settings: dict):
             paused = await pool.fetchval(
                 """INSERT INTO public.native_ha_barrier(suspension_id,job_id,gateway,pid,attempt_id,effect_id)
                 SELECT id,job_id,%s,%s,%s,%s FROM marie_scheduler.job_suspension
-                WHERE id=%s AND generation=1 ON CONFLICT(suspension_id) DO NOTHING RETURNING true""",
+                WHERE id=%s AND id=(SELECT first.id FROM marie_scheduler.job_suspension first WHERE first.job_id=job_suspension.job_id ORDER BY first.created_at,first.id LIMIT 1) ON CONFLICT(suspension_id) DO NOTHING RETURNING true""",
                 name,
                 os.getpid(),
                 kwargs["run_attempt_id"],
@@ -260,13 +260,13 @@ class NativeWorker:
             job,
         )
         await self.pool.execute(
-            "INSERT INTO public.ha_dispatch(job_id,dag_id,attempt_id,gateway,pid,generation,endpoint) VALUES(%s,%s,%s,%s,%s,%s,%s)",
+            "INSERT INTO public.ha_dispatch(job_id,dag_id,attempt_id,gateway,pid,suspension_id,endpoint) VALUES(%s,%s,%s,%s,%s,%s,%s)",
             job,
             row["dag_id"],
             info.run_attempt_id,
             self.name,
             os.getpid(),
-            row["suspension_generation"],
+            row["current_suspension_id"],
             info.entrypoint,
         )
         await self.publish(job, info, JobStatus.RUNNING)
@@ -651,9 +651,8 @@ async def test_native_wait_survives_gateway_sigkill(
                         async def waiting():
                             await no_errors()
                             return await pool.fetchrow(
-                                "SELECT r.id,s.job_id,s.session_id FROM marie_studio.hitl_request r JOIN marie_scheduler.job_suspension s ON s.id=(r.context_data->>'suspension_id')::uuid WHERE s.dag_id=%s AND s.generation=%s AND s.cleanup_confirmed_at IS NOT NULL",
+                                "SELECT r.id,s.job_id,s.session_id FROM marie_studio.hitl_request r JOIN marie_scheduler.job_suspension s ON s.id=(r.context_data->>'suspension_id')::uuid WHERE s.dag_id=%s AND r.status='pending' AND s.state='waiting' AND s.cleanup_confirmed_at IS NOT NULL",
                                 dag,
-                                generation,
                             )
 
                         review, current_job, current_session = await until(
@@ -680,14 +679,14 @@ async def test_native_wait_survives_gateway_sigkill(
                         )
                         if generation == 1 and fault_phase == "during_wait":
                             origin = await pool.fetchval(
-                                "SELECT gateway FROM public.ha_dispatch WHERE job_id=%s AND generation=0",
+                                "SELECT gateway FROM public.ha_dispatch WHERE job_id=%s AND suspension_id IS NULL",
                                 job,
                             )
                             await kill_gateway(origin, phase="wait-origin-sigkill")
                         elif generation == 2:
                             assert (
                                 await pool.fetchval(
-                                    "SELECT gateway FROM public.ha_dispatch WHERE job_id=%s AND generation=1 ORDER BY at DESC LIMIT 1",
+                                    "SELECT gateway FROM public.ha_dispatch WHERE job_id=%s AND suspension_id IS NOT NULL ORDER BY at DESC LIMIT 1",
                                     job,
                                 )
                                 == settings[survivor]["name"]
@@ -790,7 +789,7 @@ async def test_native_wait_survives_gateway_sigkill(
                     )
                     assert (
                         await pool.fetchval(
-                            "SELECT count(*) FROM public.ha_dispatch WHERE job_id=%s AND gateway=%s AND generation>0",
+                            "SELECT count(*) FROM public.ha_dispatch WHERE job_id=%s AND gateway=%s AND suspension_id IS NOT NULL",
                             job,
                             settings[survivor]["name"],
                         )
@@ -844,7 +843,7 @@ async def test_native_wait_survives_gateway_sigkill(
                         final_vms=0,
                         elapsed_seconds=time.monotonic() - started,
                         dispatches=await pool.fetch(
-                            "SELECT gateway,pid,generation,endpoint FROM public.ha_dispatch ORDER BY at"
+                            "SELECT gateway,pid,suspension_id,endpoint FROM public.ha_dispatch ORDER BY at"
                         ),
                         http=await pool.fetch(
                             "SELECT gateway,path,status FROM public.ha_http"

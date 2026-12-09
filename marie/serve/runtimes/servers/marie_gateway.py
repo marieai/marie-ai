@@ -1952,7 +1952,10 @@ class MarieServerGateway(CompositeServer):
         metadata = submission_model.metadata
         if scope is not None:
             metadata['organization_id'] = str(scope.organization_id)
-            metadata['tenant_id'] = str(scope.tenant_id)
+            if scope.tenant_id is None:
+                metadata.pop('tenant_id', None)
+            else:
+                metadata['tenant_id'] = str(scope.tenant_id)
             if scope.workspace_id is None:
                 metadata.pop('workspace_id', None)
             else:

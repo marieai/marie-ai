@@ -97,6 +97,12 @@ BEGIN
     RETURN marie_runtime.event_access_for_key(key_id,p_scope);
 END $$;
 
+CREATE OR REPLACE FUNCTION marie_runtime.scheduler_event_source(uri text)
+RETURNS boolean LANGUAGE sql IMMUTABLE STRICT AS $$
+    SELECT lower(uri) LIKE ANY(ARRAY['urn:marie:review:%','urn:marie:suspension:%','urn:marie:timer:%'])
+        OR lower(uri) ~ '^urn:marie:job(:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}){1,2}$'
+$$;
+
 -- Used by the trusted CLI and the tenant administration API. A tenant admin
 -- supplies an organization and a key; the existing binding determines the
 -- principal. Only the trusted operator can choose a principal or workspace.
@@ -113,6 +119,10 @@ DECLARE
     existing_grant marie_runtime.event_access_grant%ROWTYPE;
     native_sources text[] := '{}';
 BEGIN
+    IF EXISTS (SELECT FROM jsonb_to_recordset(p_sources) n(source text)
+               WHERE marie_runtime.scheduler_event_source(n.source) OR lower(n.source) LIKE 'urn:marie:webhook:%') THEN
+        RAISE EXCEPTION 'Event source namespace is reserved' USING ERRCODE='42501';
+    END IF;
     SELECT t.organization_id,k.user_id INTO owner_org,owner_user
     FROM marie_runtime.tenant t JOIN marie_studio.api_key k ON k.organization_id=t.organization_id
     JOIN marie_studio."user" u ON u.id=k.user_id AND u.is_active
@@ -157,8 +167,10 @@ BEGIN
     IF 'events:emit'=ANY(p_scopes) THEN
         native_sources := ARRAY(SELECT DISTINCT r.source FROM marie_runtime.event_source_registration r
             JOIN jsonb_to_recordset(p_sources) n(source text,subtree boolean) ON n.source=r.source AND NOT n.subtree
-            WHERE r.organization_id=owner_org AND r.tenant_id=p_tenant AND r.kind='workflow' AND r.enabled
-              AND r.workspace_id IS NOT DISTINCT FROM p_workspace AND r.spec->>'publisher_principal_id'=principal::text);
+            WHERE r.organization_id=owner_org AND r.kind='workflow' AND r.enabled
+              AND (r.legacy_use_scope IS NULL OR (r.legacy_use_scope->>'tenant_id')::uuid=p_tenant)
+              AND (r.legacy_use_scope IS NULL OR (r.legacy_use_scope->>'workspace_id')::uuid IS NOT DISTINCT FROM p_workspace)
+              AND r.spec->>'publisher_principal_id'=principal::text);
     END IF;
 
     IF EXISTS (SELECT FROM jsonb_to_recordset(p_sources) n(source text)
@@ -176,7 +188,10 @@ BEGIN
                 (NOT n.subtree AND (starts_with(n.source,'urn:marie:tenant:'||p_tenant::text||':') OR EXISTS (
                     SELECT FROM {schema}.event_bus_source b
                     WHERE b.source_digest=sha256(convert_to(n.source,'UTF8')) AND b.source=n.source
-                      AND b.organization_id=p_org AND b.tenant_id=p_tenant AND b.producer_kind='external'
+                      AND b.organization_id=p_org AND b.producer_kind='external' AND (b.tenant_id=p_tenant OR EXISTS (
+                          SELECT FROM marie_runtime.event_source_registration r WHERE r.organization_id=p_org
+                            AND r.source=b.source AND r.kind='external' AND r.enabled AND r.legacy_use_scope IS NULL
+                      ))
                 ))) OR EXISTS (
                     SELECT FROM marie_runtime.event_access_source s JOIN marie_runtime.event_access_grant g ON g.id=s.grant_id
                     WHERE s.operator_authorized AND s.subtree AND s.origin_digest=decode(n.origin,'hex')
@@ -211,7 +226,14 @@ BEGIN
             rtrim(regexp_replace(n.source,'^[^:]+://[^/]*',''),'/')||'/' AS new_path,
             rtrim(regexp_replace(s.source,'^[^:]+://[^/]*',''),'/')||'/' AS old_path
         ) paths
-        WHERE g.tenant_id<>p_tenant AND g.enabled AND (
+        WHERE g.tenant_id<>p_tenant AND g.enabled AND NOT (
+            NOT n.subtree AND NOT s.subtree AND s.source=n.source AND EXISTS (
+                SELECT FROM marie_runtime.event_source_registration r JOIN marie_runtime.tenant sibling
+                  ON sibling.organization_id=r.organization_id AND sibling.id=g.tenant_id
+                WHERE r.organization_id=owner_org AND r.source=n.source AND r.enabled AND r.legacy_use_scope IS NULL
+                  AND r.kind='external'
+            )
+        ) AND (
             s.source=n.source OR (s.origin_digest=decode(n.origin,'hex') AND (
                 (n.subtree AND starts_with(paths.old_path,paths.new_path)) OR
                 (s.subtree AND starts_with(paths.new_path,paths.old_path))

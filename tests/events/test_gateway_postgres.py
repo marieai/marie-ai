@@ -399,6 +399,7 @@ async def test_studio_manages_subscriptions_on_running_gateways(
             }
 
         admin = headers(tenant)
+        del admin['X-Marie-Studio-Tenant']
         first, second = clients
         assert (
             await first.get('/api/events/targets', headers=admin)
@@ -432,10 +433,12 @@ async def test_studio_manages_subscriptions_on_running_gateways(
                 headers=headers(tenant2),
                 json={'type': 'log'},
             )
-        ).status_code == 200
-        a = (await second.get('/api/events/targets', headers=admin)).json()
-        b = (await second.get('/api/events/targets', headers=headers(tenant2))).json()
-        assert next(r['id'] for r in a if r['alias'] == 'new-audit') != b[0]['id']
+        ).status_code == 400
+        a = (await first.get('/api/events/targets', headers=admin)).json()
+        b = (await second.get('/api/events/targets', headers=admin)).json()
+        assert next(r['id'] for r in a if r['alias'] == 'new-audit') == next(
+            r['id'] for r in b if r['alias'] == 'new-audit'
+        )
         rule = await first.post(
             '/api/events/rules',
             headers=admin,
@@ -448,7 +451,7 @@ async def test_studio_manages_subscriptions_on_running_gateways(
         assert rule.status_code == 200, rule.text
         path = '/api/events/rules/' + rule.json()['id']
         assert (await second.get(path, headers=admin)).json()['name'] == 'Ops audit'
-        assert (await second.get(path, headers=headers(tenant2))).status_code == 404
+        assert (await second.get(path, headers=headers(tenant2))).status_code == 400
         secret = secrets.token_hex(24)
         reply = await first.put(
             '/api/events/sources/webhook/scanner',

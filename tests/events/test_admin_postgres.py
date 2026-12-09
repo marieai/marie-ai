@@ -141,6 +141,40 @@ def test_operator_registration_commands(event_database, tmp_path):
             ).format(psycopg.sql.Identifier(table))
             (cipher,) = conn.execute(sql).fetchone()
             assert len(cipher) > len(secret) and secret.encode() not in cipher
+    ws = str(uuid4())
+    for resource, config, kind in [
+        ('target', {'type': 'log'}, []),
+        ('source', workflow, ['--kind', 'workflow']),
+    ]:
+        with pytest.raises(subprocess.CalledProcessError) as failure:
+            admin(
+                resource,
+                'put',
+                'new-workspace',
+                '-',
+                '--workspace-id',
+                ws,
+                *kind,
+                data=json.dumps(config),
+            )
+        assert (
+            failure.value.returncode == 1
+            and 'existing workspace' in failure.value.stderr
+        )
+
+    org_flags = ['--organization-id', str(org)]
+    shared = invoke(
+        'marie.events.admin',
+        [*org_flags, 'target', 'put', 'organization-audit', '-'],
+        json.dumps({'type': 'log'}),
+    )
+    assert shared['organization_id'] == str(org) and 'tenant_id' not in shared
+    external = invoke(
+        'marie.events.admin',
+        [*org_flags, 'source', 'put', 'shared-claims', '-', '--kind', 'external'],
+        json.dumps({'source': 'https://issuer.example/organization/claims'}),
+    )
+    assert external['kind'] == 'external'
     invoke('marie.events.manage_access', ['revoke', '--principal-id', principal])
 
 

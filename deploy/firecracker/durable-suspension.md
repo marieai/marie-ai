@@ -75,15 +75,14 @@ Submit the node through a normal query plan with endpoint
 }
 ```
 
-The gateway must stamp the authenticated organization, tenant and optional
-workspace scope. The executor reads authoritative parameters from PostgreSQL;
+The gateway stamps the authenticated organization. Events can also carry the tenant of the business record. The executor reads authoritative parameters from PostgreSQL;
 caller-provided scope and task overrides do not select checkpoint authority.
 The PDF path is relative to `input_root`; symlinks and traversal are rejected.
 Resume reads the authenticated snapshot, so it does not reopen the original PDF.
 
 ## Register CloudEvent review and continuation rules
 
-Use the normal event target registry and rules API. Register a `human_review`
+Register destinations and subscriptions once for the organization through the event registry and rules API. Configure a `human_review`
 target named `invoice-review` with the assigned Studio user, and this
 operator-managed continuation target:
 
@@ -97,24 +96,23 @@ operator-managed continuation target:
 ```
 
 Route `ai.marie.job.suspended.v1` from
-`urn:marie:suspension:<organization>:<tenant>` to `invoice-review`, using
+`urn:marie:suspension:<organization>` to `invoice-review`, using
 `input_path: "$.data"`. Route `ai.marie.review.completed.v1` from
-`urn:marie:review:<organization>:<tenant>` to the `resume` target with the same
+`urn:marie:review:<organization>` to the `resume` target with the same
 input path and a pattern matching `data.binding: ["invoice-review"]`.
 Allow both `approve` and `reject`: denial must resume the interrupted agent so it
 can report the denied tool result. Narrow rules to the intended workflow's public
-proposal fields when several workflows share a tenant.
+proposal fields when several workflows share an organization.
 
 Studio records the assigned reviewer's response and emits the authoritative
 completion CloudEvent in its transaction. The generic event dispatcher verifies
-that recorded decision, scope, binding and current wait generation before waking
+that recorded decision, scope, binding and current suspension UUID before waking
 the existing job. Publishing an event that merely claims approval is insufficient.
 There is no dedicated HITL trigger or continuation endpoint.
 
 ## Observe and recover waits
 
-`job_suspension` retains the encrypted native checkpoint, pending call, wait
-generation, scope, expiry and cleanup receipt. Public events carry only the
+`job_suspension` retains the encrypted native checkpoint, pending call, organization, expiry and cleanup receipt. The job references its current wait by UUID. Public events carry the
 reviewable proposal and correlation identifiers. The original attempt is closed,
 run/acquisition leases are cleared, and the worker releases its VM before
 acknowledging cleanup. An early decision stays recorded until positive cleanup

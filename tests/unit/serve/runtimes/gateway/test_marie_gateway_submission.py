@@ -286,3 +286,24 @@ async def test_scheduled_review_scope_comes_from_enabled_key_policy(
     assert submitted[0].data['hitl_scope'] == scope
     APIKeyManager._keys[key]['enabled'] = False
     assert APIKeyManager.hitl_scope(key) is None
+
+
+async def test_organization_credential_admits_job_without_tenant(monkeypatch):
+    from uuid import uuid4
+
+    from marie.auth.api_key_manager import APIKeyManager, KeyGenerator
+
+    monkeypatch.setattr(APIKeyManager, '_keys', {})
+    key = KeyGenerator.generate_key('mas_')
+    org = str(uuid4())
+    APIKeyManager.add_key(
+        {'api_key': key, 'name': 'organization job', 'organization_id': org}
+    )
+    gateway, submitted = build_gateway()
+    message = submission_message()
+    message['api_key'] = key
+    message['metadata'].update(tenant_id=str(uuid4()), workspace_id=str(uuid4()))
+    await gateway.handle_job_submit_command(message)
+    assert submitted[0].data['hitl_scope'] == {'organization_id': org}
+    assert 'tenant_id' not in submitted[0].data['metadata']
+    assert 'workspace_id' not in submitted[0].data['metadata']

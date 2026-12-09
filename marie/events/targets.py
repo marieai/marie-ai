@@ -44,7 +44,7 @@ def native_json(value: Any) -> Any:
 async def lock_delivery_target(conn, delivery_id, org, tenant) -> None:
     row = await conn.fetchval(
         """SELECT jsonb_build_object('target',target-'retry'-'on_dead'-'ordered','workspace_id',workspace_id)::text
-        FROM marie_scheduler.event_delivery WHERE id=$1 AND organization_id=$2 AND tenant_id=$3 AND status='in_flight'""",
+        FROM marie_scheduler.event_delivery WHERE id=$1 AND organization_id=$2 AND tenant_id IS NOT DISTINCT FROM $3::uuid AND status='in_flight'""",
         delivery_id,
         org,
         tenant,
@@ -64,14 +64,14 @@ async def lock_delivery_target(conn, delivery_id, org, tenant) -> None:
 
 
 async def persist_execution_receipt(
-    conn, identity: tuple[str, str, str], execution_id: str
+    conn, identity: tuple[str, str, str | None], execution_id: str
 ) -> None:
     delivery_id, org, tenant = identity
     await lock_delivery_target(conn, delivery_id, org, tenant)
     recorded = await conn.fetchval(
         """UPDATE marie_scheduler.event_delivery
            SET receipt=jsonb_build_object('execution_id',%s::text,'delivery_id',%s::text)
-           WHERE id=%s::uuid AND organization_id=%s::uuid AND tenant_id=%s::uuid
+           WHERE id=%s::uuid AND organization_id=%s::uuid AND tenant_id IS NOT DISTINCT FROM %s::uuid
              AND status='in_flight' AND (receipt IS NULL OR receipt->>'execution_id'=%s)
            RETURNING id""",
         execution_id,
@@ -113,7 +113,13 @@ class SchedulerTargetDispatcher(TargetRegistry):
         return resolved
 
     async def validate_target(
-        self, target: dict, *, organization_id, tenant_id, workspace_id=None, conn=None
+        self,
+        target: dict,
+        *,
+        organization_id,
+        tenant_id=None,
+        workspace_id=None,
+        conn=None,
     ) -> dict:
         resolved, binding = await resolve_registration(
             conn or self.pool,
@@ -140,12 +146,8 @@ class SchedulerTargetDispatcher(TargetRegistry):
         workspace_id=None,
     ) -> dict:
         delivery_id = str(UUID(str(delivery_id)))
-        if organization_id is None or tenant_id is None:
-            if (
-                organization_id is not None
-                or tenant_id is not None
-                or workspace_id is not None
-            ):
+        if organization_id is None:
+            if tenant_id is not None or workspace_id is not None:
                 raise TargetRejected('Incomplete event delivery scope')
             if 'delivery_fabric' not in target:
                 raise TargetRejected('Platform delivery has no pinned fabric')
@@ -178,6 +180,9 @@ class SchedulerTargetDispatcher(TargetRegistry):
             raise TargetRejected(
                 'Transformed input does not match the registered schema'
             )
+        # Registration ownership and the tenant carried by this delivery are independent.
+        signing_tenant = binding.get('tenant_id')
+        binding = {**binding, 'tenant_id': str(tenant_id) if tenant_id else None}
         kind = binding['type']
         if kind == 'messaging':
             return await self._messaging(binding['transport']).deliver(
@@ -224,7 +229,7 @@ class SchedulerTargetDispatcher(TargetRegistry):
             secret = unseal(
                 binding.pop('_signing_ciphertext'),
                 organization_id=str(organization_id),
-                tenant_id=str(tenant_id),
+                tenant_id=signing_tenant,
                 registration_id=target['binding_id'],
                 purpose='target',
             )
@@ -270,7 +275,7 @@ class SchedulerTargetDispatcher(TargetRegistry):
             await lock_delivery_target(conn, delivery_id, org, tenant)
             delivered = await conn.fetchval(
                 '''SELECT event=%s::jsonb AND input=%s::jsonb FROM marie_scheduler.event_delivery
-                   WHERE id=%s::uuid AND organization_id=%s::uuid AND tenant_id=%s::uuid
+                   WHERE id=%s::uuid AND organization_id=%s::uuid AND tenant_id IS NOT DISTINCT FROM %s::uuid
                      AND workspace_id IS NOT DISTINCT FROM %s::uuid AND status='in_flight'
                    FOR UPDATE''',
                 Jsonb(event, dumps=dumps),
@@ -283,7 +288,10 @@ class SchedulerTargetDispatcher(TargetRegistry):
             if not delivered:
                 raise TargetRejected('Resume event differs from its durable delivery')
             if (
-                record['generation'] != marker['generation']
+                (
+                    record['legacy']
+                    and payload.get('generation') != record['legacy']['generation']
+                )
                 or record['queue'] != binding['queue']
                 or record['fabric_group_id'] != binding['fabric_group_id']
             ):
@@ -307,8 +315,6 @@ class SchedulerTargetDispatcher(TargetRegistry):
                     marker['id'],
                     event=event,
                     organization_id=org,
-                    tenant_id=tenant,
-                    workspace_id=str(workspace_id) if workspace_id else None,
                     connection=conn,
                 )
             except SuspensionConflict as error:
@@ -316,7 +322,7 @@ class SchedulerTargetDispatcher(TargetRegistry):
             receipt = {**receipt, 'delivery_id': delivery_id}
             accepted = await conn.fetchval(
                 '''UPDATE marie_scheduler.event_delivery SET receipt=%s::jsonb
-                   WHERE id=%s::uuid AND organization_id=%s::uuid AND tenant_id=%s::uuid
+                   WHERE id=%s::uuid AND organization_id=%s::uuid AND tenant_id IS NOT DISTINCT FROM %s::uuid
                      AND status='in_flight' AND (receipt IS NULL OR receipt=%s::jsonb)
                    RETURNING id''',
                 Jsonb(receipt),
@@ -354,7 +360,7 @@ class SchedulerTargetDispatcher(TargetRegistry):
         async with self.scheduler.repository._pool.acquire() as conn:
             recorded = await conn.fetchval(
                 """SELECT receipt FROM marie_scheduler.event_delivery WHERE id=%s::uuid
-                   AND organization_id=%s::uuid AND tenant_id=%s::uuid""",
+                   AND organization_id=%s::uuid AND tenant_id IS NOT DISTINCT FROM %s::uuid""",
                 *identity,
             )
         if recorded:
@@ -379,8 +385,7 @@ class SchedulerTargetDispatcher(TargetRegistry):
                     'A review and document revision are required for this agent'
                 ) from None
             if (
-                event.get('source') != f'urn:marie:review:{identity[1]}:{identity[2]}'
-                or event.get('id') != review_id
+                event.get('id') != review_id
                 or event.get('type') != 'ai.marie.review.completed.v1'
                 or not isinstance(event.get('data'), dict)
                 or event['data'].get('decision') != 'approve'
@@ -396,6 +401,7 @@ class SchedulerTargetDispatcher(TargetRegistry):
                 approval_binding,
                 document,
                 revision,
+                event['source'],
             )
             async with self.scheduler.repository._pool.acquire() as conn:
                 payload = await approved_input(conn, work._event_approval)
@@ -411,8 +417,11 @@ class SchedulerTargetDispatcher(TargetRegistry):
         work.data['run_config'] = payload
         work.data['metadata'] = {
             'organization_id': binding['organization_id'],
-            'tenant_id': binding['tenant_id'],
-            'project_id': binding['tenant_id'],
+            **(
+                {'tenant_id': tenant, 'project_id': tenant}
+                if (tenant := binding['tenant_id'])
+                else {}
+            ),
             'fabric_group_id': binding['fabric_group_id'],
             'ref_type': 'event_delivery',
             'ref_id': delivery_id,

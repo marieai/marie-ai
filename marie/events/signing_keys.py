@@ -27,10 +27,20 @@ def _cipher() -> AESGCM:
 
 
 def _context(
-    purpose: Purpose, organization_id: UUID, tenant_id: UUID, registration_id: UUID
+    purpose: Purpose,
+    organization_id: UUID,
+    tenant_id: UUID | None,
+    registration_id: UUID,
 ) -> bytes:
     if purpose not in {'source', 'target'}:
         raise ValueError('Invalid webhook credential purpose')
+    if tenant_id is None:
+        return (
+            b'marie.webhook.org.v1/'
+            + purpose.encode()
+            + UUID(str(organization_id)).bytes
+            + UUID(str(registration_id)).bytes
+        )
     return (
         b'marie.webhook.v1/'
         + purpose.encode()
@@ -45,7 +55,7 @@ def seal(
     secret: str,
     *,
     organization_id: UUID,
-    tenant_id: UUID,
+    tenant_id: UUID | None,
     registration_id: UUID,
     purpose: Purpose,
 ) -> bytes:
@@ -64,7 +74,7 @@ def unseal(
     ciphertext: bytes,
     *,
     organization_id: UUID,
-    tenant_id: UUID,
+    tenant_id: UUID | None,
     registration_id: UUID,
     purpose: Purpose,
 ) -> str:

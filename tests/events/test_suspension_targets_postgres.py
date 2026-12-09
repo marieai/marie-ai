@@ -10,7 +10,7 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
 
-from marie.events.publish import emit
+from marie.events.publish import publish_organization
 from marie.events.routing import EventRouter
 from marie.events.target_registry import validate_registration
 from marie.events.targets import SchedulerTargetDispatcher, TargetRejected
@@ -56,7 +56,17 @@ def suspension_database(event_database):
 
 @pytest.fixture
 async def runtime(suspension_database):
-    dsn, org, tenant = suspension_database
+    dsn, _, _ = suspension_database
+    org, tenant = uuid4(), uuid4()
+    with psycopg.connect(dsn) as conn:
+        conn.execute(
+            "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES (%s,'Review',%s,%s)",
+            (org, str(org), uuid4()),
+        )
+        conn.execute(
+            "INSERT INTO marie_runtime.tenant(id,organization_id,name,slug) VALUES (%s,%s,'Tenant',%s)",
+            (tenant, org, str(tenant)),
+        )
     cfg = conninfo_to_dict(dsn)
     pool = AsyncPostgresConnectionPool()
     await pool.initialize(
@@ -81,7 +91,7 @@ async def runtime(suspension_database):
         await pool.close()
 
 
-async def seed_wait(pool, scope, *, reason='human_approval'):
+async def seed_wait(pool, scope, *, reason='human_approval', legacy=False):
     job, dag, attempt, wait, session, member = [uuid4() for _ in range(6)]
     proposal = {
         'document_id': 'document-one',
@@ -89,9 +99,10 @@ async def seed_wait(pool, scope, *, reason='human_approval'):
         'summary': 'Public proposal',
     }
     source = (
-        f"urn:marie:review:{scope['organization_id']}:{scope['tenant_id']}"
+        f"urn:marie:review:{scope['organization_id']}"
+        + (f":{scope['tenant_id']}" if legacy else '')
         if reason == 'human_approval'
-        else 'urn:test:external'
+        else f"urn:test:external:{scope['organization_id']}"
     )
     event_type = (
         'ai.marie.review.completed.v1' if reason == 'human_approval' else 'test.ready'
@@ -102,8 +113,8 @@ async def seed_wait(pool, scope, *, reason='human_approval'):
         str(dag),
     )
     await pool.execute(
-        '''INSERT INTO marie_scheduler.job(id,dag_id,name,state,data,session_id,suspension_generation)
-        VALUES(%s,%s,'checks','suspended',%s,%s,1)''',
+        '''INSERT INTO marie_scheduler.job(id,dag_id,name,state,data,session_id)
+        VALUES(%s,%s,'checks','suspended',%s,%s)''',
         job,
         dag,
         Jsonb({'hitl_scope': scope, 'metadata': {'fabric_group_id': 'test'}}),
@@ -119,21 +130,30 @@ async def seed_wait(pool, scope, *, reason='human_approval'):
     )
     await pool.execute(
         '''INSERT INTO marie_scheduler.job_suspension(
-        id,job_id,dag_id,session_id,generation,run_attempt_id,run_owner,organization_id,tenant_id,
+        id,job_id,dag_id,session_id,run_attempt_id,run_owner,organization_id,legacy_checkpoint_context,
         reason,checkpoint,request_digest,wait_pattern,interrupt,proposal,expires_at)
-        VALUES(%s,%s,%s,%s,1,%s,'owner',%s,%s,%s,%s,%s,%s,'{}',%s,now()+interval '1 hour')''',
+        VALUES(%s,%s,%s,%s,%s,'owner',%s,%s,%s,%s,%s,%s,'{}',%s,now()+interval '1 hour')''',
         wait,
         job,
         dag,
         session,
         attempt,
         scope['organization_id'],
-        scope['tenant_id'],
+        (
+            Jsonb(
+                {'generation': 1, 'tenant_id': scope['tenant_id'], 'workspace_id': None}
+            )
+            if legacy
+            else None
+        ),
         reason,
         b'encrypted-private-session',
         'a' * 64,
         Jsonb({'source': [source], 'type': [event_type]}),
         Jsonb(proposal),
+    )
+    await pool.execute(
+        'UPDATE marie_scheduler.job SET current_suspension_id=%s WHERE id=%s', wait, job
     )
     await pool.execute(
         "INSERT INTO marie_studio.organization_membership VALUES(%s,%s,'active')",
@@ -145,14 +165,14 @@ async def seed_wait(pool, scope, *, reason='human_approval'):
         'job_id': str(job),
         'dag_id': str(dag),
         'suspension_id': str(wait),
-        'generation': 1,
+        **({'generation': 1} if legacy else {}),
         'reason': reason,
         'session_id': str(session),
     }
     return data, str(member), str(attempt)
 
 
-async def review_delivery(pool, dispatcher, scope, data, member):
+async def review_delivery(pool, dispatcher, scope, data, member, *, source=None):
     alias = 'review-' + uuid4().hex
     await dispatcher.provision(
         alias,
@@ -180,10 +200,10 @@ async def review_delivery(pool, dispatcher, scope, data, member):
         },
     )
     async with pool.acquire() as conn:
-        await emit(
+        await publish_organization(
             conn,
             **scope,
-            source=f"urn:marie:suspension:{scope['organization_id']}:{scope['tenant_id']}",
+            source=source or f"urn:marie:suspension:{scope['organization_id']}",
             type='ai.marie.job.suspended.v1',
             id=data.get('suspension_id', str(uuid4())),
             data=data,
@@ -278,11 +298,14 @@ async def test_review_completion_does_not_wait_on_another_delivery_read_gate(run
         await asyncio.wait_for(vote(), 1.5)
 
 
+@pytest.mark.parametrize('with_tenant', [False, True])
 @pytest.mark.parametrize('decision', ['approve', 'reject'])
 async def test_native_review_event_carries_wait_identity_and_resumes_same_job(
-    runtime, decision
+    runtime, decision, with_tenant
 ):
     pool, dispatcher, scope = runtime
+    if not with_tenant:
+        scope = {**scope, 'tenant_id': None}
     data, member, _ = await seed_wait(pool, scope)
     router, row, review_binding = await review_delivery(
         pool, dispatcher, scope, data, member
@@ -336,7 +359,24 @@ async def test_native_review_event_carries_wait_identity_and_resumes_same_job(
         str(request),
     )
     assert event['data']['suspension_id'] == data['suspension_id']
-    assert event['data']['generation'] == 1
+    assert 'generation' not in event['data']
+    if decision == 'approve':
+        from marie.events.review import approved_input
+
+        approval = (
+            str(request),
+            scope['organization_id'],
+            scope['tenant_id'],
+            None,
+            review_binding,
+            data['document_id'],
+            data['document_revision'],
+            event['source'],
+        )
+        async with pool.acquire() as conn, conn.transaction():
+            assert await approved_input(conn, approval) == data
+            with pytest.raises(TargetRejected):
+                await approved_input(conn, (*approval[:-1], 'urn:foreign:review'))
     while await router.match_pending():
         pass
     resumed = await router.claim()
@@ -383,12 +423,11 @@ async def resume_delivery(
     await dispatcher.provision(alias, spec, **scope)
     event = event or {
         'specversion': '1.0',
-        'source': 'urn:test:external',
+        'source': f"urn:test:external:{scope['organization_id']}",
         'type': 'test.ready',
         'id': str(uuid4()),
         'data': {
             'suspension_id': data['suspension_id'],
-            'generation': data['generation'],
         },
     }
     router = EventRouter(pool, dispatcher)
@@ -409,7 +448,7 @@ async def resume_delivery(
         },
     )
     async with pool.acquire() as conn:
-        await emit(
+        await publish_organization(
             conn,
             **scope,
             source=event['source'],
@@ -425,20 +464,20 @@ async def resume_delivery(
 
 
 @pytest.mark.parametrize(
-    'violation', ['summary', 'generation', 'foreign_scope', 'expired']
+    'violation', ['summary', 'stale_wait', 'foreign_scope', 'expired']
 )
 async def test_review_rejects_unpersisted_or_stale_proposals(runtime, violation):
     pool, dispatcher, scope = runtime
     data, member, _ = await seed_wait(pool, scope)
     if violation == 'summary':
         data['summary'] = 'Unpersisted instructions'
-    elif violation == 'generation':
-        data['generation'] = 2
+    elif violation == 'stale_wait':
+        data['suspension_id'] = str(uuid4())
     elif violation == 'foreign_scope':
         await pool.execute(
-            'UPDATE marie_scheduler.job_suspension SET workspace_id=%s WHERE id=%s',
+            """UPDATE marie_scheduler.job SET data=jsonb_set(data,'{hitl_scope,organization_id}',to_jsonb(%s::uuid)) WHERE id=%s""",
             uuid4(),
-            data['suspension_id'],
+            data['job_id'],
         )
     else:
         await pool.execute(
@@ -496,8 +535,8 @@ async def test_external_event_resumes_without_retry_and_preserves_cleanup_gate(r
     [
         'queue',
         'fabric',
-        'generation',
-        'workspace',
+        'stale_wait',
+        'organization',
         'cancelled',
         'expired',
         'human_bypass',
@@ -530,8 +569,14 @@ async def test_resume_rejects_wrong_execution_scope_and_unrecorded_approval(
                 'generation': 1,
             },
         }
-    if violation == 'generation':
-        data['generation'] = 2
+    if violation == 'stale_wait':
+        event = {
+            'specversion': '1.0',
+            'type': 'test.ready',
+            'id': str(uuid4()),
+            'source': f"urn:test:external:{scope['organization_id']}",
+            'data': {'suspension_id': str(uuid4())},
+        }
     row = await resume_delivery(
         pool,
         dispatcher,
@@ -546,11 +591,11 @@ async def test_resume_rejects_wrong_execution_scope_and_unrecorded_approval(
             "UPDATE marie_scheduler.job SET data=jsonb_set(data,'{metadata,fabric_group_id}','\"other\"') WHERE id=%s",
             data['job_id'],
         )
-    elif violation == 'workspace':
+    elif violation == 'organization':
         await pool.execute(
-            'UPDATE marie_scheduler.job_suspension SET workspace_id=%s WHERE id=%s',
+            """UPDATE marie_scheduler.job SET data=jsonb_set(data,'{hitl_scope,organization_id}',to_jsonb(%s::uuid)) WHERE id=%s""",
             uuid4(),
-            data['suspension_id'],
+            data['job_id'],
         )
     elif violation == 'cancelled':
         await pool.execute(
@@ -655,10 +700,22 @@ async def test_numbered_migration_replay_preserves_resume_targets(runtime):
     assert target['type'] == 'resume'
 
 
-async def test_replayed_old_native_migration_cannot_remove_suspension_identity(runtime):
+@pytest.mark.parametrize('tenant_context', [True, False])
+async def test_replayed_old_native_migration_cannot_remove_suspension_identity(
+    runtime, tenant_context
+):
     pool, dispatcher, scope = runtime
-    data, member, _ = await seed_wait(pool, scope)
-    router, row, _ = await review_delivery(pool, dispatcher, scope, data, member)
+    data, member, _ = await seed_wait(pool, scope, legacy=True)
+    org, original_tenant = scope['organization_id'], scope['tenant_id']
+    occurrence = scope if tenant_context else {**scope, 'tenant_id': None}
+    router, row, _ = await review_delivery(
+        pool,
+        dispatcher,
+        occurrence,
+        data,
+        member,
+        source=f'urn:marie:suspension:{org}:{original_tenant}',
+    )
     await router.deliver(row)
     await pool.execute(
         (SCHEMA / '116_native_review_completion.sql')
@@ -682,6 +739,7 @@ async def test_replayed_old_native_migration_cannot_remove_suspension_identity(r
         )
         assert event['data']['suspension_id'] == data['suspension_id']
         assert event['data']['generation'] == 1
+        assert event['source'] == f'urn:marie:review:{org}:{original_tenant}'
     finally:
         await pool.execute(
             (SCHEMA / '120_suspended_review_completion.sql')

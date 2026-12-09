@@ -16,6 +16,8 @@ _ALLOWED_CONFIG_KEYS = frozenset(
         'desired_state_max_pending',
         'desired_state_worker_count',
         'dispatch_confirmation_max_in_flight',
+        'event_bus_archive',
+        'event_bus_enabled',
         'gateway_instance_id',
         'hostname',
         'job_event_queue_size',

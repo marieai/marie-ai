@@ -76,12 +76,19 @@ async def test_purge_removes_terminal_suspension_history() -> None:
         )
 
 
-async def test_preflight_rejects_incomplete_suspension_schema() -> None:
+@pytest.mark.parametrize(
+    'change',
+    [
+        'DROP TABLE marie_scheduler.job_tool_effect',
+        'ALTER TABLE marie_scheduler.job_suspension DROP COLUMN legacy_checkpoint_context',
+    ],
+)
+async def test_preflight_rejects_incomplete_suspension_schema(change: str) -> None:
     from marie.excepts import RuntimeFailToStart
 
     async with owned_database() as (repo, conn, _):
         await repo.validate_durable_scheduler_schema()
-        await conn.execute('DROP TABLE marie_scheduler.job_tool_effect')
+        await conn.execute(change)
         with pytest.raises(RuntimeFailToStart, match='suspension'):
             await repo.validate_durable_scheduler_schema()
 
@@ -127,3 +134,71 @@ async def test_expired_wait_cancels_pending_dag_jobs_and_can_be_purged() -> None
         assert not await conn.fetchval(
             'SELECT true FROM marie_scheduler.job_suspension WHERE id=%s', wait['id']
         )
+
+
+async def test_upgrade_reconnects_only_live_legacy_checkpoint_and_is_repeatable() -> (
+    None
+):
+    from uuid import uuid4
+
+    from tests.integration.scheduler.test_durable_suspension import wake
+
+    async with owned_database() as (repo, conn, _):
+        job, _, _, attempt, scope = await seed_active(repo, conn)
+        store = SuspensionStore(repo._pool)
+        wait = await store.suspend(**request(job, attempt))
+        await store.confirm_cleanup(wait['id'], run_attempt_id=str(attempt))
+        second_job, _, _, old_attempt, _ = await seed_active(repo, conn)
+        old_wait = await store.suspend(**request(second_job, old_attempt))
+        await store.confirm_cleanup(old_wait['id'], run_attempt_id=str(old_attempt))
+        await conn.execute('SELECT marie_scheduler.reset_job(%s)', second_job)
+
+        # Recreate the column layout and retained values of the previous release.
+        workspace = uuid4()
+        await conn.execute(
+            """
+            DROP TRIGGER durable_suspension_invalidation ON marie_scheduler.job;
+            ALTER TABLE marie_scheduler.job DROP COLUMN current_suspension_id,
+                ADD COLUMN suspension_generation integer NOT NULL DEFAULT 0;
+            ALTER TABLE marie_scheduler.job_suspension DROP COLUMN legacy_checkpoint_context,
+                DROP CONSTRAINT job_suspension_organization_id_fkey,
+                ADD COLUMN tenant_id uuid, ADD COLUMN workspace_id uuid, ADD COLUMN generation integer;
+            UPDATE marie_scheduler.job SET suspension_generation=1 WHERE id IN
+                (SELECT job_id FROM marie_scheduler.job_suspension);
+            UPDATE marie_scheduler.job_suspension s SET generation=1,
+                tenant_id=(j.data#>>'{hitl_scope,tenant_id}')::uuid
+                FROM marie_scheduler.job j WHERE j.id=s.job_id;
+            ALTER TABLE marie_scheduler.job_suspension
+                ALTER COLUMN generation SET NOT NULL, ALTER COLUMN tenant_id SET NOT NULL,
+                ADD UNIQUE(job_id,generation),
+                ADD FOREIGN KEY(tenant_id,organization_id) REFERENCES marie_runtime.tenant(id,organization_id);
+        """
+        )
+        await conn.execute(
+            'UPDATE marie_scheduler.job_suspension SET workspace_id=%s WHERE id=%s',
+            workspace,
+            wait['id'],
+        )
+        await repo.create_tables()
+        await repo.create_tables()
+        records = await conn.fetch(
+            'SELECT id::text,current_suspension_id::text FROM marie_scheduler.job WHERE id=ANY(%s::uuid[])',
+            [job, second_job],
+        )
+        assert dict(records) == {job: wait['id'], second_job: None}
+        await store.resume(
+            wait['id'], event=wake(), organization_id=scope['organization_id']
+        )
+        current = await activate(conn, job)
+        record, sealed = await store.load(
+            wait['id'],
+            organization_id=scope['organization_id'],
+            run_owner='owner',
+            run_attempt_id=str(current),
+        )
+        assert sealed == b'encrypted-native-session'
+        assert record['legacy_checkpoint_context'] == {
+            'generation': 1,
+            'tenant_id': scope['tenant_id'],
+            'workspace_id': str(workspace),
+        }

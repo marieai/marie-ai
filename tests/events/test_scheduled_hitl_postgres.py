@@ -54,7 +54,8 @@ def review_db(event_database):
             "UPDATE marie_scheduler.job SET state='cancelled' WHERE id=%s", (core_job,)
         )
         conn.execute("DELETE FROM marie_scheduler.job WHERE id=%s", (core_job,))
-        conn.execute("""
+        conn.execute(
+            """
             CREATE SCHEMA marie_studio;
             CREATE TYPE marie_studio.hitl_request_type AS ENUM ('approval','correction','annotation','review','escalation');
             CREATE TYPE marie_studio.hitl_request_status AS ENUM ('pending','in_review','completed','auto_approved','timeout','escalated','cancelled');
@@ -70,7 +71,8 @@ def review_db(event_database):
             CREATE TABLE marie_studio.hitl_response (
                 id bigserial PRIMARY KEY, request_id uuid REFERENCES marie_studio.hitl_request(id), user_id uuid, decision text, corrected_data jsonb,
                 selected_options text[] DEFAULT '{}', created_at timestamptz DEFAULT now());
-        """)
+        """
+        )
     yield dsn, org, tenant
 
 
@@ -89,7 +91,9 @@ def schedule(conn, org, tenant, definition):
     job, dag, attempt = uuid4(), uuid4(), uuid4()
     spec = definition.model_dump(mode="json")
     route = hitl_route(definition.method)
-    scope = {'organization_id': str(org), 'tenant_id': str(tenant)}
+    scope = {'organization_id': str(org)}
+    if tenant is not None:
+        scope['tenant_id'] = str(tenant)
     data = {'hitl_scope': scope, 'metadata': {'on': route, 'op_params': {'hitl': spec}}}
     conn.execute(
         """INSERT INTO marie_scheduler.job(id,name,dag_id,state,run_attempt_id,run_owner,run_lease_expires_at,data)
@@ -116,6 +120,7 @@ def schedule(conn, org, tenant, definition):
     "action",
     [
         "approve",
+        "organization_approve",
         "reject",
         "correction",
         "choice",
@@ -174,7 +179,9 @@ async def test_studio_response_unlocks_only_authenticated_current_job(
             "INSERT INTO marie_studio.organization_membership VALUES (%s,%s,'member','active')",
             (org, reviewer),
         )
-        args = schedule(conn, org, tenant, definition)
+        args = schedule(
+            conn, org, None if action == 'organization_approve' else tenant, definition
+        )
         attempts = [
             asyncio.create_task(route(docs=DocList[TextDoc](), parameters=args))
             for _ in range(2)
@@ -212,8 +219,18 @@ async def test_studio_response_unlocks_only_authenticated_current_job(
             if corrected:
                 response['corrected_data'] = corrected
                 assert context['original']['field'] == 'old'
-            with conn.transaction():
-                conn.execute(
+            async with await psycopg.AsyncConnection.connect(dsn) as studio:
+                if action == 'revoked':
+                    await studio.execute(
+                        "UPDATE marie_studio.organization_membership SET status='disabled' WHERE user_id=%s",
+                        (reviewer,),
+                    )
+                if action == 'stale':
+                    await studio.execute(
+                        "UPDATE marie_scheduler.job SET run_lease_expires_at=now() WHERE id=%s",
+                        (args['job_id'],),
+                    )
+                await studio.execute(
                     "INSERT INTO marie_studio.hitl_response(request_id,user_id,decision,corrected_data,selected_options) VALUES(%s,%s,%s,%s,%s)",
                     (
                         review_id,
@@ -223,22 +240,12 @@ async def test_studio_response_unlocks_only_authenticated_current_job(
                         options,
                     ),
                 )
-                conn.execute(
+                await studio.execute(
                     "UPDATE marie_studio.hitl_request SET status='completed',responded_by=%s,response_data=%s,responded_at=now() WHERE id=%s",
                     (responder, Jsonb(response), review_id),
                 )
-                if action == 'revoked':
-                    conn.execute(
-                        "UPDATE marie_studio.organization_membership SET status='disabled' WHERE user_id=%s",
-                        (reviewer,),
-                    )
-                if action == 'stale':
-                    conn.execute(
-                        "UPDATE marie_scheduler.job SET run_lease_expires_at=now() WHERE id=%s",
-                        (args['job_id'],),
-                    )
             results = await asyncio.gather(*attempts, return_exceptions=True)
-            if action in ('approve', 'correction', 'choice'):
+            if action in ('approve', 'organization_approve', 'correction', 'choice'):
                 assert results[0] == results[1]
                 output = results[0]['job_output']
                 assert output['review_id'] == str(review_id)

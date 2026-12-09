@@ -40,7 +40,7 @@ def approval(job: str, attempt: object, scope: dict) -> tuple[dict, dict]:
     args = request(job, attempt)
     event = wake()
     event.update(
-        source=f'urn:marie:review:{scope["organization_id"]}:{scope["tenant_id"]}',
+        source=f'urn:marie:review:{scope["organization_id"]}',
         type='ai.marie.review.completed.v1',
     )
     event['data'] = {'decision': 'approve'}

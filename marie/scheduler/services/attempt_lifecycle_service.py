@@ -153,7 +153,7 @@ class AttemptLifecycleService:
             work_item,
             receipt["run_owner"],
             receipt["run_attempt_id"],
-            {"job_suspension": {key: receipt[key] for key in ("id", "generation")}},
+            {"job_suspension": {"id": receipt["id"]}},
         )
 
     async def _suspend(
@@ -181,11 +181,12 @@ class AttemptLifecycleService:
                 job_id=job_id,
                 run_owner=run_owner,
                 run_attempt_id=run_attempt_id,
-                generation=marker["generation"],
             )
             if current is None:
                 return False
-            if current["state"] in (WorkState.SUSPENDED.value, WorkState.CREATED.value):
+            if current["current_suspension_id"] == marker["id"] and current[
+                "state"
+            ] in (WorkState.SUSPENDED.value, WorkState.CREATED.value):
                 changed = await self.frontier.on_job_suspended(job_id, run_attempt_id)
                 if changed:
                     resident = self.frontier.jobs_by_id[job_id]

@@ -11,7 +11,7 @@ from psycopg.rows import tuple_row
 
 from marie.auth.api_key_manager import APIKeyManager
 from marie.events.manage_access import set_grant
-from marie.events.publish import publish_tenant
+from marie.events.publish import publish_organization, publish_tenant
 from marie.events.routing import EventRouter
 from marie.events.targets import SchedulerTargetDispatcher
 from marie.messaging.grpc_event_broker import GrpcEventBroker
@@ -26,10 +26,11 @@ from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 from tests.events.studio_identity import install_studio_identity, seed_studio_key
 
 
+@pytest.mark.parametrize('organization_subscription', [False, True])
 async def test_committed_notifications_reach_only_authorized_streams(
-    event_database, monkeypatch
+    event_database, monkeypatch, organization_subscription
 ):
-    dsn, org, tenant = event_database
+    dsn, _, _ = event_database
     cfg = conninfo_to_dict(dsn)
     config = dict(
         hostname=cfg['host'],
@@ -38,7 +39,16 @@ async def test_committed_notifications_reach_only_authorized_streams(
         username=cfg['user'],
         password='',
     )
+    org, tenant = uuid4(), uuid4()
     with psycopg.connect(dsn) as conn:
+        conn.execute(
+            "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES (%s,'Org',%s,%s)",
+            (org, str(org), org),
+        )
+        conn.execute(
+            "INSERT INTO marie_runtime.tenant(id,name,slug,organization_id) VALUES (%s,'Tenant',%s,%s)",
+            (tenant, str(tenant), org),
+        )
         install_studio_identity(conn)
         token, key_id, _ = seed_studio_key(conn, org)
         set_grant(conn, uuid4(), key_id, tenant, scopes=['events:read'])
@@ -71,15 +81,16 @@ async def test_committed_notifications_reach_only_authorized_streams(
         gateway.event_router = router
         gateway.gateway_instance_id = 'gateway-east'
         await gateway._configure_platform_subscriptions()
+        owner_tenant = None if organization_subscription else tenant
         await dispatch.provision(
             'stream',
             {'type': 'messaging', 'transport': 'grpc_stream'},
             organization_id=org,
-            tenant_id=tenant,
+            tenant_id=owner_tenant,
         )
         await router.save_rule(
             org,
-            tenant,
+            owner_tenant,
             {
                 'name': 'tenant-stream',
                 'pattern': {},
@@ -108,22 +119,32 @@ async def test_committed_notifications_reach_only_authorized_streams(
                 conn,
                 organization_id=org,
                 tenant_id=tenant,
-                source='/scheduler',
+                source=f'/scheduler/{org}',
                 id='job-1',
                 type='job.completed',
                 data={'job_id': 'job-1'},
             )
+            if organization_subscription:
+                await publish_organization(
+                    conn,
+                    organization_id=org,
+                    source=f'/scheduler/{org}',
+                    id='administrative',
+                    type='organization.activity',
+                    data={'tenant_id': str(tenant)},
+                )
         assert all(queue.empty() for queue in queues.values())
         while await router.match_pending():
             pass
-        for _ in range(2):
+        for _ in range(3 if organization_subscription else 2):
             row = await router.claim()
             assert row
             await router.deliver(row)
         platform_msg = await asyncio.wait_for(queues['east'].get(), 3)
         tenant_msg = await asyncio.wait_for(queues['tenant'].get(), 3)
         assert tenant_msg.event.timestamp == await pool.fetchval(
-            "SELECT floor(extract(epoch from created_at)*1000)::bigint FROM marie_scheduler.event_delivery WHERE scope='TENANT'"
+            "SELECT floor(extract(epoch from created_at)*1000)::bigint FROM marie_scheduler.event_delivery WHERE scope='TENANT' AND organization_id=$1",
+            org,
         )
         assert (platform_msg.event.event, platform_msg.topic) == (
             'gateway.capacity.exhausted',

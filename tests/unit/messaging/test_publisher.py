@@ -13,7 +13,7 @@ async def test_job_event_uses_explicit_owner_stable_identity_and_bounded_data(
     conn, job = object(), str(uuid4())
     owner = JobEventScope(uuid4(), uuid4(), uuid4())
     notify = AsyncMock()
-    monkeypatch.setattr('marie.messaging.publisher.publish_tenant', notify)
+    monkeypatch.setattr('marie.messaging.publisher.publish_organization', notify)
     await publish_job_event(conn, owner, job, 'extract', 'started', 4)
     await publish_job_event(conn, owner, job, 'extract', 'started', 4)
     assert notify.await_args_list[0] == notify.await_args_list[1]
@@ -67,7 +67,7 @@ async def test_direct_document_request_reports_execution_in_credential_scope(
         AsyncMock(return_value=({}, AssetKeyDoc(asset_key='test'))),
     )
     publish = AsyncMock()
-    monkeypatch.setattr('marie.messaging.publisher.publish_tenant', publish)
+    monkeypatch.setattr('marie.messaging.publisher.publish_organization', publish)
     result = await rest.handle_request(
         token, 'extract', request, object(), handler, '/extract'
     )

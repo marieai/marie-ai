@@ -58,7 +58,7 @@ from marie.storage.submission.types import SubmissionDocument
 from marie.utils.scheduler_trace import scheduler_trace
 
 DEFAULT_SCHEMA = "marie_scheduler"
-SCHEDULER_SCHEMA_VERSION = 121
+SCHEDULER_SCHEMA_VERSION = 122
 
 _WORK_INFO_COLUMNS = (
     "id, name, priority, state, retry_limit, start_after, "
@@ -4042,7 +4042,15 @@ class AsyncJobRepository:
                 f"{schema} durable suspension tables are missing",
             ),
             (
-                "SELECT count(*)=3 FROM information_schema.columns WHERE table_schema=%s AND table_name='job' AND column_name IN ('session_id','suspension_generation','continuation_pending')",
+                """SELECT count(*) FILTER (WHERE column_name='organization_id' AND udt_name='uuid')=1
+                       AND count(*) FILTER (WHERE column_name='legacy_checkpoint_context' AND udt_name='jsonb')=1
+                       AND count(*) FILTER (WHERE column_name IN ('tenant_id','workspace_id','generation'))=0
+                   FROM information_schema.columns WHERE table_schema=%s AND table_name='job_suspension'""",
+                (schema,),
+                f"{schema} durable suspension ownership migration is incomplete",
+            ),
+            (
+                "SELECT count(*)=3 FROM information_schema.columns WHERE table_schema=%s AND table_name='job' AND column_name IN ('session_id','current_suspension_id','continuation_pending')",
                 (schema,),
                 f"{schema} durable suspension job identity is incomplete",
             ),

@@ -109,18 +109,20 @@ def get_job_attempt(
 
 def validate_job_suspension(value: Any) -> dict[str, Any]:
     """Validate the public reference to an already persisted suspension."""
-    if not isinstance(value, dict) or set(value) != {"id", "generation"}:
-        raise ValueError("job_suspension must contain only id and generation")
+    if not isinstance(value, dict) or set(value) not in ({"id"}, {"id", "generation"}):
+        raise ValueError("job_suspension must contain a suspension UUID")
     if not isinstance(value["id"], str):
         raise ValueError("job_suspension id must be a UUID string")
     try:
         identifier = str(UUID(value["id"]))
     except ValueError as exc:
         raise ValueError("job_suspension id must be a UUID string") from exc
-    generation = value["generation"]
-    if type(generation) is not int or generation <= 0:
+    # Old persisted job status can still carry the numeric marker.
+    if "generation" in value and (
+        type(value["generation"]) is not int or value["generation"] <= 0
+    ):
         raise ValueError("job_suspension generation must be a positive integer")
-    return {"id": identifier, "generation": generation}
+    return {"id": identifier}
 
 
 def validate_job_output(value: Any) -> dict:

@@ -16,7 +16,7 @@ BEGIN
       AND NOT EXISTS (
           SELECT 1 FROM {schema}.job j
           WHERE j.dag_id = d.id AND j.state = 'suspended'
-            AND j.suspension_generation > 0
+            AND j.current_suspension_id IS NOT NULL
       );
     GET DIAGNOSTICS dag_count = ROW_COUNT;
 
@@ -26,7 +26,7 @@ BEGIN
         state = 'created',
         started_on = NULL,
         completed_on = NULL
-    WHERE state = 'suspended' AND suspension_generation = 0;
+    WHERE state = 'suspended' AND current_suspension_id IS NULL;
     GET DIAGNOSTICS job_count = ROW_COUNT;
 
     RAISE NOTICE 'Unsuspended % DAG(s) and % job(s) and reset them to created state.', dag_count, job_count;

@@ -23,7 +23,7 @@ from marie.executor.agent.firecracker import (
     bounded_text,
     release_lease,
 )
-from marie.scheduler.suspension import SuspensionStore
+from marie.scheduler.suspension import SuspensionStore, suspension_id_for_attempt
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 
 INVOICE_FIELDS = frozenset(
@@ -189,17 +189,16 @@ class DurableFirecrackerExecution(FirecrackerExecution):
             bytes.fromhex(params['input_sha256'])
         except ValueError:
             raise ValueError('Invalid admitted invoice digest') from None
-        scope = {
-            key: job['data']['hitl_scope'].get(key)
-            for key in ('organization_id', 'tenant_id', 'workspace_id')
-        }
-        tenant_binding = canonical(scope).decode()
+        organization_id = job['data']['hitl_scope']['organization_id']
         session_binding = f"{job_id}:{job['session_id']}"
         previous = None
         approved = False
         if prior is not None:
             prior, ciphertext = await store.load(
-                prior['id'], run_owner=owner, run_attempt_id=attempt, **scope
+                prior['id'],
+                run_owner=owner,
+                run_attempt_id=attempt,
+                organization_id=organization_id,
             )
             pending = prior['interrupt']
             if (
@@ -215,20 +214,38 @@ class DurableFirecrackerExecution(FirecrackerExecution):
                 raise ValueError(
                     'Continuation conflicts with its reviewed input or profile'
                 )
-            previous = codec.restore(
-                ciphertext,
-                tenant_binding,
-                session_binding,
-                params['input_sha256'],
-                self.config.profile_digest,
-                generation=prior['generation'],
-                binding=(
-                    pending['checkpoint_digest'],
-                    pending['interrupt_id'],
-                    pending['tool_use_id'],
-                    pending['arguments']['note'],
-                ),
+            binding = (
+                pending['checkpoint_digest'],
+                pending['interrupt_id'],
+                pending['tool_use_id'],
+                pending['arguments']['note'],
             )
+            legacy = prior.get('legacy_checkpoint_context')
+            if legacy is None:
+                previous = codec.restore(
+                    ciphertext,
+                    organization_id,
+                    session_binding,
+                    params['input_sha256'],
+                    self.config.profile_digest,
+                    suspension_id=prior['id'],
+                    binding=binding,
+                )
+            else:
+                original_scope = {
+                    'organization_id': organization_id,
+                    'tenant_id': legacy['tenant_id'],
+                    'workspace_id': legacy['workspace_id'],
+                }
+                previous = codec.restore_legacy(
+                    ciphertext,
+                    canonical(original_scope).decode(),
+                    session_binding,
+                    params['input_sha256'],
+                    self.config.profile_digest,
+                    generation=legacy['generation'],
+                    binding=binding,
+                )
             approved = prior['resume_event']['data']['decision'] == 'approve'
         runner = SupervisorClient(
             self.config.supervisor_socket,
@@ -261,7 +278,7 @@ class DurableFirecrackerExecution(FirecrackerExecution):
                         approved,
                         store,
                         parameters,
-                        scope,
+                        organization_id,
                     )
                 if 'text' in outcome:
                     return {
@@ -271,14 +288,13 @@ class DurableFirecrackerExecution(FirecrackerExecution):
                         }
                     }
                 snapshot = outcome['snapshot']
-                generation = job['suspension_generation'] + 1
                 proposal = codec.freeze(
                     snapshot,
-                    tenant=tenant_binding,
+                    organization_id=organization_id,
                     job=session_binding,
                     input_digest=params['input_sha256'],
                     profile=self.config.profile_digest,
-                    generation=generation,
+                    suspension_id=suspension_id_for_attempt(attempt),
                     previous_snapshot=previous,
                 )
                 if (
@@ -322,9 +338,7 @@ class DurableFirecrackerExecution(FirecrackerExecution):
                             reason='human_approval',
                             checkpoint=proposal.checkpoint,
                             wait_pattern={
-                                'source': [
-                                    f"urn:marie:review:{scope['organization_id']}:{scope['tenant_id']}"
-                                ],
+                                'source': [f'urn:marie:review:{organization_id}'],
                                 'type': ['ai.marie.review.completed.v1'],
                             },
                             interrupt={
@@ -351,7 +365,6 @@ class DurableFirecrackerExecution(FirecrackerExecution):
                     return {
                         'job_suspension': {
                             'id': wait['id'],
-                            'generation': wait['generation'],
                         }
                     }
 
@@ -371,7 +384,7 @@ class DurableFirecrackerExecution(FirecrackerExecution):
         approved: bool,
         store: SuspensionStore,
         parameters: dict,
-        scope: dict,
+        organization_id: str,
     ) -> tuple[dict, list[dict], dict | None]:
         from marie_workflow_examples.invoice.checkpoint import canonical
 
@@ -437,7 +450,7 @@ class DurableFirecrackerExecution(FirecrackerExecution):
                     run_owner=parameters['run_owner'],
                     run_attempt_id=parameters['run_attempt_id'],
                     **body,
-                    **scope,
+                    organization_id=organization_id,
                 )
                 if current_effect not in effects:
                     effects.append(current_effect)

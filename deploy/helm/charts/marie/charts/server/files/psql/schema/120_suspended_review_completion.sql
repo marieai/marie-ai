@@ -28,6 +28,7 @@ DECLARE
     depth integer;
     org uuid;
     tenant uuid;
+    source_tenant uuid;
     workspace uuid;
     uri text;
     digest bytea;
@@ -44,7 +45,8 @@ BEGIN
     IF workspace = '00000000-0000-0000-0000-000000000000' THEN
         RAISE EXCEPTION 'Workspace binding must be non-nil' USING ERRCODE='42501';
     END IF;
-    uri := 'urn:marie:review:' || org::text || ':' || tenant::text;
+    uri := decision->>'completion_source';
+    source_tenant := NULLIF(split_part(uri,':',5),'')::uuid;
     event := jsonb_build_object(
         'specversion','1.0','type','ai.marie.review.completed.v1','id',NEW.id::text,
         'source',uri,
@@ -56,29 +58,33 @@ BEGIN
     );
     IF decision->'data' ? 'suspension_id' THEN
         event := jsonb_set(event, '{data}', event->'data' || jsonb_build_object(
-            'suspension_id',decision#>'{data,suspension_id}',
-            'generation',decision#>'{data,generation}'));
+            'suspension_id',decision#>'{data,suspension_id}'));
+        IF decision->'data' ? 'generation' THEN
+            event := jsonb_set(event,'{data,generation}',decision#>'{data,generation}');
+        END IF;
     END IF;
     -- Match the tenant publisher's top-level null normalization.
     SELECT jsonb_object_agg(key,value) INTO event FROM jsonb_each(event) WHERE value <> 'null'::jsonb;
     -- The review already belongs to an admitted delivery. Record its decision
     -- under the rule gate even during suspension; claims require an active tenant.
     PERFORM pg_advisory_xact_lock_shared(hashtextextended('event-rule:' || org::text,0));
-    PERFORM 1 FROM marie_runtime.tenant t WHERE t.organization_id=org AND t.id=tenant
-        AND t.status IN ('active','suspended') FOR SHARE;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'Review tenant owner unavailable' USING ERRCODE='42501';
+    IF tenant IS NOT NULL THEN
+        PERFORM 1 FROM marie_runtime.tenant t WHERE t.organization_id=org AND t.id=tenant
+            AND t.status IN ('active','suspended') FOR SHARE;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Review tenant unavailable' USING ERRCODE='42501';
+        END IF;
     END IF;
     INSERT INTO {schema}.event_bus_source(source_digest,source,organization_id,tenant_id)
-        VALUES (sha256(convert_to(uri,'UTF8')),uri,org,tenant) ON CONFLICT (source_digest) DO NOTHING;
+        VALUES (sha256(convert_to(uri,'UTF8')),uri,org,source_tenant) ON CONFLICT (source_digest) DO NOTHING;
     IF NOT EXISTS (SELECT FROM {schema}.event_bus_source s WHERE s.source_digest=sha256(convert_to(uri,'UTF8'))
-        AND s.source=(uri COLLATE "C") AND s.organization_id=org AND s.tenant_id=tenant
+        AND s.source=(uri COLLATE "C") AND s.organization_id=org AND s.tenant_id IS NOT DISTINCT FROM source_tenant
         AND s.producer_kind='unclassified') THEN
         RAISE EXCEPTION 'Review source is bound to another owner or producer' USING ERRCODE='42501';
     END IF;
     digest := sha256(convert_to(uri,'UTF8') || decode('00','hex') || convert_to(NEW.id::text,'UTF8'));
     SELECT r.* INTO receipt FROM {schema}.event_bus_receipt r
-        WHERE r.bus='default' AND r.organization_id=org AND r.tenant_id=tenant AND r.identity_digest=digest;
+        WHERE r.bus='default' AND r.organization_id=org AND r.tenant_id IS NOT DISTINCT FROM tenant AND r.identity_digest=digest;
     IF FOUND THEN
         SELECT e.payload INTO STRICT original FROM {schema}.event_bus_lookup(org,tenant,receipt.event_id) e;
         -- Early review receipts omitted the binding. Preserve their original

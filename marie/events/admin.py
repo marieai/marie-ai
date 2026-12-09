@@ -93,7 +93,7 @@ async def _run(options: argparse.Namespace) -> dict | list:
             }
         enabled = options.action == 'enable'
         if not await set_source_enabled(conn, options.id, enabled, **owner):
-            raise LookupError('Source registration not found for this tenant')
+            raise LookupError('Source registration not found')
         return {'id': str(options.id), 'enabled': enabled}
 
 
@@ -101,7 +101,11 @@ def main() -> None:
     """Manage registrations using PostgreSQL's standard connection settings."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--organization-id', required=True, type=UUID)
-    parser.add_argument('--tenant-id', required=True, type=UUID)
+    parser.add_argument(
+        '--tenant-id',
+        type=UUID,
+        help='Restrict use to this tenant for compatibility with private registrations',
+    )
     resources = parser.add_subparsers(dest='resource', required=True)
     for resource in ('target', 'source'):
         actions = resources.add_parser(resource).add_subparsers(
@@ -110,7 +114,11 @@ def main() -> None:
         for action in ('put', 'list', 'enable', 'disable'):
             command = actions.add_parser(action)
             if resource == 'target' or action == 'put':
-                command.add_argument('--workspace-id', type=UUID)
+                command.add_argument(
+                    '--workspace-id',
+                    type=UUID,
+                    help='Select a historical workspace-restricted registration',
+                )
             if action == 'put':
                 command.add_argument('alias')
                 command.add_argument('spec', help='JSON file path, or - for stdin')
@@ -126,7 +134,9 @@ def main() -> None:
                     command.add_argument('id', type=UUID)
             if resource == 'source' and action in {'list', 'put'}:
                 command.add_argument(
-                    '--kind', choices=('workflow', 'webhook'), required=action == 'put'
+                    '--kind',
+                    choices=('external', 'workflow', 'webhook'),
+                    required=action == 'put',
                 )
     try:
         result = asyncio.run(_run(parser.parse_args()))

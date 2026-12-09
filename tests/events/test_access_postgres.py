@@ -232,3 +232,28 @@ async def test_resolver_works_with_read_only_credentials(access_db):
             (hashlib.sha256(token.encode()).hexdigest(), 'events:read'),
         ).fetchone()[0]
         assert result['principal_id'] == str(principal)
+
+
+async def test_database_grant_refuses_scheduler_org_source(access_db):
+    from psycopg.types.json import Jsonb
+
+    _, dsn, org, tenant = access_db
+    with psycopg.connect(dsn) as c:
+        _, key, _ = seed_studio_key(c, org)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            c.execute(
+                "SELECT marie_runtime.put_event_access_grant(NULL,%s,%s,NULL,NULL,ARRAY['events:emit'],%s)",
+                (
+                    tenant,
+                    key,
+                    Jsonb(
+                        [
+                            dict(
+                                source=f'urn:marie:job:{org}',
+                                subtree=False,
+                                origin=None,
+                            )
+                        ]
+                    ),
+                ),
+            )

@@ -221,13 +221,13 @@ async def _serve(settings: dict) -> None:
                 job,
             )
             await pool.execute(
-                'INSERT INTO public.ha_dispatch(job_id,dag_id,attempt_id,gateway,pid,generation,endpoint) VALUES(%s,%s,%s,%s,%s,%s,%s)',
+                'INSERT INTO public.ha_dispatch(job_id,dag_id,attempt_id,gateway,pid,suspension_id,endpoint) VALUES(%s,%s,%s,%s,%s,%s,%s)',
                 job,
                 row['dag_id'],
                 info.run_attempt_id,
                 name,
                 os.getpid(),
-                row['suspension_generation'],
+                row['current_suspension_id'],
                 info.entrypoint,
             )
             await self.publish(job, info, JobStatus.RUNNING)
@@ -235,7 +235,7 @@ async def _serve(settings: dict) -> None:
                 await asyncio.sleep(0.025)
             await asyncio.sleep(0.01)
             if info.entrypoint == 'ha://wait':
-                if row['suspension_generation'] == 0:
+                if row['current_suspension_id'] is None:
                     wait = await SuspensionStore(pool).suspend(
                         job_id=job,
                         run_owner=info.run_owner,
@@ -262,7 +262,6 @@ async def _serve(settings: dict) -> None:
                         {
                             'job_suspension': {
                                 'id': wait['id'],
-                                'generation': wait['generation'],
                             }
                         },
                     )

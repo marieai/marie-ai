@@ -1,16 +1,16 @@
 # Register event targets and workflow sources
 
-Operators register executable targets and native workflow sources in `marie_runtime`. A subscription references a target by alias. On save, the gateway resolves the alias in the authorized organization, tenant and optional workspace and pins the registration ID and configuration digest. A changed executable definition requires a new rule revision. Use a distinct alias to support two definitions concurrently.
+An organization registers each event source and destination once in `marie_runtime`. An organization subscription references its destination by alias. On save, the gateway resolves the alias within the organization and pins the registration ID and configuration digest. Events can carry an authenticated tenant, and a subscription can explicitly filter for that tenant. A changed executable definition requires a new rule revision. Use a distinct alias to support two definitions concurrently.
 
-Active organization owners and administrators can create tenant log destinations, HTTPS destinations and incoming webhooks in Studio at `/automation/event-subscriptions`. Use the trusted operator CLI for scheduler jobs, DAGs, agents, human reviews, gRPC methods and named-node workflow publication. [Studio access and issuer setup](event-bus.md#enable-the-shared-deployment)
+Active organization owners and administrators can create organization log destinations, HTTPS destinations and incoming webhooks in Studio at `/automation/event-subscriptions`. Use the trusted operator CLI for scheduler jobs, DAGs, agents, human reviews, gRPC methods and named-node workflow publication. [Studio access and issuer setup](event-bus.md#enable-the-shared-deployment)
 
 ## Operator commands
 
-Run the commands from the Marie-AI Python environment with a trusted libpq connection to the scheduler and runtime database. Set `ORG` and `TENANT` to the existing UUIDs. A database service file selected by `PGSERVICE` can supply the host, database, role and TLS configuration.
+Run the commands from the Marie-AI Python environment with a trusted libpq connection to the scheduler and runtime database. Set `ORG` to the organization's UUID. A database service file selected by `PGSERVICE` can supply the host, database, role and TLS configuration.
 
 ```bash
 registry() {
-  python -m marie.events.admin --organization-id "$ORG" --tenant-id "$TENANT" "$@"
+  python -m marie.events.admin --organization-id "$ORG" "$@"
 }
 
 printf '%s\n' '{"type":"log"}' | registry target put audit -
@@ -18,17 +18,38 @@ registry target list
 registry target disable audit
 registry target enable audit
 
+registry source list --kind external
 registry source list --kind workflow
 registry source list --kind webhook
 ```
 
-`target put` and `source put` take a JSON file or `-` for standard input. Reapplying the same alias updates its registration. It preserves a prior explicit disable. Targets take an optional `--workspace-id UUID` on all commands. A workspace override takes precedence over the tenant alias. Source workspace is selected at registration and is immutable. Disable a source by its registration ID with `registry source disable "$REGISTRATION_ID"` and re-enable it with `registry source enable "$REGISTRATION_ID"`. A disabled source retains its URI reservation.
+`target put` and `source put` take a JSON file or `-` for standard input. Reapplying the same alias updates the registration and preserves an explicit disable. Disable a source by ID with `registry source disable "$REGISTRATION_ID"` and re-enable it with `registry source enable "$REGISTRATION_ID"`. A disabled source retains its URI reservation.
+
+### Register a shared HTTP publisher
+
+Register the exact CloudEvents source URI before granting it to applications that publish on behalf of different tenants.
+
+```bash
+SOURCE="https://events.example/organizations/$ORG/claims"
+jq -n --arg source "$SOURCE" '{source:$source}' | registry source put claims - --kind external
+python -m marie.events.manage_access grant \
+  --principal-id "$PRINCIPAL" --key-id "$KEY_ID" --tenant-id "$TENANT" \
+  --scope events:publish --source "$SOURCE"
+```
+
+Grant that same URI to each authorized application's Studio key, using its own principal and tenant. The gateway derives the organization, tenant and optional workspace from the current grant. The registration does not authorize a bearer by itself. Disabling the registration stops publishing for every grant using it.
+
+### Retain private registrations during upgrade
+
+The installer copies each previous tenant and workspace restriction into `legacy_use_scope` on its existing registration. The registration ID, alias, spec digest and ciphertext remain available to pinned deliveries in that scope. Existing workflow admission grants remain bound to their principal. To inspect or rotate a private destination with the CLI, pass its original `--tenant-id` before the resource name and its original `--workspace-id` on the target command. Workspace-qualified writes can only update an existing historical registration. On a fresh installation, omit `--workspace-id` when provisioning a source or destination. Existing private workspace overrides still mask a default alias, including when the override is disabled.
+
+An organization-wide destination cannot reuse a private alias. If different tenants used the same alias for different endpoints or reviewers, choose a distinct organization alias and explicitly select that destination on the subscriptions allowed to use it. Retain the original registrations for outstanding private deliveries. New shared HTTP sources likewise need an unclaimed URI when the old URI has a private reservation.
 
 ## Messaging destinations
 
 Configure each worker's journal path, RabbitMQ connection, OTLP endpoint and gRPC broker in the gateway's `toast` deployment settings. Supply credentials through deployment secret references. Keep these settings consistent across each fabric's workers. PostgreSQL already keeps committed events in the event log.
 
-PostgreSQL stores tenant destination aliases in `marie_runtime.event_target_registration`. Subscription filters, targets, retry policies and enabled state live in `marie_scheduler.event_rule` and `event_rule_revision`. When a new fabric first starts, the gateway seeds one platform notification subscription with its enabled transports. With no enabled transports, the initial subscription is disabled. Further restarts preserve the stored policy. If an older default contains a `psql` binding, the first upgraded gateway removes that binding in a new revision. A rule left without targets becomes disabled. Earlier events and revisions keep their history. Upgrade all gateways on a fabric before making operator edits.
+PostgreSQL stores organization destination aliases in `marie_runtime.event_target_registration`. Subscription filters, targets, retry policies and enabled state live in `marie_scheduler.event_rule` and `event_rule_revision`. When a new fabric first starts, the gateway seeds one platform notification subscription with its enabled transports. With no enabled transports, the initial subscription is disabled. Further restarts preserve the stored policy. If an older default contains a `psql` binding, the first upgraded gateway removes that binding in a new revision. A rule left without targets becomes disabled. Earlier events and revisions keep their history. Upgrade all gateways on a fabric before making operator edits.
 
 Use a trusted libpq connection to read the fabric's subscription and save edits. The CLI pins both the event filter and the delivery targets to the named fabric. A successful edit applies to subsequent publications.
 
@@ -44,13 +65,13 @@ Use `--expected-revision 0` to provision a fabric before its first gateway start
 
 List failed platform deliveries with `platform deliveries --dead-only`. After repairing a destination, run `platform redrive "$DELIVERY_ID" --request-id repair-17` to reopen the same delivery. Run `platform skip "$DELIVERY_ID" --request-id release-18` to release an ordered lane. Each action records the PostgreSQL login and request ID. Repeat the same ID when retrying the same action.
 
-For example, enable the RabbitMQ transport in the gateway configuration and register a destination in the existing tenant:
+For example, enable the RabbitMQ transport in the gateway configuration and register the destination once in the organization.
 
 ```bash
 printf '%s\n' '{"type":"messaging","transport":"rabbitmq","fabric_group_id":"east"}' | registry target put rabbit-events -
 ```
 
-Select `rabbit-events` as a destination when saving a tenant subscription. The RabbitMQ adapter declares a durable all-events queue for the scope and publishes with the event type as its routing key. Platform exchanges and queues use the namespace `platform.<fabric>`. Tenant namespaces use the organization and tenant IDs and include the workspace ID when present. Broker access policies must restrict consumers to their namespaces. The sender waits for a broker confirmation. Delivery is at least once. Consumers can deduplicate using the stable delivery ID. A gRPC stream receipt acknowledges the live handoff. Connected gateways use PostgreSQL LISTEN to receive that handoff and verify each subscriber's permissions. Studio uses its pooled gateway credential for connection status and explicitly authorized fabric topics. Tenant streams use a tenant-bound credential. Stream timestamps are Unix milliseconds. Offline subscribers can use available in-memory replay or the durable bus replay mechanisms where authorized.
+Select `rabbit-events` as a destination when saving an organization subscription. The RabbitMQ adapter declares a durable all-events queue for the scope and publishes with the event type as its routing key. Platform exchanges and queues use the namespace `platform.<fabric>`. Tenant namespaces use the organization and tenant IDs and include the workspace ID when present. Broker access policies must restrict consumers to their namespaces. The sender waits for a broker confirmation. Delivery is at least once. Consumers can deduplicate using the stable delivery ID. A gRPC stream receipt acknowledges the live handoff. Connected gateways use PostgreSQL LISTEN to receive that handoff and verify each subscriber's permissions. Studio uses its pooled gateway credential for connection status and explicitly authorized fabric topics. Tenant streams use a tenant-bound credential. Stream timestamps are Unix milliseconds. Offline subscribers can use available in-memory replay or the durable bus replay mechanisms where authorized.
 
 ## Classify existing sources when upgrading from revisions 106–108
 
@@ -81,7 +102,7 @@ SELECT marie_runtime.adopt_legacy_event_source(
 SQL
 ```
 
-Adoption requires the original owner and exact URI. Repeating the same classification is safe. A conflicting classification fails. Then create the matching source registration or external grant using the commands in this guide. HTTP publication, Studio grant management and source registration cannot classify historical sources. Fresh installations can start directly with the registration commands.
+Adoption requires the original owner and exact URI. Repeating the same classification is safe. A conflicting classification fails. Then create the matching private source registration using the original tenant restriction, or grant the exact external URI to that tenant. HTTP publication, Studio grant management and source registration cannot classify historical sources. Fresh installations can start directly with the registration commands.
 
 ## Start a validation DAG from a subscription
 
@@ -97,7 +118,7 @@ jq -n --arg digest "$digest" '{
 }' | registry target put validate-fields -
 ```
 
-In Studio create a subscription with this pattern, mapped input and target. The rule can also be submitted to `POST /api/events/rules` by a tenant service principal granted `events:rules:write`.
+In Studio create a subscription with this pattern, mapped input and target. The Studio server verifies organization administration when it submits the rule. A credential with a tenant-scoped `events:rules:write` grant can manage rules within its original restriction.
 
 ```json
 {
@@ -109,7 +130,7 @@ In Studio create a subscription with this pattern, mapped input and target. The 
 }
 ```
 
-The dispatcher verifies the pinned revision and digest and submits the graph through the scheduler. A `job` registration takes `queue`, `planner` and `fabric_group_id`. The transformed input is available to planners and executors in `metadata.event_input` and to job inspection in `run_config`. Organization, tenant, workspace, planner and fabric come from the admitted scope and registration. DAG, job and agent targets store their admission receipts in the scheduler transaction that creates the DAG and children. A retry recovers that receipt. An intentional replay has a new delivery ID.
+The dispatcher verifies the pinned revision and digest and submits the graph through the scheduler. A `job` registration takes `queue`, `planner` and `fabric_group_id`. The transformed input is available to planners and executors in `metadata.event_input` and to job inspection in `run_config`. The delivery supplies the authenticated organization and occurrence context. The registration supplies the planner and fabric. DAG, job and agent targets store their admission receipts in the scheduler transaction that creates the DAG and children. A retry recovers that receipt. An intentional replay has a new delivery ID.
 
 ## Publish when a named DAG node succeeds
 
@@ -118,7 +139,7 @@ This example uses a dedicated Studio credential for the native workflow. A princ
 ```bash
 WORKFLOW_KEY_ID=55555555-5555-4555-8555-555555555555
 WORKFLOW_PRINCIPAL=66666666-6666-4666-8666-666666666666
-WORKFLOW_SOURCE="https://events.example/tenants/$TENANT/workflows/fields-extracted"
+WORKFLOW_SOURCE="https://events.example/organizations/$ORG/workflows/fields-extracted"
 
 python -m marie.events.manage_access grant \
   --principal-id "$WORKFLOW_PRINCIPAL" --key-id "$WORKFLOW_KEY_ID" --tenant-id "$TENANT" \
@@ -163,7 +184,7 @@ For an agent requiring human approval, set `approval_binding` to the registered 
 SELECT marie_scheduler.install_event_review_completion();
 ```
 
-Subscribe to `ai.marie.review.completed.v1` from `urn:marie:review:<organization UUID>:<tenant UUID>` with `data.decision` matching `approve` and `data.binding` matching the review alias. Map `$.data` to the agent. The completion trigger checks the original delivery and receipt, current assignee and membership, final Studio response and immutable review payload. The agent adapter checks the evidence and document revision again before admission. The review decision and its native event commit together, including when the public publishing quota is exhausted. A suspended tenant can finish an already assigned review. The worker waits until the tenant is active before claiming the resulting delivery. Retain the delivery and ownership evidence for the lifetime of the review.
+For a new suspended job, subscribe to `ai.marie.review.completed.v1` from `urn:marie:review:<organization UUID>`. Retained waits and tenant-scoped standalone reviews use the original tenant-qualified URI. Configure the event pattern with `data.decision` matching `approve` and `data.binding` matching the review alias. Map `$.data` to the agent. The completion trigger checks the original delivery and receipt, current assignee and membership, final Studio response and immutable review payload. The agent adapter checks the evidence and document revision again before admission. The review decision and its native event commit together, including when the public publishing quota is exhausted. A suspended tenant can finish an already assigned review. An organization subscription can resume the current wait through its pinned organization destination. Private destinations retain their tenant-use restriction. Retain the delivery and ownership evidence for the lifetime of the review.
 
 ## Register incoming and outgoing webhooks
 
@@ -173,7 +194,7 @@ For an operator-owned receiver, put only public routing and mapping fields in JS
 printf '%s\n' '{"type":"http","url":"https://receiver.example/events","timeout_seconds":10}' |
   registry target put signed-notification - --signing-key-fd 3 3</run/credentials/outgoing-webhook
 
-jq -n --arg source "https://events.example/tenants/$TENANT/providers/scanner" '{
+jq -n --arg source "https://events.example/organizations/$ORG/providers/scanner" '{
   source:$source,type:"ai.marie.scan.completed.v1",id_path:"$.id",data_path:"$.document"
 }' > scanner.json
 registration=$(registry source put scanner scanner.json --kind webhook --signing-key-fd 0 \
@@ -187,9 +208,9 @@ A `grpc` target takes `address` in `host:port` form, an installed generated `pro
 
 ## Webhook signing credentials
 
-Store one deployment-wide `MARIE_EVENT_WEBHOOK_MASTER_KEY` in your platform secret manager. Use a base64 or URL-safe base64 encoding of 32 random bytes, including padding. Provision the same value to the trusted CLI, gateways and workers that access signing credentials. Each registration's signing key is a 16–4096 byte UTF-8 secret, sealed with AES-GCM and bound to the direction, organization, tenant and registration ID. Listing targets or sources omits the key. The CLI accepts the key on a pipe or file descriptor and consumes a final line ending.
+Store one deployment-wide `MARIE_EVENT_WEBHOOK_MASTER_KEY` in your platform secret manager. Use a base64 or URL-safe base64 encoding of 32 random bytes, including padding. Provision the same value to the trusted CLI, gateways and workers that access signing credentials. Each registration's signing key is a 16–4096 byte UTF-8 secret, sealed with AES-GCM and bound to the direction, organization and registration ID. Existing private keys retain their original tenant binding. Listing targets or sources omits the key. The CLI accepts the key on a pipe or file descriptor and consumes a final line ending.
 
-To rotate a signing key, repeat the registration with its JSON spec and a new key descriptor, coordinating the switch with the provider or receiver. Omitting the descriptor on an existing registration preserves the current key. Studio can rotate tenant-managed webhook keys.
+To rotate a signing key, repeat the registration with its JSON spec and a new key descriptor, coordinating the switch with the provider or receiver. Omitting the descriptor on an existing registration preserves the current key. Studio administrators can rotate keys on organization-managed webhooks.
 
 Plan deployment wrapping-key rotation across all readers and both registration tables. Retain the old wrapping key in the secret manager and backup recovery policy. Schedule a maintenance window, stop signing traffic and workers, and re-seal every incoming and outgoing registration under the new wrapping key using the corresponding signing secret and ownership context. Include tenant-managed registrations through their original management path. Switch every reader consistently, verify a signed incoming and outgoing call, then resume traffic. Existing ciphertext requires its original wrapping key until re-sealed.
 

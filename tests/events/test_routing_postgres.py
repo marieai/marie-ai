@@ -68,7 +68,11 @@ async def bus(request):
             '102_shared_platform_registry.sql',
             '106_event_bus.sql',
             '107_event_routing.sql',
+            '109_event_access.sql',
+            '110_event_target_registry.sql',
+            '111_event_source_registry.sql',
             '113_event_scope.sql',
+            '122_organization_event_routing.sql',
         ]:
             if hasattr(request, 'param') and int(migration[:3]) > request.param:
                 continue
@@ -222,13 +226,32 @@ async def test_rule_revision_fences_retry_receipts_and_replay(bus):
         )
 
 
+async def legacy_workspace_rule(bus, body, workspace):
+    rule_id = await bus.pool.fetchval(
+        """INSERT INTO marie_scheduler.event_rule(organization_id,tenant_id,workspace_id,name)
+           VALUES ($1,$2,$3,$4) RETURNING id""",
+        bus.org,
+        bus.tenant,
+        workspace,
+        body['name'],
+    )
+    await bus.pool.execute(
+        """INSERT INTO marie_scheduler.event_rule_revision(rule_id,revision,after_position,enabled,pattern,targets)
+           VALUES ($1,1,0,true,$2,$3)""",
+        rule_id,
+        Jsonb(body['pattern']),
+        Jsonb(body['targets']),
+    )
+    return await bus.router.get_rule(bus.org, bus.tenant, rule_id)
+
+
 async def test_independent_fanout_and_workspace_boundary(bus):
     ws = str(uuid4())
     body = {
         **bus.body,
         'targets': [bus.body['targets'][0], {**bus.body['targets'][0], 'id': 'other'}],
     }
-    rule = await bus.router.save_rule(bus.org, bus.tenant, body, workspace_id=ws)
+    rule = await legacy_workspace_rule(bus, body, ws)
     await bus.publish(1, workspace=ws)
     await bus.publish(2, workspace=ws)
     await bus.publish(3, workspace=str(uuid4()))
@@ -362,7 +385,9 @@ async def test_retry_limits_redrive_audit_and_age(bus):
 
 
 @pytest.mark.parametrize("fail_matching", [False, True])
-async def test_worker_recovers_with_notifications_disabled(bus, monkeypatch, fail_matching):
+async def test_worker_recovers_with_notifications_disabled(
+    bus, monkeypatch, fail_matching
+):
     rule = await bus.router.save_rule(bus.org, bus.tenant, bus.body)
     await bus.publish(7)
     if fail_matching:
@@ -640,6 +665,7 @@ async def test_scope_upgrade_preserves_old_sensor_and_tenant_events(bus):
     legacy = await bus.pool.fetchval(
         "INSERT INTO marie_scheduler.event_log(source,payload) VALUES ('sensor','{}') RETURNING event_log_id"
     )
+    await bus.pool.execute((bus.schema / '110_event_target_registry.sql').read_text())
     upgrade = (
         (bus.schema / '113_event_scope.sql')
         .read_text()
@@ -908,3 +934,336 @@ async def test_platform_delivery_limit_is_per_fabric(bus):
     bus.dispatch.fabric = 'west'
     west = await bus.router.claim()
     assert west and west['target']['delivery_fabric'] == 'west'
+
+
+async def test_one_organization_rule_routes_all_1000_tenants(bus):
+    from marie.events.publish import emit
+    from marie.events.targets import SchedulerTargetDispatcher
+
+    tenants = [str(uuid4()) for _ in range(999)] + [bus.tenant]
+    await bus.pool.execute(
+        """INSERT INTO marie_runtime.tenant(id,name,slug,organization_id)
+           SELECT id,'Customer',id::text,$1 FROM unnest($2::uuid[]) ids(id)""",
+        bus.org,
+        tenants[:-1],
+    )
+    other_org, other_tenant = str(uuid4()), str(uuid4())
+    await bus.pool.execute(
+        "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES ($1,'Other','other',$1)",
+        other_org,
+    )
+    await bus.pool.execute(
+        "INSERT INTO marie_runtime.tenant(id,name,slug,organization_id) VALUES ($1,'Other','other',$2)",
+        other_tenant,
+        other_org,
+    )
+    # Size the publish bucket for this burst so the test measures subscription fanout.
+    await bus.pool.execute(
+        'INSERT INTO marie_scheduler.event_bus_quota(organization_id,burst_size,tokens) VALUES ($1,1000,1000)',
+        bus.org,
+    )
+    dispatcher = SchedulerTargetDispatcher(None, bus.pool)
+    router = EventRouter(bus.pool, dispatcher)
+    target = await dispatcher.provision(
+        'one', {'type': 'log'}, organization_id=bus.org, tenant_id=None
+    )
+    rule = await router.save_rule(bus.org, None, bus.body)
+    assert rule['scope'] == 'organization'
+    occurrence = dict(type='test.updated', subject='same', data={'revision': 1})
+    async with bus.pool.acquire() as conn, conn.transaction():
+        for tenant in tenants:
+            await emit(
+                conn,
+                organization_id=bus.org,
+                tenant_id=tenant,
+                source='/native/reviews',
+                id=tenant,
+                **occurrence,
+            )
+        await emit(
+            conn,
+            organization_id=other_org,
+            tenant_id=other_tenant,
+            source='/native/other',
+            id='foreign',
+            **occurrence,
+        )
+    while await router.match_pending():
+        pass
+    rows = await bus.pool.fetch(
+        """SELECT organization_id::text,tenant_id::text,target->>'binding_id'
+           FROM marie_scheduler.event_delivery"""
+    )
+    assert len(rows) == 1000
+    assert set(rows) == {(bus.org, tenant, target['id']) for tenant in tenants}
+    assert await router.list_rules(other_org, None) == []
+    assert await router.deliveries(other_org, None) == []
+    with pytest.raises(LookupError):
+        await router.replay(
+            other_org, None, rule['id'], {'dry_run': True, 'from': 0, 'to': 2000}
+        )
+    # Identical subjects from two tenants have independent delivery lanes.
+    first, second = await router.claim(), await router.claim()
+    assert first['tenant_id'] != second['tenant_id']
+    await router._finish(first, error=PermanentDeliveryError())
+    with pytest.raises(LookupError):
+        await router.redrive(other_org, None, first['id'])
+    with pytest.raises(LookupError):
+        await router.skip(bus.org, first['tenant_id'], first['id'])
+    await router.redrive(bus.org, None, first['id'])
+    await router.deliver(second)
+
+
+async def test_organization_replay_and_live_routing_pin_the_revision_tenant_filter(
+    bus, monkeypatch
+):
+    from marie.events import routing
+    from marie.events.publish import emit
+
+    monkeypatch.setattr(routing, '_BATCH', 1)
+    other = str(uuid4())
+    await bus.pool.execute(
+        "INSERT INTO marie_runtime.tenant(id,name,slug,organization_id) VALUES ($1,'Other','other',$2)",
+        other,
+        bus.org,
+    )
+    body = {**bus.body, 'tenant_filter': bus.tenant}
+    rule = await bus.router.save_rule(bus.org, None, body)
+    renamed = await bus.router.save_rule(
+        bus.org, None, {**bus.body, 'name': 'renamed'}, rule['id']
+    )
+    assert renamed['tenant_filter'] == bus.tenant
+    await bus.publish(1)
+    await bus.publish(2)
+    replay = await bus.router.replay(
+        bus.org, None, rule['id'], {'from': 0, 'to': 100, 'request_id': 'r'}
+    )
+    assert replay['status'] == 'running'
+    await bus.router.save_rule(
+        bus.org, None, {**body, 'tenant_filter': other}, rule['id']
+    )
+    await bus.publish(3)
+    async with bus.pool.acquire() as conn:
+        await emit(
+            conn,
+            organization_id=bus.org,
+            tenant_id=other,
+            source='/native/other',
+            type='test.updated',
+            id='four',
+            data={'revision': 4},
+        )
+    while await bus.router._advance_replay():
+        pass
+    while await bus.router.match_pending():
+        pass
+    rows = await bus.router.deliveries(bus.org, None)
+    assert sorted((r['input'], r['run_scope'] == 'live') for r in rows) == [
+        (1, False),
+        (1, True),
+        (2, False),
+        (2, True),
+        (4, True),
+    ]
+    with pytest.raises(LookupError):
+        await bus.router.get_rule(bus.org, bus.tenant, rule['id'])
+    with pytest.raises(LookupError):
+        await bus.router.save_rule(
+            bus.org, None, {**body, 'tenant_filter': str(uuid4())}
+        )
+
+
+async def test_old_matcher_and_worker_cannot_consume_organization_rule_work(bus):
+    rule = await bus.router.save_rule(bus.org, None, bus.body)
+    position = await bus.publish(1)
+    async with bus.pool.acquire() as conn:
+        with pytest.raises(psycopg.errors.FeatureNotSupported, match='organization'):
+            async with conn.transaction():
+                await conn.execute("SET LOCAL marie.scoped_event_worker = 'on'")
+                await conn.execute(
+                    'DELETE FROM marie_scheduler.event_bus_pending WHERE event_log_id=$1',
+                    position,
+                )
+    assert await bus.router.match_pending() == 1
+    [delivery] = await bus.router.deliveries(bus.org, None, rule['id'])
+    with pytest.raises(psycopg.errors.FeatureNotSupported, match='organization'):
+        await bus.pool.execute(
+            "UPDATE marie_scheduler.event_delivery SET status='in_flight' WHERE id=$1",
+            delivery['id'],
+        )
+    await bus.router.deliver(await bus.router.claim())
+    assert (await bus.router.delivery_detail(bus.org, None, delivery['id']))[
+        'status'
+    ] == 'succeeded'
+
+
+async def test_organization_only_delivery_survives_archive_and_replay(bus):
+    from marie.events.publish import emit
+
+    owner = dict(scope='ORGANIZATION', organization_id=bus.org)
+    occurrence = dict(
+        source='/native/organization',
+        type='test.updated',
+        id='one',
+        data={'revision': 1},
+    )
+    rule = await bus.router.save_rule(bus.org, None, bus.body)
+    await bus.router.save_rule(bus.org, None, {**bus.body, 'tenant_filter': bus.tenant})
+    async with bus.pool.acquire() as conn:
+        published = await emit(conn, **owner, **occurrence)
+    await bus.router.match_pending()
+    delivery = await bus.router.claim()
+    assert delivery['scope'] == 'ORGANIZATION'
+    assert delivery['organization_id'] == bus.org and delivery['tenant_id'] is None
+    assert delivery['rule_id'] == rule['id']
+    await bus.router._finish(delivery, error=TimeoutError())
+    await bus.pool.execute(
+        "UPDATE marie_scheduler.event_delivery SET next_attempt_at=now() WHERE id=$1",
+        delivery['id'],
+    )
+    retry = await bus.router.claim()
+    assert retry['id'] == delivery['id'] and retry['attempts'] == 2
+    await bus.router.deliver(retry)
+    assert await bus.router.claim() is None
+    assert (
+        await bus.pool.fetchval(
+            "SELECT marie_scheduler.event_bus_archive(now()+interval '1 hour',10)"
+        )
+        == 1
+    )
+    async with bus.pool.acquire() as conn:
+        duplicate = await emit(conn, **owner, **occurrence)
+    assert duplicate['event_id'] == published['event_id']
+    replay = await bus.router.replay(
+        bus.org, None, rule['id'], {'from': 0, 'to': 100, 'request_id': 'archive'}
+    )
+    assert replay['created_deliveries'] == 1
+    replayed = await bus.router.claim()
+    assert (replayed['scope'], replayed['organization_id'], replayed['tenant_id']) == (
+        'ORGANIZATION',
+        bus.org,
+        None,
+    )
+
+
+async def test_organization_edit_keeps_legacy_workspace_and_tenant_restrictions(bus):
+    workspace = str(uuid4())
+    legacy = await legacy_workspace_rule(bus, bus.body, workspace)
+    edited = await bus.router.save_rule(
+        bus.org,
+        None,
+        {**bus.body, 'name': 'edited', 'scope': 'organization'},
+        legacy['id'],
+    )
+    assert edited['tenant_filter'] == bus.tenant and edited['workspace_id'] == workspace
+    with pytest.raises(ValueError):
+        await bus.router.save_rule(
+            bus.org, None, {**bus.body, 'tenant_filter': None}, legacy['id']
+        )
+    await bus.publish(1, workspace=workspace)
+    await bus.publish(2)
+    while await bus.router.match_pending():
+        pass
+    [delivery] = await bus.router.deliveries(bus.org, None, legacy['id'])
+    assert delivery['workspace_id'] == workspace
+
+
+async def test_pre_upgrade_dispatcher_cannot_exhaust_pinned_legacy_delivery(bus):
+    from marie.events.targets import SchedulerTargetDispatcher
+
+    dispatcher = SchedulerTargetDispatcher(None, bus.pool)
+    router = EventRouter(bus.pool, dispatcher)
+    await dispatcher.provision(
+        'one', {'type': 'log'}, organization_id=bus.org, tenant_id=bus.tenant
+    )
+    await router.save_rule(bus.org, bus.tenant, bus.body)
+    await bus.publish(1)
+    await router.match_pending()
+    [row] = await router.deliveries(bus.org, bus.tenant)
+    with pytest.raises(psycopg.errors.FeatureNotSupported):
+        await bus.pool.execute(
+            "UPDATE marie_scheduler.event_delivery SET status='dead' WHERE id=$1",
+            row['id'],
+        )
+    await router.deliver(await router.claim())
+    assert (await router.delivery_detail(bus.org, bus.tenant, row['id']))[
+        'status'
+    ] == 'succeeded'
+
+
+async def test_tenant_grant_creates_organization_rule_with_fixed_delegation(bus):
+    saved = await bus.router.save_rule(bus.org, bus.tenant, bus.body)
+    assert (saved['scope'], saved['tenant_id'], saved['tenant_filter']) == (
+        'organization',
+        None,
+        bus.tenant,
+    )
+    assert await bus.router.get_rule(bus.org, bus.tenant, saved['id']) == saved
+    with pytest.raises(ValueError):
+        await bus.router.save_rule(
+            bus.org, bus.tenant, {**bus.body, 'tenant_filter': None}, saved['id']
+        )
+    with pytest.raises(ValueError):
+        await bus.router.save_rule(bus.org, bus.tenant, bus.body, workspace_id=uuid4())
+    with pytest.raises(ValueError):
+        await bus.router.save_rule(bus.org, None, bus.body, workspace_id=uuid4())
+
+
+async def test_admitted_occurrence_can_reach_organization_target_after_tenant_suspension(
+    bus,
+):
+    from marie.events.targets import SchedulerTargetDispatcher
+
+    dispatcher = SchedulerTargetDispatcher(None, bus.pool)
+    router = EventRouter(bus.pool, dispatcher)
+    await dispatcher.provision(
+        'one', {'type': 'log'}, organization_id=bus.org, tenant_id=None
+    )
+    shared = await router.save_rule(bus.org, None, bus.body)
+    await dispatcher.provision(
+        'private', {'type': 'log'}, organization_id=bus.org, tenant_id=bus.tenant
+    )
+    private = await router.save_rule(
+        bus.org,
+        None,
+        {
+            **bus.body,
+            'tenant_filter': bus.tenant,
+            'targets': [{**bus.body['targets'][0], 'binding': 'private'}],
+        },
+    )
+    await bus.publish(1)
+    await bus.pool.execute(
+        "UPDATE marie_runtime.tenant SET status='suspended' WHERE id=$1", bus.tenant
+    )
+    await router.match_pending()
+    delivery = await router.claim()
+    assert delivery and delivery['rule_id'] == shared['id']
+    assert delivery['tenant_id'] == bus.tenant
+    await router.deliver(delivery)
+    assert (await router.delivery_detail(bus.org, None, delivery['id']))[
+        'status'
+    ] == 'succeeded'
+    assert await router.claim() is None
+    [blocked] = await router.deliveries(bus.org, None, private['id'])
+    assert blocked['status'] == 'pending' and blocked['retry_deadline'] is None
+
+
+async def test_replay_stops_if_its_organization_is_removed(bus, monkeypatch):
+    from marie.events import routing
+
+    monkeypatch.setattr(routing, '_BATCH', 1)
+    rule = await bus.router.save_rule(bus.org, None, bus.body)
+    await bus.publish(1)
+    await bus.publish(2)
+    replay = await bus.router.replay(
+        bus.org, None, rule['id'], {'from': 0, 'to': 100, 'request_id': 'r'}
+    )
+    await bus.pool.execute(
+        'DELETE FROM marie_runtime.organization WHERE id=$1', bus.org
+    )
+    assert not await bus.router._advance_replay(replay['id'])
+    with pytest.raises(LookupError):
+        await bus.router.replay(
+            bus.org, None, rule['id'], {'from': 0, 'to': 100, 'dry_run': True}
+        )

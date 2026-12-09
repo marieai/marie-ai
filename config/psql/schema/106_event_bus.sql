@@ -113,8 +113,8 @@ CREATE OR REPLACE VIEW {schema}.event_bus_readable AS
 CREATE OR REPLACE FUNCTION {schema}.event_bus_lookup(p_org uuid, p_tenant uuid, p_event uuid)
 RETURNS SETOF {schema}.event_bus_readable LANGUAGE sql STABLE AS $$
     SELECT e.* FROM {schema}.event_bus_receipt r
-    JOIN {schema}.event_bus_readable e USING (bus, organization_id, tenant_id, event_log_id, event_id)
-    WHERE r.bus = 'default' AND r.organization_id = p_org AND r.tenant_id = p_tenant AND r.event_id = p_event
+    JOIN {schema}.event_bus_readable e USING (bus, organization_id, event_log_id, event_id)
+    WHERE r.bus = 'default' AND r.organization_id = p_org AND r.tenant_id IS NOT DISTINCT FROM p_tenant AND r.event_id = p_event
 $$;
 
 -- The first authorized owner binds an exact source. Operators may also insert
@@ -207,7 +207,7 @@ BEGIN
     PERFORM {schema}.event_bus_lock_entries(p_org, p_tenant, jsonb_build_array(accepted));
     digest := sha256(convert_to(accepted->>'source','UTF8') || decode('00','hex') || convert_to(accepted->>'id','UTF8'));
     SELECT r.* INTO receipt FROM {schema}.event_bus_receipt r
-        WHERE r.bus='default' AND r.organization_id=p_org AND r.tenant_id=p_tenant AND r.identity_digest=digest;
+        WHERE r.bus='default' AND r.organization_id=p_org AND r.tenant_id IS NOT DISTINCT FROM p_tenant AND r.identity_digest=digest;
     IF FOUND THEN
         IF receipt.source <> ((accepted->>'source') COLLATE "C") OR receipt.ce_id <> ((accepted->>'id') COLLATE "C") THEN
             RAISE EXCEPTION 'Event identity digest collision' USING ERRCODE = 'XX000';

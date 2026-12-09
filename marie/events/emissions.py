@@ -7,7 +7,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from marie.events.access import EventGrant, resolve_event_actor
 from marie.events.pattern import transform_input, validate_mapping
-from marie.events.publish import publish_tenant
+from marie.events.publish import publish_organization
 from marie.storage.database.postgres_pool import AsyncPostgresConnection
 
 
@@ -55,18 +55,26 @@ async def admit_workflow_event_source(
     if not grant or 'events:emit' not in grant.scopes:
         raise PermissionError('An active native emitter is required')
     row = await conn.fetchrow(
-        """SELECT r.spec,r.source,r.workspace_id
-             FROM marie_runtime.event_source_registration r JOIN marie_runtime.tenant t
-               ON (t.organization_id,t.id)=(r.organization_id,r.tenant_id)
-            WHERE r.id=$1 AND r.organization_id=$2 AND r.tenant_id=$3 AND r.kind='workflow'
-              AND r.enabled AND t.status='active' FOR SHARE OF r,t""",
+        """SELECT r.spec,r.source,r.legacy_use_scope
+             FROM marie_runtime.event_source_registration r
+            WHERE r.id=$1 AND r.organization_id=$2 AND r.kind='workflow'
+              AND (r.legacy_use_scope IS NULL OR (r.legacy_use_scope->>'tenant_id')::uuid=$3)
+              AND r.enabled AND EXISTS (SELECT FROM marie_runtime.tenant
+                WHERE id=$3 AND organization_id=$2 AND status='active' FOR SHARE) FOR SHARE OF r""",
         registration_id,
         grant.organization_id,
         grant.tenant_id,
     )
     if not row:
         raise LookupError('Workflow source is unavailable')
-    config, source, workspace = row
+    config, source, restriction = row
+    workspace = (
+        UUID(restriction['workspace_id'])
+        if restriction and restriction.get('workspace_id')
+        else None
+    )
+    if not restriction:
+        workspace = grant.workspace_id
     if (
         config.get('publisher_principal_id') != str(grant.principal_id)
         or not grant.allows(source)
@@ -96,17 +104,20 @@ async def emit_workflow_completion(
     """Append active events from the job row returned by the fenced transition."""
     meta = data.get('metadata') or {}
     try:
-        org, tenant = UUID(meta['organization_id']), UUID(meta['tenant_id'])
+        org = UUID(meta['organization_id'])
+        tenant = UUID(meta['tenant_id']) if meta.get('tenant_id') else None
         workspace = UUID(meta['workspace_id']) if meta.get('workspace_id') else None
     except (KeyError, TypeError, ValueError, AttributeError):
         return
     registrations = await conn.fetch(
         """SELECT r.id,r.alias,r.source,r.spec FROM marie_runtime.event_source_registration r
-             JOIN marie_runtime.tenant t ON (r.organization_id,r.tenant_id)=(t.organization_id,t.id)
-            WHERE r.enabled AND r.kind='workflow' AND r.organization_id=$1 AND r.tenant_id=$2
-              AND (r.workspace_id IS NULL OR r.workspace_id=$3)
+            WHERE r.enabled AND r.kind='workflow' AND r.organization_id=$1
+              AND (r.legacy_use_scope IS NULL OR (r.legacy_use_scope->>'tenant_id')::uuid=$2)
+              AND (r.legacy_use_scope->>'workspace_id' IS NULL OR (r.legacy_use_scope->>'workspace_id')::uuid=$3)
               AND r.spec->>'queue'=$4 AND r.spec->>'planner'=$5 AND r.spec->>'node'=$6
-              AND t.status='active' ORDER BY r.id FOR SHARE OF r,t""",
+              AND ($2::uuid IS NULL OR EXISTS (SELECT FROM marie_runtime.tenant
+                  WHERE id=$2 AND organization_id=$1 AND status='active' FOR SHARE))
+            ORDER BY r.id FOR SHARE OF r""",
         org,
         tenant,
         workspace,
@@ -166,7 +177,7 @@ async def emit_workflow_completion(
             extensions.update(
                 causationid=origin['id'], causationsource=origin['source']
             )
-        await publish_tenant(
+        await publish_organization(
             conn,
             organization_id=org,
             tenant_id=tenant,

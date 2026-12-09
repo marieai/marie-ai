@@ -13,7 +13,7 @@ BEGIN
     WHERE state IN ('created', 'pending')
       AND NOT EXISTS (
           SELECT 1 FROM {schema}.job j
-          WHERE j.dag_id = {schema}.dag.id AND j.suspension_generation > 0
+          WHERE j.dag_id = {schema}.dag.id AND j.current_suspension_id IS NOT NULL
       );
     GET DIAGNOSTICS dag_count = ROW_COUNT;
 
@@ -21,11 +21,11 @@ BEGIN
     UPDATE {schema}.job
     SET
         state = 'suspended'
-    WHERE state = 'created' AND suspension_generation = 0
+    WHERE state = 'created' AND current_suspension_id IS NULL
       AND NOT EXISTS (
           SELECT 1 FROM {schema}.job durable
           WHERE durable.dag_id = {schema}.job.dag_id
-            AND durable.suspension_generation > 0
+            AND durable.current_suspension_id IS NOT NULL
       );
     GET DIAGNOSTICS job_count = ROW_COUNT;
 

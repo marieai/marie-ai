@@ -1,6 +1,10 @@
+import shutil
+import subprocess
+from io import StringIO
 from pathlib import Path
 
 import pytest
+import yaml
 
 from marie.excepts import BadConfigSource
 from marie.jaml import JAML
@@ -42,6 +46,8 @@ def test_scheduler_config_accepts_consumed_bundle_keys() -> None:
             'pool_open_timeout_seconds': 10,
             'desired_state_worker_count': 16,
             'desired_state_max_pending': 128,
+            'event_bus_enabled': True,
+            'event_bus_archive': {'active_days': 7, 'batch_size': 1000},
             'dag_manager': {
                 'max_concurrent_dags': 4,
                 'dag_cache_size': 5000,
@@ -103,14 +109,40 @@ def test_scheduler_config_preserves_heartbeat_migration_error() -> None:
     [
         'config/service/marie-gateway-4.0.0.yml',
         'config/service/mock/marie-mock-scheduler-test.yml',
-        'deploy/helm/charts/marie/charts/server/files/service/marie-gateway-4.0.0.yml',
+        pytest.param(
+            'deploy/helm/charts/marie',
+            marks=pytest.mark.skipif(
+                shutil.which('helm') is None, reason='requires Helm'
+            ),
+        ),
     ],
 )
 def test_shipped_gateway_config_is_valid_and_uses_ten_kv_connections(
     relative_path: str,
 ) -> None:
-    with (REPOSITORY_ROOT / relative_path).open() as stream:
-        document = JAML.load_no_tags(stream)
+    path = REPOSITORY_ROOT / relative_path
+    if path.is_dir():
+        rendered = subprocess.check_output(
+            [
+                'helm',
+                'template',
+                'gateway-test',
+                str(path),
+                '--show-only',
+                'charts/server/templates/configmap.yaml',
+            ],
+            text=True,
+            timeout=30,
+        )
+        filename = 'marie-gateway-4.0.0.yml'
+        content = next(
+            doc['data'][filename]
+            for doc in yaml.safe_load_all(rendered)
+            if doc and filename in doc.get('data', {})
+        )
+    else:
+        content = path.read_text()
+    document = JAML.load_no_tags(StringIO(content))
 
     PostgreSQLSchedulerConfig.from_dict(document['with']['job_scheduler_kwargs'])
     kv_store = document['with']['kv_store_kwargs']

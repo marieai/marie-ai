@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS {schema}.event_rule (
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+-- Management delegated to a tenant grant stays limited to that tenant's rules.
+ALTER TABLE {schema}.event_rule ADD COLUMN IF NOT EXISTS delegated_tenant_id uuid;
 CREATE INDEX IF NOT EXISTS event_rule_scope ON {schema}.event_rule(organization_id, tenant_id);
 
 CREATE TABLE IF NOT EXISTS {schema}.event_rule_revision (
@@ -44,6 +46,7 @@ CREATE TABLE IF NOT EXISTS {schema}.event_rule_revision (
     targets jsonb NOT NULL,
     PRIMARY KEY(rule_id, revision)
 );
+ALTER TABLE {schema}.event_rule_revision ADD COLUMN IF NOT EXISTS tenant_filter uuid;
 CREATE INDEX IF NOT EXISTS event_rule_effective ON {schema}.event_rule_revision(rule_id, after_position DESC, revision DESC);
 
 CREATE TABLE IF NOT EXISTS {schema}.event_replay (
@@ -153,9 +156,11 @@ RETURNS boolean LANGUAGE sql STABLE AS $$
         WHERE event_id=$1 AND status NOT IN ('succeeded','skipped')
     ) AND NOT EXISTS (
         SELECT FROM {schema}.event_bus_receipt e JOIN {schema}.event_rule r
-            ON r.organization_id=e.organization_id AND r.tenant_id=e.tenant_id
+            ON r.organization_id=e.organization_id AND (r.tenant_id IS NULL OR r.tenant_id=e.tenant_id)
             AND (r.workspace_id IS NULL OR r.workspace_id=e.workspace_id)
         JOIN {schema}.event_replay p ON p.rule_id=r.id AND p.status='running'
+        JOIN {schema}.event_rule_revision v ON v.rule_id=r.id AND v.revision=p.revision
+            AND (v.tenant_filter IS NULL OR v.tenant_filter=e.tenant_id)
         WHERE e.event_id=$1 AND e.event_log_id>p.cursor_position AND e.event_log_id<=p.through_position
     )
 $$;

@@ -17,7 +17,7 @@ class EventConflict(ValueError):
 async def publish_entries(
     conn: AsyncPostgresConnection,
     organization_id: UUID,
-    tenant_id: UUID,
+    tenant_id: UUID | None,
     entries: list[Entry],
     *,
     workspace_id: UUID | None = None,
@@ -71,6 +71,25 @@ async def publish_platform(
     return await emit(conn, scope='PLATFORM', **event)
 
 
+async def publish_organization(
+    conn: AsyncPostgresConnection,
+    *,
+    organization_id: UUID,
+    tenant_id: UUID | None = None,
+    workspace_id: UUID | None = None,
+    **event: Unpack[_Occurrence],
+) -> dict[str, Any]:
+    """Append an organization occurrence with any authenticated business context."""
+    return await emit(
+        conn,
+        scope='ORGANIZATION',
+        organization_id=organization_id,
+        tenant_id=tenant_id,
+        workspace_id=workspace_id,
+        **event,
+    )
+
+
 async def publish_tenant(
     conn: AsyncPostgresConnection,
     *,
@@ -93,7 +112,7 @@ async def publish_tenant(
 async def emit(
     conn: AsyncPostgresConnection,
     *,
-    scope: Literal['PLATFORM', 'TENANT'] = 'TENANT',
+    scope: Literal['PLATFORM', 'TENANT', 'ORGANIZATION'] = 'TENANT',
     organization_id: UUID | None = None,
     tenant_id: UUID | None = None,
     source: str,
@@ -113,6 +132,9 @@ async def emit(
             raise InvalidEvent(
                 'Platform events cannot have organization, tenant or workspace ownership'
             )
+    elif scope == 'ORGANIZATION':
+        if organization_id is None:
+            raise InvalidEvent('Organization events require an organization')
     elif scope != 'TENANT' or organization_id is None or tenant_id is None:
         raise InvalidEvent('Tenant events require an organization and tenant')
     event = {'specversion': '1.0', 'source': source, 'type': type, 'id': id}

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from dataclasses import dataclass
+from uuid import UUID
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -157,6 +158,13 @@ def _pending(snapshot: dict) -> tuple[str, str, str]:
     return iid, call_id, note
 
 
+def _wait_uuid(value: str) -> str:
+    try:
+        return str(UUID(str(value)))
+    except ValueError as error:
+        raise ValueError('Invalid checkpoint suspension UUID') from error
+
+
 class ReviewCheckpoint:
     """Encrypt native snapshots with a deployment key shared by authorized workers."""
 
@@ -177,15 +185,14 @@ class ReviewCheckpoint:
         self,
         snapshot: dict,
         *,
-        tenant: str,
+        organization_id: str,
         job: str,
         input_digest: str,
         profile: str,
-        generation: int = 1,
+        suspension_id: str,
         previous_snapshot: dict | None = None,
     ) -> Proposal:
-        if type(generation) is not int or generation < 1:
-            raise ValueError('Invalid checkpoint generation')
+        suspension_id = _wait_uuid(suspension_id)
         body = canonical(snapshot)
         if len(body) > MAX_CHECKPOINT:
             raise ValueError('Checkpoint exceeds the invoice limit')
@@ -199,14 +206,16 @@ class ReviewCheckpoint:
                 or messages[: len(previous_messages)] != previous_messages
             ):
                 raise ValueError('Checkpoint rewrites previously authorized history')
-        aad = canonical([SDK_VERSION, tenant, job, generation, input_digest, profile])
+        aad = canonical(
+            [SDK_VERSION, organization_id, job, suspension_id, input_digest, profile]
+        )
         nonce = os.urandom(12)
         operation = canonical(
             [
-                2,
-                tenant,
+                3,
+                organization_id,
                 job,
-                generation,
+                suspension_id,
                 input_digest,
                 SLOT,
                 TOOL,
@@ -228,19 +237,42 @@ class ReviewCheckpoint:
     def restore(
         self,
         checkpoint: bytes,
-        tenant: str,
+        organization_id: str,
         job: str,
         input_digest: str,
         profile: str,
         *,
-        generation: int = 1,
+        suspension_id: str,
         binding: tuple[str, str, str, str] | None = None,
     ) -> dict:
-        if type(generation) is not int or generation < 1:
-            raise ValueError('Invalid checkpoint generation')
+        suspension_id = _wait_uuid(suspension_id)
+        aad = canonical(
+            [SDK_VERSION, organization_id, job, suspension_id, input_digest, profile]
+        )
+        return self._open(checkpoint, aad, binding)
+
+    def restore_legacy(
+        self,
+        checkpoint: bytes,
+        owner_scope: str,
+        job: str,
+        input_digest: str,
+        profile: str,
+        *,
+        generation: int,
+        binding: tuple[str, str, str, str],
+    ) -> dict:
+        """Open retained checkpoints using the exact inputs originally authenticated."""
+        aad = canonical(
+            [SDK_VERSION, owner_scope, job, generation, input_digest, profile]
+        )
+        return self._open(checkpoint, aad, binding)
+
+    def _open(
+        self, checkpoint: bytes, aad: bytes, binding: tuple[str, str, str, str] | None
+    ) -> dict:
         if len(checkpoint) > MAX_CHECKPOINT + 36:
             raise ValueError('Oversized encrypted checkpoint')
-        aad = canonical([SDK_VERSION, tenant, job, generation, input_digest, profile])
         key_id = checkpoint[:8]
         if key_id not in self._ciphers:
             raise ValueError('Checkpoint key unavailable')

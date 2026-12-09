@@ -5,8 +5,9 @@ from uuid import uuid4
 import pytest
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import tuple_row
+from psycopg.types.json import Jsonb
 
-from marie.events.target_registry import TargetRejected
+from marie.events.target_registry import TargetRejected, _binding, _digest
 from marie.events.targets import SchedulerTargetDispatcher
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 from tests.events.conftest import SCHEMA
@@ -58,9 +59,26 @@ async def test_alias_namespaces_workspace_override_and_live_replacement(registry
     sibling = {**scope, 'tenant_id': other}
     tenant_target = await control.provision(alias, {'type': 'log'}, **scope)
     sibling_target = await control.provision(alias, {'type': 'log'}, **sibling)
+    with pytest.raises(ValueError, match='existing workspace'):
+        await control.provision(alias, {'type': 'log'}, workspace_id=ws, **scope)
+    historical_id = uuid4()
+    await control.pool.execute(
+        '''INSERT INTO marie_runtime.event_target_registration
+           (id,organization_id,legacy_use_scope,alias,spec,binding_digest,managed_by)
+           VALUES ($1,$2,$3,$4,$5,$6,'operator')''',
+        historical_id,
+        scope['organization_id'],
+        Jsonb({'tenant_id': str(scope['tenant_id']), 'workspace_id': str(ws)}),
+        alias,
+        Jsonb({'type': 'log'}),
+        _digest(
+            _binding({'type': 'log'}, scope['organization_id'], scope['tenant_id'], ws)
+        ),
+    )
     workspace_target = await control.provision(
         alias, {'type': 'log'}, workspace_id=ws, **scope
     )
+    assert workspace_target['id'] == str(historical_id)
     assert (
         len({reg['id'] for reg in (tenant_target, sibling_target, workspace_target)})
         == 3
@@ -259,3 +277,89 @@ async def test_messaging_delivery_claim_respects_target_fabric(registry, tmp_pat
     assert (
         received == {'PLATFORM', 'TENANT'} and len(path.read_text().splitlines()) == 2
     )
+
+
+async def test_org_destination_pins_alias_and_credentials_once(registry, monkeypatch):
+    from marie.events.signing_keys import unseal
+    from marie.events.target_registry import resolve_registration
+
+    control, _, scope = registry
+    org, first = scope['organization_id'], scope['tenant_id']
+    second, other_org = uuid4(), uuid4()
+    await control.pool.execute(
+        "INSERT INTO marie_runtime.tenant(id,organization_id,name,slug) VALUES ($1,$2,'Second',$3)",
+        second,
+        org,
+        str(second),
+    )
+    monkeypatch.setenv(
+        'MARIE_EVENT_WEBHOOK_MASTER_KEY',
+        base64.urlsafe_b64encode(bytes(range(32))).decode(),
+    )
+    alias = uuid4().hex
+    secret = 'organization-test-signing-key'
+    descriptor = await control.provision(
+        alias,
+        {'type': 'http', 'url': 'https://example.org/events'},
+        organization_id=org,
+        signing_secret=secret,
+    )
+    target = dict(type='http', id='send', binding=alias)
+    saved, _ = await resolve_registration(control.pool, target, org, None, None)
+    assert saved['binding_id'] == descriptor['id']
+    for tenant in (first, second, None):
+        pinned, binding = await resolve_registration(
+            control.pool, saved, org, tenant, uuid4(), pinned=True
+        )
+        assert pinned == saved
+        assert (
+            unseal(
+                binding['_signing_ciphertext'],
+                organization_id=org,
+                tenant_id=None,
+                registration_id=descriptor['id'],
+                purpose='target',
+            )
+            == secret
+        )
+    await control.pool.execute(
+        "UPDATE marie_runtime.tenant SET status='suspended' WHERE id=$1", second
+    )
+    with pytest.raises(TargetRejected):
+        await resolve_registration(control.pool, target, org, second, None)
+    assert (
+        await resolve_registration(control.pool, saved, org, second, None, pinned=True)
+    )[0] == saved
+    for tenant in (first, None):
+        with pytest.raises(TargetRejected):
+            await resolve_registration(
+                control.pool, saved, other_org, tenant, None, pinned=True
+            )
+    with pytest.raises((ValueError, PermissionError)):
+        await control.provision(alias, {'type': 'log'}, self_service=True, **scope)
+    private = uuid4().hex
+    await control.provision(private, {'type': 'log'}, **scope)
+    with pytest.raises((ValueError, PermissionError)):
+        await control.provision(private, {'type': 'log'}, organization_id=org)
+    for tenant in (None, second):
+        with pytest.raises(TargetRejected):
+            await resolve_registration(
+                control.pool, dict(type='log', binding=private), org, tenant, None
+            )
+
+
+async def test_deleted_tenant_cannot_reactivate_private_destination(registry):
+    control, _, scope = registry
+    tenant = uuid4()
+    org = scope['organization_id']
+    create = "INSERT INTO marie_runtime.tenant(id, organization_id, name,slug) VALUES ($1,$2,'Private',$3)"
+    await control.pool.execute(create, tenant, org, str(tenant))
+    private = await control.provision(
+        uuid4().hex, {'type': 'log'}, organization_id=org, tenant_id=tenant
+    )
+    shared = await control.provision(uuid4().hex, {'type': 'log'}, organization_id=org)
+    await control.pool.execute('DELETE FROM marie_runtime.tenant WHERE id=$1', tenant)
+    await control.pool.execute(create, tenant, org, str(tenant))
+    visible = await control.list_targets(organization_id=org, tenant_id=tenant)
+    assert shared['id'] in {row['id'] for row in visible}
+    assert private['id'] not in {row['id'] for row in visible}

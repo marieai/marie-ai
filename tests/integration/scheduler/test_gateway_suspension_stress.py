@@ -187,7 +187,7 @@ class WorkerBoundary:
                 'attempt': info.run_attempt_id,
                 'dag': row['dag_id'],
                 'state': row['state'],
-                'generation': row['suspension_generation'],
+                'suspension_id': row['current_suspension_id'],
                 'at': time.monotonic(),
                 'endpoint': info.entrypoint,
             }
@@ -195,12 +195,12 @@ class WorkerBoundary:
         await self.publish(job, info, JobStatus.RUNNING)
         await asyncio.sleep(0.005)
         mode = row['data']['metadata']['stress_mode']
-        generation = row['suspension_generation']
-        if generation:
+        prior_waits = [wait for wait in self.shared['waits'] if wait['job_id'] == job]
+        if row['current_suspension_id']:
             origin = next(
                 wait
-                for wait in self.shared['waits']
-                if wait['job_id'] == job and wait['generation'] == generation
+                for wait in prior_waits
+                if wait['id'] == row['current_suspension_id']
             )
             await self.event_publisher.publish(
                 JobStatus.SUSPENDED,
@@ -212,7 +212,6 @@ class WorkerBoundary:
                         'runtime_env': {
                             'job_suspension': {
                                 'id': origin['id'],
-                                'generation': generation,
                             }
                         }
                     },
@@ -223,7 +222,7 @@ class WorkerBoundary:
         if info.entrypoint.endswith('wait'):
             if (
                 mode == 'recover'
-                and generation == 1
+                and len(prior_waits) == 1
                 and job not in self.shared['crashed']
             ):
                 await self.event_publisher.join()
@@ -237,7 +236,7 @@ class WorkerBoundary:
                 )
                 return
             cycles = 2 if mode == 'repeat' else 0 if mode == 'normal' else 1
-            if generation < cycles:
+            if len(prior_waits) < cycles:
                 store = SuspensionStore(self.pool)
                 wait = await store.suspend(
                     job_id=job,
@@ -245,7 +244,7 @@ class WorkerBoundary:
                     run_attempt_id=info.run_attempt_id,
                     reason='external_event',
                     checkpoint=b'fixture-encrypted-snapshot',
-                    interrupt={'id': str(generation)},
+                    interrupt={'id': info.run_attempt_id},
                     proposal={'mode': mode},
                     wait_pattern={
                         'source': [
@@ -258,12 +257,14 @@ class WorkerBoundary:
                 await store.confirm_cleanup(
                     wait['id'], run_attempt_id=info.run_attempt_id
                 )
-                marker = {'id': wait['id'], 'generation': wait['generation']}
+                marker = {'id': wait['id']}
                 await self.publish(
                     job, info, JobStatus.SUSPENDED, {'job_suspension': marker}
                 )
                 await self.event_publisher.join()
-                self.shared['waits'].append(wait)
+                self.shared['waits'].append(
+                    {**wait, 'tenant_id': row['data']['hitl_scope']['tenant_id']}
+                )
                 return
         await self.publish(
             job, info, JobStatus.SUCCEEDED, {'job_output': {'done': True}}
@@ -484,9 +485,7 @@ async def test_mixed_gateway_suspension_stress(
                         s for s in scopes if s['tenant_id'] != wait['tenant_id']
                     )
                 else:
-                    shared['wakes'].setdefault(
-                        (wait['job_id'], wait['generation']), time.monotonic()
-                    )
+                    shared['wakes'].setdefault(wait['id'], time.monotonic())
                 async with pool.acquire() as connection, connection.transaction():
                     return await emit(
                         connection,
@@ -496,7 +495,6 @@ async def test_mixed_gateway_suspension_stress(
                         id=('foreign-' if foreign else '') + wait['id'],
                         data={
                             'suspension_id': wait['id'],
-                            'generation': wait['generation'],
                         },
                     )
 
@@ -633,10 +631,8 @@ async def test_mixed_gateway_suspension_stress(
             }
             first_dispatch = {}
             for row in shared['dispatches']:
-                if row['generation']:
-                    first_dispatch.setdefault(
-                        (row['job'], row['generation']), row['at']
-                    )
+                if row['suspension_id']:
+                    first_dispatch.setdefault(row['suspension_id'], row['at'])
             latencies = sorted(
                 first_dispatch[key] - shared['wakes'][key] for key in first_dispatch
             )
@@ -644,7 +640,7 @@ async def test_mixed_gateway_suspension_stress(
                 dags=count,
                 jobs=len(rows),
                 dispatches=len(shared['dispatches']),
-                wait_generations=len(shared['waits']),
+                wait_count=len(shared['waits']),
                 crashes=len(shared['crashed']),
                 max_active_tickets=tickets.high_water,
                 final_tickets=len(tickets.holders),

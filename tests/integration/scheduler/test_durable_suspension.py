@@ -123,7 +123,13 @@ async def test_suspend_resume_preserves_identity_and_retry_budget_across_cycles(
         for generation in (1, 2):
             args = request(job, attempt)
             wait = await store.suspend(**args)
-            assert wait['generation'] == generation
+            assert (
+                await conn.fetchval(
+                    'SELECT current_suspension_id::text FROM marie_scheduler.job WHERE id=%s',
+                    job,
+                )
+                == wait['id']
+            )
             assert wait['session_id'] == str(session)
             assert (await store.suspend(**args))['id'] == wait['id']
             row = await conn.fetchrow(
@@ -218,7 +224,7 @@ async def test_suspension_rejects_changed_checkpoint_and_stale_attempt() -> None
             await store.suspend(**{**args, 'checkpoint': b'changed'})
 
 
-@pytest.mark.parametrize('violation', ['tenant', 'source', 'identity'])
+@pytest.mark.parametrize('violation', ['organization', 'source', 'identity'])
 async def test_resume_rejects_foreign_or_conflicting_events(violation) -> None:
     from marie.scheduler.suspension import SuspensionConflict, SuspensionStore
 
@@ -227,8 +233,8 @@ async def test_resume_rejects_foreign_or_conflicting_events(violation) -> None:
         store = SuspensionStore(repo._pool)
         wait = await store.suspend(**request(job, attempt))
         event = wake()
-        if violation == 'tenant':
-            scope['tenant_id'] = str(uuid4())
+        if violation == 'organization':
+            scope['organization_id'] = str(uuid4())
         elif violation == 'source':
             event['source'] = 'urn:foreign'
         else:
@@ -286,16 +292,13 @@ async def test_acknowledge_requires_cleanup_and_returns_current_attempt_state() 
         job, _, _, attempt, scope = await seed_active(repo, conn)
         store = SuspensionStore(repo._pool)
         wait = await store.suspend(**request(job, attempt))
-        identity = dict(
-            job_id=job, run_owner='owner', run_attempt_id=str(attempt), generation=1
-        )
+        identity = dict(job_id=job, run_owner='owner', run_attempt_id=str(attempt))
         assert await store.acknowledge(wait['id'], **identity) is None
         assert await store.receipt(job) is None
         await store.confirm_cleanup(wait['id'], run_attempt_id=str(attempt))
         marker = await store.receipt(job)
         assert marker == {
             'id': wait['id'],
-            'generation': 1,
             'run_owner': 'owner',
             'run_attempt_id': str(attempt),
         }
@@ -318,7 +321,7 @@ async def test_acknowledge_requires_cleanup_and_returns_current_attempt_state() 
 
 
 async def test_cleanup_and_expiration_are_possible_after_tenant_suspension() -> None:
-    from marie.scheduler.suspension import SuspensionConflict, SuspensionStore
+    from marie.scheduler.suspension import SuspensionStore
 
     async with owned_database() as (repo, conn, _):
         job, _, _, attempt, scope = await seed_active(repo, conn)
@@ -329,8 +332,6 @@ async def test_cleanup_and_expiration_are_possible_after_tenant_suspension() -> 
             scope['tenant_id'],
         )
         await store.confirm_cleanup(wait['id'], run_attempt_id=str(attempt))
-        with pytest.raises(SuspensionConflict):
-            await store.resume(wait['id'], event=wake(), **scope)
         await conn.execute(
             "UPDATE marie_scheduler.job_suspension SET expires_at=now()-interval '1 second' WHERE id=%s",
             wait['id'],
@@ -415,12 +416,12 @@ async def test_suspension_and_ready_emit_atomic_native_events(
         job, dag, _, attempt, scope = await seed_active(repo, conn)
         store = suspension.SuspensionStore(repo._pool)
         args = request(job, attempt)
-        original = suspension.publish_tenant
+        original = suspension.publish_organization
 
         async def failed_publish(*args, **kwargs):
             raise RuntimeError('event append failed')
 
-        monkeypatch.setattr(suspension, 'publish_tenant', failed_publish)
+        monkeypatch.setattr(suspension, 'publish_organization', failed_publish)
         with pytest.raises(RuntimeError, match='event append failed'):
             await store.suspend(**args)
         assert (
@@ -433,7 +434,7 @@ async def test_suspension_and_ready_emit_atomic_native_events(
             await conn.fetchval('SELECT count(*) FROM marie_scheduler.job_suspension')
             == 0
         )
-        monkeypatch.setattr(suspension, 'publish_tenant', original)
+        monkeypatch.setattr(suspension, 'publish_organization', original)
         wait = await store.suspend(**args)
         await store.suspend(**args)
         event = await conn.fetchval(
@@ -490,10 +491,7 @@ async def test_timer_publishes_once_and_wakes_through_cloud_event_after_restart(
         event = await conn.fetchval(
             "SELECT payload FROM marie_scheduler.event_log WHERE payload->>'type'='ai.marie.timer.elapsed.v1'"
         )
-        assert (
-            event['data']['suspension_id'] == wait['id']
-            and event['data']['generation'] == 1
-        )
+        assert event['data']['suspension_id'] == wait['id']
         await store.resume(wait['id'], event=event, **scope)
         await store.confirm_cleanup(wait['id'], run_attempt_id=str(attempt))
         assert (
@@ -502,3 +500,90 @@ async def test_timer_publishes_once_and_wakes_through_cloud_event_after_restart(
             )
             == 'created'
         )
+
+
+async def test_organization_only_job_replaces_wait_and_reset_allows_bulk_pause() -> (
+    None
+):
+    from marie.scheduler.suspension import SuspensionConflict, SuspensionStore
+
+    async with owned_database() as (repo, conn, _):
+        job, dag, child, attempt, scope = await seed_active(repo, conn)
+        await conn.execute(
+            "UPDATE marie_scheduler.job SET data=data #- '{hitl_scope,tenant_id}' WHERE id=%s",
+            job,
+        )
+        owner = {'organization_id': scope['organization_id']}
+        store = SuspensionStore(repo._pool)
+        first = await store.suspend(**request(job, attempt))
+        event = wake('first')
+        receipt = await store.resume(first['id'], event=event, **owner)
+        await store.confirm_cleanup(first['id'], run_attempt_id=str(attempt))
+        next_attempt = await activate(conn, job)
+        second = await store.suspend(**request(job, next_attempt))
+        assert first['id'] != second['id']
+        assert await store.resume(first['id'], event=event, **owner) == receipt
+        await store.confirm_cleanup(first['id'], run_attempt_id=str(attempt))
+        assert await conn.fetchrow(
+            'SELECT state::text,current_suspension_id::text FROM marie_scheduler.job WHERE id=%s',
+            job,
+        ) == ('suspended', second['id'])
+        with pytest.raises(SuspensionConflict):
+            await store.resume(second['id'], event=event, **owner)
+        with pytest.raises(SuspensionConflict):
+            await store.resume(
+                second['id'], event=wake('second'), organization_id=str(uuid4())
+            )
+        await store.confirm_cleanup(second['id'], run_attempt_id=str(next_attempt))
+        await conn.execute('SELECT marie_scheduler.reset_job(%s)', job)
+        await store.confirm_cleanup(second['id'], run_attempt_id=str(next_attempt))
+        with pytest.raises(SuspensionConflict):
+            await store.resume(second['id'], event=wake('second'), **owner)
+        await conn.execute('SELECT marie_scheduler.suspend_non_started_work()')
+        states = await conn.fetch(
+            'SELECT id::text,state::text,current_suspension_id FROM marie_scheduler.job WHERE dag_id=%s',
+            dag,
+        )
+        assert set(states) == {(job, 'suspended', None), (child, 'suspended', None)}
+        await conn.execute('SELECT marie_scheduler.unsuspend_work()')
+        assert (
+            await conn.fetchval(
+                "SELECT count(*) FROM marie_scheduler.job WHERE dag_id=%s AND state='created'",
+                dag,
+            )
+            == 2
+        )
+
+
+async def test_tenant_deactivation_does_not_revoke_organization_continuation() -> None:
+    from marie.scheduler.suspension import SuspensionStore
+
+    async with owned_database() as (repo, conn, _):
+        job, _, _, attempt, scope = await seed_active(repo, conn)
+        await conn.execute(
+            "UPDATE marie_scheduler.job SET data=jsonb_set(data,'{hitl_scope,workspace_id}',to_jsonb(%s::text)) WHERE id=%s",
+            str(uuid4()),
+            job,
+        )
+        store = SuspensionStore(repo._pool)
+        wait = await store.suspend(**request(job, attempt))
+        assert await conn.fetchrow(
+            "SELECT tenant_id::text,workspace_id FROM marie_scheduler.event_log WHERE payload->>'id'=%s",
+            wait['id'],
+        ) == (scope['tenant_id'], None)
+        await conn.execute(
+            "UPDATE marie_runtime.tenant SET status='suspended' WHERE id=%s",
+            scope['tenant_id'],
+        )
+        await store.confirm_cleanup(wait['id'], run_attempt_id=str(attempt))
+        await store.resume(
+            wait['id'], event=wake(), organization_id=scope['organization_id']
+        )
+        current = await activate(conn, job)
+        loaded, _ = await store.load(
+            wait['id'],
+            organization_id=scope['organization_id'],
+            run_owner='owner',
+            run_attempt_id=str(current),
+        )
+        assert loaded['id'] == wait['id']

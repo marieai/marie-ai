@@ -561,13 +561,12 @@ async def test_gateway_agent_native_multicycle_review(
                 assert response.parameters["status"] == "ok", response.parameters
                 dag = response.parameters["job_id"]
                 session = None
-                for generation, decision in enumerate(decisions, 1):
+                for decision in decisions:
 
                     async def waiting():
                         return await pool.fetchrow(
-                            "SELECT r.id,s.session_id FROM marie_studio.hitl_request r JOIN marie_scheduler.job_suspension s ON s.id=(r.context_data->>'suspension_id')::uuid WHERE s.job_id=%s AND s.generation=%s AND s.cleanup_confirmed_at IS NOT NULL",
+                            "SELECT r.id,s.session_id FROM marie_studio.hitl_request r JOIN marie_scheduler.job_suspension s ON s.id=(r.context_data->>'suspension_id')::uuid WHERE s.job_id=%s AND r.status='pending' AND s.state='waiting' AND s.cleanup_confirmed_at IS NOT NULL",
                             ids[1],
-                            generation,
                         )
 
                     review, current_session = await eventually(

@@ -25,7 +25,7 @@ def database(event_database: tuple[str, UUID, UUID]) -> str:
 
 
 def publish(
-    conn: Connection, event: dict, org: UUID = ORG, tenant: UUID = TENANT
+    conn: Connection, event: dict, org: UUID = ORG, tenant: UUID | None = TENANT
 ) -> tuple:
     return conn.execute(
         'SELECT * FROM marie_scheduler.event_bus_publish(%s,%s,%s)',
@@ -74,7 +74,7 @@ def test_receipt_compares_whole_envelope_and_preserves_accepted_form(
 
 def test_scope_and_rollback(database: str) -> None:
     with psycopg.connect(database, autocommit=True) as conn:
-        for scope in [(UUID(int=0), TENANT), (ORG, None), (uuid4(), TENANT)]:
+        for scope in [(UUID(int=0), TENANT), (None, None), (uuid4(), TENANT)]:
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 publish(conn, EVENT, *scope)
         with conn.transaction(force_rollback=True):
@@ -87,6 +87,10 @@ def test_scope_and_rollback(database: str) -> None:
                 conn.transaction(),
             ):
                 publish(conn, EVENT)
+        org_event = {**EVENT, 'id': 'org-only'}
+        accepted = publish(conn, org_event, ORG, None)
+        assert accepted[0] == 'accepted'
+        assert publish(conn, org_event, ORG, None) == ('duplicate', *accepted[1:])
         original = {**EVENT, 'id': 'rolled-back'}
         with conn.transaction(force_rollback=True):
             old = publish(conn, original)
@@ -319,7 +323,9 @@ def test_long_source_and_id_do_not_exceed_index_entry_size(database: str) -> Non
         ).fetchone() == (source,)
 
 
-def test_global_source_ownership_survives_other_tenant_grants(database: str) -> None:
+def test_native_source_reused_within_organization_and_foreign_batch_rolled_back(
+    database: str,
+) -> None:
     with psycopg.connect(database) as conn:
         other_tenant = uuid4()
         conn.execute(
@@ -328,12 +334,26 @@ def test_global_source_ownership_survives_other_tenant_grants(database: str) -> 
         )
         event = {**EVENT, 'source': '/owner-boundary'}
         accepted = publish(conn, event)
+        assert publish(conn, event, ORG, other_tenant)[0] == 'accepted'
+        foreign_org, foreign_tenant = uuid4(), uuid4()
+        conn.execute(
+            "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES (%s,'Foreign',%s,%s)",
+            (foreign_org, str(foreign_org), uuid4()),
+        )
+        conn.execute(
+            "INSERT INTO marie_runtime.tenant(id,organization_id,name,slug) VALUES (%s,%s,'Foreign',%s)",
+            (foreign_tenant, foreign_org, str(foreign_tenant)),
+        )
         with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
-            publish(conn, {**event, 'id': 'sibling-attempt'}, ORG, other_tenant)
+            publish(conn, event, foreign_org, foreign_tenant)
         with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
             conn.execute(
                 'SELECT marie_scheduler.event_bus_lock_entries(%s,%s,%s)',
-                (ORG, other_tenant, Jsonb([{'source': '/rollback-test'}, event])),
+                (
+                    foreign_org,
+                    foreign_tenant,
+                    Jsonb([{'source': '/rollback-test'}, event]),
+                ),
             )
         assert conn.execute(
             "SELECT count(*) FROM marie_scheduler.event_bus_source WHERE source='/rollback-test'"

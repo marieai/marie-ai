@@ -50,7 +50,7 @@ _TRACER = trace.get_tracer(__name__)
 @dataclass(frozen=True)
 class _Access:
     router: EventRouter
-    owner: tuple[UUID, UUID]
+    owner: tuple[UUID, UUID | None]
     operator: str
     grant: EventGrant | None = None
 
@@ -80,6 +80,8 @@ async def _save_rule(
     body = await _object(request)
     workspace = body.pop('workspace_id', None)
     if workspace is not None:
+        if access.grant is None:
+            raise ValueError('Workspace is a Studio grouping')
         workspace = str(UUID(str(workspace)))
     return _result(
         await access.router.save_rule(
@@ -115,7 +117,7 @@ def register_event_routes(
     *,
     submit_workflow: Callable[[dict, dict], Awaitable[dict]] | None = None,
 ) -> None:
-    """Register tenant event operations on the default bus."""
+    """Register event operations on the default bus."""
     routes = APIRouter(prefix='/api/events', tags=['Event Bus'])
     bearer = HTTPBearer(auto_error=False)
 
@@ -142,27 +144,34 @@ def register_event_routes(
                     } or not APIKeyManager.can_delegate_event_management(token):
                         raise HTTPException(403, 'Studio management access denied')
                     try:
-                        actor, org, tenant = (
-                            UUID(request.headers.get(h, ''))
-                            for h in (
-                                'x-marie-studio-user',
-                                'x-marie-studio-organization',
-                                'x-marie-studio-tenant',
-                            )
+                        actor = UUID(request.headers.get('x-marie-studio-user', ''))
+                        org = UUID(
+                            request.headers.get('x-marie-studio-organization', '')
                         )
+                        tenant_header = request.headers.get('x-marie-studio-tenant')
+                        tenant = UUID(tenant_header) if tenant_header else None
                     except ValueError as exc:
                         raise HTTPException(403, 'Invalid Studio context') from exc
+                    if scope == EVENT_MANAGEMENT_SCOPE and tenant is None:
+                        raise HTTPException(
+                            400, 'A tenant is required to manage application grants'
+                        )
+                    if scope != EVENT_MANAGEMENT_SCOPE and tenant is not None:
+                        raise HTTPException(
+                            400, 'Use organization context for event management'
+                        )
                     active = await router.pool.fetchval(
                         """
-                        SELECT EXISTS(SELECT FROM marie_runtime.tenant t
-                        JOIN marie_studio.organization_membership m ON m.organization_id=t.organization_id
+                        SELECT EXISTS(SELECT FROM marie_studio.organization_membership m
                         JOIN marie_studio."user" u ON u.id=m.user_id
-                        WHERE t.id=$1 AND t.organization_id=$2 AND t.status='active'
-                        AND m.user_id=$3 AND m.status='active' AND m.role IN ('owner','admin') AND u.is_active)
+                        WHERE m.organization_id=$1 AND m.user_id=$2 AND m.status='active'
+                        AND m.role IN ('owner','admin') AND u.is_active
+                        AND ($3::uuid IS NULL OR EXISTS (SELECT FROM marie_runtime.tenant t
+                            WHERE t.organization_id=m.organization_id AND t.id=$3 AND t.status='active')))
                         """,
-                        tenant,
                         org,
                         actor,
+                        tenant,
                     )
                     if not active:
                         raise HTTPException(
@@ -342,6 +351,8 @@ def register_event_routes(
         org, tenant = access.owner
         body = await _object(request)
         workspace = body.pop('workspace_id', None)
+        if workspace is not None and access.grant is None:
+            raise ValueError('Workspace is a Studio grouping')
         secret = body.pop('signing_secret', None)
         return _result(
             await access.router.dispatch.provision(
@@ -367,6 +378,8 @@ def register_event_routes(
             or type(body.get('enabled')) is not bool
         ):
             raise ValueError('Expected enabled and optional workspace_id')
+        if body.get('workspace_id') is not None and access.grant is None:
+            raise ValueError('Workspace is a Studio grouping')
         org, tenant = access.owner
         return _result(
             await access.router.dispatch.set_enabled(
@@ -396,6 +409,8 @@ def register_event_routes(
         org, tenant = access.owner
         body = await _object(request)
         workspace = body.pop('workspace_id', None)
+        if workspace is not None and access.grant is None:
+            raise ValueError('Workspace is a Studio grouping')
         secret = body.pop('signing_secret', None)
         async with access.router.pool.acquire() as conn, conn.transaction():
             registration_id = await provision_source(
@@ -451,7 +466,9 @@ def register_event_routes(
     async def event(event_id: UUID, access: _Access = read_access) -> Any:
         # Return the stored JSON text to retain exact decimal values from the producer.
         raw = await access.router.pool.fetchval(
-            'SELECT row_to_json(e)::text FROM marie_scheduler.event_bus_lookup($1,$2,$3) e',
+            '''SELECT row_to_json(e)::text FROM marie_scheduler.event_bus_receipt r
+               CROSS JOIN LATERAL marie_scheduler.event_bus_lookup(r.organization_id,r.tenant_id,r.event_id) e
+               WHERE r.organization_id=$1 AND ($2::uuid IS NULL OR r.tenant_id=$2) AND r.event_id=$3''',
             *access.owner,
             event_id,
         )

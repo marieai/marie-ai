@@ -142,7 +142,7 @@ async def test_invoice_requires_final_approval_of_the_producing_revision(
 ):
     scheduler, pool, dispatch, _ = runtime
     member = uuid4()
-    registrations = manifest(ORG, TENANT, member, 'checks', 'test')
+    registrations = manifest(ORG, None, member, 'checks', 'test')
     router = EventRouter(pool, dispatch)
     owner = {'organization_id': str(ORG), 'tenant_id': str(TENANT)}
     await pool.execute(
@@ -167,7 +167,7 @@ async def test_invoice_requires_final_approval_of_the_producing_revision(
         ORG,
     )
     for name, spec in registrations['targets'].items():
-        await dispatch.provision(name, spec, **owner)
+        await dispatch.provision(name, spec, organization_id=ORG)
     async with pool.acquire() as conn:
         await provision_source(
             conn,
@@ -175,10 +175,9 @@ async def test_invoice_requires_final_approval_of_the_producing_revision(
             'workflow',
             registrations['source'],
             organization_id=ORG,
-            tenant_id=TENANT,
         )
     for rule in registrations['rules']:
-        await router.save_rule(ORG, TENANT, rule)
+        await router.save_rule(ORG, None, rule)
     count_publications = "SELECT count(*) FROM marie_scheduler.job WHERE data->>'event_binding'='invoice-publish'"
 
     for revision, decision in enumerate(('reject', 'approve'), start=1):
@@ -194,7 +193,7 @@ async def test_invoice_requires_final_approval_of_the_producing_revision(
                 conn,
                 organization_id=ORG,
                 tenant_id=TENANT,
-                source=f'urn:marie:tenant:{TENANT}:invoice-submitted',
+                source=registrations['publisher']['source'],
                 type='example.invoice.submitted.v1',
                 id=str(uuid4()),
                 data=invoice,

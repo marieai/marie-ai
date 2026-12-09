@@ -286,7 +286,7 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
     # An unavailable publish rolls the accepted terminal transition and its audit back.
     with monkeypatch.context() as patch:
         patch.setattr(
-            'marie.events.emissions.publish_tenant',
+            'marie.events.emissions.publish_organization',
             AsyncMock(side_effect=RuntimeError('unavailable')),
         )
         with pytest.raises(RuntimeError, match='unavailable'):

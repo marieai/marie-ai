@@ -166,3 +166,17 @@ async def test_otlp_waits_for_collector_and_propagates_partial_rejection():
     finally:
         await registry.close()
         await server.stop(None)
+
+
+async def test_organization_occurrence_journal_records_trusted_scope(tmp_path):
+    path = tmp_path / 'journal'
+    targets = WorkerMessagingTargets(None, {'native': NativeToastHandler(str(path))})
+    org = uuid4()
+    await targets.deliver(
+        'native', str(uuid4()), EVENT, {'tenant_id': 'body-tenant'},
+        organization_id=org, tenant_id=None, workspace_id=None,
+    )
+    logged = json.loads(json.loads(path.read_text())['event'])
+    assert logged['scope'] == 'ORGANIZATION'
+    assert logged['organization_id'] == str(org) and logged['tenant_id'] is None
+    assert logged['api_key'] == f'organization.{org}'

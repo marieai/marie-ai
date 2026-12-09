@@ -287,11 +287,15 @@ def test_scheduler_job_sources_preserve_legacy_reservations(legacy_database):
             psycopg.errors.CheckViolation, match='historical event producer'
         ):
             with conn.transaction():
-                conn.execute(reserve, (ORG, TENANT, canonical))
+                conn.execute(
+                    "INSERT INTO marie_scheduler.event_bus_source(source_digest,source,organization_id,tenant_id,producer_kind) "
+                    "VALUES (sha256(convert_to(%s,'UTF8')),%s,%s,%s,'external')",
+                    (canonical, canonical, ORG, TENANT),
+                )
                 conn.execute(migration)
         conn.execute(migration)
         conn.execute(reserve, (ORG, TENANT, legacy))
-        with pytest.raises(psycopg.errors.CheckViolation):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
             conn.execute(reserve, (ORG, TENANT, canonical))
         envelope = Jsonb(
             dict(specversion='1.0', source=canonical, id='test', type='test')
@@ -301,7 +305,7 @@ def test_scheduler_job_sources_preserve_legacy_reservations(legacy_database):
             (ORG, TENANT, envelope),
         )
         conn.execute(migration)
-        with pytest.raises(psycopg.errors.CheckViolation):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
             conn.execute(
                 'SELECT marie_scheduler.event_bus_lock_sources(%s,%s,%s::text[],true)',
                 (ORG, TENANT, [canonical]),

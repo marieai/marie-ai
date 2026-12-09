@@ -27,7 +27,7 @@ _TIME = re.compile(
 )
 _SPACE = re.compile(r'[ \t\n\r]*')
 _UUID_TEXT = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
-_JOB_SOURCE = re.compile(rf'urn:marie:job:{_UUID_TEXT}:{_UUID_TEXT}')
+_JOB_SOURCE = re.compile(rf'urn:marie:job:{_UUID_TEXT}(?::{_UUID_TEXT})?')
 _REQUIRED = frozenset(('specversion', 'source', 'type', 'id'))
 _CONTEXT = _REQUIRED | {'subject', 'time', 'dataschema', 'datacontenttype'}
 

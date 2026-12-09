@@ -14,7 +14,7 @@ from psycopg.types.json import Jsonb
 
 from marie.events.json_codec import dumps, loads
 from marie.events.pattern import compile_pattern
-from marie.events.publish import publish_tenant
+from marie.events.publish import publish_organization
 from marie.scheduler.repository.plans import cancel_pending_jobs_for_dag
 from marie.storage.database.postgres_pool import (
     AsyncPostgresConnection,
@@ -50,15 +50,20 @@ async def _read_record(
     return loads(value) if value is not None else None
 
 
-def _scope(
-    record: dict, organization_id: str, tenant_id: str, workspace_id: str | None
-) -> None:
-    if (record['organization_id'], record['tenant_id'], record['workspace_id']) != (
-        str(organization_id),
-        str(tenant_id),
-        str(workspace_id) if workspace_id else None,
-    ):
-        raise SuspensionConflict('Suspension unavailable in this scope')
+def suspension_id_for_attempt(run_attempt_id: str) -> str:
+    """Return the checkpoint and wait identity for an execution segment."""
+    return str(uuid5(UUID(run_attempt_id), 'marie:job-suspension'))
+
+
+def _owner(record: dict, organization_id: str) -> None:
+    if record['organization_id'] != str(organization_id):
+        raise SuspensionConflict('Suspension unavailable in this organization')
+
+
+def _source(kind: str, record: dict) -> str:
+    uri = f'urn:marie:{kind}:{record["organization_id"]}'
+    legacy = record.get('legacy_checkpoint_context')
+    return f'{uri}:{legacy["tenant_id"]}' if legacy else uri
 
 
 class SuspensionStore:
@@ -79,27 +84,18 @@ class SuspensionStore:
                 yield conn
 
     async def _job(
-        self, conn: AsyncPostgresConnection, job_id: str, *, require_active: bool = True
+        self, conn: AsyncPostgresConnection, job_id: str
     ) -> tuple[dict, str, datetime]:
-        scope = await conn.fetchval(
-            "SELECT data->'hitl_scope' FROM marie_scheduler.job WHERE id=%s", job_id
+        organization_id = await conn.fetchval(
+            "SELECT data#>>'{hitl_scope,organization_id}' FROM marie_scheduler.job WHERE id=%s",
+            job_id,
         )
-        if (
-            not isinstance(scope, dict)
-            or not {'organization_id', 'tenant_id'} <= scope.keys()
-        ):
-            raise SuspensionConflict('Job has no authoritative tenant scope')
+        if not organization_id:
+            raise SuspensionConflict('Job has no authoritative organization')
         await conn.execute(
             "SELECT pg_advisory_xact_lock_shared(hashtextextended('event-rule:' || %s::text,0))",
-            scope['organization_id'],
+            organization_id,
         )
-        tenant = await conn.fetchval(
-            "SELECT status FROM marie_runtime.tenant WHERE organization_id=%s AND id=%s FOR SHARE",
-            scope['organization_id'],
-            scope['tenant_id'],
-        )
-        if tenant is None or (require_active and tenant != 'active'):
-            raise SuspensionConflict('Tenant unavailable')
         dag_state = await conn.fetchval(
             'SELECT state FROM marie_scheduler.dag WHERE id=(SELECT dag_id FROM marie_scheduler.job WHERE id=%s) FOR UPDATE',
             job_id,
@@ -109,7 +105,11 @@ class SuspensionStore:
             'SELECT to_jsonb(j)::text FROM marie_scheduler.job j WHERE id=%s FOR UPDATE',
             job_id,
         )
-        if not job or job['data'].get('hitl_scope') != scope:
+        if (
+            not job
+            or (job['data'].get('hitl_scope') or {}).get('organization_id')
+            != organization_id
+        ):
             raise SuspensionConflict('Job authority changed')
         return job, dag_state, await conn.fetchval('SELECT clock_timestamp()')
 
@@ -117,17 +117,13 @@ class SuspensionStore:
         self,
         conn: AsyncPostgresConnection,
         suspension_id: str,
-        *,
-        require_active: bool = True,
     ) -> tuple[dict, dict, str, datetime]:
         job_id = await conn.fetchval(
             f'SELECT job_id FROM {_TABLE} WHERE id=%s', suspension_id
         )
         if job_id is None:
             raise SuspensionConflict('Suspension unavailable')
-        job, dag_state, now = await self._job(
-            conn, str(job_id), require_active=require_active
-        )
+        job, dag_state, now = await self._job(conn, str(job_id))
         record = await _read_record(
             conn,
             f"SELECT (to_jsonb(s)-'checkpoint')::text FROM {_TABLE} s WHERE id=%s FOR UPDATE",
@@ -135,6 +131,7 @@ class SuspensionStore:
         )
         if record is None:
             raise SuspensionConflict('Suspension unavailable')
+        _owner(record, job['data']['hitl_scope']['organization_id'])
         return record, job, dag_state, now
 
     async def suspend(
@@ -182,7 +179,7 @@ class SuspensionStore:
         if len(encoded) > 64 * 1024:
             raise ValueError('Suspension metadata exceeds 64 KiB')
         digest = hashlib.sha256(encoded).hexdigest()
-        ident = str(uuid5(UUID(run_attempt_id), 'marie:job-suspension'))
+        ident = suspension_id_for_attempt(run_attempt_id)
         async with self.pool.acquire() as conn, conn.transaction():
             job, dag_state, now = await self._job(conn, job_id)
             existing = await _read_record(
@@ -191,6 +188,7 @@ class SuspensionStore:
                 run_attempt_id,
             )
             if existing:
+                _owner(existing, job['data']['hitl_scope']['organization_id'])
                 if (
                     existing['job_id'],
                     existing['run_owner'],
@@ -226,14 +224,11 @@ class SuspensionStore:
                 )
             if reason == 'timer':
                 wait_pattern = {
-                    'source': [
-                        f'urn:marie:timer:{scope["organization_id"]}:{scope["tenant_id"]}'
-                    ],
+                    'source': [_source('timer', scope)],
                     'type': ['ai.marie.timer.elapsed.v1'],
                     'id': [ident],
                     'data': {
                         'suspension_id': [ident],
-                        'generation': [job['suspension_generation'] + 1],
                     },
                 }
             closed = await conn.fetchval(
@@ -249,20 +244,17 @@ class SuspensionStore:
             if not closed:
                 raise SuspensionConflict('Execution attempt is no longer active')
             await conn.execute(
-                f"""INSERT INTO {_TABLE}(id,job_id,dag_id,session_id,generation,run_attempt_id,run_owner,
-                    organization_id,tenant_id,workspace_id,reason,checkpoint,request_digest,wait_pattern,
+                f"""INSERT INTO {_TABLE}(id,job_id,dag_id,session_id,run_attempt_id,run_owner,
+                    organization_id,reason,checkpoint,request_digest,wait_pattern,
                     interrupt,proposal,expires_at,wake_at)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                 ident,
                 job_id,
                 job['dag_id'],
                 job['session_id'],
-                job['suspension_generation'] + 1,
                 run_attempt_id,
                 run_owner,
                 scope['organization_id'],
-                scope['tenant_id'],
-                scope.get('workspace_id'),
                 reason,
                 checkpoint,
                 digest,
@@ -273,9 +265,10 @@ class SuspensionStore:
                 wake_at,
             )
             await conn.execute(
-                """UPDATE marie_scheduler.job SET state='suspended',suspension_generation=suspension_generation+1,
+                """UPDATE marie_scheduler.job SET state='suspended',current_suspension_id=%s,
                     continuation_pending=false,run_owner=NULL,run_attempt_id=NULL,run_lease_expires_at=NULL,
                     lease_owner=NULL,lease_expires_at=NULL WHERE id=%s""",
+                ident,
                 job_id,
             )
             await conn.execute(
@@ -286,26 +279,39 @@ class SuspensionStore:
                 f"SELECT (to_jsonb(s)-'checkpoint')::text FROM {_TABLE} s WHERE id=%s",
                 ident,
             )
-            await self._emit(conn, record, 'suspended', data=proposal)
+            await self._emit(conn, record, job, 'suspended', data=proposal)
             return record
 
     async def _emit(
         self,
         conn: AsyncPostgresConnection,
         record: dict,
+        job: dict,
         phase: str,
         *,
         data: dict | None = None,
     ) -> None:
         timer = phase == 'timer'
-        await publish_tenant(
+        scope = job['data']['hitl_scope']
+        legacy = record.get('legacy_checkpoint_context')
+        context = legacy or scope
+        tenant_id = context.get('tenant_id')
+        if tenant_id is not None:
+            tenant_id = await conn.fetchval(
+                'SELECT id FROM marie_runtime.tenant WHERE id=%s AND organization_id=%s FOR KEY SHARE',
+                tenant_id,
+                record['organization_id'],
+            )
+        await publish_organization(
             conn,
             organization_id=UUID(record['organization_id']),
-            tenant_id=UUID(record['tenant_id']),
+            tenant_id=tenant_id,
             workspace_id=(
-                UUID(record['workspace_id']) if record['workspace_id'] else None
+                UUID(legacy['workspace_id'])
+                if legacy and legacy.get('workspace_id')
+                else None
             ),
-            source=f'urn:marie:{"timer" if timer else "suspension"}:{record["organization_id"]}:{record["tenant_id"]}',
+            source=_source('timer' if timer else 'suspension', record),
             type='ai.marie.timer.elapsed.v1' if timer else f'ai.marie.job.{phase}.v1',
             id=(
                 record['id']
@@ -320,7 +326,7 @@ class SuspensionStore:
                 'dag_id': record['dag_id'],
                 'session_id': record['session_id'],
                 'suspension_id': record['id'],
-                'generation': record['generation'],
+                **({'generation': legacy['generation']} if legacy else {}),
                 'reason': record['reason'],
             },
         )
@@ -339,16 +345,9 @@ class SuspensionStore:
             job['state'] != 'suspended'
             or dag_state in _TERMINAL
             or job['session_id'] != record['session_id']
-            or job['suspension_generation'] != record['generation']
+            or job['current_suspension_id'] != record['id']
             or datetime.fromisoformat(record['expires_at']) <= now
         ):
-            return
-        active_tenant = await conn.fetchval(
-            "SELECT status='active' FROM marie_runtime.tenant WHERE organization_id=%s AND id=%s",
-            record['organization_id'],
-            record['tenant_id'],
-        )
-        if not active_tenant:
             return
         await conn.execute("SET LOCAL marie.suspension_resume = 'on'")
         await conn.execute(
@@ -359,7 +358,7 @@ class SuspensionStore:
             "UPDATE marie_scheduler.dag SET state='created' WHERE id=%s AND state='suspended'",
             job['dag_id'],
         )
-        await self._emit(conn, record, 'resumed')
+        await self._emit(conn, record, job, 'resumed')
         if dag_state != 'suspended':
             await conn.execute(
                 "SELECT pg_notify('dag_state_changed',json_build_object('dag_id',%s::text,'state',%s::text,'op','UPDATE')::text)",
@@ -370,9 +369,7 @@ class SuspensionStore:
     async def confirm_cleanup(self, suspension_id: str, *, run_attempt_id: str) -> dict:
         """Record the trusted supervisor's positive teardown acknowledgement."""
         async with self.pool.acquire() as conn, conn.transaction():
-            record, job, dag_state, now = await self._wait(
-                conn, suspension_id, require_active=False
-            )
+            record, job, dag_state, now = await self._wait(conn, suspension_id)
             if record['run_attempt_id'] != str(run_attempt_id):
                 raise SuspensionConflict('Cleanup does not match the suspended attempt')
             if record['cleanup_confirmed_at'] is not None:
@@ -392,7 +389,7 @@ class SuspensionStore:
         *,
         event: dict,
         organization_id: str,
-        tenant_id: str,
+        tenant_id: str | None = None,
         workspace_id: str | None = None,
         connection: AsyncPostgresConnection | None = None,
     ) -> dict:
@@ -410,12 +407,10 @@ class SuspensionStore:
         try:
             async with self._transaction(connection) as conn:
                 record, job, dag_state, now = await self._wait(conn, suspension_id)
-                _scope(record, organization_id, tenant_id, workspace_id)
-                receipt = {
-                    'suspension_id': record['id'],
-                    'job_id': record['job_id'],
-                    'generation': record['generation'],
-                }
+                _owner(record, organization_id)
+                receipt = {'suspension_id': record['id'], 'job_id': record['job_id']}
+                if legacy := record['legacy_checkpoint_context']:
+                    receipt['generation'] = legacy['generation']
                 if record['resume_event'] is not None:
                     if not await conn.fetchval(
                         f'SELECT resume_event=%s::jsonb FROM {_TABLE} WHERE id=%s',
@@ -432,7 +427,7 @@ class SuspensionStore:
                     record['state'] != 'waiting'
                     or job['state'] != 'suspended'
                     or dag_state in _TERMINAL
-                    or job['suspension_generation'] != record['generation']
+                    or job['current_suspension_id'] != record['id']
                     or job['session_id'] != record['session_id']
                     or datetime.fromisoformat(record['expires_at']) <= now
                     or not compile_pattern(record['wait_pattern'])(event)
@@ -449,7 +444,7 @@ class SuspensionStore:
                 return receipt
         except UniqueViolation as error:
             raise SuspensionConflict(
-                'Event was already consumed by another wait generation'
+                'Event was already consumed by another suspension'
             ) from error
 
     async def load(
@@ -457,7 +452,7 @@ class SuspensionStore:
         suspension_id: str,
         *,
         organization_id: str,
-        tenant_id: str,
+        tenant_id: str | None = None,
         run_owner: str,
         run_attempt_id: str,
         workspace_id: str | None = None,
@@ -465,7 +460,7 @@ class SuspensionStore:
         """Read a checkpoint only for the current, leased authorized continuation."""
         async with self.pool.acquire() as conn, conn.transaction():
             record, job, dag_state, now = await self._wait(conn, suspension_id)
-            _scope(record, organization_id, tenant_id, workspace_id)
+            _owner(record, organization_id)
             self._continuation(record, job, dag_state, now, run_owner, run_attempt_id)
             checkpoint = await conn.fetchval(
                 f'SELECT checkpoint FROM {_TABLE} WHERE id=%s', suspension_id
@@ -488,7 +483,7 @@ class SuspensionStore:
             or job['state'] != 'active'
             or dag_state in _TERMINAL
             or job['session_id'] != record['session_id']
-            or job['suspension_generation'] != record['generation']
+            or job['current_suspension_id'] != record['id']
             or job['run_owner'] != run_owner
             or job['run_attempt_id'] != str(run_attempt_id)
             or not job['run_lease_expires_at']
@@ -522,12 +517,17 @@ class SuspensionStore:
                 )
             record = await _read_record(
                 conn,
-                f"SELECT (to_jsonb(s)-'checkpoint')::text FROM {_TABLE} s WHERE job_id=%s AND session_id=%s AND generation=%s",
+                f"SELECT (to_jsonb(s)-'checkpoint')::text FROM {_TABLE} s WHERE job_id=%s AND session_id=%s AND id=%s",
                 job_id,
                 job['session_id'],
-                job['suspension_generation'],
+                job['current_suspension_id'],
             )
-            if record is not None:
+            if job['current_suspension_id'] is not None:
+                if record is None:
+                    raise SuspensionConflict(
+                        'Current suspension unavailable for this job and session'
+                    )
+                _owner(record, job['data']['hitl_scope']['organization_id'])
                 self._continuation(
                     record, job, dag_state, now, run_owner, run_attempt_id
                 )
@@ -550,21 +550,20 @@ class SuspensionStore:
         name: str,
         arguments: dict,
         organization_id: str,
-        tenant_id: str,
+        tenant_id: str | None = None,
         workspace_id: str | None = None,
     ) -> dict:
         """Publish an approved tool artifact once, atomically with its replay receipt."""
         async with self.pool.acquire() as conn, conn.transaction():
             record, job, dag_state, now = await self._wait(conn, suspension_id)
-            _scope(record, organization_id, tenant_id, workspace_id)
+            _owner(record, organization_id)
             self._continuation(record, job, dag_state, now, run_owner, run_attempt_id)
             pending = record['interrupt']
             event = record['resume_event']
             decision = event.get('data')
             if (
                 record['reason'] != 'human_approval'
-                or event.get('source')
-                != f'urn:marie:review:{record["organization_id"]}:{record["tenant_id"]}'
+                or event.get('source') != _source('review', record)
                 or event.get('type') != 'ai.marie.review.completed.v1'
                 or not isinstance(decision, dict)
                 or decision.get('decision') != 'approve'
@@ -583,10 +582,13 @@ class SuspensionStore:
                 'effect_id': str(uuid5(UUID(record['session_id']), tool_use_id)),
                 'job_id': job['id'],
                 'session_id': record['session_id'],
-                'generation': record['generation'],
                 'name': name,
                 'arguments': pending['arguments'],
             }
+            if legacy := record['legacy_checkpoint_context']:
+                receipt['generation'] = legacy['generation']
+            else:
+                receipt['suspension_id'] = record['id']
             prior = await _read_record(
                 conn,
                 'SELECT receipt::text FROM marie_scheduler.job_tool_effect WHERE job_id=%s AND session_id=%s AND tool_use_id=%s',
@@ -623,15 +625,15 @@ class SuspensionStore:
             raise ValueError('Receipt lookup requires both attempt identity fields')
         async with self.pool.acquire() as conn:
             return await conn.fetchval(
-                f"""SELECT jsonb_build_object('id',s.id,'generation',s.generation,'run_owner',s.run_owner,'run_attempt_id',s.run_attempt_id)
+                f"""SELECT jsonb_build_object('id',s.id,'run_owner',s.run_owner,'run_attempt_id',s.run_attempt_id)
                     FROM {_TABLE} s JOIN marie_scheduler.job j ON j.id=s.job_id AND j.session_id=s.session_id
                     JOIN marie_scheduler.job_attempt a ON a.run_attempt_id=s.run_attempt_id
                     AND a.job_id=s.job_id AND a.run_owner=s.run_owner
                     WHERE s.job_id=%s AND s.cleanup_confirmed_at IS NOT NULL
                       AND a.attempt_state='suspended' AND a.terminal_accepted
-                      AND ((%s::text IS NULL AND j.state='suspended' AND j.suspension_generation=s.generation)
+                      AND ((%s::text IS NULL AND j.state='suspended' AND j.current_suspension_id=s.id)
                            OR (s.run_owner=%s AND s.run_attempt_id=%s::uuid))
-                    ORDER BY s.generation DESC LIMIT 1""",
+                    LIMIT 1""",
                 job_id,
                 run_owner,
                 run_owner,
@@ -645,24 +647,22 @@ class SuspensionStore:
         job_id: str,
         run_owner: str,
         run_attempt_id: str,
-        generation: int,
     ) -> dict | None:
         """Verify a persisted closed segment without overwriting its successor."""
         async with self.pool.acquire() as conn:
             return await conn.fetchval(
                 f"""SELECT jsonb_build_object('id',j.id,'state',j.state,'run_owner',j.run_owner,
-                    'run_attempt_id',j.run_attempt_id,'suspension_generation',j.suspension_generation)
+                    'run_attempt_id',j.run_attempt_id,'current_suspension_id',j.current_suspension_id)
                     FROM {_TABLE} s JOIN marie_scheduler.job j ON j.id=s.job_id
                     JOIN marie_scheduler.job_attempt a ON a.run_attempt_id=s.run_attempt_id
                     WHERE s.id=%s AND s.job_id=%s AND s.run_owner=%s AND s.run_attempt_id=%s
-                      AND s.generation=%s AND s.cleanup_confirmed_at IS NOT NULL
+                      AND s.cleanup_confirmed_at IS NOT NULL
                       AND a.attempt_state='suspended' AND a.terminal_accepted
                       AND a.job_id=s.job_id AND a.run_owner=s.run_owner AND j.session_id=s.session_id""",
                 suspension_id,
                 job_id,
                 run_owner,
                 run_attempt_id,
-                generation,
             )
 
     async def expire(
@@ -672,7 +672,7 @@ class SuspensionStore:
         async with self.pool.acquire() as conn:
             ids = await conn.fetch(
                 f"""SELECT s.id FROM {_TABLE} s JOIN marie_scheduler.job j ON j.id=s.job_id
-                    AND j.suspension_generation=s.generation AND j.state='suspended'
+                    AND j.current_suspension_id=s.id AND j.state='suspended'
                     WHERE s.state IN ('waiting','resumed') AND s.expires_at<=clock_timestamp()
                     AND (%s::text[] IS NULL OR j.name=ANY(%s::text[])) ORDER BY s.expires_at LIMIT %s""",
                 queue_names,
@@ -684,15 +684,13 @@ class SuspensionStore:
             ident = row['id'] if isinstance(row, Mapping) else row[0]
             async with self.pool.acquire() as conn, conn.transaction():
                 try:
-                    record, job, _, now = await self._wait(
-                        conn, str(ident), require_active=False
-                    )
+                    record, job, _, now = await self._wait(conn, str(ident))
                 except SuspensionConflict:
                     continue
                 if (
                     record['state'] not in {'waiting', 'resumed'}
                     or job['state'] != 'suspended'
-                    or job['suspension_generation'] != record['generation']
+                    or job['current_suspension_id'] != record['id']
                     or datetime.fromisoformat(record['expires_at']) > now
                 ):
                     continue
@@ -725,10 +723,9 @@ class SuspensionStore:
         async with self.pool.acquire() as conn:
             ids = await conn.fetch(
                 f"""SELECT s.id FROM {_TABLE} s JOIN marie_scheduler.job j ON j.id=s.job_id
-                    AND j.suspension_generation=s.generation AND j.state='suspended'
-                    JOIN marie_runtime.tenant t ON t.id=s.tenant_id AND t.organization_id=s.organization_id
+                    AND j.current_suspension_id=s.id AND j.state='suspended'
                     WHERE s.state='waiting' AND s.reason='timer' AND s.timer_emitted_at IS NULL
-                    AND t.status='active' AND s.wake_at<=clock_timestamp() AND s.expires_at>clock_timestamp()
+                    AND s.wake_at<=clock_timestamp() AND s.expires_at>clock_timestamp()
                     AND (%s::text[] IS NULL OR j.name=ANY(%s::text[])) ORDER BY s.wake_at LIMIT %s""",
                 queue_names,
                 queue_names,
@@ -747,11 +744,11 @@ class SuspensionStore:
                     or record['timer_emitted_at'] is not None
                     or job['state'] != 'suspended'
                     or dag_state in _TERMINAL
-                    or job['suspension_generation'] != record['generation']
+                    or job['current_suspension_id'] != record['id']
                     or datetime.fromisoformat(record['expires_at']) <= now
                 ):
                     continue
-                await self._emit(conn, record, 'timer')
+                await self._emit(conn, record, job, 'timer')
                 await conn.execute(
                     f'UPDATE {_TABLE} SET timer_emitted_at=clock_timestamp() WHERE id=%s',
                     ident,

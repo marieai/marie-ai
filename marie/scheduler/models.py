@@ -18,10 +18,10 @@ class WorkInfo(BaseModel):
     _job_event_depth: int = PrivateAttr(default=0)
     _publish_accepted_event: bool = PrivateAttr(default=False)
     _event_plan: Any = PrivateAttr(default=None)
-    _event_approval: tuple[str, str, str, str | None, str, str, int] | None = (
-        PrivateAttr(default=None)
-    )
-    _event_delivery: tuple[str, str, str] | None = PrivateAttr(default=None)
+    _event_approval: (
+        tuple[str, str, str | None, str | None, str, str, int, str] | None
+    ) = PrivateAttr(default=None)
+    _event_delivery: tuple[str, str, str | None] | None = PrivateAttr(default=None)
 
     id: str = Field(default_factory=lambda: uuid7str())
     dag_id: Optional[str] = None  # dag_id is used to group multiple jobs

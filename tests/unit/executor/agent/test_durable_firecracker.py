@@ -89,7 +89,7 @@ def execution(tmp_path, monkeypatch):
     job = {
         'id': job_id,
         'session_id': session,
-        'suspension_generation': 0,
+        'current_suspension_id': None,
         'data': {'hitl_scope': scope, 'metadata': {'op_params': params}},
         'effects': [],
     }
@@ -101,7 +101,7 @@ def execution(tmp_path, monkeypatch):
         load=AsyncMock(),
         publish_effect=AsyncMock(),
     )
-    wait = {'id': str(uuid4()), 'generation': 1}
+    wait = {'id': str(uuid4())}
 
     async def suspend(**kwargs):
         phases.append('persist')
@@ -212,7 +212,7 @@ async def test_suspension_marker_bypasses_final_text_guardrails(tmp_path, monkey
         'marie.executor.agent.firecracker.load_profile',
         lambda *a, **k: {'model': 'fixture', 'capability': 'invoice'},
     )
-    marker = {'job_suspension': {'id': str(uuid4()), 'generation': 1}}
+    marker = {'job_suspension': {'id': str(uuid4())}}
     monkeypatch.setattr(
         DurableFirecrackerExecution, 'execute', AsyncMock(return_value=marker)
     )
@@ -238,16 +238,16 @@ async def test_suspension_marker_bypasses_final_text_guardrails(tmp_path, monkey
 
 
 def resumed(execution, approved=True):
-    from marie_workflow_examples.invoice.checkpoint import canonical
 
     from tests.integration.agent.test_invoice_checkpoint import pending_snapshot
 
     worker, store, codec, job, parameters, _, frames, _, wait = execution
     fields = job['data']['metadata']['op_params']
-    scope = {**job['data']['hitl_scope'], 'workspace_id': None}
+    scope = job['data']['hitl_scope']
     proposal = codec.freeze(
         pending_snapshot(),
-        tenant=canonical(scope).decode(),
+        organization_id=scope['organization_id'],
+        suspension_id=wait['id'],
         job=f"{job['id']}:{job['session_id']}",
         input_digest=fields['input_sha256'],
         profile=worker.config.profile_digest,
@@ -267,14 +267,14 @@ def resumed(execution, approved=True):
         'proposal': {'document_id': 'doc', 'document_revision': 1},
         'resume_event': {'data': {'decision': 'approve' if approved else 'reject'}},
     }
-    job['suspension_generation'] = 1
+    job['current_suspension_id'] = wait['id']
     store.execution.return_value = job, prior
     store.load.return_value = prior, proposal.checkpoint
     receipt = {
         'effect_id': str(uuid4()),
         'job_id': job['id'],
         'session_id': job['session_id'],
-        'generation': 1,
+        'suspension_id': wait['id'],
         'name': 'publish_invoice_note',
         'arguments': {'note': proposal.note},
     }
@@ -632,3 +632,52 @@ async def test_symlink_input_cannot_escape_root(execution, tmp_path):
             'Read invoice', 'system', parameters, submitted_task='Read invoice'
         )
     assert phases == []
+
+
+async def test_upgrade_restores_retained_ciphertext_using_original_checkpoint_context(
+    execution,
+):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from marie_workflow_examples.invoice.checkpoint import canonical
+
+    from tests.integration.agent.test_invoice_checkpoint import pending_snapshot
+
+    worker, store, _, job, parameters, _, frames, sent, _ = execution
+    prior, _ = resumed(execution, approved=False)
+    scope = job['data']['hitl_scope']
+    original = {
+        'organization_id': scope['organization_id'],
+        'tenant_id': str(uuid4()),
+        'workspace_id': str(uuid4()),
+    }
+    prior['legacy_checkpoint_context'] = {
+        'generation': 2,
+        'tenant_id': original['tenant_id'],
+        'workspace_id': original['workspace_id'],
+    }
+    # Seal the retained snapshot using the released format independently of the new codec.
+    old_key = b'x' * 32
+    key_id = hashlib.sha256(b'marie-invoice-key-v1' + old_key).digest()[:8]
+    nonce = bytes(range(12))
+    aad = (
+        canonical(
+            [
+                '1.69.0',
+                canonical(original).decode(),
+                f"{job['id']}:{job['session_id']}",
+                2,
+                job['data']['metadata']['op_params']['input_sha256'],
+                worker.config.profile_digest,
+            ]
+        )
+        + key_id
+    )
+    snapshot = pending_snapshot()
+    sealed = key_id + nonce + AESGCM(old_key).encrypt(nonce, canonical(snapshot), aad)
+    store.load.return_value = prior, sealed
+    frames.append(('terminal', 'turn', {'text': 'Denied'}))
+    result = await worker.execute(
+        'Read invoice', 'system', parameters, submitted_task='Read invoice'
+    )
+    assert result == {'job_output': {'text': 'Denied', 'effects': []}}
+    assert sent[0][2]['snapshot'] == snapshot

@@ -55,14 +55,19 @@ class WorkerMessagingTargets:
             return {'delivery_id': delivery_id, 'transport': name, 'handoff': 'live'}
 
         # AMQP topology is selected only by the authenticated delivery scope.
-        namespace = (
-            '.'.join(
+        if organization_id is None:
+            scope = 'PLATFORM'
+            namespace = f"platform.{event['fabricgroupid']}"
+        elif tenant_id is None:
+            scope = 'ORGANIZATION'
+            namespace = f'organization.{organization_id}'
+        else:
+            scope = 'TENANT'
+            namespace = '.'.join(
                 str(value)
                 for value in (organization_id, tenant_id, workspace_id)
                 if value is not None
             )
-            or f"platform.{event['fabricgroupid']}"
-        )
         data = event.get('data') or {}
         timestamp = (
             int(datetime.fromisoformat(event['time'].upper()).timestamp() * 1000)
@@ -79,7 +84,7 @@ class WorkerMessagingTargets:
             status=str(data.get('status') or 'INFO'),
             timestamp=timestamp,
             payload=native_json(payload),
-            scope='PLATFORM' if organization_id is None else 'TENANT',
+            scope=scope,
             organization_id=str(organization_id) if organization_id else None,
             tenant_id=str(tenant_id) if tenant_id else None,
             workspace_id=str(workspace_id) if workspace_id else None,

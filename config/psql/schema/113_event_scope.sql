@@ -3,6 +3,7 @@
 CREATE OR REPLACE FUNCTION {schema}.valid_event_owner(scope text, org uuid, tenant uuid, workspace uuid)
 RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
     SELECT CASE scope
+        WHEN 'ORGANIZATION' THEN org IS NOT NULL AND tenant IS NULL
         WHEN 'TENANT' THEN org IS NOT NULL AND tenant IS NOT NULL
         WHEN 'PLATFORM' THEN org IS NULL AND tenant IS NULL AND workspace IS NULL
         ELSE false END
@@ -19,7 +20,7 @@ ALTER TABLE {schema}.event_log ADD CONSTRAINT event_log_bus_scope CHECK (
 
 CREATE OR REPLACE FUNCTION {schema}.event_log_default_scope() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    NEW.scope := 'TENANT';
+    NEW.scope := CASE WHEN NEW.tenant_id IS NULL THEN 'ORGANIZATION' ELSE 'TENANT' END;
     RETURN NEW;
 END $$;
 DROP TRIGGER IF EXISTS event_log_default_scope ON {schema}.event_log;
@@ -40,6 +41,11 @@ BEGIN
         END IF;
     END LOOP;
 END $$;
+CREATE OR REPLACE TRIGGER event_receipt_organization_scope BEFORE INSERT ON {schema}.event_bus_receipt
+    FOR EACH ROW WHEN (NEW.organization_id IS NOT NULL AND NEW.tenant_id IS NULL AND NEW.scope='TENANT')
+    EXECUTE FUNCTION {schema}.event_log_default_scope();
+CREATE UNIQUE INDEX IF NOT EXISTS event_organization_receipt_identity ON {schema}.event_bus_receipt(organization_id,identity_digest)
+    WHERE scope='ORGANIZATION';
 CREATE UNIQUE INDEX IF NOT EXISTS event_platform_receipt_identity ON {schema}.event_bus_receipt(identity_digest)
     WHERE scope='PLATFORM';
 CREATE UNIQUE INDEX IF NOT EXISTS event_platform_rule_name ON {schema}.event_rule(name) WHERE scope='PLATFORM';

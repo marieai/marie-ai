@@ -82,7 +82,7 @@ async def start_gateway(settings, client):
 async def install_ha_tables(conn):
     await conn.execute('''
         CREATE TABLE public.ha_runtime(id uuid PRIMARY KEY,status text,entrypoint text,run_owner text,run_attempt_id uuid,end_time bigint,runtime_env jsonb);
-        CREATE TABLE public.ha_dispatch(job_id uuid,dag_id uuid,attempt_id uuid PRIMARY KEY,gateway text,pid int,generation int,endpoint text,at timestamptz DEFAULT clock_timestamp());
+        CREATE TABLE public.ha_dispatch(job_id uuid,dag_id uuid,attempt_id uuid PRIMARY KEY,gateway text,pid int,suspension_id uuid,endpoint text,at timestamptz DEFAULT clock_timestamp());
         CREATE TABLE public.ha_control(released boolean NOT NULL);
         INSERT INTO public.ha_control VALUES(false);
         CREATE TABLE public.ha_effect(job_id uuid PRIMARY KEY,session_id uuid,attempt_id uuid,at timestamptz DEFAULT clock_timestamp());
@@ -265,7 +265,6 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                     'type': 'test.ha.resume',
                     'data': {
                         'suspension_id': wait['id'],
-                        'generation': wait['generation'],
                     },
                 }
                 before = time.monotonic()
@@ -296,7 +295,7 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
 
             async def waits_for(dags):
                 rows = await pool.fetchval(
-                    "SELECT coalesce(jsonb_agg(to_jsonb(s)-'checkpoint'),'[]'::jsonb) FROM marie_scheduler.job_suspension s WHERE dag_id=ANY(%s::uuid[])",
+                    "SELECT coalesce(jsonb_agg((to_jsonb(s)-'checkpoint') || jsonb_build_object('tenant_id', j.data#>>'{hitl_scope,tenant_id}')),'[]'::jsonb) FROM marie_scheduler.job_suspension s JOIN marie_scheduler.job j ON j.id=s.job_id WHERE s.dag_id=ANY(%s::uuid[])",
                     dags,
                 )
                 return rows if len(rows) == len(dags) else None
@@ -576,9 +575,10 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                 latencies = sorted(s['seconds'] for s in submissions)
                 continuation_latencies = sorted(
                     float(row[0])
-                    for row in await pool.fetch('''SELECT extract(epoch FROM (d.at-s.resumed_at))
-                    FROM public.ha_dispatch d JOIN marie_scheduler.job_suspension s ON s.job_id=d.job_id AND s.generation=d.generation
-                    WHERE d.generation=1''')
+                    for row in await pool.fetch(
+                        '''SELECT extract(epoch FROM (d.at-s.resumed_at))
+                    FROM public.ha_dispatch d JOIN marie_scheduler.job_suspension s ON s.job_id=d.job_id AND s.id=d.suspension_id'''
+                    )
                 )
                 assert (
                     len(continuation_latencies) == count

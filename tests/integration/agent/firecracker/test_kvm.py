@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -169,12 +170,20 @@ def test_native_invoice_interrupt_resumes_in_fresh_guest(
         digest = hashlib.sha256(pdf.read_bytes()).hexdigest()
         proposal = codec.freeze(
             pending['snapshot'],
-            tenant='demo',
+            organization_id='demo',
             job='job',
             input_digest=digest,
             profile='pilot',
+            suspension_id='faa3054c-43e8-4c49-8964-8c9cc4927c34',
         )
-        restored = codec.restore(proposal.checkpoint, 'demo', 'job', digest, 'pilot')
+        restored = codec.restore(
+            proposal.checkpoint,
+            'demo',
+            'job',
+            digest,
+            'pilot',
+            suspension_id='faa3054c-43e8-4c49-8964-8c9cc4927c34',
+        )
     assert list(runs.iterdir()) == []
 
     with runner.open(45, input_image=drive) as conn:
@@ -393,7 +402,7 @@ def test_native_invoice_two_waits_preserve_history_in_three_vms(
                     'job',
                     digest,
                     'pilot',
-                    generation=generation - 1,
+                    suspension_id=wait_id,
                     binding=(
                         previous.checkpoint_digest,
                         previous.interrupt_id,
@@ -429,13 +438,14 @@ def test_native_invoice_two_waits_preserve_history_in_three_vms(
                 )
                 kind, _, pending = channel.receive()
                 assert kind == 'suspended'
+                wait_id = str(uuid4())
                 previous = codec.freeze(
                     pending['snapshot'],
-                    tenant='demo',
+                    organization_id='demo',
                     job='job',
                     input_digest=digest,
                     profile='pilot',
-                    generation=generation,
+                    suspension_id=wait_id,
                     previous_snapshot=snapshot if generation > 1 else None,
                 )
                 assert previous.tool_use_id == f'call-{generation}'

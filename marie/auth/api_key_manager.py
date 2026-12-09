@@ -111,7 +111,7 @@ class APIKeyManager:
             )
         ):
             raise ValueError('Invalid API key observability policy')
-        if key_conf.get('tenant_id') and {
+        if (key_conf.get('organization_id') or key_conf.get('tenant_id')) and {
             'runtime-observability',
             'runtime-routing-admin',
         }.intersection(scopes):
@@ -131,7 +131,7 @@ class APIKeyManager:
         from marie.messaging.publisher import JobEventScope
 
         job_scope = None
-        if key_conf.get('organization_id') and key_conf.get('tenant_id'):
+        if key_conf.get('organization_id'):
             job_scope = JobEventScope.from_binding(key_conf)
         cls._keys[key_conf["api_key"]] = {
             "job_event_scope": job_scope,

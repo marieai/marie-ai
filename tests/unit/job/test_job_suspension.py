@@ -15,7 +15,7 @@ from marie.storage.kv.in_memory import InMemoryKV
 from marie.storage.kv.psql import _terminal_job_notification
 from marie.types_core.request.data import DataRequest
 
-MARKER = {'id': '2a8f6bfc-9723-4429-85d1-75686340ec46', 'generation': 2}
+MARKER = {'id': '2a8f6bfc-9723-4429-85d1-75686340ec46'}
 
 
 def client_with_storage():
@@ -172,7 +172,7 @@ async def test_supervisor_rpc_suspension_fallback_never_records_success(
     'other_result',
     [
         {'job_output': {}},
-        {'job_suspension': {**MARKER, 'generation': 3}},
+        {'job_suspension': {'id': 'cc646493-8cc8-43a8-81ba-be9e6563a35c'}},
     ],
 )
 async def test_supervisor_rejects_conflicting_executor_outcomes(other_result):

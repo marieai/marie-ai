@@ -347,8 +347,9 @@ class GrpcEventBroker:
                   AND ((d.organization_id IS NULL AND d.tenant_id IS NULL
                         AND d.scope='PLATFORM' AND d.target->>'binding'='grpc_stream')
                        OR (d.scope='TENANT' AND EXISTS (SELECT FROM marie_runtime.event_target_registration t
-                          WHERE (t.organization_id,t.tenant_id)=(d.organization_id,d.tenant_id)
-                            AND (t.workspace_id IS NULL OR t.workspace_id=d.workspace_id)
+                          WHERE t.organization_id=d.organization_id
+                            AND (t.legacy_use_scope IS NULL OR (t.legacy_use_scope->>'tenant_id')::uuid=d.tenant_id)
+                            AND (t.legacy_use_scope->>'workspace_id' IS NULL OR (t.legacy_use_scope->>'workspace_id')::uuid=d.workspace_id)
                             AND t.id::text=d.target->>'binding_id' AND t.alias=d.target->>'binding'
                             AND t.binding_digest=d.target->>'binding_digest' AND t.enabled
                             AND t.managed_by='operator' AND t.spec->>'type'='messaging'
