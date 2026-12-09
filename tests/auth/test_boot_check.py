@@ -1,4 +1,5 @@
 import re
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -73,11 +74,60 @@ def test_published_example_credentials_refuse_startup(auth_setup):
         r'(?:mas|mau)_[A-Za-z0-9_-]{54}', APIKeyManager.from_config.__doc__
     )
     assert len(examples) == 5
-    for example in examples:
+    legacy_gateway_docs = (
+        Path(__file__).resolve().parents[2] / 'poc/custom_gateway/README.md'
+    )
+    legacy_keys = set(
+        re.findall(r'mau_[A-Za-z0-9_-]{54}', legacy_gateway_docs.read_text())
+    )
+    assert len(legacy_keys) == 1
+    for example in [*examples, *legacy_keys]:
         with pytest.raises(BadConfigSource, match='auth_boot_example_key') as caught:
             auth_setup({'keys': [{'name': 'published-example', 'api_key': example}]})
         assert example not in str(caught.value)
     assert APIKeyManager.get_keys() == {}
+
+
+@pytest.mark.parametrize(
+    'relative_path',
+    [
+        'config/service/marie-gateway-4.0.0.yml',
+        'config/service/extract/marie-extract-4.0.0.yml',
+        'deploy/helm/charts/marie/charts/server/files/service/marie-gateway-4.0.0.yml',
+        'deploy/helm/charts/marie/charts/executor/files/service/extract/marie-extract-4.0.0.yml',
+    ],
+)
+def test_shipped_config_loads_provisioned_credentials(
+    auth_setup, monkeypatch, relative_path
+):
+    from marie.jaml import JAML
+
+    service_key = KeyGenerator.generate_key('mas_')
+    user_key = KeyGenerator.generate_key('mau_')
+    monkeypatch.setenv('MARIE_GATEWAY_API_KEY', service_key)
+    monkeypatch.setenv('MARIE_GATEWAY_USER_API_KEY', user_key)
+    with (Path(__file__).resolve().parents[2] / relative_path).open() as source:
+        config = JAML.load_no_tags(source, substitute=True)
+    auth_setup(config.get('auth') or config['with']['auth'])
+    assert APIKeyManager.is_valid(service_key)
+    assert APIKeyManager.is_valid(user_key)
+    if relative_path == 'config/service/marie-gateway-4.0.0.yml':
+        assert APIKeyManager.can_admin_runtime_routing(service_key, 'default')
+        assert APIKeyManager.can_observe_runtime(user_key, 'default')
+        assert not APIKeyManager.can_admin_runtime_routing(user_key, 'default')
+
+
+def test_helm_mock_executor_loads_provisioned_service_key(auth_setup, monkeypatch):
+    from marie.conf.helper import load_yaml
+
+    key = KeyGenerator.generate_key('mas_')
+    monkeypatch.setenv('MARIE_GATEWAY_API_KEY', key)
+    path = (
+        Path(__file__).resolve().parents[2]
+        / 'deploy/helm/charts/marie/charts/executor/files/service/mock/marie-mock-sandbox.yml'
+    )
+    auth_setup(load_yaml(str(path)).get('auth'))
+    assert APIKeyManager.is_valid(key)
 
 
 @pytest.mark.parametrize(

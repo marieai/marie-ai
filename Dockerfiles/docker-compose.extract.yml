@@ -17,6 +17,8 @@ services:
       --uses /etc/marie/config/service/extract/${EXTRACT_CONFIG_TAG:-marie-extract-4.0.0.yml}
 
     environment:
+      - MARIE_GATEWAY_API_KEY
+      - MARIE_GATEWAY_USER_API_KEY
       - MARIE_CACHE_SKIP_LOAD=true
       - MARIE_DEFAULT_MOUNT=/etc/marie
       - MARIE_LOG_CONFIG=docker
