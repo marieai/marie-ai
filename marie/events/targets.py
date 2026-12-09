@@ -150,6 +150,8 @@ class SchedulerTargetDispatcher(TargetRegistry):
             if 'delivery_fabric' not in target:
                 raise TargetRejected('Platform delivery has no pinned fabric')
             await self.validate_platform_target(target)
+            if event.get('fabricgroupid') != target['delivery_fabric']:
+                raise TargetRejected('Platform event belongs to another fabric')
             return await self._messaging(target['binding']).deliver(
                 target['binding'],
                 delivery_id,

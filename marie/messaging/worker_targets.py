@@ -61,7 +61,7 @@ class WorkerMessagingTargets:
                 for value in (organization_id, tenant_id, workspace_id)
                 if value is not None
             )
-            or 'platform'
+            or f"platform.{event['fabricgroupid']}"
         )
         data = event.get('data') or {}
         timestamp = (
