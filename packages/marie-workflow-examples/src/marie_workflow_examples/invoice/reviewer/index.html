@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Invoice review</title>
+  <link rel="stylesheet" href="./app.css">
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="frame masthead-inner">
+      <span class="brand"><span class="mark" aria-hidden="true"></span>Invoice review</span>
+      <button type="button" class="primary" id="new-invoice"><span aria-hidden="true">+</span> New invoice</button>
+    </div>
+  </header>
+  <main class="frame">
+    <div class="page-heading">
+      <h1>Review workspace</h1>
+      <button type="button" class="secondary" id="refresh">Refresh queue</button>
+    </div>
+    <p id="notice" class="notice" role="status"></p>
+    <p id="queue-error" class="error" role="alert"></p>
+    <p id="action-error" class="error" role="alert"></p>
+    <div class="workspace">
+      <section class="panel queue" aria-labelledby="queue-heading">
+        <h2 id="queue-heading">Review queue</h2>
+        <div class="filters" role="group" aria-label="Filter reviews">
+          <button type="button" id="pending" aria-pressed="true">Pending <span class="count" id="pending-count">0</span></button>
+          <button type="button" id="history" aria-pressed="false">History <span class="count" id="history-count">0</span></button>
+        </div>
+        <ul id="reviews" aria-label="Reviews"></ul>
+        <p class="list-empty" id="list-message">Loading reviews…</p>
+      </section>
+      <section class="panel detail" aria-labelledby="proposal-heading">
+        <h2 class="section-label" id="proposal-heading">Proposal details</h2>
+        <div id="empty-detail">
+          <h3>Select a review</h3>
+          <p>The proposed note and document details appear here.</p>
+        </div>
+        <div id="detail-body" hidden>
+          <div class="detail-heading">
+            <h3 id="title" tabindex="-1"></h3>
+            <span id="status" class="status"></span>
+          </div>
+          <h4>Proposed note</h4>
+          <blockquote id="note"></blockquote>
+          <dl>
+            <div><dt>Document ID</dt><dd id="document-id"></dd></div>
+            <div><dt>Revision</dt><dd id="revision"></dd></div>
+            <div><dt>Review ID</dt><dd id="review-id"></dd></div>
+            <div id="decision-line" hidden><dt>Decision</dt><dd id="decision"></dd></div>
+            <div id="publication-line" hidden><dt>Publication ID</dt><dd id="publication"></dd></div>
+          </dl>
+          <div class="actions" id="decision-actions" hidden>
+            <button type="button" id="reject" class="reject">Reject</button>
+            <button type="button" id="approve" class="primary">Approve</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="invoice-dialog" aria-labelledby="invoice-heading">
+    <form id="invoice-form">
+      <div class="dialog-heading">
+        <h2 id="invoice-heading">New invoice</h2>
+        <button type="button" class="close" id="close-dialog" aria-label="Close invoice form">×</button>
+      </div>
+      <fieldset id="invoice-fields">
+        <div class="form-pair document-fields">
+          <label>Document ID<input name="document_id" maxlength="256" required autofocus></label>
+          <label>Revision<input name="document_revision" type="number" min="1" max="2147483647" step="1" value="1" required></label>
+        </div>
+        <label>Invoice number<input name="invoice_number" maxlength="64" required></label>
+        <div class="form-pair amount-fields">
+          <div class="form-field">
+            <label for="currency">Currency</label>
+            <select name="currency" id="currency"><option>USD</option><option>EUR</option><option>GBP</option></select>
+          </div>
+          <label>Invoice total<input name="total" inputmode="decimal" placeholder="0.00" required></label>
+        </div>
+      </fieldset>
+      <p id="invoice-error" class="error" role="alert"></p>
+      <div class="dialog-footer"><button type="submit" id="submit-invoice" class="primary">Submit invoice</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

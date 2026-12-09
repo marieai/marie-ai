@@ -71,7 +71,7 @@ python -m marie_workflow_examples.invoice.registrations \
 registry() {
   python -m marie.events.admin --organization-id "$ORG" "$@"
 }
-for alias in invoice-producer invoice-review invoice-publish; do
+for alias in invoice-producer invoice-review invoice-publish invoice-results; do
   jq --arg alias "$alias" '.targets[$alias]' invoice-registrations.json |
     registry target put "$alias" -
 done
@@ -79,20 +79,28 @@ jq '.publisher' invoice-registrations.json |
   registry source put invoice-submitted - --kind external
 jq '.source' invoice-registrations.json |
   registry source put invoice-proposed - --kind workflow
+jq '.publication_source' invoice-registrations.json |
+  registry source put invoice-published - --kind workflow
 ```
 
-In Studio, open **Automation → Event subscriptions** as an administrator of the organization. Create the three subscriptions from `invoice-registrations.json.rules`. For each one, use the generated name and event pattern, select its registered destination, and set its input path to `$.data`. To change a subscription later, edit it by name.
+In Studio, open **Automation → Event subscriptions** as an administrator of the organization. Create the four subscriptions from `invoice-registrations.json.rules`. For each one, use the generated name and event pattern, select its registered destination, and set its input path to `$.data`. Record the UUID of the `invoice-results` rule for the reviewer application. To change a subscription later, edit it by name.
 
 The proposal source projects the job and DAG IDs, organization, document identity, revision, note and digest. The publication rule matches the authoritative review source, `invoice-review` binding and `approve` decision. The adapter reads back the approved snapshot, checks organization, assignee, binding and revision, and presents that original data to the action. Keep each rule and both the producing job and delivery evidence for the lifetime of outstanding reviews. [Event target and source registration](../../docs/event-bus-targets.md)
 
+The `invoice-results` log destination receives a CloudEvent for each completed invoice review. After approval, the successful publication job commits its receipt and an `example.invoice.published.v1` CloudEvent in one transaction. The event carries the receipt in `data` and the review UUID in `causationid`. With an organization credential granted `events:read`, the reviewer application server can read both events from `GET /api/events/rules/{invoice-results-rule-id}/deliveries`.
+
 ## Submit an invoice and inspect the receipt
 
-Give a Studio application key `events:publish` for the exact external source `urn:example:invoice:$ORG:submitted`. In Studio, open **Automation → Event subscriptions → Application access** to set the grant. Set `GATEWAY` to the HTTPS address of the event gateway. Use the same CloudEvent ID when retrying the same invoice revision.
+The standalone reviewer lets an assigned user submit an invoice, inspect the proposed note, approve or reject it, and see the publication receipt in a browser. [Run the external reviewer](../../packages/marie-workflow-examples/README.md#run-the-external-reviewer)
+
+For a command-line submission, follow the steps below.
+
+Give the application key `events:publish` for the exact source `urn:marie:organization:$ORG:invoice-submitted` from the registration manifest. In Studio, open **Automation → Event subscriptions → Application access** to set the grant. Set `GATEWAY` to the HTTPS address of the event gateway. Use the same CloudEvent ID when retrying the same invoice revision.
 
 ```bash
 read -rs -p 'Invoice publisher API key: ' event_token
 echo
-event=$(jq -nc --arg source "urn:example:invoice:$ORG:submitted" '{
+event=$(jq -nc --arg source "urn:marie:organization:$ORG:invoice-submitted" '{
   specversion:"1.0",id:"invoice-17-revision-3",source:$source,
   type:"example.invoice.submitted.v1",datacontenttype:"application/json",
   data:{document_id:"invoice-17",document_revision:3,invoice_number:"INV-17",
@@ -116,13 +124,7 @@ MARIE_EVENT_BUS_TEST_PORT=5433 python -m pytest -q packages/marie-workflow-examp
 
 ### Exercise the gateway and Studio completion together
 
-The cross-service test uses the gateway's event HTTP routes, a background event
-router, PostgreSQL, the proposal executor, Studio's signed HTTP waitpoint and the
-packaged publication action. It runs the Studio completion service against the review and membership tables
-installed by the scheduler. It checks
-duplicate submissions, missing or tampered credentials, invalid votes, repeated final votes,
-approval and rejection. It also stops event routing before the vote and starts a
-fresh router afterward to verify that the committed decision survives that gap.
+The cross-service test submits both invoices through the external reviewer's HTTP interface. It runs the event gateway, event router, PostgreSQL, proposal executor, Studio HITL inbox and signed waitpoint, and the packaged publication action. It stops routing before each decision and restarts it afterward, then checks the reviewer's history for the rejection and the approved publication receipt.
 
 Use a disposable PostgreSQL server and a Studio checkout with dependencies
 installed. Generate its Prisma client and build the database package first:
@@ -145,12 +147,7 @@ removes the database afterward. A pending review has no active job and no
 publication job. Approval produces one publication job and the reviewed receipt;
 rejection produces none.
 
-This is a cross-service integration test: the gateway uses ASGI transport and the
-fixture activates scheduler attempts directly. It does not qualify the deployed
-scheduler polling loop, worker discovery, organization login or target hardware.
-The invoice proposal and publication routes use ordinary host executors; real
-Firecracker text execution has separate tests in the deployment guide. A deployed
-trial must exercise those remaining boundaries before release qualification.
+The test serves the reviewer, gateway and Studio HITL routes over loopback HTTP. It issues a test user session and drives scheduler attempts directly. A deployment trial also exercises organization sign-in, scheduler polling and worker discovery. The invoice publication uses the ordinary host agent executor. Firecracker guest execution has a separate test below.
 
 The optional Firecracker test image exercises PDF extraction and native Strands tool interruption in one VM followed by snapshot restoration in a fresh VM. It is a guest protocol test with a simulated approval response. Build it on an x86_64 KVM test host using the tools in the [Firecracker deployment guide](README.md).
 

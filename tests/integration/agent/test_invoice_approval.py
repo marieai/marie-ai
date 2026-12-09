@@ -162,8 +162,17 @@ async def test_invoice_requires_final_approval_of_the_producing_revision(
             registrations['source'],
             organization_id=ORG,
         )
+        await provision_source(
+            conn,
+            'invoice-published',
+            'workflow',
+            registrations['publication_source'],
+            organization_id=ORG,
+        )
+    rule_ids = {}
     for rule in registrations['rules']:
-        await router.save_rule(ORG, rule)
+        saved = await router.save_rule(ORG, rule)
+        rule_ids[rule['name']] = saved['id']
     count_publications = "SELECT count(*) FROM marie_scheduler.job WHERE data->>'event_binding'='invoice-publish'"
 
     for revision, decision in enumerate(('reject', 'approve'), start=1):
@@ -222,11 +231,34 @@ async def test_invoice_requires_final_approval_of_the_producing_revision(
             review,
         )
         await match_pending_events(router)
-        approved = await router.claim()
+        approved = None
+        while row := await router.claim():
+            if row['target']['binding'] == 'invoice-results':
+                await router.deliver(row)
+            else:
+                assert (
+                    row['target']['binding'] == 'invoice-publish' and approved is None
+                )
+                approved = row
+        assert 'invoice-results' in rule_ids
+        results = await router.deliveries(ORG, rule_ids['invoice-results'])
+        [completion] = [item for item in results if item['event']['id'] == str(review)]
+        assert completion['status'] == 'succeeded'
+        assert completion['event']['type'] == 'ai.marie.review.completed.v1'
+        assert completion['event']['source'] == f'urn:marie:review:{ORG}'
+        assert completion['event']['data'] == {
+            'review_id': str(review),
+            'binding': 'invoice-review',
+            'document_id': 'doc-17',
+            'document_revision': revision,
+            'decision': decision,
+        }
         if decision == 'reject':
             assert approved is None and await pool.fetchval(count_publications) == 0
+            assert len(results) == 1
             continue
 
+        assert approved is not None
         with pytest.raises(TargetRejected, match='Final approval'):
             await dispatch(
                 approved['id'],
@@ -268,7 +300,12 @@ async def test_invoice_requires_final_approval_of_the_producing_revision(
         assert not await finish(
             scheduler.repository, publish_job, publish_dag, attempt, published
         )
+        await match_pending_events(router)
+        assert await router.claim() is None
         assert await finish(scheduler.repository, publish_job, publish_dag, retry, same)
+        assert not await finish(
+            scheduler.repository, publish_job, publish_dag, retry, same
+        )
         assert (
             await pool.fetchval(
                 'SELECT output->>\'publication_id\' FROM marie_scheduler.job WHERE id=%s',
@@ -276,4 +313,24 @@ async def test_invoice_requires_final_approval_of_the_producing_revision(
             )
             == same['publication_id']
         )
+        await match_pending_events(router)
+        result = await router.claim()
+        assert result and result['target']['binding'] == 'invoice-results'
+        await router.deliver(result)
         assert await router.claim() is None
+        results = await router.deliveries(ORG, rule_ids['invoice-results'])
+        assert len(results) == 3
+        [publication] = [
+            item
+            for item in results
+            if item['event']['type'] == 'example.invoice.published.v1'
+        ]
+        assert publication['status'] == 'succeeded'
+        event = publication['event']
+        assert event['source'] == f'urn:example:invoice:{ORG}:published'
+        assert event['causationid'] == str(review)
+        assert event['causationsource'] == completion['event']['source']
+        assert event['correlationid'] == completion['event']['correlationid']
+        assert event['producerjobid'] == str(publish_job)
+        assert event['producerdagid'] == str(publish_dag)
+        assert event['data'] == published

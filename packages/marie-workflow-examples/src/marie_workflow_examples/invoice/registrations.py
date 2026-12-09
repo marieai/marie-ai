@@ -9,10 +9,13 @@ from marie.events.target_registry import _digest
 
 
 def manifest(org: UUID, reviewer: UUID, queue: str, fabric: str) -> dict:
-    """Build the three bindings, named-node emission, and matching subscriptions."""
+    """Build the invoice workflow's destinations, emissions, and subscriptions."""
     plan = json.loads(files(__package__).joinpath('plan.json').read_text())
     submitted = f'urn:marie:organization:{org}:invoice-submitted'
     proposed = f'urn:example:invoice:{org}:proposed'
+    published = f'urn:example:invoice:{org}:published'
+    review_source = f'urn:marie:review:{org}'
+    review_type = 'ai.marie.review.completed.v1'
     targets = {
         'invoice-producer': {
             'type': 'dag',
@@ -35,6 +38,7 @@ def manifest(org: UUID, reviewer: UUID, queue: str, fabric: str) -> dict:
             'revision': 'v1',
             'approval_binding': 'invoice-review',
         },
+        'invoice-results': {'type': 'log'},
     }
     output = (
         'organization_id',
@@ -58,32 +62,58 @@ def manifest(org: UUID, reviewer: UUID, queue: str, fabric: str) -> dict:
         'input_paths': paths,
         'input_template': {key: f'<{key}>' for key in paths},
     }
-    rules = []
-    for target, origin, event_type in [
-        ('invoice-producer', submitted, 'example.invoice.submitted.v1'),
-        ('invoice-review', proposed, source['type']),
-        ('invoice-publish', f'urn:marie:review:{org}', 'ai.marie.review.completed.v1'),
-    ]:
-        pattern = {'source': [origin], 'type': [event_type]}
-        if target == 'invoice-publish':
-            pattern['data'] = {'decision': ['approve'], 'binding': ['invoice-review']}
-        rules.append(
-            {
-                'name': target,
-                'pattern': pattern,
-                'targets': [
-                    {
-                        'id': target,
-                        'binding': target,
-                        'type': targets[target]['type'],
-                        'input_path': '$.data',
-                    }
-                ],
-            }
-        )
+    publication_source = {
+        'source': published,
+        'type': 'example.invoice.published.v1',
+        'queue': queue,
+        'planner': queue,
+        'node': 'Run registered agent',
+        'target_binding': 'invoice-publish',
+        'input_path': '$.output',
+    }
+    review = {'source': [review_source], 'type': [review_type]}
+    patterns = {
+        'invoice-producer': {
+            'source': [submitted],
+            'type': ['example.invoice.submitted.v1'],
+        },
+        'invoice-review': {'source': [proposed], 'type': [source['type']]},
+        'invoice-publish': {
+            **review,
+            'data': {'binding': ['invoice-review'], 'decision': ['approve']},
+        },
+        'invoice-results': {
+            '$or': [
+                {
+                    **review,
+                    'data': {
+                        'binding': ['invoice-review'],
+                        'decision': ['approve', 'reject'],
+                    },
+                },
+                {'source': [published], 'type': [publication_source['type']]},
+            ]
+        },
+    }
+    rules = [
+        {
+            'name': target,
+            'pattern': pattern,
+            'targets': [
+                {
+                    'id': target,
+                    'binding': target,
+                    'type': targets[target]['type'],
+                    'input_path': '$.data',
+                }
+            ],
+        }
+        for target, pattern in patterns.items()
+    ]
     return {
         'targets': targets,
         'source': source,
+        'publication_source': publication_source,
         'publisher': {'source': submitted},
         'rules': rules,
     }
