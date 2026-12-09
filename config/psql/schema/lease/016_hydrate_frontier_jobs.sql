@@ -18,6 +18,8 @@ BEGIN
       'name',              j.name,
       'priority',          j.priority,
       'state',             j.state,
+      'run_owner',         j.run_owner,
+      'run_attempt_id',    j.run_attempt_id,
       'retry_limit',       j.retry_limit,
       'start_after',       j.start_after,
       'expire_in_seconds', EXTRACT(EPOCH FROM j.expire_in)::integer,

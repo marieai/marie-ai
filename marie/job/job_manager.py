@@ -14,6 +14,7 @@ from marie.job.common import (
     JobInfoStorageClient,
     JobStatus,
     get_job_attempt,
+    validate_job_suspension,
 )
 from marie.job.desired_state_executor import DesiredStateExecutor
 from marie.job.event_publisher import EventPublisher
@@ -47,22 +48,22 @@ def generate_job_id() -> str:
 
 def increment_uuid7str(uuid_str: str, increment_value: int) -> str:
     # Remove dashes to get a continuous hex string
-    hex_str = uuid_str.replace('-', '')
+    hex_str = uuid_str.replace("-", "")
     int_val = int(hex_str, 16)
     int_val += increment_value
 
     # Enforce 128-bit (32 hex chars), strip possible sign if negative
-    new_hex_str = format(int_val & ((1 << 128) - 1), '032x')
+    new_hex_str = format(int_val & ((1 << 128) - 1), "032x")
     # Re-insert the standard dash positions for a UUID
     return (
         new_hex_str[0:8]
-        + '-'
+        + "-"
         + new_hex_str[8:12]
-        + '-'
+        + "-"
         + new_hex_str[12:16]
-        + '-'
+        + "-"
         + new_hex_str[16:20]
-        + '-'
+        + "-"
         + new_hex_str[20:]
     )
 
@@ -132,11 +133,11 @@ class JobManager:
 
     async def handle_job_status_notification(self, payload: Dict[str, Any]) -> None:
         """Publish a committed terminal job status received from PostgreSQL."""
-        job_id = payload.get('job_id')
-        raw_status = payload.get('status')
+        job_id = payload.get("job_id")
+        raw_status = payload.get("status")
         if not isinstance(job_id, str) or not job_id or not isinstance(raw_status, str):
             self.logger.warning(
-                'Ignoring invalid terminal job notification: %s', payload
+                "Ignoring invalid terminal job notification: %s", payload
             )
             return
 
@@ -144,47 +145,52 @@ class JobManager:
             status = JobStatus(raw_status)
         except ValueError:
             self.logger.warning(
-                'Ignoring terminal job notification status: %s', raw_status
+                "Ignoring terminal job notification status: %s", raw_status
             )
             return
-        if not status.is_terminal():
-            self.logger.warning('Ignoring non-terminal job notification: %s', status)
+        if not status.is_attempt_terminal():
+            self.logger.warning("Ignoring non-terminal job notification: %s", status)
             return
 
-        run_owner = payload.get('run_owner')
-        run_attempt_id = payload.get('run_attempt_id')
+        run_owner = payload.get("run_owner")
+        run_attempt_id = payload.get("run_attempt_id")
         run_owner = run_owner if isinstance(run_owner, str) else None
         run_attempt_id = run_attempt_id if isinstance(run_attempt_id, str) else None
         expected_attempt = self._active_run_attempts.get(job_id)
         if job_id in self._active_run_attempts and expected_attempt != run_attempt_id:
             scheduler_trace(
-                'job_terminal_event_publish_skipped',
+                "job_terminal_event_publish_skipped",
                 job_id=job_id,
                 status=status.value,
                 run_attempt_id=run_attempt_id,
-                source='postgres_notify',
-                reason='stale_run_attempt',
+                source="postgres_notify",
+                reason="stale_run_attempt",
                 expected_run_attempt_id=expected_attempt,
             )
             return
         scheduler_trace(
-            'job_terminal_notification_received',
+            "job_terminal_notification_received",
             job_id=job_id,
             status=status.value,
             run_owner=run_owner,
             run_attempt_id=run_attempt_id,
         )
 
-        self._terminal_notifications[job_id] = status
-        self._terminal_wake_events.setdefault(job_id, asyncio.Event()).set()
         await self._publish_terminal_event(
             job_id,
             status,
             run_owner,
             run_attempt_id,
-            'postgres_notify',
-            has_job_output=payload.get('has_job_output') is True,
+            "postgres_notify",
+            has_job_output=payload.get("has_job_output") is True,
         )
+        if (
+            job_id in self._active_run_attempts
+            and self._active_run_attempts[job_id] != run_attempt_id
+        ):
+            return
+        self._terminal_notifications[job_id] = status
+        self._terminal_wake_events.setdefault(job_id, asyncio.Event()).set()
 
     async def _publish_terminal_event(
         self,
@@ -199,12 +205,12 @@ class JobManager:
         signature = (status, run_attempt_id)
         if self._published_terminal_events.get(job_id) == signature:
             scheduler_trace(
-                'job_terminal_event_publish_skipped',
+                "job_terminal_event_publish_skipped",
                 job_id=job_id,
                 status=status.value,
                 run_attempt_id=run_attempt_id,
                 source=source,
-                reason='duplicate',
+                reason="duplicate",
             )
             return False
 
@@ -217,35 +223,45 @@ class JobManager:
                 if current_info is not None and isinstance(
                     current_info.runtime_env, dict
                 ):
-                    error = current_info.runtime_env.get('error')
+                    error = current_info.runtime_env.get("error")
                     if isinstance(error, dict):
-                        jobinfo_replace_kwargs = {'runtime_env': {'error': dict(error)}}
-            elif status == JobStatus.SUCCEEDED and has_job_output:
+                        jobinfo_replace_kwargs = {"runtime_env": {"error": dict(error)}}
+            elif status == JobStatus.SUSPENDED or (
+                status == JobStatus.SUCCEEDED and has_job_output
+            ):
                 info = await self._job_info_client.get_info(job_id)
+                result_key = (
+                    "job_suspension" if status == JobStatus.SUSPENDED else "job_output"
+                )
                 if not (
                     info
                     and info.status == status
                     and info.run_owner == run_owner
                     and info.run_attempt_id == run_attempt_id
                     and isinstance(info.runtime_env, dict)
-                    and isinstance(info.runtime_env.get('job_output'), dict)
+                    and isinstance(info.runtime_env.get(result_key), dict)
                 ):
                     raise ValueError(
-                        'Cannot publish output for a superseded or missing attempt'
+                        "Cannot publish output for a superseded or missing attempt"
                     )
-                jobinfo_replace_kwargs = {
-                    'runtime_env': {'job_output': info.runtime_env['job_output']}
-                }
+                result = info.runtime_env[result_key]
+                if status == JobStatus.SUSPENDED:
+                    result = validate_job_suspension(result)
+                    if "job_output" in info.runtime_env:
+                        raise ValueError(
+                            "A suspended attempt cannot publish job_output"
+                        )
+                jobinfo_replace_kwargs = {"runtime_env": {result_key: result}}
             await self.event_publisher.publish(
                 status,
                 {
-                    'job_id': job_id,
-                    'status': status,
-                    'message': f'Job {job_id} completed with status {status}.',
-                    'jobinfo_replace_kwargs': jobinfo_replace_kwargs,
-                    'run_owner': run_owner,
-                    'run_attempt_id': run_attempt_id,
-                    'source': source,
+                    "job_id": job_id,
+                    "status": status,
+                    "message": f"Job {job_id} completed with status {status}.",
+                    "jobinfo_replace_kwargs": jobinfo_replace_kwargs,
+                    "run_owner": run_owner,
+                    "run_attempt_id": run_attempt_id,
+                    "source": source,
                 },
             )
             published = True
@@ -257,7 +273,7 @@ class JobManager:
                 self._published_terminal_events.pop(job_id, None)
 
         scheduler_trace(
-            'job_terminal_event_published',
+            "job_terminal_event_published",
             job_id=job_id,
             status=status.value,
             run_attempt_id=run_attempt_id,
@@ -305,7 +321,7 @@ class JobManager:
                 self.logger.warning("Recovering running jobs. DISABLED")
                 all_jobs = await self._job_info_client.get_all_jobs()
                 for job_id, job_info in all_jobs.items():
-                    if not job_info.status.is_terminal():
+                    if not job_info.status.is_attempt_terminal():
                         run_background_task(self._monitor_job(job_id))
         finally:
             # This event is awaited in `submit_job` to avoid race conditions between
@@ -325,12 +341,17 @@ class JobManager:
         JobSupervisor dies unexpectedly.
         """
         self.logger.debug(f"Monitoring job : {job_id}.")
-        if job_id in self.monitored_jobs:
+        monitor_key = (
+            job_id,
+            initial_job_info.run_attempt_id if initial_job_info else None,
+        )
+        if monitor_key in self.monitored_jobs:
             self.logger.debug(f"Job {job_id} is already being monitored.")
             return
 
-        self.monitored_jobs.add(job_id)
-        wake_event = self._terminal_wake_events.setdefault(job_id, asyncio.Event())
+        self.monitored_jobs.add(monitor_key)
+        wake_event = asyncio.Event()
+        self._terminal_wake_events[job_id] = wake_event
         try:
             await self._monitor_job_internal(
                 job_id,
@@ -338,10 +359,10 @@ class JobManager:
                 initial_job_info=initial_job_info,
             )
         finally:
-            self.monitored_jobs.remove(job_id)
+            self.monitored_jobs.remove(monitor_key)
             if self._terminal_wake_events.get(job_id) is wake_event:
                 self._terminal_wake_events.pop(job_id, None)
-            self._terminal_notifications.pop(job_id, None)
+                self._terminal_notifications.pop(job_id, None)
 
     async def _monitor_job_internal(
         self,
@@ -371,16 +392,22 @@ class JobManager:
 
         while is_alive:
             try:
+                if (
+                    expected_attempt is not None
+                    and job_id in self._active_run_attempts
+                    and self._active_run_attempts[job_id] != expected_attempt[1]
+                ):
+                    return
                 job_info = initial_job_info
                 initial_job_info = None
                 job_status = self._terminal_notifications.pop(job_id, None)
-                observation_source = 'postgres_notify'
+                observation_source = "postgres_notify"
                 if job_status is None:
                     if job_info is None:
-                        observation_source = 'postgres_poll'
+                        observation_source = "postgres_poll"
                         job_info = await self._job_info_client.get_info(job_id)
                     else:
-                        observation_source = 'fresh_submission'
+                        observation_source = "fresh_submission"
                     if (
                         job_info
                         and expected_attempt
@@ -399,12 +426,12 @@ class JobManager:
                     "job_monitor_status_observed",
                     job_id=job_id,
                     status=job_status.value,
-                    terminal=job_status.is_terminal(),
+                    terminal=job_status.is_attempt_terminal(),
                     source=observation_source,
                 )
                 self.logger.debug(f"Monitored job status: {job_id} : {job_status}")
 
-                if job_status.is_terminal():
+                if job_status.is_attempt_terminal():
                     scheduler_trace(
                         "job_monitor_terminal_observed",
                         job_id=job_id,
@@ -416,6 +443,8 @@ class JobManager:
                         self.logger.debug(f"Job succeeded : {job_id}")
                     elif job_status == JobStatus.FAILED:
                         self.logger.warning(f"Job failed : {job_id}")
+                    elif job_status == JobStatus.SUSPENDED:
+                        self.logger.info(f"Job suspended : {job_id}")
                     else:
                         self.logger.info(f"Job stopped : {job_id}")
                     break
@@ -515,7 +544,7 @@ class JobManager:
                         pass
                     else:
                         scheduler_trace(
-                            'job_monitor_woken_by_notification',
+                            "job_monitor_woken_by_notification",
                             job_id=job_id,
                         )
             except Exception as e:
@@ -529,7 +558,7 @@ class JobManager:
                     )
 
                 job_error_message = ""
-                if job_status.is_terminal():
+                if job_status.is_attempt_terminal():
                     # If the job is already in a terminal state, then the actor
                     # exiting is expected.
                     pass
@@ -601,6 +630,7 @@ class JobManager:
         is_retry: bool = False,
         run_owner: Optional[str] = None,
         run_attempt_id: Optional[str] = None,
+        expected_previous_attempt: tuple[str, str] | None = None,
     ) -> str:
         """
         Job execution happens asynchronously.
@@ -630,10 +660,17 @@ class JobManager:
             run_owner=run_owner,
             run_attempt_id=run_attempt_id,
         )
-        new_key_added = await self._job_info_client.put_info(
-            submission_id, job_info, overwrite=is_retry
+        conditional = (
+            {"expected_previous_attempt": expected_previous_attempt}
+            if expected_previous_attempt is not None
+            else {}
         )
-        if not new_key_added and not is_retry:
+        new_key_added = await self._job_info_client.put_info(
+            submission_id, job_info, overwrite=is_retry, **conditional
+        )
+        if not new_key_added and (
+            not is_retry or expected_previous_attempt is not None
+        ):
             raise DuplicateJobSubmissionError(submission_id)
         self._published_terminal_events.pop(submission_id, None)
         self._committed_terminal_events.pop(submission_id, None)

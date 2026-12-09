@@ -16,6 +16,7 @@ from pydantic import (
     ConfigDict,
     Field,
     field_validator,
+    model_validator,
 )
 
 logger = logging.getLogger("marie.executor.agent.config")
@@ -310,6 +311,28 @@ class FirecrackerConfig(BaseModel):
     profile_public_key: str
     timeout_seconds: float = Field(default=60, gt=0, le=300)
     max_tokens: int = Field(default=2048, gt=0, le=8192)
+    capability: Literal['text', 'invoice'] = 'text'
+    input_root: Path | None = None
+    checkpoint_key_env: str | None = Field(
+        default=None, pattern=r'^[A-Za-z_][A-Za-z0-9_]*$'
+    )
+    database_dsn_env: str | None = Field(
+        default=None, pattern=r'^[A-Za-z_][A-Za-z0-9_]*$'
+    )
+    suspension_timeout_seconds: int = Field(default=86400, gt=0, le=604800)
+
+    @model_validator(mode='after')
+    def durable_bindings(self) -> 'FirecrackerConfig':
+        if self.capability == 'invoice' and (
+            self.input_root is None
+            or not self.input_root.is_absolute()
+            or not self.checkpoint_key_env
+            or not self.database_dsn_env
+        ):
+            raise ValueError(
+                'Invoice execution requires an absolute input_root and checkpoint/database environment bindings'
+            )
+        return self
 
     @field_validator('supervisor_socket', 'profile_dir')
     @classmethod

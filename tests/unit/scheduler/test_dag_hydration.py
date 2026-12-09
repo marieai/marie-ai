@@ -1,6 +1,20 @@
 from pathlib import Path
 
 from marie.scheduler.repository.plans import mark_as_active_dags
+from marie.scheduler.services.dag_management_service import DAGManagementService
+from tests.unit.scheduler.test_dispatch_confirmation_race import build_work_item
+
+
+def test_hydration_converter_preserves_supplied_attempt_identity() -> None:
+    work = build_work_item()
+    payload = work.model_dump()
+    payload.update(
+        run_owner="scheduler-owner",
+        run_attempt_id="00000000-0000-0000-0000-000000000001",
+    )
+    hydrated = DAGManagementService._work_info_from_hydrated_job(work.dag_id, payload)
+    assert hydrated.run_owner == payload["run_owner"]
+    assert hydrated.run_attempt_id == payload["run_attempt_id"]
 
 
 def test_hydration_discovers_only_recoverable_dag_states() -> None:

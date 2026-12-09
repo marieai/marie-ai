@@ -1,5 +1,6 @@
 """Run the registered producer, Studio decision and embedded publication action."""
 
+import asyncio
 import os
 import shutil
 import subprocess
@@ -127,6 +128,13 @@ async def finish(repository, job, dag, attempt, output):
     return accepted
 
 
+async def match_pending_events(router: EventRouter) -> None:
+    # Job lifecycle and workflow events can occupy different matcher shards.
+    async with asyncio.timeout(5):
+        while await router.match_pending():
+            pass
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(180)
 async def test_invoice_requires_final_approval_of_the_producing_revision(
@@ -137,14 +145,16 @@ async def test_invoice_requires_final_approval_of_the_producing_revision(
     registrations = manifest(ORG, TENANT, member, 'checks', 'test')
     router = EventRouter(pool, dispatch)
     owner = {'organization_id': str(ORG), 'tenant_id': str(TENANT)}
-    await pool.execute("""
+    await pool.execute(
+        """
         CREATE SCHEMA IF NOT EXISTS marie_studio;
         CREATE TABLE IF NOT EXISTS marie_studio.organization_membership(user_id uuid,organization_id uuid,status text,PRIMARY KEY(organization_id,user_id));
         CREATE TABLE marie_studio.hitl_response(id bigserial PRIMARY KEY,request_id uuid,user_id uuid,decision text);
         CREATE TABLE marie_studio.hitl_request(id uuid PRIMARY KEY,job_id uuid,dag_id uuid,node_task_id text,
           request_type text,status text,priority text,title text,assigned_user_ids uuid[],assigned_roles text[],escalate_user_ids uuid[],
           context_data jsonb,request_payload jsonb,updated_at timestamptz,response_data jsonb,responded_by uuid);
-    """)
+    """
+    )
     await pool.execute(
         (SCHEMA / '108_event_review_completion.sql')
         .read_text()
@@ -189,7 +199,7 @@ async def test_invoice_requires_final_approval_of_the_producing_revision(
                 id=str(uuid4()),
                 data=invoice,
             )
-        await router.match_pending()
+        await match_pending_events(router)
         row = await router.claim()
         await router.deliver(row)
         job, dag = await pool.fetchrow(
@@ -201,7 +211,7 @@ async def test_invoice_requires_final_approval_of_the_producing_revision(
         assert proposed['note'] == 'Invoice INV-17 totals USD 119.25.'
         assert await finish(scheduler.repository, job, dag, attempt, proposed)
         assert not await finish(scheduler.repository, job, dag, attempt, proposed)
-        await router.match_pending()
+        await match_pending_events(router)
         row = await router.claim()
         await router.deliver(row)
         review = UUID(str(row['id']))
@@ -227,7 +237,7 @@ async def test_invoice_requires_final_approval_of_the_producing_revision(
             "UPDATE marie_studio.hitl_request SET status='completed' WHERE id=%s",
             review,
         )
-        await router.match_pending()
+        await match_pending_events(router)
         approved = await router.claim()
         if decision == 'reject':
             assert approved is None and await pool.fetchval(count_publications) == 0

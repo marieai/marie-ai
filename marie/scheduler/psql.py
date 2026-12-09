@@ -46,6 +46,7 @@ from marie.scheduler.services import (
     SchedulerRuntime,
 )
 from marie.scheduler.state import WorkState
+from marie.scheduler.suspension import SuspensionStore
 from marie.scheduler.util import (
     adjust_backoff,
     available_slots_by_executor,
@@ -79,10 +80,10 @@ EVENT_LOOP_TASK_SAMPLE_INTERVAL = 10
 EVENT_LOOP_TASK_GROUP_LIMIT = 10
 
 _DYNAMIC_TASK_NAME_PREFIXES = (
-    'finalize:',
-    'job:',
-    'scheduler-dispatch-',
-    'supervisor:',
+    "finalize:",
+    "job:",
+    "scheduler-dispatch-",
+    "supervisor:",
 )
 
 DEFAULT_SCHEMA = "marie_scheduler"
@@ -96,10 +97,10 @@ def _task_group_name(task: asyncio.Task[Any]) -> str:
     name = task.get_name()
     for prefix in _DYNAMIC_TASK_NAME_PREFIXES:
         if name.startswith(prefix):
-            return f'{prefix}*'
-    if name.startswith('Task-') and name[5:].isdigit():
+            return f"{prefix}*"
+    if name.startswith("Task-") and name[5:].isdigit():
         coroutine = task.get_coro()
-        return str(getattr(coroutine, '__qualname__', type(coroutine).__qualname__))
+        return str(getattr(coroutine, "__qualname__", type(coroutine).__qualname__))
     return name
 
 
@@ -273,7 +274,7 @@ class PostgreSQLJobScheduler(JobScheduler):
 
         # Register handler for DAG state changes (delegate to DAGManagementService)
         self.notification_service.register_handler(
-            channel='dag_state_changed', handler=self.dag_service.handle_state_change
+            channel="dag_state_changed", handler=self.dag_service.handle_state_change
         )
         self.notification_service.register_handler(
             channel=JOB_STATUS_NOTIFICATION_CHANNEL,
@@ -284,6 +285,7 @@ class PostgreSQLJobScheduler(JobScheduler):
         self._maintenance_interval = scheduler_config.maintenance_interval
         self.maintenance_service = MaintenanceService(
             repository=self.repository,
+            suspension_store=SuspensionStore(self.repository._pool),
             notify_callback=self.notify_event,
             recovery_callback=self._reconcile_recovered_run_leases,
             maintenance_interval=self._maintenance_interval,
@@ -325,7 +327,7 @@ class PostgreSQLJobScheduler(JobScheduler):
         self._next_priority_refresh_at = (
             time.monotonic() + self.priority_refresh_interval_seconds
             if self.priority_refresh_enabled
-            else float('inf')
+            else float("inf")
         )
 
         self.frontier_batch_size = scheduler_config.frontier_batch_size
@@ -410,8 +412,8 @@ class PostgreSQLJobScheduler(JobScheduler):
     def start_llm_routing_projection(self, store: Any) -> None:
         """Attach the initialized fabric store to the scheduler-owned outbox loop."""
         if not self.running:
-            raise RuntimeError('Job scheduler must be running before route projection')
-        if self.runtime.tasks(prefix='scheduler-llm-routing-projection'):
+            raise RuntimeError("Job scheduler must be running before route projection")
+        if self.runtime.tasks(prefix="scheduler-llm-routing-projection"):
             return
         service = LlmRoutingProjectionService(
             repository=self.repository,
@@ -422,7 +424,7 @@ class PostgreSQLJobScheduler(JobScheduler):
         self.llm_routing_projection_service = service
         self.runtime.create_task(
             service.run_forever(),
-            name='scheduler-llm-routing-projection',
+            name="scheduler-llm-routing-projection",
         )
 
     def _build_control_flow_service(self) -> ControlFlowExecutionService:
@@ -452,7 +454,22 @@ class PostgreSQLJobScheduler(JobScheduler):
             gateway_instance_id=self.gateway_instance_id,
             notify_callback=self.notify_event,
             counter_callback=self._scheduler_counter,
+            suspension_store=SuspensionStore(self.repository._pool),
+            release_attempt_callback=self._release_attempt_capacity,
         )
+
+    async def _release_attempt_capacity(
+        self, work_item: WorkInfo, run_attempt_id: str
+    ) -> None:
+        entrypoint = work_item.data.get("metadata", {}).get("on", "")
+        if entrypoint and not is_control_flow_entrypoint(entrypoint):
+            await asyncio.to_thread(
+                self._semaphore_store.release,
+                executor_name(entrypoint),
+                work_item.id,
+                owner=work_item.id,
+                run_attempt_id=run_attempt_id,
+            )
 
     def _ha_trace_fields(self) -> dict[str, str]:
         return {
@@ -495,7 +512,7 @@ class PostgreSQLJobScheduler(JobScheduler):
 
         if status == JobStatus.PENDING:
             self.logger.debug(f"Job pending : {job_id}")
-        elif status.is_terminal():
+        elif status.is_attempt_terminal():
             replace_kwargs = message.get("jobinfo_replace_kwargs")
             runtime_env = (
                 replace_kwargs.get("runtime_env")
@@ -574,7 +591,6 @@ class PostgreSQLJobScheduler(JobScheduler):
             await self._evict_missing_db_work_item(wi, context=context)
             return True
 
-        self._job_cache[wi.id] = db_wi
         state = db_wi.state
         trace_name = (
             "control_flow_db_lease_miss_reconciled"
@@ -589,6 +605,18 @@ class PostgreSQLJobScheduler(JobScheduler):
             context=context,
         )
 
+        if state == WorkState.ACTIVE:
+            if await self.frontier.update_job_state(
+                wi.id,
+                state,
+                run_owner=db_wi.run_owner,
+                run_attempt_id=db_wi.run_attempt_id,
+            ):
+                self._job_cache[wi.id] = db_wi
+                await self.frontier.release_lease_local(wi.id)
+            return True
+        self._job_cache[wi.id] = db_wi
+
         if state == WorkState.COMPLETED:
             await self.frontier.on_job_completed(wi.id)
             return True
@@ -601,8 +629,8 @@ class PostgreSQLJobScheduler(JobScheduler):
         if state == WorkState.CANCELLED:
             await self.frontier.on_job_cancelled(wi.id)
             return True
-        if state == WorkState.ACTIVE:
-            await self.frontier.update_job_state(wi.id, WorkState.ACTIVE)
+        if state == WorkState.SUSPENDED:
+            await self.frontier.update_job_state(wi.id, state)
             await self.frontier.release_lease_local(wi.id)
             return True
 
@@ -752,8 +780,13 @@ class PostgreSQLJobScheduler(JobScheduler):
                     and db_wi.run_owner == self.lease_owner
                     and db_wi.run_attempt_id
                 ):
-                    await self.frontier.update_job_state(wi.id, WorkState.ACTIVE)
-                    processable_jobs.append(db_wi)
+                    if await self.frontier.update_job_state(
+                        wi.id,
+                        WorkState.ACTIVE,
+                        run_owner=db_wi.run_owner,
+                        run_attempt_id=db_wi.run_attempt_id,
+                    ):
+                        processable_jobs.append(db_wi)
                     continue
 
                 reconciled = await self._reconcile_control_flow_lease_miss(wi, db_wi)
@@ -1346,7 +1379,7 @@ class PostgreSQLJobScheduler(JobScheduler):
                 for job_name, ids in ids_by_job_name.items():
                     try:
                         self.logger.debug(
-                            f'[WORK_DIST] Attempting DB lease for job={job_name}, count={len(ids)}'
+                            f"[WORK_DIST] Attempting DB lease for job={job_name}, count={len(ids)}"
                         )
                         got = await self._lease_jobs_db(job_name, ids)
                         leased_ids.update(got)
@@ -1922,10 +1955,10 @@ class PostgreSQLJobScheduler(JobScheduler):
         self._remove_event_subscriptions()
         await self.runtime.stop(
             {
-                'scheduler-notification-stop': self.notification_service.stop(),
-                'scheduler-maintenance-stop': self.maintenance_service.stop(),
-                'scheduler-dag-sync-stop': self.dag_service.stop_sync(),
-                'scheduler-dag-admission-stop': self.dag_service.stop_admission(),
+                "scheduler-notification-stop": self.notification_service.stop(),
+                "scheduler-maintenance-stop": self.maintenance_service.stop(),
+                "scheduler-dag-sync-stop": self.dag_service.stop_sync(),
+                "scheduler-dag-admission-stop": self.dag_service.stop_admission(),
             },
             timeout=timeout,
         )
@@ -1997,7 +2030,7 @@ class PostgreSQLJobScheduler(JobScheduler):
             subscribed_queues=self.subscribed_queues,
         )
         self.notification_service.register_handler(
-            channel='dag_state_changed', handler=self.dag_service.handle_state_change
+            channel="dag_state_changed", handler=self.dag_service.handle_state_change
         )
         self.notification_service.register_handler(
             channel=JOB_STATUS_NOTIFICATION_CHANNEL,
@@ -2005,6 +2038,7 @@ class PostgreSQLJobScheduler(JobScheduler):
         )
         self.maintenance_service = MaintenanceService(
             repository=self.repository,
+            suspension_store=SuspensionStore(self.repository._pool),
             notify_callback=self.notify_event,
             recovery_callback=self._reconcile_recovered_run_leases,
             maintenance_interval=self._maintenance_interval,
@@ -2029,13 +2063,40 @@ class PostgreSQLJobScheduler(JobScheduler):
         pending = len(self._pending_dispatches)
         limit = self.dispatch_confirmation_max_in_flight
         snapshot["dispatch"] = {
-            'pending_confirmations': pending,
-            'confirmation_limit': limit,
-            'available_confirmations': max(0, limit - pending),
-            'utilization_pct': pending / limit * 100.0 if limit > 0 else None,
-            'counters': dict(sorted(self._scheduler_counters.items())),
+            "pending_confirmations": pending,
+            "confirmation_limit": limit,
+            "available_confirmations": max(0, limit - pending),
+            "utilization_pct": pending / limit * 100.0 if limit > 0 else None,
+            "counters": dict(sorted(self._scheduler_counters.items())),
         }
         return snapshot
+
+    async def _suspended_runtime_predecessor(
+        self, job_id: str, run_owner: str | None, run_attempt_id: str | None
+    ) -> tuple[str, str] | None:
+        if not run_owner or not run_attempt_id:
+            return None
+        previous = await self.job_manager.job_info_client().get_info(job_id)
+        if previous is None or not previous.run_owner or not previous.run_attempt_id:
+            return None
+        predecessor = (previous.run_owner, previous.run_attempt_id)
+        if predecessor == (run_owner, run_attempt_id):
+            return None
+        async with self.repository._pool.acquire() as conn:
+            current = await conn.fetchval(
+                """SELECT EXISTS(SELECT FROM marie_scheduler.job
+                WHERE id=%s AND state='active' AND run_owner=%s AND run_attempt_id=%s
+                AND run_lease_expires_at > clock_timestamp())""",
+                job_id,
+                run_owner,
+                run_attempt_id,
+            )
+        if not current:
+            return None
+        receipt = await SuspensionStore(self.repository._pool).receipt(
+            job_id, run_owner=predecessor[0], run_attempt_id=predecessor[1]
+        )
+        return predecessor if receipt is not None else None
 
     async def enqueue(
         self,
@@ -2088,8 +2149,8 @@ class PostgreSQLJobScheduler(JobScheduler):
             # These are needed by executors to record asset materializations
             job_metadata = work_info.data.copy()
             if work_info.dag_id:
-                job_metadata['dag_id'] = work_info.dag_id
-                job_metadata['node_task_id'] = (
+                job_metadata["dag_id"] = work_info.dag_id
+                job_metadata["node_task_id"] = (
                     work_info.id
                 )  # job ID serves as node task ID
             if run_owner:
@@ -2105,7 +2166,14 @@ class PostgreSQLJobScheduler(JobScheduler):
                 )
 
             async def _submit_and_confirm() -> None:
-                async def submit(retry: bool) -> None:
+                async def submit(
+                    retry: bool, predecessor: tuple[str, str] | None = None
+                ) -> None:
+                    conditional = (
+                        {"expected_previous_attempt": predecessor}
+                        if predecessor is not None
+                        else {}
+                    )
                     await self.job_manager.submit_job(
                         entrypoint=entrypoint,
                         submission_id=submission_id,
@@ -2114,6 +2182,7 @@ class PostgreSQLJobScheduler(JobScheduler):
                         is_retry=retry,
                         run_owner=run_owner,
                         run_attempt_id=run_attempt_id,
+                        **conditional,
                     )
 
                 try:
@@ -2122,10 +2191,17 @@ class PostgreSQLJobScheduler(JobScheduler):
                     existing_status = await self.job_manager.get_job_status(
                         submission_id
                     )
-                    if existing_status is None or not existing_status.is_terminal():
+                    if existing_status is None:
                         raise
+                    predecessor = None
+                    if not existing_status.is_attempt_terminal():
+                        predecessor = await self._suspended_runtime_predecessor(
+                            submission_id, run_owner, run_attempt_id
+                        )
+                        if predecessor is None:
+                            raise
                     self.logger.info(
-                        "Replaying reset job %s over terminal runtime status %s",
+                        "Replaying admitted job %s over previous runtime status %s",
                         submission_id,
                         existing_status.value,
                     )
@@ -2139,7 +2215,7 @@ class PostgreSQLJobScheduler(JobScheduler):
                         run_attempt_id=run_attempt_id,
                         **self._ha_trace_fields(),
                     )
-                    await submit(True)
+                    await submit(True, predecessor)
                 scheduler_trace(
                     "gateway_dispatch_submitted",
                     job_id=submission_id,
@@ -2243,10 +2319,10 @@ class PostgreSQLJobScheduler(JobScheduler):
 
     async def submit_sensor_job(self, work_info: WorkInfo) -> str:
         """Admit or reconcile a stable sensor occurrence after an interrupted receipt."""
-        sensor_id = work_info.data.get('sensor_id')
+        sensor_id = work_info.data.get("sensor_id")
         if not sensor_id:
-            raise ValueError('Sensor identity is required')
-        args = (work_info.id, sensor_id, work_info.data.get('run_key'), work_info.name)
+            raise ValueError("Sensor identity is required")
+        args = (work_info.id, sensor_id, work_info.data.get("run_key"), work_info.name)
         if await self.repository.get_sensor_job_state(*args) is not None:
             return work_info.id
         try:
@@ -2264,10 +2340,10 @@ class PostgreSQLJobScheduler(JobScheduler):
             now = time.monotonic()
             due_in = self._next_priority_refresh_at - now
             if due_in <= 0:
-                self._request_priority_refresh(source='submission')
+                self._request_priority_refresh(source="submission")
             self.logger.info(
-                f'Requested job priority refresh after {submission_count} submissions '
-                f'(interval: {refresh_interval}, due_in={max(0.0, due_in):.3f}s)'
+                f"Requested job priority refresh after {submission_count} submissions "
+                f"(interval: {refresh_interval}, due_in={max(0.0, due_in):.3f}s)"
             )
 
     def _request_priority_refresh(self, source: str) -> None:
@@ -2541,6 +2617,19 @@ class PostgreSQLJobScheduler(JobScheduler):
 
             if not queue_is_subscribed(work_item.name, self.subscribed_queues):
                 continue
+            # Recovery already closed this attempt in PostgreSQL. Never use a
+            # newer identity from the job snapshot to release its etcd ticket.
+            try:
+                await self._release_attempt_capacity(
+                    work_item, recovery.previous_run_attempt_id
+                )
+            except Exception as release_error:
+                # The gateway's periodic semaphore reconciliation repairs the
+                # counter; local retry/DAG reconciliation must still proceed.
+                self.logger.warning(
+                    f"[sem] release error after run-lease recovery {recovery.id} "
+                    f"attempt={recovery.previous_run_attempt_id}: {release_error}"
+                )
             if self.subscribed_queues is not None:
                 dag_id = work_item.dag_id
                 if dag_id not in rejection_by_dag:
@@ -2629,6 +2718,7 @@ class PostgreSQLJobScheduler(JobScheduler):
                 JobStatus.FAILED,
                 JobStatus.PENDING,
                 JobStatus.STOPPED,
+                JobStatus.SUSPENDED,
             ],
             self.handle_job_event,
         )
@@ -2643,6 +2733,7 @@ class PostgreSQLJobScheduler(JobScheduler):
             JobStatus.FAILED,
             JobStatus.PENDING,
             JobStatus.STOPPED,
+            JobStatus.SUSPENDED,
         ):
             self.job_manager.event_publisher.unsubscribe(status, self.handle_job_event)
         self._event_subscriptions_active = False
@@ -2720,14 +2811,23 @@ class PostgreSQLJobScheduler(JobScheduler):
             await asyncio.sleep(wait_time)
             try:
                 if self.subscribed_queues is None:
-                    active_jobs = await self.list_jobs(state=[WorkState.ACTIVE.value])
+                    active_jobs = await self.list_jobs(
+                        state=[WorkState.ACTIVE.value, WorkState.SUSPENDED.value]
+                    )
                 else:
                     active_jobs = {}
                     for queue_name in sorted(self.subscribed_queues):
                         rows = await self.repository.list_jobs(
-                            queue=queue_name, state=["active"], limit=0
+                            queue=queue_name, state=["active", "suspended"], limit=0
                         )
                         active_jobs.update((wi.id, wi) for wi in rows)
+                # A continuation may be ready before its origin runtime reports
+                # suspension. Retain local attempt identity for durable repair.
+                for resident in list(self.frontier.jobs_by_id.values()):
+                    if resident.state == WorkState.ACTIVE and queue_is_subscribed(
+                        resident.name, self.subscribed_queues
+                    ):
+                        active_jobs.setdefault(resident.id, resident)
                 if not active_jobs:
                     continue
 
@@ -2736,6 +2836,21 @@ class PostgreSQLJobScheduler(JobScheduler):
                 sync_running = 0
                 sync_terminal = 0
                 for job_id, work_item in active_jobs.items():
+                    if work_item.state == WorkState.SUSPENDED:
+                        if await self.attempt_lifecycle_service.recover_suspension(
+                            job_id, work_item
+                        ):
+                            sync_terminal += 1
+                            continue
+                    elif work_item.run_owner and work_item.run_attempt_id:
+                        if await self.attempt_lifecycle_service.recover_suspension(
+                            job_id,
+                            work_item,
+                            run_owner=work_item.run_owner,
+                            run_attempt_id=work_item.run_attempt_id,
+                        ):
+                            sync_terminal += 1
+                            continue
                     job_info = await job_info_client.get_info(job_id)
                     if job_info is None:
                         sync_missing += 1
@@ -2936,6 +3051,16 @@ class PostgreSQLJobScheduler(JobScheduler):
     ) -> bool:
         if not queue_is_subscribed(work_item.name, self.subscribed_queues):
             return False
+        if job_info.status == JobStatus.SUSPENDED:
+            return await self.attempt_lifecycle_service.transition_terminal(
+                job_id,
+                work_item,
+                job_info.status,
+                run_owner=job_info.run_owner,
+                run_attempt_id=job_info.run_attempt_id,
+                source="storage_sync",
+                runtime_env=job_info.runtime_env,
+            )
         job_info_state = convert_job_status_to_work_state(job_info.status)
         if not job_info.status.is_terminal() or work_item.state == job_info_state:
             return False

@@ -1,0 +1,191 @@
+# Resume scheduled Strands agents on fresh Firecracker VMs
+
+The invoice capability runs `agent_executor://agent/execute` in Firecracker and
+suspends the existing scheduler job when native Strands interrupts a tool call.
+The DAG, job and agent session keep their identities. Continuations receive new
+attempt and VM identities without consuming the retry budget. A genuine failed
+attempt still uses normal retry policy.
+
+The guest currently supports the reviewed `publish_invoice_note` tool. Its effect
+is a durable published artifact in `marie_scheduler.job_tool_effect`, committed
+with its replay receipt. This capability does not send payments or call arbitrary
+external tools. The underlying scheduler wait primitive also supports external
+events, timers, webhooks, external dependencies and manual pauses.
+
+## Configure the worker
+
+Install the standalone `marie-agent` and `marie-workflow-examples` packages in the
+worker environment. Build the invoice image in an empty directory:
+
+```bash
+deploy/firecracker/build-image.sh /tmp/marie-invoice-assets --invoice-example
+```
+
+Follow the [profile signing and supervisor setup](README.md). Include
+`"capability": "invoice"` in the signed `profile.json`, alongside its model,
+endpoint, SDK version and asset hashes. The supervisor obtains input-drive
+permission from this signed capability. Manifests without a capability retain
+the text-only behavior.
+
+Configure the existing executor registration:
+
+```yaml
+executors:
+  - name: agent_executor
+    uses:
+      jtype: AgentExecutor
+      py_modules:
+        - marie.executor.agent.agent_executor
+      with:
+        firecracker:
+          capability: invoice
+          supervisor_socket: /run/marie-firecracker/control
+          profile_dir: /opt/marie/firecracker-profile
+          profile_digest: ${{ ENV.MARIE_FIRECRACKER_PROFILE }}
+          profile_public_key: ${{ ENV.MARIE_FIRECRACKER_PROFILE_PUBLIC_KEY }}
+          input_root: /var/lib/marie/invoices
+          database_dsn_env: MARIE_AGENT_DATABASE_DSN
+          checkpoint_key_env: MARIE_AGENT_CHECKPOINT_KEY
+          timeout_seconds: 60
+          suspension_timeout_seconds: 86400
+          max_tokens: 2048
+```
+
+Supply `MARIE_AGENT_DATABASE_DSN` through the deployment credential store, using
+the scheduler service database role. `MARIE_AGENT_CHECKPOINT_KEY` contains a
+base64-encoded 32-byte encryption key shared by authorized continuation workers.
+The variable names are configuration; their values do not belong in YAML or job
+parameters. Model credentials remain on the host.
+
+The supervisor also needs the scheduler/event-bus transaction permissions used
+by suspension cleanup, in addition to the ordinary attempt-claim permission.
+Use its existing `MARIE_FIRECRACKER_DSN` service binding. Keep its node identity and
+private inventory directory persistent across restarts and profile rotation.
+
+Submit the node through a normal query plan with endpoint
+`agent_executor://agent/execute` and these executor parameters:
+
+```json
+{
+  "task": "Read the invoice and propose its summary using publish_invoice_note.",
+  "document_id": "invoice-17",
+  "document_revision": 1,
+  "input_path": "invoice-17.pdf",
+  "input_sha256": "<SHA-256 of the admitted PDF bytes>"
+}
+```
+
+The gateway must stamp the authenticated organization, tenant and optional
+workspace scope. The executor reads authoritative parameters from PostgreSQL;
+caller-provided scope and task overrides do not select checkpoint authority.
+The PDF path is relative to `input_root`; symlinks and traversal are rejected.
+Resume reads the authenticated snapshot, so it does not reopen the original PDF.
+
+## Register CloudEvent review and continuation rules
+
+Use the normal event target registry and rules API. Register a `human_review`
+target named `invoice-review` with the assigned Studio user, and this
+operator-managed continuation target:
+
+```json
+{
+  "type": "resume",
+  "queue": "<scheduler queue>",
+  "fabric_group_id": "<execution fabric>",
+  "approval_binding": "invoice-review"
+}
+```
+
+Route `ai.marie.job.suspended.v1` from
+`urn:marie:suspension:<organization>:<tenant>` to `invoice-review`, using
+`input_path: "$.data"`. Route `ai.marie.review.completed.v1` from
+`urn:marie:review:<organization>:<tenant>` to the `resume` target with the same
+input path and a pattern matching `data.binding: ["invoice-review"]`.
+Allow both `approve` and `reject`: denial must resume the interrupted agent so it
+can report the denied tool result. Narrow rules to the intended workflow's public
+proposal fields when several workflows share a tenant.
+
+Studio records the assigned reviewer's response and emits the authoritative
+completion CloudEvent in its transaction. The generic event dispatcher verifies
+that recorded decision, scope, binding and current wait generation before waking
+the existing job. Publishing an event that merely claims approval is insufficient.
+There is no dedicated HITL trigger or continuation endpoint.
+
+## Observe and recover waits
+
+`job_suspension` retains the encrypted native checkpoint, pending call, wait
+generation, scope, expiry and cleanup receipt. Public events carry only the
+reviewable proposal and correlation identifiers. The original attempt is closed,
+run/acquisition leases are cleared, and the worker releases its VM before
+acknowledging cleanup. An early decision stays recorded until positive cleanup
+confirmation makes the job schedulable.
+
+The node supervisor reconciles lost worker acknowledgments from its durable reaper
+inventory, including receipts created under older profiles. Missing cleanup proof
+keeps continuation blocked; absence of a heartbeat is not proof of teardown.
+Non-Firecracker executors using `SuspensionStore` must confirm their own resource
+cleanup. Preserve the checkpoint key and the signed image/profile used by waiting
+sessions until those sessions finish. Changing either can prevent restoration.
+
+`publish_due_timers` publishes `ai.marie.timer.elapsed.v1` once per due wait;
+the normal event router performs wake-up. Expiration is independent of run leases.
+Cancellation invalidates the current wait. Reset requires confirmed cleanup and
+rotates the session so old events and checkpoints cannot resume the new run.
+
+## Run qualification
+
+Use an owned disposable PostgreSQL server with the `vector` extension available.
+The tests create and remove their own databases. Install the packages and test
+dependencies in a dedicated Python environment.
+
+```bash
+MARIE_SCHEDULER_SQL_TEST_POSTGRES_PORT=<port> \
+MARIE_EVENT_BUS_TEST_PORT=<port> \
+python -m pytest -q \
+  tests/integration/scheduler/test_durable_suspension.py \
+  tests/integration/scheduler/test_suspension_effects.py \
+  tests/integration/scheduler/test_suspension_upgrade.py \
+  tests/events/test_suspension_targets_postgres.py \
+  tests/integration/scheduler/test_gateway_suspension_stress.py
+```
+
+The VM/Studio test additionally uses `MARIE_INVOICE_FIRECRACKER_ASSETS` pointing to
+the built invoice assets and `MARIE_STUDIO_TEST_CHECKOUT` pointing to a Studio
+checkout with dependencies installed. It requires `/dev/kvm` access. Run
+`tests/integration/scheduler/test_gateway_suspension_firecracker.py` with those
+bindings. The stress harness exercises real gateway submission handlers, dual
+schedulers, PostgreSQL and CloudEvent routing; its ordinary executor and capacity
+transport are simulated. Privileged jailer tests remain separate host checks.
+
+For multiple-gateway HA qualification, also provide an owned disposable etcd
+service on a non-default port. These tests start separate gateway processes with
+production HTTP routes, shared PostgreSQL and real etcd capacity, then kill a
+gateway process and verify recovery. The load test uses deterministic workers;
+the native test runs the real invoice agent across gateway loss during a wait.
+
+```bash
+MARIE_SCHEDULER_SQL_TEST_POSTGRES_PORT=<owned-postgres-port> \
+MARIE_SUSPENSION_HA_ETCD_PORT=<owned-etcd-port> \
+MARIE_SUSPENSION_HA_DAGS=300 \
+MARIE_SUSPENSION_HA_REPORT=/tmp/scheduler-ha-report.json \
+python -m pytest -q -s tests/integration/scheduler/test_gateway_suspension_ha.py
+
+MARIE_SCHEDULER_SQL_TEST_POSTGRES_PORT=<owned-postgres-port> \
+MARIE_SUSPENSION_HA_ETCD_PORT=<owned-etcd-port> \
+MARIE_INVOICE_FIRECRACKER_ASSETS=<built-invoice-assets> \
+MARIE_STUDIO_TEST_CHECKOUT=<studio-checkout> \
+MARIE_NATIVE_HA_REPORT=/tmp/native-ha-report.json \
+python -m pytest -q -s tests/integration/scheduler/test_gateway_suspension_native_ha.py
+```
+
+The HA harness bypasses deployment construction and uses a fixture JobManager
+bridge and executor forwarding. It does not qualify a load balancer, PostgreSQL
+or etcd cluster failover, or privileged jailer confinement for the invoice flow.
+
+Apply the complete scheduler SQL bundle (through revision 121) before running
+these workers; gateway startup validates the required schema. The upgrade assigns
+sessions lazily to existing jobs and does not rewrite the job table. Do not roll
+back to a gateway that does not understand `suspended` while durable waits remain.
+Deploy the matching Studio changes and regenerate its Prisma client from the
+updated schema through the normal Studio build. The scheduler SQL bundle owns
+the suspension and tool-effect tables; they are excluded from Studio migrations.

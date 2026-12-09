@@ -265,7 +265,7 @@ class MemoryFrontier:
             )
         return md.get("on", "")
 
-    async def add_dag(self, dag: 'QueryPlan', nodes: list[WorkInfo]) -> None:
+    async def add_dag(self, dag: "QueryPlan", nodes: list[WorkInfo]) -> None:
         """Adds a new DAG to the frontier, building the dependency graph."""
         async with self._lock:
             # Build graph + unmet dependency counts
@@ -295,16 +295,64 @@ class MemoryFrontier:
                 if job_id in self.jobs_by_id
             ]
 
-    async def update_job_state(self, job_id: str, state: WorkState) -> bool:
+    async def update_job_state(
+        self,
+        job_id: str,
+        state: WorkState,
+        *,
+        run_owner: str | None = None,
+        run_attempt_id: str | None = None,
+    ) -> bool:
         """Updates the state of a single job in the frontier."""
         async with self._lock:
             if job_id in self.jobs_by_id:
-                self.jobs_by_id[job_id].state = state
+                resident = self.jobs_by_id[job_id]
+                if state == WorkState.ACTIVE and run_attempt_id is not None:
+                    if (
+                        resident.state == WorkState.ACTIVE
+                        and resident.run_attempt_id not in (None, run_attempt_id)
+                    ):
+                        return False
+                    resident.run_owner = run_owner
+                    resident.run_attempt_id = run_attempt_id
+                resident.state = state
                 return True
             logger.warning(
                 f"Job with id {job_id} not found in memory frontier for state update."
             )
             return False
+
+    async def on_job_suspended(self, job_id: str, run_attempt_id: str) -> bool:
+        """Forget an ended attempt's local lease without satisfying dependents."""
+        async with self._lock:
+            wi = self.jobs_by_id.get(job_id)
+            if (
+                wi is None
+                or wi.state not in (WorkState.ACTIVE, WorkState.SUSPENDED)
+                or wi.run_attempt_id not in (None, run_attempt_id)
+            ):
+                return False
+            wi.state = WorkState.SUSPENDED
+            wi.run_owner = None
+            wi.run_attempt_id = None
+            self.leased_until.pop(job_id, None)
+            self._ready_set.discard(job_id)
+            return True
+
+    async def on_job_resumed(self, previous: WorkInfo, current: WorkInfo) -> bool:
+        """Refresh a suspended resident from durable state without touching siblings."""
+        async with self._lock:
+            if (
+                self.jobs_by_id.get(previous.id) is not previous
+                or previous.state != WorkState.SUSPENDED
+                or current.state != WorkState.CREATED
+            ):
+                return False
+            self.jobs_by_id[current.id] = current
+            self.leased_until.pop(current.id, None)
+            if self.unmet_count[current.id] == 0:
+                self._push_ready(current)
+            return True
 
     async def on_job_completed(self, job_id: str) -> list[WorkInfo]:
         """

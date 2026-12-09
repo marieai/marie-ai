@@ -9,7 +9,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from jsonschema import Draft202012Validator
 
-from marie.events.json_codec import loads
+from marie.events.json_codec import dumps, loads
 from marie.events.target_registry import (
     TargetRegistry,
     TargetRejected,
@@ -193,6 +193,10 @@ class SchedulerTargetDispatcher(TargetRegistry):
             return await self._admit(
                 delivery_id, target, binding, event, payload, workspace_id
             )
+        if kind == 'resume':
+            return await self._resume(
+                delivery_id, binding, event, payload, workspace_id
+            )
         if kind == 'human_review':
             depth = event.get('mariedepth', 0)
             if type(depth) is not int or not 0 <= depth < 16:
@@ -236,6 +240,94 @@ class SchedulerTargetDispatcher(TargetRegistry):
             event['id'],
         )
         return {'delivery_id': delivery_id}
+
+    async def _resume(
+        self,
+        delivery_id: str,
+        binding: dict[str, Any],
+        event: dict[str, Any],
+        payload: Any,
+        workspace_id: str | None,
+    ) -> dict[str, Any]:
+        from psycopg.types.json import Jsonb
+
+        from marie.events.review import (
+            lock_suspension,
+            suspension_marker,
+            validate_suspension_review,
+        )
+        from marie.scheduler.suspension import SuspensionConflict, SuspensionStore
+
+        if self.fabric != binding['fabric_group_id']:
+            raise TargetRejected('Resume target requires a different scheduler fabric')
+        marker = suspension_marker(payload)
+        org, tenant = binding['organization_id'], binding['tenant_id']
+        pool = self.scheduler.repository._pool
+        async with pool.acquire() as conn, conn.transaction():
+            record = await lock_suspension(
+                conn, marker['id'], org, tenant, workspace_id
+            )
+            await lock_delivery_target(conn, delivery_id, org, tenant)
+            delivered = await conn.fetchval(
+                '''SELECT event=%s::jsonb AND input=%s::jsonb FROM marie_scheduler.event_delivery
+                   WHERE id=%s::uuid AND organization_id=%s::uuid AND tenant_id=%s::uuid
+                     AND workspace_id IS NOT DISTINCT FROM %s::uuid AND status='in_flight'
+                   FOR UPDATE''',
+                Jsonb(event, dumps=dumps),
+                Jsonb(payload, dumps=dumps),
+                delivery_id,
+                org,
+                tenant,
+                workspace_id,
+            )
+            if not delivered:
+                raise TargetRejected('Resume event differs from its durable delivery')
+            if (
+                record['generation'] != marker['generation']
+                or record['queue'] != binding['queue']
+                or record['fabric_group_id'] != binding['fabric_group_id']
+            ):
+                raise TargetRejected(
+                    'Suspension does not match the registered execution scope'
+                )
+            if record['reason'] == 'human_approval':
+                if not binding.get('approval_binding'):
+                    raise TargetRejected(
+                        'Human approval requires a registered review binding'
+                    )
+                await validate_suspension_review(
+                    conn, event, payload, record, binding, workspace_id
+                )
+            elif binding.get('approval_binding'):
+                raise TargetRejected(
+                    'Review binding cannot resume another suspension reason'
+                )
+            try:
+                receipt = await SuspensionStore(pool).resume(
+                    marker['id'],
+                    event=event,
+                    organization_id=org,
+                    tenant_id=tenant,
+                    workspace_id=str(workspace_id) if workspace_id else None,
+                    connection=conn,
+                )
+            except SuspensionConflict as error:
+                raise TargetRejected(str(error)) from error
+            receipt = {**receipt, 'delivery_id': delivery_id}
+            accepted = await conn.fetchval(
+                '''UPDATE marie_scheduler.event_delivery SET receipt=%s::jsonb
+                   WHERE id=%s::uuid AND organization_id=%s::uuid AND tenant_id=%s::uuid
+                     AND status='in_flight' AND (receipt IS NULL OR receipt=%s::jsonb)
+                   RETURNING id''',
+                Jsonb(receipt),
+                delivery_id,
+                org,
+                tenant,
+                Jsonb(receipt),
+            )
+            if not accepted:
+                raise TargetRejected('Resume delivery no longer accepts this receipt')
+            return receipt
 
     async def _admit(self, delivery_id, target, binding, event, payload, workspace_id):
         from marie.sensors.daemon.worker import build_work_info

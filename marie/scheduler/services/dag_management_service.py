@@ -273,6 +273,12 @@ class DAGManagementService:
             job_level=job_dict["job_level"],
             soft_sla=job_dict.get("soft_sla"),
             hard_sla=job_dict.get("hard_sla"),
+            run_owner=job_dict.get("run_owner"),
+            run_attempt_id=(
+                str(job_dict["run_attempt_id"])
+                if job_dict.get("run_attempt_id") is not None
+                else None
+            ),
         )
         work_info.dependencies = [
             str(dep) for dep in job_dict.get("dependencies") or []
@@ -700,6 +706,7 @@ class DAGManagementService:
                         clear_terminal_state=False,
                     )
                 elif new_state in {"active", "running", "pending"}:
+                    await self.refresh_resumed_jobs(dag_id)
                     if dag_id not in self.active_dags:
                         self.logger.debug(
                             f"DAG {dag_id} is '{new_state}' in DB but is not local "
@@ -871,6 +878,23 @@ class DAGManagementService:
 
         scheduler_trace("scheduler_dag_sync_loop_stopped")
 
+    async def refresh_resumed_jobs(self, dag_id: str) -> None:
+        """Recover same-DAG continuations, including after a missed notification."""
+        if dag_id not in self.active_dags:
+            return
+        refreshed = False
+        for previous in await self.frontier.get_jobs_by_dag_id(dag_id):
+            if previous.state != WorkState.SUSPENDED:
+                continue
+            current = await self.repository.get_job_by_id(previous.id)
+            if current is not None and await self.frontier.on_job_resumed(
+                previous, current
+            ):
+                self._job_cache[current.id] = current
+                refreshed = True
+        if refreshed and self._notify_callback:
+            await self._notify_callback()
+
     async def sync_once(self) -> None:
         if not self.active_dags:
             await self.request_admission("dag_sync_deficit")
@@ -892,6 +916,8 @@ class DAGManagementService:
                     await self.evict_dag(dag_id, reason=rejection)
                     continue
                 dag_state = await self.repository.resolve_dag_state(dag_id)
+                if dag_state == "active":
+                    await self.refresh_resumed_jobs(dag_id)
                 if dag_state in {"completed", "failed"}:
                     terminal_dags.add(dag_id)
             except Exception as error:

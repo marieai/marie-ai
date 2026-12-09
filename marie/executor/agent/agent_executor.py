@@ -18,8 +18,9 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 if TYPE_CHECKING:
     from marie.agent.guardrails.chain import GuardrailChain
-    from marie.agent.memory import Mem0Store
     from strands.vended_plugins.skills import Skill
+
+    from marie.agent.memory import Mem0Store
 
 from docarray import DocList
 from docarray.documents import TextDoc
@@ -241,7 +242,12 @@ class AgentExecutor(MarieExecutor):
             if config is not None:
                 self._validate_isolated_config(config)
             isolation = FirecrackerConfig.model_validate(firecracker)
-            self._firecracker = FirecrackerExecution(
+            execution_type = FirecrackerExecution
+            if isolation.capability == 'invoice':
+                from marie.executor.agent.durable import DurableFirecrackerExecution
+
+                execution_type = DurableFirecrackerExecution
+            self._firecracker = execution_type(
                 isolation,
                 self._backend_config.get("api_key") or os.getenv("OPENAI_API_KEY"),
                 self._backend_config.get("temperature"),
@@ -343,6 +349,13 @@ class AgentExecutor(MarieExecutor):
     def close(self) -> None:
         self.embedded_plugins.close()
         super().close()
+
+    async def aclose(self) -> None:
+        try:
+            if self._firecracker is not None and hasattr(self._firecracker, 'aclose'):
+                await self._firecracker.aclose()
+        finally:
+            await super().aclose()
 
     def _ensure_initialized(self) -> None:
         """Load the executor’s trusted tools, skills, and guardrail configuration."""
@@ -600,10 +613,16 @@ class AgentExecutor(MarieExecutor):
 
         payload = parameters.get('payload')
         op_params = payload.get('op_params') if isinstance(payload, dict) else None
+        invoice = self._firecracker.config.capability == 'invoice'
+        allowed_fields = {'task'}
+        if invoice:
+            from marie.executor.agent.durable import INVOICE_FIELDS
+
+            allowed_fields = INVOICE_FIELDS
         if (
             docs
             or not isinstance(op_params, dict)
-            or set(op_params) != {'task'}
+            or set(op_params) != allowed_fields
             or any(
                 key in parameters
                 for key in (
@@ -618,7 +637,7 @@ class AgentExecutor(MarieExecutor):
             )
         ):
             raise ValueError(
-                'Firecracker currently supports stateless scheduled text tasks only'
+                'Firecracker requires the configured scheduled task capability'
             )
         submitted_task = bounded_text(op_params['task'])
         docs = DocList[TextDoc]([TextDoc(text=submitted_task)])
@@ -639,9 +658,16 @@ class AgentExecutor(MarieExecutor):
             parameters,
             submitted_task=submitted_task,
         )
+        if invoice and 'job_suspension' in answer:
+            return answer
+        output = answer['job_output'] if invoice else None
+        if output is not None:
+            answer = output['text']
         answer, after, status = await self._run_after_guardrails(
             answer, execution_id, parameters, {'iterations': 1, 'tool_calls_count': 0}
         )
+        if output is not None:
+            return {'job_output': {**output, 'text': answer}}
         return DocList[AgentResponseDoc](
             [
                 AgentResponseDoc(

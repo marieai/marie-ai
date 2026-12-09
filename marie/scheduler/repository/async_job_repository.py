@@ -58,7 +58,7 @@ from marie.storage.submission.types import SubmissionDocument
 from marie.utils.scheduler_trace import scheduler_trace
 
 DEFAULT_SCHEMA = "marie_scheduler"
-SCHEDULER_SCHEMA_VERSION = 117
+SCHEDULER_SCHEMA_VERSION = 121
 
 _WORK_INFO_COLUMNS = (
     "id, name, priority, state, retry_limit, start_after, "
@@ -4037,6 +4037,21 @@ class AsyncJobRepository:
     ) -> None:
         checks = (
             (
+                "SELECT count(*)=2 FROM information_schema.tables WHERE table_schema=%s AND table_name IN ('job_suspension','job_tool_effect')",
+                (schema,),
+                f"{schema} durable suspension tables are missing",
+            ),
+            (
+                "SELECT count(*)=3 FROM information_schema.columns WHERE table_schema=%s AND table_name='job' AND column_name IN ('session_id','suspension_generation','continuation_pending')",
+                (schema,),
+                f"{schema} durable suspension job identity is incomplete",
+            ),
+            (
+                "SELECT EXISTS(SELECT FROM pg_enum e JOIN pg_type t ON t.oid=e.enumtypid JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname=%s AND t.typname='job_state' AND e.enumlabel='suspended')",
+                (schema,),
+                f"{schema} durable suspension state is missing",
+            ),
+            (
                 """
                 SELECT EXISTS (
                     SELECT 1 FROM information_schema.columns
@@ -4197,6 +4212,7 @@ class AsyncJobRepository:
                 or ".job_attempt" not in activation
                 or "_gateway_instance_id" not in activation
                 or "_run_attempt_ids" not in activation
+                or "continuation_pending" not in activation
             ):
                 raise RuntimeFailToStart(
                     f"{schema}.activate_from_lease is not attempt-audited"

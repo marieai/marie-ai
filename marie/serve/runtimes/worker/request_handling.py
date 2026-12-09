@@ -38,6 +38,7 @@ from marie.job.common import (
     JobStatus,
     get_job_attempt,
     validate_job_output,
+    validate_job_suspension,
 )
 from marie.job.lease_cache import LeaseCache, is_poisoned_lease_client_error
 from marie.proto import jina_pb2
@@ -650,6 +651,27 @@ class WorkerRequestHandler:
             )
 
     @staticmethod
+    def _job_suspension(result: Any) -> dict | None:
+        if isinstance(result, dict) and 'job_suspension' in result:
+            if 'job_output' in result:
+                raise ValueError('job_suspension cannot be combined with job_output')
+            return validate_job_suspension(result['job_suspension'])
+        if isinstance(result, DocumentArray):
+            for document in result:
+                marker = getattr(document, 'job_suspension', None)
+                if marker is not None:
+                    if len(result) != 1:
+                        raise ValueError(
+                            'job_suspension requires a single document result'
+                        )
+                    if getattr(document, 'job_output', None) is not None:
+                        raise ValueError(
+                            'job_suspension cannot be combined with job_output'
+                        )
+                    return validate_job_suspension(marker)
+        return None
+
+    @staticmethod
     def _job_output(result: Any) -> dict | None:
         if isinstance(result, dict) and "job_output" in result:
             return validate_job_output(result["job_output"])
@@ -665,14 +687,17 @@ class WorkerRequestHandler:
     def _set_result(self, requests, return_data, docs, http=False):
         # assigning result back to request
         if return_data is not None:
+            suspension = self._job_suspension(return_data)
             if isinstance(return_data, DocumentArray):
                 docs = return_data
                 output = self._job_output(return_data)
-                if output is not None:
+                if suspension is not None or output is not None:
                     params = requests[0].parameters
-                    params.setdefault(self._KEY_RESULT, {})[self.args.name] = {
-                        "job_output": output
-                    }
+                    params.setdefault(self._KEY_RESULT, {})[self.args.name] = (
+                        {'job_suspension': suspension}
+                        if suspension is not None
+                        else {'job_output': output}
+                    )
                     requests[0].parameters = params
             # GB: Allow us to return list[dict] or dict
             elif isinstance(return_data, (dict, list)):
@@ -683,7 +708,15 @@ class WorkerRequestHandler:
                 if not results_key in params.keys():
                     params[results_key] = dict()
 
-                params[results_key].update({self.args.name: return_data})
+                params[results_key].update(
+                    {
+                        self.args.name: (
+                            {'job_suspension': suspension}
+                            if suspension is not None
+                            else return_data
+                        )
+                    }
+                )
                 requests[0].parameters = params
 
             else:
@@ -1852,6 +1885,7 @@ class WorkerRequestHandler:
             )
             return
         try:
+            suspension = self._job_suspension(return_data)
             output = self._job_output(return_data)
         except ValueError as exc:
             await self._record_failed_job(
@@ -1864,18 +1898,20 @@ class WorkerRequestHandler:
             return
         dag_id = metadata_attributes.get("dag_id") if metadata_attributes else None
 
-        self.logger.info(f"[lifecycle] Recording job success for {job_id}")
+        status = JobStatus.SUSPENDED if suspension is not None else JobStatus.SUCCEEDED
+
+        self.logger.info(
+            f"[lifecycle] Recording job outcome {status.value} for {job_id}"
+        )
 
         # Always untrack & release on terminal
-        self.logger.info(
-            f"[lifecycle] Calling _sem_untrack for successful job {job_id}"
-        )
+        self.logger.info(f"[lifecycle] Calling _sem_untrack for finished job {job_id}")
         scheduler_trace(
             "executor_slot_release_start",
             job_id=job_id,
             dag_id=dag_id,
             deployment=self._deployment,
-            terminal_status=JobStatus.SUCCEEDED.value,
+            terminal_status=status.value,
         )
         release_result = self._sem_untrack(
             job_id, release=True, expected_attempt=expected_attempt
@@ -1890,7 +1926,7 @@ class WorkerRequestHandler:
             job_id=job_id,
             dag_id=dag_id,
             deployment=self._deployment,
-            terminal_status=JobStatus.SUCCEEDED.value,
+            terminal_status=status.value,
             **release_fields,
         )
 
@@ -1905,10 +1941,12 @@ class WorkerRequestHandler:
                     job_id=job_id,
                     dag_id=dag_id,
                     deployment=self._deployment,
-                    status=JobStatus.SUCCEEDED.value,
+                    status=status.value,
                 )
                 runtime_env = {'attributes': request_attributes}
-                if output is not None:
+                if suspension is not None:
+                    runtime_env['job_suspension'] = suspension
+                elif output is not None:
                     runtime_env["job_output"] = output
                 elif isinstance(return_data, DocumentArray):
                     runtime_env['output'] = json.loads(return_data.to_json())
@@ -1927,24 +1965,28 @@ class WorkerRequestHandler:
                         runtime_env['output'] = return_data
                 await self._job_info_client.put_status(
                     job_id,
-                    JobStatus.SUCCEEDED,
+                    status,
                     expected_attempt=expected_attempt,
                     jobinfo_replace_kwargs={"runtime_env": runtime_env},
                 )
                 scheduler_trace(
-                    "executor_success_recorded",
+                    (
+                        'executor_suspended_recorded'
+                        if suspension is not None
+                        else 'executor_success_recorded'
+                    ),
                     job_id=job_id,
                     dag_id=dag_id,
                     deployment=self._deployment,
                 )
             except Exception as e:
                 self.logger.error(
-                    f"Error recording job status SUCCEEDED {job_id} : {e}"
+                    f"Error recording job status {status.value} {job_id} : {e}"
                 )
         self._schedule_deployment_ready_after_terminal(
             job_id=job_id,
             dag_id=dag_id,
-            terminal_status=JobStatus.SUCCEEDED.value,
+            terminal_status=status.value,
         )
 
     def _request_attributes(self, requests: List["DataRequest"]) -> Dict:

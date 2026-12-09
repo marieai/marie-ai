@@ -31,6 +31,17 @@ BEGIN
 
         IF v_all_done THEN
             v_new_state := 'completed';
+        ELSIF EXISTS (SELECT FROM {schema}.job WHERE dag_id=p_dag_id AND state='suspended')
+          AND NOT EXISTS (
+            SELECT FROM {schema}.job j WHERE j.dag_id=p_dag_id
+            AND (j.state='active' OR (j.state IN ('created','retry') AND NOT EXISTS (
+                SELECT FROM {schema}.job_dependencies dep JOIN {schema}.job parent
+                    ON parent.id=dep.depends_on_id AND parent.name=dep.depends_on_name
+                WHERE dep.job_id=j.id AND dep.job_name=j.name
+                    AND parent.state NOT IN ('completed','skipped')
+            )))
+          ) THEN
+            v_new_state := 'suspended';
         ELSE
             v_new_state := 'active';
         END IF;

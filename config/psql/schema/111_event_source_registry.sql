@@ -27,6 +27,7 @@ CREATE OR REPLACE FUNCTION marie_runtime.reserve_event_source(p_org uuid, p_tena
 RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
     IF p_source IS NULL OR p_source = '' OR lower(p_source) LIKE 'urn:marie:review:%'
+       OR lower(p_source) LIKE 'urn:marie:suspension:%' OR lower(p_source) LIKE 'urn:marie:timer:%'
        OR (lower(p_source) LIKE 'urn:marie:webhook:%' AND p_kind <> 'webhook')
        OR p_kind IS NULL OR p_kind NOT IN ('external','workflow','webhook') THEN
         RAISE EXCEPTION 'Reserved or invalid event source' USING ERRCODE='42501';
@@ -55,7 +56,8 @@ BEGIN
         RAISE EXCEPTION 'An active organization and tenant binding is required' USING ERRCODE = '42501';
     END IF;
     IF external_publish AND EXISTS (SELECT FROM unnest(sources) uri
-                 WHERE starts_with(lower(uri),'urn:marie:review:') OR starts_with(lower(uri),'urn:marie:webhook:')) THEN
+                 WHERE starts_with(lower(uri),'urn:marie:review:') OR starts_with(lower(uri),'urn:marie:webhook:')
+                    OR starts_with(lower(uri),'urn:marie:suspension:') OR starts_with(lower(uri),'urn:marie:timer:')) THEN
         RAISE EXCEPTION 'Reserved event source' USING ERRCODE='42501';
     END IF;
     PERFORM pg_advisory_xact_lock_shared(hashtextextended('event-rule:' || p_org::text, 0));
@@ -100,6 +102,7 @@ DECLARE current_kind text;
 BEGIN
     IF p_source IS NULL OR p_source='' OR p_kind IS NULL OR p_kind NOT IN ('external','workflow','webhook')
        OR starts_with(lower(p_source),'urn:marie:review:')
+       OR starts_with(lower(p_source),'urn:marie:suspension:') OR starts_with(lower(p_source),'urn:marie:timer:')
        OR (starts_with(lower(p_source),'urn:marie:webhook:') AND p_kind<>'webhook')
        OR (starts_with(lower(p_source),'urn:marie:tenant:') AND
            NOT starts_with(p_source,'urn:marie:tenant:' || p_tenant::text || ':')) THEN

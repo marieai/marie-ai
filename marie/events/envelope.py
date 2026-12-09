@@ -64,6 +64,13 @@ def is_job_event_source(value: str) -> bool:
     return _JOB_SOURCE.fullmatch(value) is not None
 
 
+def is_runtime_event_source(value: str) -> bool:
+    """Identify source namespaces reserved for authenticated runtime facts."""
+    return is_job_event_source(value) or value.lower().startswith(
+        ('urn:marie:review:', 'urn:marie:suspension:', 'urn:marie:timer:')
+    )
+
+
 def valid_uri(value: str, *, absolute: bool = False) -> bool:
     return bool(
         value and validate_rfc3986(value, rule='URI' if absolute else 'URI_reference')

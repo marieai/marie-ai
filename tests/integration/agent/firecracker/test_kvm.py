@@ -302,3 +302,221 @@ def test_worker_receives_connected_real_guest_fd_and_releases_blocked_turn(
         finally:
             node.join(5)
         assert not node.is_alive()
+
+
+def _invoice_completion(channel, *, call_id=None, note=None, text=None):
+    import json
+
+    kind, ident, body = channel.receive()
+    assert kind == 'model_request'
+    message = {'role': 'assistant', 'content': text}
+    if call_id:
+        message['tool_calls'] = [
+            {
+                'id': call_id,
+                'type': 'function',
+                'function': {
+                    'name': 'publish_invoice_note',
+                    'arguments': json.dumps({'note': note}),
+                },
+            }
+        ]
+    channel.send(
+        'model_result',
+        ident,
+        {
+            'completion': {
+                'id': 'cmpl-test',
+                'created': 1,
+                'object': 'chat.completion',
+                'model': 'aimock',
+                'choices': [
+                    {
+                        'index': 0,
+                        'message': message,
+                        'finish_reason': 'tool_calls' if call_id else 'stop',
+                    }
+                ],
+            }
+        },
+    )
+    return body
+
+
+@pytest.mark.parametrize('approved', [True, False])
+def test_native_invoice_two_waits_preserve_history_in_three_vms(
+    invoice_assets, tmp_path, approved
+):
+    import hashlib
+
+    from marie_workflow_examples.invoice.checkpoint import ReviewCheckpoint
+    from marie_workflow_examples.invoice.inputs import invoice_image
+    from reportlab.pdfgen.canvas import Canvas
+
+    from deploy.firecracker.runner import FirecrackerRunner
+    from deploy.firecracker.transport import Channel
+
+    pdf = tmp_path / 'invoice.pdf'
+    document = Canvas(str(pdf))
+    document.drawString(45, 50, 'Invoice total 42.00')
+    document.save()
+    digest = hashlib.sha256(pdf.read_bytes()).hexdigest()
+    drive = invoice_image(pdf, digest, tmp_path / 'input.ext4')
+    runs = tmp_path / 'runs'
+    runs.mkdir(mode=0o700)
+    runner = FirecrackerRunner(
+        invoice_assets / 'firecracker',
+        invoice_assets / 'kernel',
+        invoice_assets / 'rootfs',
+        runs,
+    )
+    codec = ReviewCheckpoint(b'x' * 32)
+    previous = None
+    for generation in (1, 2, 3):
+        with runner.open(45, input_image=drive) as conn:
+            channel = Channel(conn)
+            assert channel.receive()[0] == 'ready'
+            if generation == 1:
+                channel.send(
+                    'start',
+                    'turn',
+                    {
+                        'model': 'aimock',
+                        'task': 'Publish both reviewed notes.',
+                        'durable': True,
+                    },
+                )
+            else:
+                snapshot = codec.restore(
+                    previous.checkpoint,
+                    'demo',
+                    'job',
+                    digest,
+                    'pilot',
+                    generation=generation - 1,
+                    binding=(
+                        previous.checkpoint_digest,
+                        previous.interrupt_id,
+                        previous.tool_use_id,
+                        previous.note,
+                    ),
+                )
+                channel.send(
+                    'resume',
+                    'turn',
+                    {
+                        'model': 'aimock',
+                        'snapshot': snapshot,
+                        'interrupt_id': previous.interrupt_id,
+                        'approved': approved,
+                        'tool_use_id': previous.tool_use_id,
+                        'name': 'publish_invoice_note',
+                        'arguments': {'note': previous.note},
+                    },
+                )
+                if approved:
+                    kind, ident, call = channel.receive()
+                    assert kind == 'tool_request'
+                    assert call['tool_use_id'] == f'call-{generation - 1}'
+                    channel.send(
+                        'tool_result',
+                        ident,
+                        {'approved': True, 'result': f'receipt-{generation - 1}'},
+                    )
+            if generation < 3:
+                body = _invoice_completion(
+                    channel, call_id=f'call-{generation}', note=f'Note {generation}'
+                )
+                kind, _, pending = channel.receive()
+                assert kind == 'suspended'
+                previous = codec.freeze(
+                    pending['snapshot'],
+                    tenant='demo',
+                    job='job',
+                    input_digest=digest,
+                    profile='pilot',
+                    generation=generation,
+                    previous_snapshot=snapshot if generation > 1 else None,
+                )
+                assert previous.tool_use_id == f'call-{generation}'
+                if generation == 2:
+                    expected = 'receipt-1' if approved else 'CONFIRMATION_FAILED'
+                    assert expected in str(pending['snapshot']['data']['messages'])
+            else:
+                body = _invoice_completion(channel, text='Both decisions recorded.')
+                expected = (
+                    ['receipt-1', 'receipt-2'] if approved else ['CONFIRMATION_FAILED']
+                )
+                assert all(item in str(body['messages']) for item in expected)
+                kind, ident, terminal = channel.receive()
+                assert (kind, ident, terminal['text'].strip()) == (
+                    'terminal',
+                    'turn',
+                    'Both decisions recorded.',
+                )
+        assert list(runs.iterdir()) == []
+
+
+@pytest.mark.parametrize('mutation', ['interrupt', 'call', 'arguments', 'snapshot'])
+def test_native_invoice_resume_rejects_changed_binding(
+    invoice_assets, tmp_path, mutation
+):
+    import hashlib
+
+    from marie_workflow_examples.invoice.inputs import invoice_image
+    from reportlab.pdfgen.canvas import Canvas
+
+    from deploy.firecracker.runner import FirecrackerRunner
+    from deploy.firecracker.transport import Channel
+
+    pdf = tmp_path / 'invoice.pdf'
+    document = Canvas(str(pdf))
+    document.drawString(45, 50, 'Invoice total 42.00')
+    document.save()
+    drive = invoice_image(
+        pdf, hashlib.sha256(pdf.read_bytes()).hexdigest(), tmp_path / 'input.ext4'
+    )
+    runs = tmp_path / 'runs'
+    runs.mkdir(mode=0o700)
+    runner = FirecrackerRunner(
+        invoice_assets / 'firecracker',
+        invoice_assets / 'kernel',
+        invoice_assets / 'rootfs',
+        runs,
+    )
+    with runner.open(45, input_image=drive) as conn:
+        channel = Channel(conn)
+        assert channel.receive()[0] == 'ready'
+        channel.send(
+            'start',
+            'turn',
+            {'model': 'aimock', 'task': 'Publish a note.', 'durable': True},
+        )
+        _invoice_completion(channel, call_id='call-1', note='Approved note')
+        kind, _, pending = channel.receive()
+        assert kind == 'suspended'
+    payload = {
+        'model': 'aimock',
+        'snapshot': pending['snapshot'],
+        'approved': True,
+        'interrupt_id': pending['interrupt_id'],
+        'tool_use_id': pending['tool_use_id'],
+        'name': pending['name'],
+        'arguments': pending['arguments'],
+    }
+    if mutation == 'interrupt':
+        payload['interrupt_id'] = 'foreign-interrupt'
+    elif mutation == 'call':
+        payload['tool_use_id'] = 'foreign-call'
+    elif mutation == 'arguments':
+        payload['arguments'] = {'note': 'Changed note'}
+    else:
+        payload['snapshot']['data']['messages'][-1]['content'][-1]['toolUse']['input'][
+            'note'
+        ] = 'Changed note'
+    with runner.open(45, input_image=drive) as conn:
+        channel = Channel(conn)
+        assert channel.receive()[0] == 'ready'
+        channel.send('resume', 'turn', payload)
+        assert channel.receive() == ('error', 'turn', {'code': 'guest_turn_failed'})
+    assert list(runs.iterdir()) == []

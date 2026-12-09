@@ -4,6 +4,7 @@ import time
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from typing import Any, Dict, Optional, Protocol, Union
+from uuid import UUID
 
 from marie.constants import JOB_INFO_KEY_PREFIX, KV_NAMESPACE_JOB
 from marie.storage.kv.storage_client import StorageArea
@@ -13,15 +14,15 @@ JOB_NAME_METADATA_KEY = "job_name"
 
 RUNTIME_PARAMETER_KEYS = frozenset(
     {
-        'job_id',
-        'payload',
-        'dag_id',
-        'node_task_id',
-        'partition_key',
-        'run_owner',
-        'run_attempt_id',
-        'submission_trace_context',
-        '__results__',
+        "job_id",
+        "payload",
+        "dag_id",
+        "node_task_id",
+        "partition_key",
+        "run_owner",
+        "run_attempt_id",
+        "submission_trace_context",
+        "__results__",
     }
 )
 
@@ -55,6 +56,8 @@ class JobStatus(str, Enum):
     SUCCEEDED = "SUCCEEDED"
     #: The job failed.
     FAILED = "FAILED"
+    #: The attempt closed while the workflow waits for a durable continuation.
+    SUSPENDED = "SUSPENDED"
 
     def __str__(self) -> str:
         return f"{self.value}"
@@ -69,6 +72,10 @@ class JobStatus(str, Enum):
             True if this status is terminal, otherwise False.
         """
         return self.value in {"STOPPED", "SUCCEEDED", "FAILED"}
+
+    def is_attempt_terminal(self) -> bool:
+        """Return whether this execution attempt can no longer update its status."""
+        return self.is_terminal() or self == JobStatus.SUSPENDED
 
 
 class TerminalEventCallback(Protocol):
@@ -100,15 +107,31 @@ def get_job_attempt(
     return run_owner, run_attempt_id
 
 
+def validate_job_suspension(value: Any) -> dict[str, Any]:
+    """Validate the public reference to an already persisted suspension."""
+    if not isinstance(value, dict) or set(value) != {"id", "generation"}:
+        raise ValueError("job_suspension must contain only id and generation")
+    if not isinstance(value["id"], str):
+        raise ValueError("job_suspension id must be a UUID string")
+    try:
+        identifier = str(UUID(value["id"]))
+    except ValueError as exc:
+        raise ValueError("job_suspension id must be a UUID string") from exc
+    generation = value["generation"]
+    if type(generation) is not int or generation <= 0:
+        raise ValueError("job_suspension generation must be a positive integer")
+    return {"id": identifier, "generation": generation}
+
+
 def validate_job_output(value: Any) -> dict:
     """Validate the JSON object persisted with a scheduled job's completion."""
     if not isinstance(value, dict):
         raise ValueError("An executor's job_output must be a JSON object")
-    if 'on_complete' in value or 'synced' in value:
+    if "on_complete" in value or "synced" in value:
         raise ValueError("job_output contains a scheduler-owned field")
     try:
         encoded = json.dumps(
-            value, ensure_ascii=False, allow_nan=False, separators=(',', ':')
+            value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
         ).encode()
     except (TypeError, ValueError, RecursionError) as exc:
         raise ValueError("job_output must be JSON serializable") from exc
@@ -186,6 +209,8 @@ class JobInfo:
                 self.message = "Job was intentionally stopped."
             elif self.status == JobStatus.SUCCEEDED:
                 self.message = "Job finished successfully."
+            elif self.status == JobStatus.SUSPENDED:
+                self.message = "Job is waiting for a durable continuation."
             elif self.status == JobStatus.FAILED:
                 self.message = "Job failed."
 
@@ -254,7 +279,12 @@ class JobInfoStorageClient:
         await self.storage.close()
 
     async def put_info(
-        self, job_id: str, job_info: JobInfo, overwrite: bool = True
+        self,
+        job_id: str,
+        job_info: JobInfo,
+        overwrite: bool = True,
+        *,
+        expected_previous_attempt: tuple[str, str] | None = None,
     ) -> bool:
         """Put job info to the internal kv store.
 
@@ -262,10 +292,47 @@ class JobInfoStorageClient:
             job_id: The job id.
             job_info: The job info.
             overwrite: Whether to overwrite the existing job info.
+            expected_previous_attempt: Replace only this predecessor using atomic CAS.
 
         Returns:
-            True if a new key is added.
+            True if the write applied, False if the existing record prevented it.
         """
+        if expected_previous_attempt is not None:
+            if (
+                not overwrite
+                or len(expected_previous_attempt) != 2
+                or get_job_attempt(*expected_previous_attempt) is None
+            ):
+                raise ValueError(
+                    "Conditional replacement requires a complete predecessor identity"
+                )
+            if get_job_attempt(job_info.run_owner, job_info.run_attempt_id) in (
+                None,
+                expected_previous_attempt,
+            ):
+                raise ValueError(
+                    "Conditional replacement requires a fresh attempt identity"
+                )
+            while True:
+                snapshot, previous = await self._read_info(job_id)
+                if (
+                    previous is None
+                    or (previous.run_owner, previous.run_attempt_id)
+                    != expected_previous_attempt
+                ):
+                    return False
+                if await self.storage.internal_kv_put(
+                    self.JOB_DATA_KEY.format(job_id=job_id).encode(),
+                    json.dumps(job_info.to_json()).encode(),
+                    True,
+                    namespace=KV_NAMESPACE_JOB,
+                    expected_value=(
+                        snapshot
+                        if isinstance(snapshot, bytes)
+                        else json.dumps(snapshot).encode()
+                    ),
+                ):
+                    return True
         added_num = await self.storage.internal_kv_put(
             self.JOB_DATA_KEY.format(job_id=job_id).encode(),
             json.dumps(job_info.to_json()).encode(),
@@ -311,10 +378,18 @@ class JobInfoStorageClient:
     ) -> JobInfo | None:
         """Update job status. Fenced updates return None for stale or terminal attempts."""
         fields = dict(jobinfo_replace_kwargs or {}, status=status, message=message)
+        if status == JobStatus.SUSPENDED:
+            runtime_env = fields.get("runtime_env")
+            if not isinstance(runtime_env, dict) or "job_output" in runtime_env:
+                raise ValueError(
+                    "job_suspension requires an exclusive suspension outcome"
+                )
+            marker = validate_job_suspension(runtime_env.get("job_suspension"))
+            fields["runtime_env"] = {**runtime_env, "job_suspension": marker}
         if expected_attempt is not None:
             if len(expected_attempt) != 2 or get_job_attempt(*expected_attempt) is None:
                 raise ValueError("Incomplete durable run identity")
-            if 'run_attempt_id' in fields or 'run_owner' in fields:
+            if "run_attempt_id" in fields or "run_owner" in fields:
                 raise ValueError(
                     "A status update cannot replace its expected attempt identity"
                 )
@@ -324,7 +399,7 @@ class JobInfoStorageClient:
             if expected_attempt is not None and (
                 old_info is None
                 or (old_info.run_owner, old_info.run_attempt_id) != expected_attempt
-                or old_info.status.is_terminal()
+                or old_info.status.is_attempt_terminal()
             ):
                 return None
             if old_info is None:
@@ -332,7 +407,7 @@ class JobInfoStorageClient:
             else:
                 if (
                     status != old_info.status
-                    and old_info.status.is_terminal()
+                    and old_info.status.is_attempt_terminal()
                     and not force
                 ):
                     raise AssertionError(
@@ -340,7 +415,7 @@ class JobInfoStorageClient:
                     )
                 new_info = replace(old_info, **fields)
 
-            if status.is_terminal():
+            if status.is_attempt_terminal():
                 new_info.end_time = int(time.time() * 1000)
             if expected_attempt is None:
                 await self.put_info(job_id, new_info)
@@ -350,9 +425,11 @@ class JobInfoStorageClient:
                 json.dumps(new_info.to_json()).encode(),
                 True,
                 namespace=KV_NAMESPACE_JOB,
-                expected_value=snapshot
-                if isinstance(snapshot, bytes)
-                else json.dumps(snapshot).encode(),
+                expected_value=(
+                    snapshot
+                    if isinstance(snapshot, bytes)
+                    else json.dumps(snapshot).encode()
+                ),
             ):
                 return new_info
 

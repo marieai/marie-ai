@@ -1,8 +1,18 @@
 # Review an invoice note in Marie Studio
 
+For the same scheduler job suspended and restored across fresh Firecracker VMs,
+use the [durable suspension guide](durable-suspension.md). This guide retains the
+separate producer/publication example and standalone guest qualification.
+
 This example uses two ordinary scheduler executions and one assigned Studio approval. An upstream application submits an invoice number, immutable document ID, revision and total in minor units. The first job prepares the note. Its successful fenced completion stores the note in `job.output` and emits a CloudEvent in the same transaction. The human-review target verifies that output and puts the exact note in the assigned reviewer's Studio queue.
 
 Approving the note admits a second job on `agent_executor://agent/run`. Its registered action returns a publication receipt containing the reviewed text, source job and DAG, document revision and proposal digest. The receipt is the example's business output. Rejection ends the workflow at the review. While the request is pending, there is no publication job and no worker reserved for the review.
+
+CloudEvents owns review triggering and workflow continuation. The registered
+`human_review` target creates the request; `ai.marie.review.completed.v1` routes
+an approved decision to the registered agent target. Studio's decision API only
+records the human response. It does not call a dedicated HITL trigger or scheduler
+resume endpoint. The older polling HITL executor nodes are a separate path.
 
 ## Install and register the executors
 
@@ -122,6 +132,45 @@ Use a disposable local PostgreSQL instance. The test creates and drops a databas
 ```bash
 MARIE_EVENT_BUS_TEST_PORT=5433 python -m pytest -q packages/marie-workflow-examples/tests tests/integration/agent/test_invoice_approval.py
 ```
+
+### Exercise the gateway and Studio completion together
+
+The cross-service test uses the gateway's event HTTP routes, a background event
+router, PostgreSQL, the proposal executor, Studio's signed HTTP waitpoint and the
+packaged publication action. It projects the review and membership table/type
+definitions from the selected Studio checkout's Prisma schema (without its full
+foreign-key/index installation) and runs its actual completion service. It checks
+duplicate submissions, missing or tampered credentials, invalid votes, repeated final votes,
+approval and rejection. It also stops event routing before the vote and starts a
+fresh router afterward to verify that the committed decision survives that gap.
+
+Use a disposable PostgreSQL server and a Studio checkout with dependencies
+installed. Generate its Prisma client and build the database package first:
+
+```bash
+# From the Studio checkout; these commands use no deployment environment file.
+DOTENV_CONFIG_PATH=/dev/null \
+  DATABASE_URL=postgresql://postgres@127.0.0.1:5433/postgres \
+  pnpm --filter @marie/db exec prisma generate
+pnpm --filter @marie/db build
+
+# From the Marie-AI checkout, with the example and plugin runtime installed.
+MARIE_EVENT_BUS_TEST_PORT=5433 \
+  MARIE_STUDIO_TEST_CHECKOUT=/path/to/marie-studio \
+  python -m pytest -q tests/integration/agent/test_invoice_studio.py
+```
+
+The test creates its own database, uses synthetic reviewer credentials and
+removes the database afterward. A pending review has no active job and no
+publication job. Approval produces one publication job and the reviewed receipt;
+rejection produces none.
+
+This is a cross-service integration test: the gateway uses ASGI transport and the
+fixture activates scheduler attempts directly. It does not qualify the deployed
+scheduler polling loop, worker discovery, organization login or target hardware.
+The invoice proposal and publication routes use ordinary host executors; real
+Firecracker text execution has separate tests in the deployment guide. A deployed
+trial must exercise those remaining boundaries before release qualification.
 
 The optional Firecracker test image exercises PDF extraction and native Strands tool interruption in one VM followed by snapshot restoration in a fresh VM. It is a guest protocol test with a simulated approval response. Build it on an x86_64 KVM test host using the tools in the [Firecracker deployment guide](README.md).
 

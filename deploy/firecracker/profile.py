@@ -32,13 +32,17 @@ def load_profile(
     key.verify(sig, raw)
     profile = json.loads(raw)
     assets = ('firecracker', 'jailer', 'kernel', 'rootfs')
-    if set(profile) != {
+    if set(profile) - {'capability'} != {
         'model',
         'model_url',
         'sdk_version',
         *(name + '_sha256' for name in assets),
     }:
         raise ValueError('Invalid agent profile fields')
+    capability = profile.get('capability', 'text')
+    if capability not in ('text', 'invoice'):
+        raise ValueError('Invalid agent profile capability')
+    profile['capability'] = capability
     url = urlsplit(profile['model_url'])
     if (
         not profile['model']

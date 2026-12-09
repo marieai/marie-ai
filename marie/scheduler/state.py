@@ -24,6 +24,7 @@ class WorkState(Enum):
     CREATED = "created"
     RETRY = "retry"
     ACTIVE = "active"
+    SUSPENDED = "suspended"
     COMPLETED = "completed"
     SKIPPED = "skipped"
     EXPIRED = "expired"

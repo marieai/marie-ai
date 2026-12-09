@@ -21,7 +21,7 @@ from marie.storage.database.postgres_pool import (
 from marie.storage.kv.storage_client import StorageArea
 from marie.utils.scheduler_trace import scheduler_trace
 
-_TERMINAL_JOB_STATUSES = frozenset({'FAILED', 'STOPPED', 'SUCCEEDED'})
+_TERMINAL_JOB_STATUSES = frozenset({'FAILED', 'STOPPED', 'SUCCEEDED', 'SUSPENDED'})
 _T = TypeVar('_T')
 
 

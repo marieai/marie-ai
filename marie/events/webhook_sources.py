@@ -16,7 +16,7 @@ from marie.events.envelope import (
     Entry,
     InvalidEvent,
     decode_entries,
-    is_job_event_source,
+    is_runtime_event_source,
     valid_uri,
 )
 from marie.events.json_codec import dumps, loads
@@ -55,10 +55,8 @@ class WebhookSource:
         )
         if not all(k.int for k in owner) or (workspace and not workspace.int):
             raise ValueError('A webhook source requires a non-nil owner')
-        if (
-            not valid_uri(source.source, absolute=True)
-            or source.source.lower().startswith('urn:marie:review:')
-            or is_job_event_source(source.source)
+        if not valid_uri(source.source, absolute=True) or is_runtime_event_source(
+            source.source
         ):
             raise ValueError('Expected a registered webhook source URI')
         if not isinstance(source.signature_header, str) or not re.fullmatch(
@@ -120,6 +118,8 @@ async def authorize_external_sources(
     """Reserve authorized external URIs under the same locks as the subsequent append."""
     if not sources:
         return
+    if any(is_runtime_event_source(source) for source in sources):
+        raise PermissionError('Event source namespace is reserved')
     try:
         await conn.execute(
             'SELECT marie_scheduler.event_bus_lock_sources($1,$2,$3::text[],true)',
@@ -174,9 +174,9 @@ async def provision_source(
         source = config.pop('source', None)
         if not isinstance(source, str) or not valid_uri(source):
             raise ValueError('Expected a source URI-reference')
-        if source.lower().startswith(
-            ('urn:marie:review:', 'urn:marie:webhook:')
-        ) or is_job_event_source(source):
+        if source.lower().startswith('urn:marie:webhook:') or is_runtime_event_source(
+            source
+        ):
             raise PermissionError('Event source namespace is reserved')
     if not isinstance(config.get('type'), str) or not config['type']:
         raise ValueError('Event source requires a CloudEvent type')

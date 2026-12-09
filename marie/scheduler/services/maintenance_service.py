@@ -4,6 +4,7 @@ from typing import Any, Awaitable, Callable, Dict, Optional
 from marie.logging_core.logger import MarieLogger
 from marie.scheduler.models import RecoveredRunLease
 from marie.scheduler.repository import JobRepository
+from marie.scheduler.suspension import SuspensionStore
 from marie.scheduler.util import validate_queue_scope
 
 
@@ -20,6 +21,7 @@ class MaintenanceService:
         maintenance_interval: int = 60,  # seconds
         *,
         subscribed_queues: frozenset[str] | None,
+        suspension_store: SuspensionStore | None = None,
     ) -> None:
         """
         Initialize the maintenance service.
@@ -32,6 +34,7 @@ class MaintenanceService:
         self.repository = repository
         validate_queue_scope(subscribed_queues)
         self.subscribed_queues = subscribed_queues
+        self._suspension_store = suspension_store
         self._notify_callback = notify_callback
         self._recovery_callback = recovery_callback
         self.maintenance_interval = maintenance_interval
@@ -61,6 +64,18 @@ class MaintenanceService:
         recovered = await self.repository.recover_expired_run_leases(
             subscribed_queues=self.subscribed_queues
         )
+        expired_waits = 0
+        due_timers = 0
+        if self._suspension_store is not None:
+            queue_names = (
+                sorted(self.subscribed_queues)
+                if self.subscribed_queues is not None
+                else None
+            )
+            expired_waits = await self._suspension_store.expire(queue_names=queue_names)
+            due_timers = await self._suspension_store.publish_due_timers(
+                queue_names=queue_names
+            )
         recovered_retry_count = sum(
             1 for row in recovered if row.recovered_state == "retry"
         )
@@ -82,7 +97,7 @@ class MaintenanceService:
         if recovered and self._recovery_callback:
             await self._recovery_callback(recovered)
 
-        if released_count > 0 or recovered:
+        if released_count > 0 or recovered or expired_waits or due_timers:
             if self._notify_callback:
                 await self._notify_callback()
 

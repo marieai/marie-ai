@@ -12,6 +12,7 @@ Handles:
 import asyncio
 import logging
 import uuid
+from decimal import Decimal
 from typing import Any, AsyncIterator, Dict, Optional
 
 import grpc
@@ -330,6 +331,8 @@ class EventStreamServicer(event_stream_pb2_grpc.EventStreamServiceServicer):
                 return None
             if isinstance(obj, (bool, int, float, str)):
                 return obj
+            if isinstance(obj, Decimal):
+                return float(obj)
             if isinstance(obj, (list, tuple)):
                 return [make_json_safe(item) for item in obj]
             if isinstance(obj, dict):

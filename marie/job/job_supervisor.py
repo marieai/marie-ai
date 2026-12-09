@@ -18,6 +18,7 @@ from marie.job.common import (
     TerminalEventCallback,
     get_job_attempt,
     validate_job_output,
+    validate_job_suspension,
 )
 from marie.job.desired_state_executor import DesiredStateExecutor
 from marie.job.event_publisher import EventPublisher
@@ -48,6 +49,38 @@ def _response_job_output(response: DataRequest) -> dict | None:
                     )
                 output = validate_job_output(item["job_output"])
     return output
+
+
+def _response_job_suspension(response: DataRequest) -> dict | None:
+    parameters = getattr(response, 'parameters', None) or {}
+    results = parameters.get('__results__', {})
+    suspension = None
+    has_output = False
+    if isinstance(results, dict):
+        for item in results.values():
+            if not isinstance(item, dict):
+                continue
+            has_output = has_output or 'job_output' in item
+            if 'job_suspension' in item:
+                raw_marker = item['job_suspension']
+                # Protobuf Struct transports every JSON number as a double.
+                if isinstance(raw_marker, dict):
+                    generation = raw_marker.get('generation')
+                    if (
+                        type(generation) is float
+                        and generation.is_integer()
+                        and abs(generation) <= 2**53 - 1
+                    ):
+                        raw_marker = {**raw_marker, 'generation': int(generation)}
+                marker = validate_job_suspension(raw_marker)
+                if suspension is not None and suspension != marker:
+                    raise ValueError(
+                        'Executors supplied conflicting job_suspension markers'
+                    )
+                suspension = marker
+    if suspension is not None and has_output:
+        raise ValueError('job_suspension cannot be combined with job_output')
+    return suspension
 
 
 class JobSupervisor:
@@ -256,7 +289,7 @@ class JobSupervisor:
                 # If the job is still in PENDING state, then mark it as FAILED
                 old_info = await self._job_info_client.get_info(self._job_id)
                 if old_info is not None:
-                    if old_info.status.is_terminal() is False:
+                    if old_info.status.is_attempt_terminal() is False:
                         await self._job_info_client.put_status(
                             self._job_id,
                             JobStatus.FAILED,
@@ -550,7 +583,7 @@ class JobSupervisor:
                             ),
                             found=current_status is not None,
                             terminal=(
-                                current_status.is_terminal()
+                                current_status.is_attempt_terminal()
                                 if current_status is not None
                                 else False
                             ),
@@ -563,9 +596,10 @@ class JobSupervisor:
                         return
 
                     if response.status.code == jina_pb2.StatusProto.SUCCESS or (
-                        expected_attempt is not None and current_status.is_terminal()
+                        expected_attempt is not None
+                        and current_status.is_attempt_terminal()
                     ):
-                        if current_status.is_terminal():
+                        if current_status.is_attempt_terminal():
                             if not terminal_cache_hit:
                                 scheduler_trace(
                                     "job_supervisor_terminal_info_read",
@@ -587,6 +621,24 @@ class JobSupervisor:
                                     and isinstance(runtime_env, dict)
                                     and isinstance(runtime_env.get('job_output'), dict)
                                 )
+                                outcome = (
+                                    {'job_output': runtime_env['job_output']}
+                                    if has_output
+                                    else None
+                                )
+                                if current_status == JobStatus.SUSPENDED:
+                                    if (
+                                        not isinstance(runtime_env, dict)
+                                        or 'job_output' in runtime_env
+                                    ):
+                                        raise ValueError(
+                                            'Invalid stored job_suspension outcome'
+                                        )
+                                    outcome = {
+                                        'job_suspension': validate_job_suspension(
+                                            runtime_env.get('job_suspension')
+                                        )
+                                    }
                                 if self._terminal_event_callback is not None:
                                     await self._terminal_event_callback(
                                         self._job_id,
@@ -608,14 +660,8 @@ class JobSupervisor:
                                             "status": current_status,
                                             "message": f"Job {self._job_id} already completed with status {current_status}.",
                                             "jobinfo_replace_kwargs": (
-                                                {
-                                                    "runtime_env": {
-                                                        "job_output": runtime_env[
-                                                            "job_output"
-                                                        ]
-                                                    }
-                                                }
-                                                if has_output
+                                                {'runtime_env': outcome}
+                                                if outcome is not None
                                                 else False
                                             ),
                                             "run_owner": run_owner,
@@ -623,8 +669,16 @@ class JobSupervisor:
                                         },
                                     )
                         else:
+                            suspension = _response_job_suspension(response)
                             output = _response_job_output(response)
-                            if output is None:
+                            if suspension is not None:
+                                await put_status(
+                                    JobStatus.SUSPENDED,
+                                    jobinfo_replace_kwargs={
+                                        'runtime_env': {'job_suspension': suspension}
+                                    },
+                                )
+                            elif output is None:
                                 await put_status(JobStatus.SUCCEEDED)
                             else:
                                 await put_status(
@@ -638,7 +692,7 @@ class JobSupervisor:
                         exception_proto = response.status.exception
                         error_name = str(exception_proto.name)
 
-                        if current_status.is_terminal():
+                        if current_status.is_attempt_terminal():
                             # Job is already in terminal state but infrastructure failed
                             # Override to FAILED since the overall operation failed
                             self.logger.error(
@@ -660,7 +714,7 @@ class JobSupervisor:
                             await put_status(JobStatus.FAILED, message=error_name)
                 except asyncio.CancelledError:
                     curr = await self._job_info_client.get_status(self._job_id)
-                    if curr and not curr.is_terminal():
+                    if curr and not curr.is_attempt_terminal():
                         await put_status(
                             JobStatus.FAILED,
                             message="Submission cancelled",
@@ -668,7 +722,7 @@ class JobSupervisor:
                     raise  # ?? should we re-raise here?
                 except Exception as e:
                     curr = await self._job_info_client.get_status(self._job_id)
-                    if curr and not curr.is_terminal():
+                    if curr and not curr.is_attempt_terminal():
                         await put_status(
                             JobStatus.FAILED,
                             message=(

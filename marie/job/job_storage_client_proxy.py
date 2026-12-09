@@ -58,7 +58,7 @@ class JobInfoStorageClientProxy(JobInfoStorageClient):
         )
         if job_info is None:
             return
-        if status.is_terminal() and self._terminal_event_callback is not None:
+        if status.is_attempt_terminal() and self._terminal_event_callback is not None:
             await self._terminal_event_callback(
                 job_id,
                 status,

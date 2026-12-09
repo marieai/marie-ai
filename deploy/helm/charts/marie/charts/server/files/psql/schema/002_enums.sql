@@ -17,3 +17,5 @@ DO $$ BEGIN
 EXCEPTION
     WHEN duplicate_object THEN NULL;
 END $$;
+
+ALTER TYPE {schema}.job_state ADD VALUE IF NOT EXISTS 'suspended';

@@ -24,7 +24,10 @@ $$
   ), activated AS (
     UPDATE {schema}.job j
     SET state                 = 'active',
-        retry_count           = CASE WHEN j.started_on IS NOT NULL THEN j.retry_count + 1 ELSE j.retry_count END,
+        retry_count           = CASE WHEN j.started_on IS NOT NULL AND NOT j.continuation_pending
+                                     THEN j.retry_count + 1 ELSE j.retry_count END,
+        continuation_pending  = false,
+        session_id            = COALESCE(j.session_id, gen_random_uuid()),
         started_on            = COALESCE(j.started_on, now()),
         run_owner             = _run_owner,
         run_attempt_id        = locked.run_attempt_id,

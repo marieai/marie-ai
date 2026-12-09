@@ -1,3 +1,8 @@
+-- Replaying the bundle must not downgrade the suspension-aware publisher from 120.
+DO $install_native_review_publisher$
+BEGIN
+    IF to_regclass('{schema}.job_suspension') IS NULL
+       OR to_regprocedure('{schema}.publish_event_review_completion()') IS NULL THEN
 -- A verified final review commits its own occurrence in the Studio transaction.
 -- Only the trigger derives the envelope and owner from the stored review evidence.
 CREATE OR REPLACE FUNCTION {schema}.publish_event_review_completion()
@@ -38,7 +43,7 @@ BEGIN
     SELECT jsonb_object_agg(key,value) INTO event FROM jsonb_each(event) WHERE value <> 'null'::jsonb;
     -- The review already belongs to an admitted delivery. Record its decision
     -- under the rule gate even during suspension; claims require an active tenant.
-    PERFORM pg_advisory_xact_lock(hashtextextended('event-rule:' || org::text,0));
+    PERFORM pg_advisory_xact_lock_shared(hashtextextended('event-rule:' || org::text,0));
     PERFORM 1 FROM marie_runtime.tenant t WHERE t.organization_id=org AND t.id=tenant
         AND t.status IN ('active','suspended') FOR SHARE;
     IF NOT FOUND THEN
@@ -76,3 +81,5 @@ BEGIN
     RETURN NEW;
 END
 $$;
+    END IF;
+END $install_native_review_publisher$;

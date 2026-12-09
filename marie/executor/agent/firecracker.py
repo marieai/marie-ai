@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import socket
+from contextlib import AbstractContextManager
 from typing import Any
 from uuid import UUID
 
@@ -16,6 +17,33 @@ from deploy.firecracker.transport import Channel, ProtocolError
 from marie.executor.agent.config import FirecrackerConfig
 
 MAX_TEXT_BYTES = 64 * 1024
+
+
+async def _release_lease(
+    lease: AbstractContextManager[socket.socket], acquiring: asyncio.Task[socket.socket]
+) -> None:
+    conn = await acquiring
+    try:
+        conn.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    await asyncio.to_thread(lease.__exit__, None, None, None)
+
+
+async def release_lease(
+    lease: AbstractContextManager[socket.socket], acquiring: asyncio.Task[socket.socket]
+) -> None:
+    """Await acquisition and positive teardown despite repeated caller cancellation."""
+    cleanup = asyncio.create_task(_release_lease(lease, acquiring))
+    cancelled = False
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            cancelled = True
+    cleanup.result()
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 def bounded_text(value: Any) -> str:
@@ -79,20 +107,7 @@ class FirecrackerExecution:
                 conn = await asyncio.shield(acquiring)
                 return await self.turn(Channel(conn), task, system_message)
         finally:
-            # Acquisition may finish after cancellation. Release that exact lease before returning.
-            conn = await asyncio.shield(acquiring)
-            try:
-                conn.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            reaping = asyncio.create_task(
-                asyncio.to_thread(lease.__exit__, None, None, None)
-            )
-            try:
-                await asyncio.shield(reaping)
-            except asyncio.CancelledError:
-                await reaping
-                raise
+            await release_lease(lease, acquiring)
 
     async def turn(self, channel: Channel, task: str, system_message: str) -> str:
         if await asyncio.to_thread(channel.receive) != (

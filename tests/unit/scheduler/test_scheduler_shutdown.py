@@ -586,13 +586,16 @@ def test_event_subscriptions_are_idempotent() -> None:
     scheduler._remove_event_subscriptions()
 
     publisher.subscribe.assert_called_once()
-    assert publisher.unsubscribe.call_count == 5
+    subscribed = publisher.subscribe.call_args.args[0]
+    assert JobStatus.SUSPENDED in subscribed
+    assert [call.args[0] for call in publisher.unsubscribe.call_args_list] == subscribed
     assert {call.args[0] for call in publisher.unsubscribe.call_args_list} == {
         JobStatus.RUNNING,
         JobStatus.SUCCEEDED,
         JobStatus.FAILED,
         JobStatus.PENDING,
         JobStatus.STOPPED,
+        JobStatus.SUSPENDED,
     }
 
 

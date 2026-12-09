@@ -9,6 +9,45 @@ from threading import Event, Thread
 import pytest
 
 
+@pytest.mark.parametrize(
+    'capability,expected', [(None, 'text'), ('invoice', 'invoice'), ('unsafe', None)]
+)
+def test_signed_profile_controls_input_capability(tmp_path, capability, expected):
+    import base64
+    import hashlib
+    import json
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from deploy.firecracker.profile import load_profile
+
+    key = Ed25519PrivateKey.generate()
+    profile = {
+        'model': 'fixture',
+        'model_url': 'https://model.example/chat/completions',
+        'sdk_version': '1.69.0',
+        **{
+            name + '_sha256': 'a' * 64
+            for name in ('kernel', 'rootfs', 'jailer', 'firecracker')
+        },
+    }
+    if capability is not None:
+        profile['capability'] = capability
+    raw = json.dumps(profile).encode()
+    (tmp_path / 'profile.json').write_bytes(raw)
+    (tmp_path / 'profile.sig').write_bytes(base64.b64encode(key.sign(raw)))
+    arguments = (
+        tmp_path,
+        hashlib.sha256(raw).hexdigest(),
+        base64.b64encode(key.public_key().public_bytes_raw()).decode(),
+    )
+    if expected is None:
+        with pytest.raises(ValueError, match='capability'):
+            load_profile(*arguments, verify_assets=False)
+    else:
+        assert load_profile(*arguments, verify_assets=False)['capability'] == expected
+
+
 def test_control_passes_only_connected_fd_and_acknowledges_reaping(
     tmp_path: Path,
 ) -> None:
@@ -34,7 +73,12 @@ def test_control_passes_only_connected_fd_and_acknowledges_reaping(
         reaped.set()
 
     service = Supervisor(
-        os.getuid(), profile, 1, lambda job, attempt: job == 'owned', launch
+        os.getuid(),
+        profile,
+        1,
+        lambda job, attempt: job == 'owned',
+        launch,
+        capability='invoice',
     )
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
         listener.bind(str(work))
@@ -60,6 +104,72 @@ def test_control_passes_only_connected_fd_and_acknowledges_reaping(
             with SupervisorClient(work, 'other', 'b', profile, os.getuid()).open(5):
                 pytest.fail('unowned attempt received a VM')
         worker.join(3)
+
+
+@pytest.mark.parametrize(
+    'capability,attach,allowed',
+    [
+        ('invoice', True, True),
+        ('invoice', False, True),
+        ('text', True, False),
+    ],
+)
+def test_scheduled_input_drive_requires_signed_invoice_capability(
+    tmp_path, capability, attach, allowed
+):
+    from deploy.firecracker.supervisor import (
+        Supervisor,
+        SupervisorClient,
+        SupervisorError,
+    )
+
+    payload = tmp_path / 'input'
+    payload.write_bytes(b'invoice')
+    launched, claimed = [], []
+
+    @contextmanager
+    def launch(key, slot, seconds, fd):
+        launched.append(fd is not None)
+        if fd is not None:
+            assert os.pread(fd, 7, 0) == b'invoice'
+        left, right = socket.socketpair()
+        with left, right:
+            yield left
+
+    def claim(*identity):
+        claimed.append(identity)
+        return identity == ('job', 'attempt', 'owner', 'b' * 64)
+
+    service = Supervisor(
+        os.getuid(), 'a' * 64, 1, claim, launch, claim=claim, capability=capability
+    )
+    path = tmp_path / 'control'
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+        listener.bind(str(path))
+        listener.listen()
+
+        def accept():
+            conn, _ = listener.accept()
+            with conn:
+                service.handle(conn)
+
+        handler = Thread(target=accept)
+        handler.start()
+        client = SupervisorClient(
+            path, 'job', 'attempt', 'a' * 64, os.getuid(), 'owner', 'b' * 64
+        )
+        if allowed:
+            with client.open(5, input_image=payload if attach else None):
+                pass
+        else:
+            with pytest.raises(SupervisorError):
+                with client.open(5, input_image=payload):
+                    pytest.fail('text profile acquired input drive')
+        handler.join(3)
+        assert not handler.is_alive()
+    assert launched == ([attach] if allowed else [])
+    assert bool(claimed) == allowed
+    assert service.slots == {0}
 
 
 def test_spent_attempt_survives_supervisor_restart(tmp_path: Path) -> None:

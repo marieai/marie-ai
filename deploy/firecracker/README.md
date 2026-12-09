@@ -96,4 +96,7 @@ MARIE_FIRECRACKER_ASSETS=/tmp/marie-text-assets \
 
 Direct KVM tests require read/write access to `/dev/kvm`. They cold-boot the image, exercise native model traffic and check teardown. Release qualification on the intended host also includes the privileged supervisor, signed production assets, delegated cgroup, real model endpoint and normal scheduler dispatch.
 
-The invoice workflow uses a normal scheduled producer, Studio approval and a registered publication agent. Its optional `--invoice-example` image exercises isolated PDF extraction and native Strands checkpoint restoration in the guest tests. [Invoice workflow guide](invoice-workflow.md)
+For reviewed tool calls on the same job across fresh VMs, use the signed invoice
+capability and [durable suspension guide](durable-suspension.md). The earlier
+[invoice workflow guide](invoice-workflow.md) documents the separate producer and
+publication example as well as standalone guest checks.

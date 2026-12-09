@@ -540,16 +540,16 @@ class GrpcEventBroker:
             self._check_backpressure(conn, sub, msg)
 
             # Create and queue envelope
+            envelope = self._create_envelope(sub, topic, StoredEvent(seq, msg))
             if conn.event_queue.full():
-                logger.warning(f"Queue full for subscription {sub_id}, event dropped")
+                sub.pending_ack[envelope.ack_id].delivery_attempt = 0
+                logger.debug(f"Queue full for subscription {sub_id}, delivery pending")
                 continue
-            conn.event_queue.put_nowait(
-                self._create_envelope(sub, topic, StoredEvent(seq, msg))
-            )
+            conn.event_queue.put_nowait(envelope)
             dispatched_count += 1
 
         if dispatched_count == 0 and len(sub_ids) > 0:
-            logger.warning(
+            logger.debug(
                 f"Event not dispatched to any of {len(sub_ids)} potential subscribers"
             )
         elif dispatched_count > 0:
@@ -811,21 +811,19 @@ class GrpcEventBroker:
                                     in_flight.delivery_attempt
                                     < self._max_redelivery_attempts
                                 ):
-                                    # Redeliver
-                                    in_flight.delivery_attempt += 1
-                                    in_flight.sent_at = now
-
                                     envelope = EventEnvelope(
                                         ack_id=ack_id,
                                         subscription_id=sub.subscription_id,
                                         topic=in_flight.topic,
                                         sequence_num=in_flight.sequence_num,
                                         event=in_flight.event,
-                                        delivery_attempt=in_flight.delivery_attempt,
+                                        delivery_attempt=in_flight.delivery_attempt + 1,
                                     )
 
                                     try:
                                         conn.event_queue.put_nowait(envelope)
+                                        in_flight.delivery_attempt += 1
+                                        in_flight.sent_at = now
                                         logger.debug(
                                             f"Redelivering event {ack_id} "
                                             f"attempt {in_flight.delivery_attempt}"

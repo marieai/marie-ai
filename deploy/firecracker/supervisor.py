@@ -177,9 +177,13 @@ class Supervisor:
         seal: Callable[[str], bool] | None = None,
         may_seal: Callable[[str, str], bool] | None = None,
         claim: Callable[..., bool | None] | None = None,
+        capability: str = 'text',
     ) -> None:
         if not 1 <= capacity <= 128:
             raise ValueError('invalid capacity')
+        if capability not in ('text', 'invoice'):
+            raise ValueError('invalid signed capability')
+        self.capability = capability
         self.claim = claim
         self.worker_uid, self.profile = worker_uid, profile
         self.verify, self.launch, self.cleaned = verify, launch, cleaned
@@ -232,9 +236,8 @@ class Supervisor:
                     or not 0 < len(owner.encode()) <= 256
                     or not isinstance(task_digest, str)
                     or not re.fullmatch(r'[a-f0-9]{64}', task_digest)
-                    or fds
                 ):
-                    raise SupervisorError('invalid scheduled text attempt')
+                    raise SupervisorError('invalid scheduled attempt')
                 identity = (job, attempt, owner, task_digest)
             if (
                 set(packet) != fields
@@ -244,6 +247,10 @@ class Supervisor:
             ):
                 raise SupervisorError('invalid acquisition')
             if fds:
+                if self.capability != 'invoice':
+                    raise SupervisorError(
+                        'input drive requires signed invoice capability'
+                    )
                 attrs = os.fstat(fds[0])
                 if (
                     not stat.S_ISREG(attrs.st_mode)

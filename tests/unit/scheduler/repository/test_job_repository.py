@@ -1260,10 +1260,13 @@ async def test_schema_validation_requires_atomic_activation_contract() -> None:
             True,
             True,
             True,
+            True,
+            True,
+            True,
             (
                 "run_attempt_id lease_owner = _run_owner INSERT INTO "
                 "marie_scheduler.job_attempt _gateway_instance_id "
-                "_run_attempt_ids FOR NO KEY UPDATE OF j "
+                "_run_attempt_ids continuation_pending FOR NO KEY UPDATE OF j "
                 "LEAST(j.lease_expires_at, locked.lease_expires_at) > clock_timestamp()"
             ),
             "_run_attempt_id",
@@ -1274,59 +1277,61 @@ async def test_schema_validation_requires_atomic_activation_contract() -> None:
 
     await repository.validate_durable_scheduler_schema()
 
-    _, projection_query, projection_params = connection.calls[3]
+    validation_calls = connection.calls[3:]
+
+    _, projection_query, projection_params = validation_calls[3]
     assert "SELECT COUNT(*) = 14" in projection_query
     assert projection_params[0] == "marie_scheduler"
 
-    _, function_query, function_params = connection.calls[4]
+    _, function_query, function_params = validation_calls[4]
     assert "to_regprocedure" in function_query
     assert function_params == (
         "marie_scheduler.admission_candidate_dags(text[],integer,integer,uuid[])",
     )
 
-    throughput_functions = [call[2][0] for call in connection.calls[8:11]]
+    throughput_functions = [call[2][0] for call in validation_calls[8:11]]
     assert throughput_functions == [
         "marie_scheduler.monitor_system_throughput(integer,text)",
         "marie_scheduler.monitor_planner_throughput(integer,text)",
         "marie_scheduler.monitor_task_throughput(integer,text)",
     ]
 
-    _, operational_query, operational_params = connection.calls[11]
+    _, operational_query, operational_params = validation_calls[11]
     assert "to_regprocedure" in operational_query
     assert operational_params == (
         "marie_scheduler.get_operational_dag(uuid,integer,integer,integer)",
     )
 
-    _, jobs_query, jobs_params = connection.calls[12]
+    _, jobs_query, jobs_params = validation_calls[12]
     assert "to_regprocedure" in jobs_query
     assert jobs_params == (
         "marie_scheduler.list_operational_jobs(integer,integer,text[],text,"
         "text,text,text,uuid,integer,integer,integer)",
     )
 
-    assert connection.calls[13][2] == (
+    assert validation_calls[13][2] == (
         "marie_scheduler.list_operational_attempts(integer,integer,text[],text,"
         "text,text,text,text,integer,integer)",
     )
-    assert connection.calls[14][2] == (
+    assert validation_calls[14][2] == (
         "marie_scheduler.list_operational_events(integer,timestamptz,text,integer,"
         "text,text,text)",
     )
-    assert connection.calls[15][2] == (
+    assert validation_calls[15][2] == (
         "marie_scheduler.get_operational_flow(integer,text,integer)",
     )
-    assert connection.calls[16][2] == (
+    assert validation_calls[16][2] == (
         "marie_scheduler.get_operational_database_health()",
     )
-    assert connection.calls[17][2] == (
+    assert validation_calls[17][2] == (
         "marie_scheduler.list_operational_execution_history(uuid,uuid,integer,integer)",
     )
 
-    _, activation_query, _ = connection.calls[18]
+    _, activation_query, _ = validation_calls[18]
     assert "p.pronargs = 5" in activation_query
     assert all(
         "scheduler_attempt_invariant_checks" not in query
-        for _, query, _ in connection.calls
+        for _, query, _ in validation_calls
     )
 
 

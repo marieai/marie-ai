@@ -35,6 +35,63 @@ class Proposal:
     note: str
 
 
+def _text_blocks(content: list) -> bool:
+    return bool(content) and all(
+        set(block) == {'text'} and isinstance(block['text'], str) for block in content
+    )
+
+
+def _history(messages: list) -> bool:
+    if (
+        not isinstance(messages, list)
+        or len(messages) < 2
+        or len(messages) % 2
+        or messages[0]['role'] != 'user'
+        or not _text_blocks(messages[0]['content'])
+    ):
+        return False
+    seen = set()
+    for index in range(1, len(messages), 2):
+        assistant = messages[index]
+        if assistant['role'] != 'assistant' or not all(
+            (set(block) == {'text'} and isinstance(block['text'], str))
+            or set(block) == {'toolUse'}
+            for block in assistant['content']
+        ):
+            return False
+        (call,) = [b['toolUse'] for b in assistant['content'] if 'toolUse' in b]
+        call_id, note = call['toolUseId'], call['input']['note']
+        if (
+            set(call) != {'toolUseId', 'name', 'input'}
+            or call['name'] != TOOL
+            or set(call['input']) != {'note'}
+            or not isinstance(call_id, str)
+            or not 0 < len(call_id) <= 256
+            or call_id in seen
+            or not isinstance(note, str)
+            or not note.strip()
+            or len(note.encode()) > 4096
+            or '\0' in note
+        ):
+            return False
+        seen.add(call_id)
+        if index == len(messages) - 1:
+            return True
+        result_message = messages[index + 1]
+        (block,) = result_message['content']
+        if result_message['role'] != 'user' or set(block) != {'toolResult'}:
+            return False
+        result = block['toolResult']
+        if (
+            set(result) != {'toolUseId', 'status', 'content'}
+            or result['toolUseId'] != call_id
+            or result['status'] not in {'success', 'error'}
+            or not _text_blocks(result['content'])
+        ):
+            return False
+    return False
+
+
 def _pending(snapshot: dict) -> tuple[str, str, str]:
     try:
         data = snapshot['data']
@@ -66,6 +123,7 @@ def _pending(snapshot: dict) -> tuple[str, str, str]:
             == 'SlidingWindowConversationManager'
             and set(data['conversation_manager_state'])
             <= {'__name__', 'removed_message_count', 'model_call_count'}
+            and data['conversation_manager_state'].get('removed_message_count', 0) == 0
             and interrupt['activated'] is True
             and interrupt.get('context') == {}
             and set(interrupt)
@@ -77,12 +135,7 @@ def _pending(snapshot: dict) -> tuple[str, str, str]:
             and item['response'] is None
             and set(pending) == {'assistant_message', 'completed_tool_results'}
             and pending['completed_tool_results'] == []
-            and len(data['messages']) == 2
-            and data['messages'][0]['role'] == 'user'
-            and all(
-                set(block) == {'text'} and isinstance(block['text'], str)
-                for block in data['messages'][0]['content']
-            )
+            and _history(data['messages'])
             and message['role'] == 'assistant'
             and message == data['messages'][-1]
             and all(
@@ -129,15 +182,37 @@ class ReviewCheckpoint:
         input_digest: str,
         profile: str,
         generation: int = 1,
+        previous_snapshot: dict | None = None,
     ) -> Proposal:
+        if type(generation) is not int or generation < 1:
+            raise ValueError('Invalid checkpoint generation')
         body = canonical(snapshot)
         if len(body) > MAX_CHECKPOINT:
             raise ValueError('Checkpoint exceeds the invoice limit')
         interrupt_id, call_id, note = _pending(snapshot)
+        if previous_snapshot is not None:
+            _pending(previous_snapshot)
+            previous_messages = previous_snapshot['data']['messages']
+            messages = snapshot['data']['messages']
+            if (
+                len(messages) != len(previous_messages) + 2
+                or messages[: len(previous_messages)] != previous_messages
+            ):
+                raise ValueError('Checkpoint rewrites previously authorized history')
         aad = canonical([SDK_VERSION, tenant, job, generation, input_digest, profile])
         nonce = os.urandom(12)
         operation = canonical(
-            [1, tenant, job, input_digest, SLOT, TOOL, {'note': note}]
+            [
+                2,
+                tenant,
+                job,
+                generation,
+                input_digest,
+                SLOT,
+                TOOL,
+                call_id,
+                {'note': note},
+            ]
         )
         return Proposal(
             self.active_id
@@ -161,6 +236,8 @@ class ReviewCheckpoint:
         generation: int = 1,
         binding: tuple[str, str, str, str] | None = None,
     ) -> dict:
+        if type(generation) is not int or generation < 1:
+            raise ValueError('Invalid checkpoint generation')
         if len(checkpoint) > MAX_CHECKPOINT + 36:
             raise ValueError('Oversized encrypted checkpoint')
         aad = canonical([SDK_VERSION, tenant, job, generation, input_digest, profile])

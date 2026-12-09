@@ -25,6 +25,8 @@ def convert_job_status_to_work_state(job_status: JobStatus) -> WorkState:
         return WorkState.FAILED
     elif job_status == JobStatus.STOPPED:
         return WorkState.CANCELLED
+    elif job_status == JobStatus.SUSPENDED:
+        return WorkState.SUSPENDED
     else:
         raise ValueError(f"Unknown JobStatus: {job_status}")
 

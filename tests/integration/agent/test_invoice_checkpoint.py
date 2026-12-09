@@ -129,3 +129,183 @@ def test_restored_checkpoint_matches_authorized_generation_and_call():
                 proposal.note,
             ),
         )
+
+
+def second_snapshot():
+    snapshot = pending_snapshot()
+    first = copy.deepcopy(snapshot['data']['messages'][-1])
+    pending = snapshot['data']['messages'][-1]
+    pending['content'][0]['toolUse']['toolUseId'] = 't-2'
+    snapshot['data']['messages'][1:1] = [
+        first,
+        {
+            'role': 'user',
+            'content': [
+                {
+                    'toolResult': {
+                        'toolUseId': 't-1',
+                        'status': 'success',
+                        'content': [{'text': 'receipt-1'}],
+                    }
+                }
+            ],
+        },
+    ]
+    snapshot['data']['interrupt_state']['pending_tool_execution'][
+        'assistant_message'
+    ] = copy.deepcopy(pending)
+    return snapshot
+
+
+def test_checkpoint_preserves_prior_receipt_across_second_wait():
+    from marie_workflow_examples.invoice.checkpoint import ReviewCheckpoint
+
+    codec = ReviewCheckpoint(b'x' * 32)
+    snapshot = second_snapshot()
+    proposal = codec.freeze(
+        snapshot, tenant='t', job='j', input_digest='d', profile='p', generation=2
+    )
+    restored = codec.restore(
+        proposal.checkpoint,
+        't',
+        'j',
+        'd',
+        'p',
+        generation=2,
+        binding=(
+            proposal.checkpoint_digest,
+            proposal.interrupt_id,
+            't-2',
+            'Total 25.00',
+        ),
+    )
+    assert restored == snapshot
+    first = codec.freeze(
+        pending_snapshot(), tenant='t', job='j', input_digest='d', profile='p'
+    )
+    assert first.proposal_digest != proposal.proposal_digest
+
+
+@pytest.mark.parametrize(
+    'mutation',
+    [
+        'foreign_tool',
+        'orphan_receipt',
+        'duplicate_call',
+        'unanswered_call',
+        'hidden_content',
+    ],
+)
+def test_checkpoint_rejects_invalid_previous_tool_history(mutation):
+    from marie_workflow_examples.invoice.checkpoint import ReviewCheckpoint
+
+    snapshot = second_snapshot()
+    messages = snapshot['data']['messages']
+    if mutation == 'foreign_tool':
+        messages[1]['content'][0]['toolUse']['name'] = 'unapproved_tool'
+    elif mutation == 'orphan_receipt':
+        messages[2]['content'][0]['toolResult']['toolUseId'] = 'unknown'
+    elif mutation == 'duplicate_call':
+        messages[1]['content'][0]['toolUse']['toolUseId'] = 't-2'
+        messages[2]['content'][0]['toolResult']['toolUseId'] = 't-2'
+    elif mutation == 'unanswered_call':
+        del messages[2]
+    else:
+        messages[2]['content'].append({'image': {'source': {'bytes': 'secret'}}})
+    with pytest.raises(ValueError, match='checkpoint'):
+        ReviewCheckpoint(b'x' * 32).freeze(
+            snapshot, tenant='t', job='j', input_digest='d', profile='p', generation=2
+        )
+
+
+@pytest.mark.parametrize('mutation', ['receipt', 'call', 'interrupt'])
+def test_restore_rejects_changed_snapshot_against_original_binding(mutation):
+    from marie_workflow_examples.invoice.checkpoint import ReviewCheckpoint
+
+    codec = ReviewCheckpoint(b'x' * 32)
+    snapshot = second_snapshot()
+    original = codec.freeze(
+        snapshot, tenant='t', job='j', input_digest='d', profile='p', generation=2
+    )
+    if mutation == 'receipt':
+        snapshot['data']['messages'][2]['content'][0]['toolResult']['content'][0][
+            'text'
+        ] = 'forged receipt'
+    elif mutation == 'call':
+        snapshot['data']['messages'][-1]['content'][0]['toolUse']['input'][
+            'note'
+        ] = 'Changed'
+        snapshot['data']['interrupt_state']['pending_tool_execution'][
+            'assistant_message'
+        ] = copy.deepcopy(snapshot['data']['messages'][-1])
+    else:
+        item = snapshot['data']['interrupt_state']['interrupts'].pop('opaque')
+        item['id'] = 'changed-interrupt'
+        snapshot['data']['interrupt_state']['interrupts']['changed-interrupt'] = item
+    changed = codec.freeze(
+        snapshot, tenant='t', job='j', input_digest='d', profile='p', generation=2
+    )
+    with pytest.raises(ValueError, match='binding'):
+        codec.restore(
+            changed.checkpoint,
+            't',
+            'j',
+            'd',
+            'p',
+            generation=2,
+            binding=(
+                original.checkpoint_digest,
+                original.interrupt_id,
+                original.tool_use_id,
+                original.note,
+            ),
+        )
+
+
+@pytest.mark.parametrize('generation', [True, 0, -1, 1.5])
+def test_checkpoint_rejects_invalid_generation(generation):
+    from marie_workflow_examples.invoice.checkpoint import ReviewCheckpoint
+
+    codec = ReviewCheckpoint(b'x' * 32)
+    with pytest.raises(ValueError, match='generation'):
+        codec.freeze(
+            pending_snapshot(),
+            tenant='t',
+            job='j',
+            input_digest='d',
+            profile='p',
+            generation=generation,
+        )
+    proposal = codec.freeze(
+        pending_snapshot(), tenant='t', job='j', input_digest='d', profile='p'
+    )
+    with pytest.raises(ValueError, match='generation'):
+        codec.restore(proposal.checkpoint, 't', 'j', 'd', 'p', generation=generation)
+
+
+def test_next_wait_preserves_the_previously_authorized_history():
+    from marie_workflow_examples.invoice.checkpoint import ReviewCheckpoint
+
+    codec = ReviewCheckpoint(b'x' * 32)
+    previous = pending_snapshot()
+    snapshot = second_snapshot()
+    codec.freeze(
+        snapshot,
+        tenant='t',
+        job='j',
+        input_digest='d',
+        profile='p',
+        generation=2,
+        previous_snapshot=previous,
+    )
+    snapshot['data']['messages'][0]['content'][0]['text'] = 'Rewritten task'
+    with pytest.raises(ValueError, match='history'):
+        codec.freeze(
+            snapshot,
+            tenant='t',
+            job='j',
+            input_digest='d',
+            profile='p',
+            generation=2,
+            previous_snapshot=previous,
+        )

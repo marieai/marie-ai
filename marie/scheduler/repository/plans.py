@@ -365,6 +365,7 @@ def cancel_jobs(schema: str, name: str, ids: list):
             WorkState.CREATED.value,
             WorkState.RETRY.value,
             WorkState.ACTIVE.value,
+            WorkState.SUSPENDED.value,
         ]
     )
 
@@ -400,7 +401,7 @@ def cancel_pending_jobs_for_dag(schema: str, dag_id: str, output: dict):
           run_attempt_id = NULL,
           run_lease_expires_at = NULL
       WHERE dag_id = {_literal(dag_id)}::uuid
-        AND state IN ('{WorkState.CREATED.value}', '{WorkState.RETRY.value}')
+        AND state IN ('{WorkState.CREATED.value}', '{WorkState.RETRY.value}', '{WorkState.SUSPENDED.value}')
       RETURNING id
     )
     SELECT COUNT(*) FROM results

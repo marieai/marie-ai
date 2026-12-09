@@ -36,6 +36,7 @@ _REQUIRED = {
     'dag': {'queue', 'planner', 'fabric_group_id', 'revision', 'plan_sha256'},
     'agent': {'queue', 'fabric_group_id', 'agent_ref', 'revision'},
     'human_review': {'assigned_user_id', 'title'},
+    'resume': {'queue', 'fabric_group_id'},
     'http': {'url'},
     'grpc': {'address', 'proto_module', 'service', 'method', 'receipt_field'},
     'log': set(),
@@ -45,6 +46,7 @@ _OPTIONAL = {
     'job': {'priority'},
     'dag': {'priority'},
     'agent': {'priority', 'approval_binding'},
+    'resume': {'approval_binding'},
     'http': {'timeout_seconds'},
     'grpc': {'timeout_seconds'},
 }
@@ -156,8 +158,8 @@ def validate_registration(spec: dict, *, self_service: bool = False) -> dict:
             saved['revision']
         ):
             raise ValueError('Agent reference must pin the registered revision')
-        if 'approval_binding' in saved:
-            _alias(saved['approval_binding'])
+    if kind in ('agent', 'resume') and 'approval_binding' in saved:
+        _alias(saved['approval_binding'])
     if kind == 'human_review':
         saved['assigned_user_id'] = _uuid(saved['assigned_user_id'])
     if 'priority' in saved and type(saved['priority']) is not int:

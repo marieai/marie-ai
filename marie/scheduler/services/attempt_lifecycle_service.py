@@ -4,7 +4,7 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from marie.job.common import JobStatus
+from marie.job.common import JobStatus, validate_job_suspension
 from marie.logging_core.logger import MarieLogger
 from marie.scheduler.job_lock import AsyncJobLock
 from marie.scheduler.memory_frontier import MemoryFrontier
@@ -15,10 +15,11 @@ from marie.scheduler.services.control_flow_execution_service import (
 )
 from marie.scheduler.services.dag_management_service import DAGManagementService
 from marie.scheduler.state import WorkState
+from marie.scheduler.suspension import SuspensionStore
 from marie.utils.scheduler_trace import scheduler_trace
 
-DEFAULT_SCHEMA = 'marie_scheduler'
-TERMINAL_EVENT_STALE_ATTEMPT_TOTAL = 'terminal_event_stale_attempt_total'
+DEFAULT_SCHEMA = "marie_scheduler"
+TERMINAL_EVENT_STALE_ATTEMPT_TOTAL = "terminal_event_stale_attempt_total"
 
 
 class AttemptLifecycleService:
@@ -36,6 +37,10 @@ class AttemptLifecycleService:
         gateway_instance_id: str,
         notify_callback: Callable[[], Awaitable[bool]],
         counter_callback: Callable[..., None],
+        suspension_store: SuspensionStore | None = None,
+        release_attempt_callback: (
+            Callable[[WorkInfo, str], Awaitable[None]] | None
+        ) = None,
     ) -> None:
         self.logger = MarieLogger(AttemptLifecycleService.__name__)
         self.repository = repository
@@ -48,6 +53,8 @@ class AttemptLifecycleService:
         self._gateway_instance_id = gateway_instance_id
         self._notify_callback = notify_callback
         self._counter_callback = counter_callback
+        self._suspension_store = suspension_store
+        self._release_attempt_callback = release_attempt_callback
 
     async def transition_terminal(
         self,
@@ -68,11 +75,22 @@ class AttemptLifecycleService:
             return False
 
         metadata = dict(output_metadata or {})
+        if status == JobStatus.SUSPENDED:
+            return await self._suspend(
+                job_id, work_item, run_owner, run_attempt_id, runtime_env
+            )
+        if status in (
+            JobStatus.FAILED,
+            JobStatus.STOPPED,
+        ) and await self.recover_suspension(
+            job_id, work_item, run_owner=run_owner, run_attempt_id=run_attempt_id
+        ):
+            return True
         if status == JobStatus.SUCCEEDED:
             if isinstance(runtime_env, dict) and isinstance(
-                runtime_env.get('job_output'), dict
+                runtime_env.get("job_output"), dict
             ):
-                metadata.update(runtime_env['job_output'])
+                metadata.update(runtime_env["job_output"])
             accepted = await self._complete(
                 job_id,
                 work_item,
@@ -91,7 +109,7 @@ class AttemptLifecycleService:
             )
             allow_retry = self._failure_allows_retry(runtime_env)
             if not allow_retry:
-                metadata['retryable'] = False
+                metadata["retryable"] = False
             accepted = await self._fail(
                 job_id,
                 work_item,
@@ -110,9 +128,79 @@ class AttemptLifecycleService:
                 source,
             )
         else:
-            raise ValueError(f'Expected terminal status, received {status}')
+            raise ValueError(f"Expected terminal status, received {status}")
 
         return accepted
+
+    async def recover_suspension(
+        self,
+        job_id: str,
+        work_item: WorkInfo,
+        *,
+        run_owner: str | None = None,
+        run_attempt_id: str | None = None,
+    ) -> bool:
+        """Recover an acknowledged durable wait after its runtime marker is lost."""
+        if self._suspension_store is None:
+            return False
+        receipt = await self._suspension_store.receipt(
+            job_id, run_owner=run_owner, run_attempt_id=run_attempt_id
+        )
+        if receipt is None:
+            return False
+        return await self._suspend(
+            job_id,
+            work_item,
+            receipt["run_owner"],
+            receipt["run_attempt_id"],
+            {"job_suspension": {key: receipt[key] for key in ("id", "generation")}},
+        )
+
+    async def _suspend(
+        self,
+        job_id: str,
+        work_item: WorkInfo,
+        run_owner: str,
+        run_attempt_id: str,
+        runtime_env: Any,
+    ) -> bool:
+        if (
+            self._suspension_store is None
+            or not isinstance(runtime_env, dict)
+            or "job_output" in runtime_env
+        ):
+            return False
+        try:
+            marker = validate_job_suspension(runtime_env.get("job_suspension"))
+        except ValueError:
+            return False
+
+        async with self._status_update_lock[job_id]:
+            current = await self._suspension_store.acknowledge(
+                marker["id"],
+                job_id=job_id,
+                run_owner=run_owner,
+                run_attempt_id=run_attempt_id,
+                generation=marker["generation"],
+            )
+            if current is None:
+                return False
+            if current["state"] in (WorkState.SUSPENDED.value, WorkState.CREATED.value):
+                changed = await self.frontier.on_job_suspended(job_id, run_attempt_id)
+                if changed:
+                    resident = self.frontier.jobs_by_id[job_id]
+                    if current["state"] == WorkState.CREATED.value:
+                        ready = await self.repository.get_job_by_id(job_id)
+                        if ready is not None:
+                            await self.frontier.on_job_resumed(resident, ready)
+                    resident = self.frontier.jobs_by_id.get(job_id)
+                    if resident is not None:
+                        self._job_cache[job_id] = resident
+            if self._release_attempt_callback is not None:
+                await self._release_attempt_callback(work_item, run_attempt_id)
+        await self.dag_service.request_admission("executor_capacity_released")
+        await self._notify_callback()
+        return True
 
     async def _complete(
         self,
@@ -137,7 +225,7 @@ class AttemptLifecycleService:
             contended = lock.locked()
             async with lock:
                 scheduler_trace(
-                    'terminal_job_lock_acquired',
+                    "terminal_job_lock_acquired",
                     job_id=job_id,
                     dag_id=work_item.dag_id,
                     status=JobStatus.SUCCEEDED.value,
@@ -159,7 +247,7 @@ class AttemptLifecycleService:
                     schema=DEFAULT_SCHEMA,
                 )
             completed = int(accepted)
-            reject_reason = 'db_update_zero_rows'
+            reject_reason = "db_update_zero_rows"
             audit_recorded = True
         else:
             committed, _, reject_reason = guardrail_commit
@@ -174,7 +262,7 @@ class AttemptLifecycleService:
                 run_owner,
                 run_attempt_id,
                 source,
-                reject_reason or 'db_update_zero_rows',
+                reject_reason or "db_update_zero_rows",
                 audit_recorded=audit_recorded,
             )
             return False
@@ -210,15 +298,15 @@ class AttemptLifecycleService:
         allow_retry: bool,
     ) -> bool:
         self.logger.error(
-            f'Job failure received: job_id={job_id} '
-            f'dag_id={work_item.dag_id} details={output_metadata}'
+            f"Job failure received: job_id={job_id} "
+            f"dag_id={work_item.dag_id} details={output_metadata}"
         )
         lock = self._status_update_lock[job_id]
         lock_wait_started = time.perf_counter()
         contended = lock.locked()
         async with lock:
             scheduler_trace(
-                'terminal_job_lock_acquired',
+                "terminal_job_lock_acquired",
                 job_id=job_id,
                 dag_id=work_item.dag_id,
                 status=JobStatus.FAILED.value,
@@ -252,7 +340,7 @@ class AttemptLifecycleService:
                 run_owner,
                 run_attempt_id,
                 source,
-                'db_update_zero_rows',
+                "db_update_zero_rows",
                 audit_recorded=True,
             )
             return False
@@ -295,7 +383,7 @@ class AttemptLifecycleService:
         contended = lock.locked()
         async with lock:
             scheduler_trace(
-                'terminal_job_lock_acquired',
+                "terminal_job_lock_acquired",
                 job_id=job_id,
                 dag_id=work_item.dag_id,
                 status=JobStatus.STOPPED.value,
@@ -327,7 +415,7 @@ class AttemptLifecycleService:
                 run_owner,
                 run_attempt_id,
                 source,
-                'db_update_zero_rows',
+                "db_update_zero_rows",
                 audit_recorded=True,
             )
             return False
@@ -361,7 +449,7 @@ class AttemptLifecycleService:
         if terminal:
             resolution_started = time.perf_counter()
             scheduler_trace(
-                'terminal_dag_resolution_started',
+                "terminal_dag_resolution_started",
                 job_id=job_id,
                 dag_id=work_item.dag_id,
                 source=source,
@@ -372,7 +460,7 @@ class AttemptLifecycleService:
                 source=source,
             )
             scheduler_trace(
-                'terminal_dag_resolution_completed',
+                "terminal_dag_resolution_completed",
                 job_id=job_id,
                 dag_id=work_item.dag_id,
                 source=source,
@@ -383,7 +471,7 @@ class AttemptLifecycleService:
         await self.dag_service.request_admission("executor_capacity_released")
         wake_queued = await self._notify_callback()
         scheduler_trace(
-            'terminal_scheduler_wake_completed',
+            "terminal_scheduler_wake_completed",
             job_id=job_id,
             dag_id=work_item.dag_id,
             source=source,
@@ -416,7 +504,7 @@ class AttemptLifecycleService:
                 accepted=True,
             )
         scheduler_trace(
-            'job_terminal_attempt_accepted',
+            "job_terminal_attempt_accepted",
             job_id=job_id,
             dag_id=work_item.dag_id,
             status=status.value,
@@ -440,7 +528,7 @@ class AttemptLifecycleService:
         audit_recorded: bool = False,
     ) -> None:
         scheduler_trace(
-            'job_terminal_attempt_rejected',
+            "job_terminal_attempt_rejected",
             job_id=job_id,
             dag_id=work_item.dag_id,
             status=status.value,
@@ -502,7 +590,7 @@ class AttemptLifecycleService:
             )
         except Exception as audit_error:
             scheduler_trace(
-                'job_attempt_audit_failed',
+                "job_attempt_audit_failed",
                 job_id=job_id,
                 dag_id=work_item.dag_id,
                 run_owner=run_owner,
@@ -513,8 +601,8 @@ class AttemptLifecycleService:
                 **self._ha_trace_fields(),
             )
             self.logger.warning(
-                f'Failed to record terminal audit for attempt '
-                f'{run_attempt_id}: {audit_error}'
+                f"Failed to record terminal audit for attempt "
+                f"{run_attempt_id}: {audit_error}"
             )
 
     def _trace_missing_attempt(
@@ -525,52 +613,52 @@ class AttemptLifecycleService:
         source: str,
     ) -> None:
         scheduler_trace(
-            'job_terminal_attempt_rejected',
+            "job_terminal_attempt_rejected",
             job_id=job_id,
             dag_id=work_item.dag_id,
             status=status.value,
-            reason='missing_attempt',
+            reason="missing_attempt",
             source=source,
             **self._ha_trace_fields(),
         )
         self.logger.warning(
-            f'Ignoring {status.value.lower()} event without run attempt: '
-            f'job_id={job_id}'
+            f"Ignoring {status.value.lower()} event without run attempt: "
+            f"job_id={job_id}"
         )
 
     def _ha_trace_fields(self) -> dict[str, str]:
         return {
-            'gateway_instance_id': self._gateway_instance_id,
-            'scheduler_lease_owner': self._scheduler_lease_owner,
+            "gateway_instance_id": self._gateway_instance_id,
+            "scheduler_lease_owner": self._scheduler_lease_owner,
         }
 
     @staticmethod
     def _failure_metadata(
         *, message: Any, runtime_env: Any, source: str
     ) -> dict[str, Any]:
-        metadata: dict[str, Any] = {'failure_source': source}
+        metadata: dict[str, Any] = {"failure_source": source}
         if message:
-            metadata['error_message'] = str(message)
+            metadata["error_message"] = str(message)
         if not isinstance(runtime_env, dict):
             return metadata
 
-        error = runtime_env.get('error')
+        error = runtime_env.get("error")
         if isinstance(error, dict):
-            metadata['error'] = {
+            metadata["error"] = {
                 key: error[key]
-                for key in ('type', 'message', 'filename', 'name', 'line_no')
+                for key in ("type", "message", "filename", "name", "line_no")
                 if key in error
             }
         elif error:
-            metadata['error'] = str(error)
+            metadata["error"] = str(error)
         return metadata
 
     @staticmethod
     def _failure_allows_retry(runtime_env: Any) -> bool:
         if not isinstance(runtime_env, dict):
             return True
-        error = runtime_env.get('error')
+        error = runtime_env.get("error")
         return not (
             isinstance(error, dict)
-            and error.get('type') in {'MaxTokensExceededError', 'RepetitionError'}
+            and error.get("type") in {"MaxTokensExceededError", "RepetitionError"}
         )

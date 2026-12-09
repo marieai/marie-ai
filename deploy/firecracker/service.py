@@ -5,13 +5,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import fcntl
+import hashlib
+import logging
 import os
 import re
 import resource
 import shutil
 import socket
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -77,6 +79,8 @@ async def serve_supervisor(
     verify: Callable[..., bool | None],
     may_seal: Callable[[str, str], bool] | None = None,
     claim: Callable[..., bool | None] | None = None,
+    suspension_pool: AsyncPostgresConnectionPool | None = None,
+    node: str | None = None,
 ) -> None:
     """Serve one deployment-pinned image with the caller's attempt authority."""
 
@@ -121,6 +125,7 @@ async def serve_supervisor(
         seal=runner.seal_unlaunched,
         may_seal=may_seal,
         claim=claim,
+        capability=load_profile(assets, profile, public_key)['capability'],
     )
     with (state / 'supervisor.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -134,10 +139,79 @@ async def serve_supervisor(
             os.chown(endpoint, 0, args.worker_gid)
             endpoint.chmod(0o660)
             listener.listen(2 * args.capacity + 2)
+            reconciliation = (
+                asyncio.create_task(
+                    _reconcile_suspensions(suspension_pool, node, runner.cleaned)
+                )
+                if suspension_pool is not None and node is not None
+                else None
+            )
             try:
                 await asyncio.to_thread(service.serve, listener)
             finally:
+                if reconciliation is not None:
+                    reconciliation.cancel()
+                    await asyncio.gather(reconciliation, return_exceptions=True)
                 endpoint.unlink(missing_ok=True)
+
+
+async def reconcile_suspension_cleanup(
+    pool: AsyncPostgresConnectionPool,
+    *,
+    node: str,
+    cleaned: Callable[[str], bool],
+    limit: int = 100,
+) -> int:
+    """Confirm suspended cleanup from this node's durable reaper receipts only."""
+    from marie.scheduler.suspension import SuspensionConflict, SuspensionStore
+
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT s.id,s.job_id,s.run_attempt_id FROM marie_scheduler.job_suspension s
+                JOIN marie_scheduler.job_attempt a ON a.run_attempt_id=s.run_attempt_id
+                AND a.job_id=s.job_id AND a.run_owner=s.run_owner
+                WHERE s.cleanup_confirmed_at IS NULL AND a.metadata#>>'{firecracker,node}'=%s
+                ORDER BY COALESCE(s.cleanup_checked_at,s.created_at),s.id LIMIT %s""",
+            node,
+            limit,
+        )
+    store = SuspensionStore(pool)
+    confirmed = 0
+    for row in rows:
+        ident, job, attempt = (
+            (row[name] for name in ('id', 'job_id', 'run_attempt_id'))
+            if isinstance(row, Mapping)
+            else row
+        )
+        key = hashlib.sha256(f'{job}/{attempt}'.encode()).hexdigest()
+        if await asyncio.to_thread(cleaned, key):
+            try:
+                await store.confirm_cleanup(str(ident), run_attempt_id=str(attempt))
+            except SuspensionConflict:
+                pass  # A concurrent purge or reset can invalidate the candidate.
+            else:
+                confirmed += 1
+        async with pool.acquire() as conn:
+            await conn.execute(
+                'UPDATE marie_scheduler.job_suspension SET cleanup_checked_at=clock_timestamp() WHERE id=%s',
+                ident,
+            )
+    return confirmed
+
+
+async def _reconcile_suspensions(
+    pool: AsyncPostgresConnectionPool,
+    node: str,
+    cleaned: Callable[[str], bool],
+) -> None:
+    while True:
+        try:
+            await reconcile_suspension_cleanup(pool, node=node, cleaned=cleaned)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                'Suspended cleanup reconciliation failed; retrying without admitting continuation'
+            )
+        await asyncio.sleep(1)
 
 
 async def authorize_attempt(
@@ -225,6 +299,8 @@ async def serve(args: argparse.Namespace) -> None:
             public_key=os.environ['MARIE_FIRECRACKER_PROFILE_PUBLIC_KEY'],
             verify=partial(authorize, claim=False),
             claim=partial(authorize, claim=True),
+            suspension_pool=pool,
+            node=node,
         )
     finally:
         await pool.close()

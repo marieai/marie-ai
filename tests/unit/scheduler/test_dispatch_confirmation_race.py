@@ -232,8 +232,11 @@ def build_scheduler_for_enqueue(job_manager: Any) -> PostgreSQLJobScheduler:
 
 
 @pytest.mark.asyncio
-async def test_enqueue_replays_reset_job_over_terminal_job_manager_record() -> None:
-    job_manager = DuplicateAwareJobManager(JobStatus.SUCCEEDED)
+@pytest.mark.parametrize('status', [JobStatus.SUCCEEDED, JobStatus.SUSPENDED])
+async def test_enqueue_replays_reset_job_over_terminal_job_manager_record(
+    status: JobStatus,
+) -> None:
+    job_manager = DuplicateAwareJobManager(status)
     scheduler = build_scheduler_for_enqueue(job_manager)
 
     enqueued = await scheduler.enqueue(build_work_item(), is_retry=False)
