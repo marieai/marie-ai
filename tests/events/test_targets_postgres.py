@@ -50,7 +50,7 @@ async def runtime(event_database, monkeypatch):
             '109_event_access.sql',
             '110_event_target_registry.sql',
             '111_event_source_registry.sql',
-            '114_job_event_scope.sql',
+            '115_job_event_scope.sql',
             'lease/013_resolve_dag_state.sql',
         ):
             await pool.execute(

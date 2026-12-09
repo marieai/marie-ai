@@ -213,16 +213,30 @@ async def test_tenant_fanout_and_redelivery_poll_without_grant_queries():
     org, tenant, workspace = (str(uuid4()) for _ in range(3))
     token = 'mas_' + 'a' * 54
     topic = f'tenant:{tenant}'
-    grant = dict(principal_id=org, credential_id=org, user_id=org,
-                 organization_id=org, tenant_id=tenant, workspace_id=workspace,
-                 scopes=['events:read'], sources=[], source_subtrees=[])
+    grant = dict(
+        principal_id=org,
+        credential_id=org,
+        user_id=org,
+        organization_id=org,
+        tenant_id=tenant,
+        workspace_id=workspace,
+        scopes=['events:read'],
+        sources=[],
+        source_subtrees=[],
+    )
 
     class GrantDatabase:
         calls = 0
         active = True
+        blocked = False
+        lookup_started = asyncio.Event()
+        release_lookup = asyncio.Event()
 
         async def fetchval(self, sql, *args):
             self.calls += 1
+            if self.blocked:
+                self.lookup_started.set()
+                await self.release_lookup.wait()
             assert not broker._lock.locked()
             return grant if self.active else None
 
@@ -233,10 +247,21 @@ async def test_tenant_fanout_and_redelivery_poll_without_grant_queries():
     await broker.subscribe('connection', 'one', {topic})
     await broker.subscribe('connection', 'two', {topic})
     before_fanout = db.calls
-    event = EventMessage(id='one', source='urn:test', api_key=topic, jobid='',
-                         event='test', jobtag='', status='', timestamp=1, payload={},
-                         scope='TENANT', organization_id=org, tenant_id=tenant,
-                         workspace_id=workspace)
+    event = EventMessage(
+        id='one',
+        source='urn:test',
+        api_key=topic,
+        jobid='',
+        event='test',
+        jobtag='',
+        status='',
+        timestamp=1,
+        payload={},
+        scope='TENANT',
+        organization_id=org,
+        tenant_id=tenant,
+        workspace_id=workspace,
+    )
     for _ in range(5):
         await broker.publish_event_message(event)
     await broker.publish_event_message(replace(event, workspace_id=str(uuid4())))
@@ -252,7 +277,37 @@ async def test_tenant_fanout_and_redelivery_poll_without_grant_queries():
     assert [entry.sequence_num for entry in replay] == [1, 2]
     assert head == 5 and more
     assert db.calls == before_fanout + 1
-    assert await broker.subscribe('connection', 'three', {topic}, last_sequence_num=5) == (5, 5)
-    db.active = False
-    assert not await broker.authorize_stream_write('connection', queue.get_nowait())
-    assert await broker.get_replay_buffer(topic, 0, 2, api_key=token) == ([], 0, False)
+    assert await broker.subscribe(
+        'connection', 'three', {topic}, last_sequence_num=5
+    ) == (5, 5)
+    broker._max_in_flight = 1
+    await broker.publish_event_message(event)
+    controls = []
+    envelopes = []
+    while not queue.empty():
+        frame = queue.get_nowait()
+        if isinstance(frame, tuple):
+            kind, pressure = frame
+            assert kind == 'backpressure'
+            controls.append(pressure)
+        else:
+            envelopes.append(frame)
+    assert controls
+    assert (
+        await broker.stream_backpressure('connection', controls[0])
+    ).pending_events >= 5
+
+    db.blocked = True
+    replay_task = asyncio.create_task(
+        broker.get_replay_buffer(topic, 0, 2, api_key=token)
+    )
+    await asyncio.wait_for(db.lookup_started.wait(), 1)
+    try:
+        await asyncio.wait_for(broker.register_connection('another'), 1)
+        db.active = False
+    finally:
+        db.release_lookup.set()
+    assert await replay_task == ([], 0, False)
+    assert await broker.stream_replay_head('connection', 'three', 5) == 0
+    assert await broker.stream_backpressure('connection', controls[1]) is None
+    assert not await broker.authorize_stream_write('connection', envelopes[0])

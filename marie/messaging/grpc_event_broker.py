@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Deque, Dict, Optional, Set
 
 from marie.auth.api_key_manager import APIKeyManager
+from marie.events.access import EventGrant, resolve_event_grant
 from marie.messaging.events import EventMessage
 from marie.utils.utils import current_milli_time
 
@@ -61,8 +62,11 @@ class SubscriptionState:
     topics: Set[str]
     events: Set[str]  # Event name filters (empty = all)
     filter_config: Dict[str, Any]
+    # Candidate selection only. Outbound writes always resolve current read access.
+    grant: EventGrant | None = field(default=None, repr=False)
     last_acked_seq: Dict[str, int] = field(default_factory=dict)  # Per-topic
     pending_ack: Dict[str, InFlightEvent] = field(default_factory=dict)
+    pressure_event: EventMessage | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -191,20 +195,25 @@ class GrpcEventBroker:
         """
         Create subscription. Returns (replay_from, current_head).
         """
+        topics = topics or {"*"}
+        conn = self._connections.get(connection_id)
+        if conn is None:
+            raise ValueError(f"Unknown connection: {connection_id}")
+        grant = await self._topic_grant(conn.api_key, topics)
         async with self._lock:
-            conn = self._connections.get(connection_id)
-            if not conn:
+            if self._connections.get(connection_id) is not conn:
                 raise ValueError(f"Unknown connection: {connection_id}")
-
             if subscription_id in self._subscription_to_connection:
                 raise ValueError("Subscription ID is already in use")
-            for topic in topics or {"*"}:
-                if not await self._topic_allowed(conn.api_key, topic):
-                    raise ValueError("Subscription scope is unavailable")
+            if not all(
+                self._topic_allowed(conn.api_key, topic, grant) for topic in topics
+            ):
+                raise ValueError("Subscription scope is unavailable")
             sub = SubscriptionState(
                 subscription_id=subscription_id,
                 connection_id=connection_id,
-                topics=topics or {"*"},
+                topics=topics,
+                grant=grant,
                 events=events or set(),
                 filter_config=filter_config or {},
             )
@@ -225,11 +234,11 @@ class GrpcEventBroker:
                     if topic != "*":
                         ts = self._topics.get(topic)
                         if ts:
-                            current_head = max(current_head, ts.next_seq - 1)
-                            await self._replay_to_subscription(
+                            head = self._replay_to_subscription(
                                 sub, topic, last_sequence_num, replay_count or 100
                             )
-                            replay_from = last_sequence_num
+                            current_head = max(current_head, head)
+                        replay_from = last_sequence_num
 
             logger.info(
                 f"Subscription created: {subscription_id} "
@@ -239,42 +248,39 @@ class GrpcEventBroker:
             )
             return replay_from, current_head
 
-    async def _replay_to_subscription(
+    def _replay_to_subscription(
         self,
         sub: SubscriptionState,
         topic: str,
         from_seq: int,
         max_events: int,
-    ) -> None:
+    ) -> int:
         """Replay buffered events to subscription."""
         ts = self._topics.get(topic)
         if not ts:
-            return
+            return 0
 
         conn = self._connections.get(sub.connection_id)
         if not conn:
-            return
+            return 0
 
+        head = 0
         count = 0
         for stored in ts.events:
-            if (
-                stored.sequence_num > from_seq
-                and count < max_events
-                and await self._can_deliver(conn, sub, stored.event)
-            ):
-                envelope = self._create_envelope(sub, topic, stored)
-                try:
-                    conn.event_queue.put_nowait(envelope)
-                    count += 1
-                except asyncio.QueueFull:
-                    logger.warning(
-                        f"Queue full during replay for {sub.subscription_id}"
+            if not self._can_deliver(conn, sub, stored.event, sub.grant):
+                continue
+            head = stored.sequence_num
+            if stored.sequence_num > from_seq and count < max_events:
+                if not conn.event_queue.full():
+                    conn.event_queue.put_nowait(
+                        self._create_envelope(sub, topic, stored)
                     )
-                    break
+                    count += 1
 
         logger.debug(
             f"Replayed {count} events to {sub.subscription_id} for selected topic"
         )
+        return head
 
     async def unsubscribe(
         self, subscription_id: str, *, connection_id: str | None = None
@@ -403,7 +409,7 @@ class GrpcEventBroker:
             )
 
             # Dispatch to matching subscriptions
-            await self._dispatch_event(topic, seq, msg)
+            self._dispatch_event(topic, seq, msg)
 
             return msg.id
 
@@ -419,7 +425,18 @@ class GrpcEventBroker:
             api_key, payload.get('fabric_group_id'), payload.get('tenant_id')
         )
 
-    async def _topic_allowed(self, token: str | None, topic: str) -> bool:
+    async def _topic_grant(
+        self, token: str | None, topics: Set[str]
+    ) -> EventGrant | None:
+        if self.scope_database is not None and any(
+            topic == '*' or topic.startswith('tenant:') for topic in topics
+        ):
+            return await resolve_event_grant(self.scope_database, token, 'events:read')
+        return None
+
+    def _topic_allowed(
+        self, token: str | None, topic: str, grant: EventGrant | None
+    ) -> bool:
         if topic.startswith("platform:"):
             return APIKeyManager.can_observe_runtime(
                 token, topic.removeprefix("platform:")
@@ -435,20 +452,14 @@ class GrpcEventBroker:
                 return True
         elif not topic.startswith("tenant:"):
             return False
-        from marie.events.access import resolve_event_grant
-
-        grant = await resolve_event_grant(self.scope_database, token, 'events:read')
         return bool(grant and (topic == "*" or topic == f"tenant:{grant.tenant_id}"))
 
-    async def _scope_allowed(self, token: str | None, msg: EventMessage) -> bool:
+    def _scope_allowed(
+        self, token: str | None, msg: EventMessage, grant: EventGrant | None
+    ) -> bool:
         if msg.scope == 'PLATFORM':
             return APIKeyManager.can_observe_runtime(token, msg.fabric_group_id)
         if msg.scope == 'TENANT':
-            if self.scope_database is None:
-                return False
-            from marie.events.access import resolve_event_grant
-
-            grant = await resolve_event_grant(self.scope_database, token, 'events:read')
             return bool(
                 grant
                 and str(grant.organization_id) == msg.organization_id
@@ -460,13 +471,17 @@ class GrpcEventBroker:
             )
         return msg.scope is None and self._runtime_allowed(token, msg)
 
-    async def _can_deliver(
-        self, conn: ConnectionState, sub: SubscriptionState, msg: EventMessage
+    def _can_deliver(
+        self,
+        conn: ConnectionState,
+        sub: SubscriptionState,
+        msg: EventMessage,
+        grant: EventGrant | None,
     ) -> bool:
         return (
             (not sub.events or msg.event in sub.events)
             and self._matches_filter(msg, sub.filter_config)
-            and await self._scope_allowed(conn.api_key, msg)
+            and self._scope_allowed(conn.api_key, msg, grant)
         )
 
     async def authorize_stream_write(
@@ -474,9 +489,25 @@ class GrpcEventBroker:
     ) -> bool:
         conn = self._connections.get(connection_id)
         sub = conn.subscriptions.get(envelope.subscription_id) if conn else None
-        return bool(conn and sub and await self._can_deliver(conn, sub, envelope.event))
+        if sub is None or envelope.ack_id not in sub.pending_ack:
+            return False
+        grant = (
+            await self._topic_grant(conn.api_key, {envelope.topic})
+            if envelope.event.scope == 'TENANT'
+            else None
+        )
+        if (
+            self._connections.get(connection_id) is not conn
+            or conn.subscriptions.get(envelope.subscription_id) is not sub
+            or envelope.ack_id not in sub.pending_ack
+        ):
+            return False
+        if not self._can_deliver(conn, sub, envelope.event, grant):
+            sub.pending_ack.pop(envelope.ack_id, None)
+            return False
+        return True
 
-    async def _dispatch_event(self, topic: str, seq: int, msg: EventMessage) -> None:
+    def _dispatch_event(self, topic: str, seq: int, msg: EventMessage) -> None:
         """Dispatch event to all matching subscriptions."""
         # Get subscribers for this topic and wildcard
         sub_ids = self._topic_subscribers.get(
@@ -502,32 +533,20 @@ class GrpcEventBroker:
                 logger.debug(f"Subscription {sub_id} not in connection {conn_id}")
                 continue
 
-            if not await self._can_deliver(conn, sub, msg):
-                continue
-
-            # Check event name filter
-            if sub.events and msg.event not in sub.events:
-                logger.debug(
-                    f"Event {msg.event} filtered out by event filter for {sub_id}"
-                )
-                continue
-
-            # Check advanced filters
-            if not self._matches_filter(msg, sub.filter_config):
-                logger.debug(f"Event filtered out by advanced filter for {sub_id}")
+            if not self._can_deliver(conn, sub, msg, sub.grant):
                 continue
 
             # Check backpressure
-            await self._check_backpressure(conn, sub)
+            self._check_backpressure(conn, sub, msg)
 
             # Create and queue envelope
-            envelope = self._create_envelope(sub, topic, StoredEvent(seq, msg))
-            try:
-                conn.event_queue.put_nowait(envelope)
-                dispatched_count += 1
-                logger.debug(f"Event dispatched to subscription {sub_id}")
-            except asyncio.QueueFull:
+            if conn.event_queue.full():
                 logger.warning(f"Queue full for subscription {sub_id}, event dropped")
+                continue
+            conn.event_queue.put_nowait(
+                self._create_envelope(sub, topic, StoredEvent(seq, msg))
+            )
+            dispatched_count += 1
 
         if dispatched_count == 0 and len(sub_ids) > 0:
             logger.warning(
@@ -557,26 +576,75 @@ class GrpcEventBroker:
 
         return True
 
-    async def _check_backpressure(
-        self, conn: ConnectionState, sub: SubscriptionState
+    def _check_backpressure(
+        self, conn: ConnectionState, sub: SubscriptionState, event: EventMessage
     ) -> None:
-        """Emit backpressure signal if needed."""
-        in_flight_count = len(sub.pending_ack)
-        if self._max_in_flight == 0:
+        if (
+            self._max_in_flight <= 0
+            or sub.pressure_event is not None
+            or conn.event_queue.full()
+        ):
             return
+        if (
+            len(sub.pending_ack) * 100
+            >= self._max_in_flight * self._backpressure_threshold_pct
+        ):
+            sub.pressure_event = event
+            conn.event_queue.put_nowait(("backpressure", sub))
 
-        in_flight_pct = (in_flight_count / self._max_in_flight) * 100
+    async def stream_backpressure(
+        self, connection_id: str, sub: SubscriptionState
+    ) -> BackpressureSignal | None:
+        conn = self._connections.get(connection_id)
+        event = sub.pressure_event
+        if (
+            not conn
+            or conn.subscriptions.get(sub.subscription_id) is not sub
+            or event is None
+        ):
+            return None
+        sub.pressure_event = None
+        grant = await self._topic_grant(conn.api_key, sub.topics)
+        if (
+            self._connections.get(connection_id) is not conn
+            or conn.subscriptions.get(sub.subscription_id) is not sub
+            or not self._can_deliver(conn, sub, event, grant)
+        ):
+            return None
+        count = sum(
+            self._can_deliver(conn, sub, item.event, grant)
+            for item in sub.pending_ack.values()
+        )
+        percent = count * 100 / self._max_in_flight
+        if percent < self._backpressure_threshold_pct:
+            return None
+        return BackpressureSignal(sub.subscription_id, int(percent * 10), count)
 
-        if in_flight_pct >= self._backpressure_threshold_pct:
-            signal = BackpressureSignal(
-                subscription_id=sub.subscription_id,
-                recommended_delay_ms=int(in_flight_pct * 10),
-                pending_events=in_flight_count,
-            )
-            try:
-                conn.event_queue.put_nowait(("backpressure", signal))
-            except asyncio.QueueFull:
-                pass
+    async def stream_replay_head(
+        self, connection_id: str, subscription_id: str, head: int
+    ) -> int:
+        """Recheck a queued replay confirmation before exposing its watermark."""
+        conn = self._connections.get(connection_id)
+        sub = conn.subscriptions.get(subscription_id) if conn else None
+        if sub is None or not head:
+            return 0
+        grant = await self._topic_grant(conn.api_key, sub.topics)
+        if (
+            self._connections.get(connection_id) is not conn
+            or conn.subscriptions.get(subscription_id) is not sub
+        ):
+            return 0
+        return max(
+            (
+                stored.sequence_num
+                for topic in sub.topics
+                if topic in self._topics
+                for stored in self._topics[topic].events
+                if stored.sequence_num <= head
+                and self._can_deliver(conn, sub, stored.event, grant)
+            ),
+            default=0,
+        )
 
     def _create_envelope(
         self,
@@ -683,23 +751,21 @@ class GrpcEventBroker:
     ) -> tuple:
         """Get events from replay buffer. Returns (events, head, has_more)."""
         async with self._lock:
-            if not await self._topic_allowed(api_key, topic):
-                return [], 0, False
             ts = self._topics.get(topic)
-            if not ts:
-                return [], 0, False
+            snapshot = tuple(ts.events) if ts else ()
 
-            events = []
-            for stored in ts.events:
-                if (
-                    stored.sequence_num > from_seq
-                    and len(events) < max_events
-                    and await self._scope_allowed(api_key, stored.event)
-                ):
-                    events.append(stored)
-
-            has_more = len(events) == max_events
-            return events, ts.next_seq - 1, has_more
+        grant = await self._topic_grant(api_key, {topic})
+        if not self._topic_allowed(api_key, topic, grant):
+            return [], 0, False
+        visible = [
+            stored
+            for stored in snapshot
+            if self._scope_allowed(api_key, stored.event, grant)
+        ]
+        head = visible[-1].sequence_num if visible else 0
+        events = [stored for stored in visible if stored.sequence_num > from_seq]
+        limit = max(max_events, 0)
+        return events[:limit], head, len(events) > limit
 
     async def start(self) -> None:
         """Start background workers."""
@@ -733,12 +799,14 @@ class GrpcEventBroker:
 
                     for sub in conn.subscriptions.values():
                         for ack_id, in_flight in list(sub.pending_ack.items()):
-                            if not await self._can_deliver(conn, sub, in_flight.event):
-                                sub.pending_ack.pop(ack_id)
-                                continue
                             age = now - in_flight.sent_at
 
                             if age > self._ack_timeout_s:
+                                if not self._can_deliver(
+                                    conn, sub, in_flight.event, sub.grant
+                                ):
+                                    sub.pending_ack.pop(ack_id)
+                                    continue
                                 if (
                                     in_flight.delivery_attempt
                                     < self._max_redelivery_attempts

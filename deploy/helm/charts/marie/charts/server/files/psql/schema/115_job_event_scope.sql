@@ -12,16 +12,19 @@ RETURNS boolean LANGUAGE sql IMMUTABLE STRICT AS $$
 $$;
 
 DO $$
+DECLARE historical_uri text;
 BEGIN
     IF NOT EXISTS (SELECT FROM pg_constraint
         WHERE conrelid='{schema}.event_bus_source'::regclass
-          AND conname='event_bus_job_source_owner') THEN
+          AND conname='event_bus_canonical_job_source_owner') THEN
         LOCK TABLE {schema}.event_bus_source IN SHARE ROW EXCLUSIVE MODE;
-        IF EXISTS (SELECT FROM {schema}.event_bus_source WHERE {schema}.is_job_event_source(source)) THEN
-            RAISE EXCEPTION 'A historical event producer already owns a scheduler lifecycle URI'
-                USING ERRCODE='23514', HINT='Inspect event_bus_source WHERE is_job_event_source(source). Resolve the historical identity before enabling scheduler lifecycle publication.';
+        SELECT source INTO historical_uri FROM {schema}.event_bus_source WHERE {schema}.is_job_event_source(source) LIMIT 1;
+        IF FOUND THEN
+            RAISE EXCEPTION 'A historical event producer already owns scheduler lifecycle URI %', historical_uri
+                USING ERRCODE='23514', HINT='Resolve the historical source identity before enabling scheduler lifecycle publication.';
         END IF;
-        ALTER TABLE {schema}.event_bus_source ADD CONSTRAINT event_bus_job_source_owner
+        ALTER TABLE {schema}.event_bus_source DROP CONSTRAINT IF EXISTS event_bus_job_source_owner;
+        ALTER TABLE {schema}.event_bus_source ADD CONSTRAINT event_bus_canonical_job_source_owner
             CHECK (NOT {schema}.is_job_event_source(source) OR
                    (producer_kind='unclassified'
                     AND source='urn:marie:job:' || organization_id::text || ':' || tenant_id::text));
@@ -83,3 +86,17 @@ BEGIN
     PERFORM pg_notify('event_bus','{}');
 END $$;
 REVOKE ALL ON FUNCTION {schema}.event_bus_publish_dag_phase(uuid,text) FROM PUBLIC;
+
+-- Studio resolves these subjects within an authorized tenant, in both hot and archived history.
+CREATE INDEX IF NOT EXISTS event_log_job_subject ON {schema}.event_log
+    (organization_id,tenant_id,(payload->>'subject'),received_at,event_log_id)
+    WHERE bus='default' AND length(payload->>'subject')=36 AND source LIKE 'urn:marie:job:%';
+CREATE INDEX IF NOT EXISTS event_log_workflow_dag ON {schema}.event_log
+    (organization_id,tenant_id,(payload->>'producerdagid'),received_at,event_log_id)
+    WHERE bus='default' AND length(payload->>'producerdagid')=36;
+CREATE INDEX IF NOT EXISTS event_archive_job_subject ON {schema}.event_log_archive
+    (organization_id,tenant_id,(payload->>'subject'),received_at,event_log_id)
+    WHERE bus='default' AND length(payload->>'subject')=36 AND source LIKE 'urn:marie:job:%';
+CREATE INDEX IF NOT EXISTS event_archive_workflow_dag ON {schema}.event_log_archive
+    (organization_id,tenant_id,(payload->>'producerdagid'),received_at,event_log_id)
+    WHERE bus='default' AND length(payload->>'producerdagid')=36;

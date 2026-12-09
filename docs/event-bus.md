@@ -15,7 +15,7 @@ Gateways collect capacity measurements every five seconds. Current values are av
 
 ## Enable the shared deployment
 
-The gateway enables the bus by default. The scheduler applies PostgreSQL migrations through 114. If the gateway connects with a separate trusted publisher role, grant that role EXECUTE on `marie_scheduler.event_bus_publish_platform(jsonb)` along with its usual event-table privileges. To disable the bus explicitly, set `event_bus.enabled: false` in the gateway configuration.
+The gateway enables the bus by default. The scheduler applies PostgreSQL migrations through 115. If the gateway connects with a separate trusted publisher role, grant that role EXECUTE on `marie_scheduler.event_bus_publish_platform(jsonb)` along with its usual event-table privileges. Grant a separate trusted scheduler role EXECUTE on `marie_scheduler.event_bus_publish_dag_phase(uuid,text)` for admitted DAG lifecycle events. To disable the bus explicitly, set `event_bus.enabled: false` in the gateway configuration.
 
 When introducing messaging destinations on an existing installation, stop gateways running the older tenant-only worker before upgrading the scheduler schema and enabling those subscriptions. A worker from revision 111 can claim a tenant messaging delivery on its fabric and record a successful log delivery without sending it. Run the same worker version on all replicas sharing the database.
 
@@ -127,6 +127,8 @@ Run a single maintenance batch in the scheduler database with this query.
 ```sql
 SELECT marie_scheduler.event_bus_archive(now() - interval '7 days', 10000);
 ```
+
+Revision 115 reserves the exact source `urn:marie:job:<organization UUID>:<tenant UUID>` for scheduler lifecycle events. Other job-prefixed sources keep their existing registrations. An upgrade stops and identifies the URI if an earlier producer already reserved that exact identity, so its history can be reconciled before enabling lifecycle events.
 
 On an existing large installation, schema 106 replaces the source B-tree with a hash index and the scheduler installer takes table locks. Rehearse the upgrade against a representative copy and measure the lock window. The migration includes the name of the hash index that can be built concurrently before upgrading.
 

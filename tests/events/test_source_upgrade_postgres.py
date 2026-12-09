@@ -265,7 +265,7 @@ def test_scheduler_job_sources_preserve_legacy_reservations(legacy_database):
     legacy = 'urn:marie:job:inventory'
     canonical = f'urn:marie:job:{ORG}:{TENANT}'
     migration = (
-        (SCHEMA / '114_job_event_scope.sql')
+        (SCHEMA / '115_job_event_scope.sql')
         .read_text()
         .replace('{schema}', 'marie_scheduler')
     )
@@ -276,7 +276,7 @@ def test_scheduler_job_sources_preserve_legacy_reservations(legacy_database):
             '109_event_access.sql',
             '110_event_target_registry.sql',
             '111_event_source_registry.sql',
-            '112_event_scope.sql',
+            '113_event_scope.sql',
         ):
             conn.execute(
                 (SCHEMA / name).read_text().replace('{schema}', 'marie_scheduler')
@@ -301,6 +301,11 @@ def test_scheduler_job_sources_preserve_legacy_reservations(legacy_database):
             (ORG, TENANT, envelope),
         )
         conn.execute(migration)
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(
+                'SELECT marie_scheduler.event_bus_lock_sources(%s,%s,%s::text[],true)',
+                (ORG, TENANT, [canonical]),
+            )
         grant_parameters(
             None, TENANT, uuid4(), None, None, ['events:publish'], [legacy], []
         )
