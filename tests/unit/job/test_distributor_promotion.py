@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from unittest.mock import AsyncMock
 
 from marie.executor.kb.vector_store_executor import (
     DEFAULT_CHUNK_OVERLAP,
@@ -13,9 +13,10 @@ from marie.query_planner.base import QueryPlanRegistry
 from marie.query_planner.kb_indexing_planner import PLAN_ID as KB_INDEXING_PLAN_ID
 from marie.query_planner.kb_indexing_planner import query_planner_kb_indexing
 from marie.scheduler.planner_util import query_plan_work_items
+from marie.sensors.context import SensorEvaluationContext
 from marie.sensors.daemon.worker import build_work_info
-from marie.sensors.definitions.data_sink.base import FileObject
-from marie.sensors.definitions.kb_document_sensor import KB_KEY_RE, KbDocumentSensor
+from marie.sensors.definitions.kb_document_sensor import KbDocumentSensor
+from marie.sensors.types import SensorType
 
 
 async def test_identity_keys_promoted_to_parameters() -> None:
@@ -47,7 +48,8 @@ async def test_identity_keys_promoted_to_parameters() -> None:
 
 async def test_run_params_promoted_to_parameters() -> None:
     """run_params (chunk_size/chunk_overlap/segmentation_mode/multimodal) must
-    reach the top level of `parameters`, not just parameters["payload"]["run_params"]."""
+    reach the top level of `parameters`, not just parameters["payload"]["run_params"].
+    """
     distributor = GatewayJobDistributor()
     metadata = {
         "uri": "s3://b/k",
@@ -82,38 +84,37 @@ async def test_run_params_promoted_to_parameters() -> None:
 
 
 async def test_kb_indexing_job_chunk_params_reach_embed_and_store_parameters() -> None:
-    """End-to-end: KB document sensor binding -> WorkInfo -> DAG nodes via the
-    real kb_indexing planner -> GatewayJobDistributor._build_payload for the
-    EMBED_AND_STORE node. Reproduces the sensor -> scheduler -> distributor
-    path a real KB indexing job takes, without hand-building `parameters`.
-    """
+    """Carry a registered item's chunk settings from sensor admission to embedding."""
     QueryPlanRegistry.register(KB_INDEXING_PLAN_ID, query_planner_kb_indexing)
 
-    key = (
-        "tenants/11111111-1111-4111-8111-111111111111"
-        "/kb-indexes/22222222-2222-4222-8222-222222222222"
-        "/sources/33333333-3333-4333-8333-333333333333/report.pdf"
-    )
-    sensor = KbDocumentSensor(
+    sensor = KbDocumentSensor({"id": "sid", "name": "kb-document-sensor"})
+    pool = AsyncMock()
+    pool.fetch.return_value = [
         {
-            "id": "sid",
-            "name": "kb-document-sensor",
-            "config": {"subtype": "kb_document", "provider": "s3", "prefix": "tenants/"},
+            "tenant_id": "11111111-1111-4111-8111-111111111111",
+            "index_id": "22222222-2222-4222-8222-222222222222",
+            "source_id": "33333333-3333-4333-8333-333333333333",
+            "item_id": "document",
+            "indexing_dag_id": "44444444-4444-4444-8444-444444444444",
+            "owner_type": "kb_document",
+            "owner_id": "document",
+            "uri": "s3://marie/report.pdf",
+            "run_params": {
+                "chunk_size": 512,
+                "chunk_overlap": 64,
+                "segmentation_mode": "character",
+                "multimodal": True,
+            },
         }
+    ]
+    context = SensorEvaluationContext(
+        sensor_id="sid",
+        sensor_name="kb-document-sensor",
+        sensor_type=SensorType.DATA_SINK,
+        resources={"postgres_pool": pool},
     )
-    obj = FileObject(key=key, size=10, last_modified=datetime.now(timezone.utc), etag="x")
-    binding = {
-        "workflow_name": "kb_indexing",
-        "run_params": {
-            "chunk_size": 512,
-            "chunk_overlap": 64,
-            "segmentation_mode": "character",
-            "multimodal": True,
-        },
-    }
-    run_request = sensor._build_run_request(
-        obj, bucket="marie", m=KB_KEY_RE.match(key), binding=binding
-    )
+    result = await sensor.evaluate(context)
+    (run_request,) = result.run_requests
 
     root_work_info = build_work_info(
         run_request,
@@ -138,7 +139,8 @@ async def test_kb_indexing_job_chunk_params_reach_embed_and_store_parameters() -
 
     assert _run_param(parameters, "chunk_size", DEFAULT_CHUNK_SIZE) == 512
     assert _run_param(parameters, "chunk_overlap", DEFAULT_CHUNK_OVERLAP) == 64
-    assert _run_param(parameters, "segmentation_mode", "character") == "character"
+    assert _run_param(parameters, "segmentation_mode", None) == "character"
+    assert _run_param(parameters, "multimodal", False) is True
     # identity fields still flow through unaffected by the run_params fix
     assert parameters["source_id"] == "33333333-3333-4333-8333-333333333333"
     assert parameters["index_name"] == "22222222-2222-4222-8222-222222222222"
