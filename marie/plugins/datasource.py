@@ -81,8 +81,8 @@ async def load_datasource_binding(
         if not user_id:
             raise ValueError('Datasource invocation requires its principal')
         if not await connection.fetchval(
-            '''SELECT EXISTS(SELECT 1 FROM marie_studio.organization_membership m
-               JOIN marie_studio."user" u ON u.id=m.user_id
+            '''SELECT EXISTS(SELECT 1 FROM marie_runtime.organization_membership m
+               JOIN marie_runtime."user" u ON u.id=m.user_id
                WHERE m.user_id=$1 AND m.organization_id=$2 AND m.status='active' AND u.is_active)''',
             UUID(user_id),
             binding['organization_id'],

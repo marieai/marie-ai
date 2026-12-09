@@ -141,7 +141,7 @@ def _grant(row: dict[str, Any] | None) -> EventGrant | None:
 async def resolve_event_grant(
     db: EventAccessDatabase, token: str | None, scope: str | None = None
 ) -> EventGrant | None:
-    """Authenticate an existing Studio bearer and read its current organization event grant."""
+    """Authenticate an API bearer and read its current organization event grant."""
     if not isinstance(token, str) or not _TOKEN.fullmatch(token):
         return None
     return _grant(

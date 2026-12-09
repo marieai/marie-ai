@@ -17,6 +17,7 @@ from marie.query_planner.hitl import (
     hitl_route,
 )
 from tests.events.conftest import SCHEMA
+from tests.events.runtime_identity import INSERT_REVIEW_VOTE, SEED_MEMBER
 
 
 @pytest.fixture(scope="module")
@@ -34,10 +35,9 @@ def review_db(event_database):
             conn.execute(
                 (SCHEMA / name).read_text().replace('{schema}', 'marie_scheduler')
             )
-        # The scheduler migration and terminal cleanup also run before Studio is installed.
-        assert conn.execute(
-            "SELECT to_regclass('marie_studio.hitl_request')"
-        ).fetchone() == (None,)
+        assert conn.execute("SELECT to_regnamespace('marie_studio')").fetchone() == (
+            None,
+        )
         core_job = uuid4()
         conn.execute(
             """INSERT INTO marie_scheduler.job(id,dag_id,name,state,data)
@@ -54,25 +54,6 @@ def review_db(event_database):
             "UPDATE marie_scheduler.job SET state='cancelled' WHERE id=%s", (core_job,)
         )
         conn.execute("DELETE FROM marie_scheduler.job WHERE id=%s", (core_job,))
-        conn.execute(
-            """
-            CREATE SCHEMA marie_studio;
-            CREATE TYPE marie_studio.hitl_request_type AS ENUM ('approval','correction','annotation','review','escalation');
-            CREATE TYPE marie_studio.hitl_request_status AS ENUM ('pending','in_review','completed','auto_approved','timeout','escalated','cancelled');
-            CREATE TYPE marie_studio.hitl_priority AS ENUM ('low','medium','high','critical');
-            CREATE TABLE marie_studio.organization_membership (
-                organization_id uuid, user_id uuid, role text, status text, PRIMARY KEY(organization_id,user_id));
-            CREATE TABLE marie_studio.hitl_request (
-                id uuid PRIMARY KEY, job_id uuid, dag_id uuid, node_task_id text, request_type marie_studio.hitl_request_type,
-                status marie_studio.hitl_request_status, priority marie_studio.hitl_priority, assigned_user_ids uuid[], assigned_roles text[], require_all_approval boolean,
-                title text, description text, context_data jsonb, request_payload jsonb, approval_options jsonb,
-                default_option text, ui_config jsonb, timeout_at timestamptz, timeout_strategy text, escalate_user_ids uuid[],
-                auto_approved boolean DEFAULT false, responded_by uuid, response_data jsonb, responded_at timestamptz, updated_at timestamptz);
-            CREATE TABLE marie_studio.hitl_response (
-                id bigserial PRIMARY KEY, request_id uuid REFERENCES marie_studio.hitl_request(id), user_id uuid, decision text, corrected_data jsonb,
-                selected_options text[] DEFAULT '{}', created_at timestamptz DEFAULT now());
-        """
-        )
     yield dsn, org
 
 
@@ -134,10 +115,11 @@ def schedule(conn, org, definition):
         "foreign_responder",
         "changed_summary",
         "revoked",
+        "inactive_user",
         "stale",
     ],
 )
-async def test_studio_response_unlocks_only_authenticated_current_job(
+async def test_review_response_unlocks_only_authenticated_current_job(
     review_db, action
 ):
     dsn, org = review_db
@@ -183,8 +165,8 @@ async def test_studio_response_unlocks_only_authenticated_current_job(
 
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute(
-            "INSERT INTO marie_studio.organization_membership VALUES (%s,%s,'member','active')",
-            (org, reviewer),
+            SEED_MEMBER,
+            (org, reviewer, 'member'),
         )
         args = schedule(conn, org, definition)
         attempts = [
@@ -194,7 +176,7 @@ async def test_studio_response_unlocks_only_authenticated_current_job(
         try:
             for _ in range(100):
                 row = conn.execute(
-                    "SELECT id,context_data FROM marie_studio.hitl_request WHERE job_id=%s",
+                    "SELECT id,context_data FROM marie_runtime.hitl_request WHERE job_id=%s",
                     (args['job_id'],),
                 ).fetchone()
                 if row or any(t.done() for t in attempts):
@@ -205,7 +187,7 @@ async def test_studio_response_unlocks_only_authenticated_current_job(
             review_id, context = row
             assert context['organization_id'] == str(org)
             assert conn.execute(
-                "SELECT count(*) FROM marie_studio.hitl_request WHERE job_id=%s",
+                "SELECT count(*) FROM marie_runtime.hitl_request WHERE job_id=%s",
                 (args['job_id'],),
             ).fetchone() == (1,)
             responder = uuid4() if action == 'foreign_responder' else reviewer
@@ -227,7 +209,12 @@ async def test_studio_response_unlocks_only_authenticated_current_job(
             async with await psycopg.AsyncConnection.connect(dsn) as studio:
                 if action == 'revoked':
                     await studio.execute(
-                        "UPDATE marie_studio.organization_membership SET status='disabled' WHERE user_id=%s",
+                        "UPDATE marie_runtime.organization_membership SET status='suspended' WHERE user_id=%s",
+                        (reviewer,),
+                    )
+                if action == 'inactive_user':
+                    await studio.execute(
+                        'UPDATE marie_runtime."user" SET is_active=false WHERE id=%s',
                         (reviewer,),
                     )
                 if action == 'stale':
@@ -236,17 +223,18 @@ async def test_studio_response_unlocks_only_authenticated_current_job(
                         (args['job_id'],),
                     )
                 await studio.execute(
-                    "INSERT INTO marie_studio.hitl_response(request_id,user_id,decision,corrected_data,selected_options) VALUES(%s,%s,%s,%s,%s)",
+                    "INSERT INTO marie_runtime.hitl_response(request_id,user_id,decision,corrected_data,selected_options,user_name,user_email,response_type) VALUES(%s,%s,%s,%s,%s,'Test reviewer','reviewer@example.invalid',%s)",
                     (
                         review_id,
                         responder,
                         decision,
                         Jsonb(corrected) if corrected else None,
                         options,
+                        'decision' if decision else 'correction',
                     ),
                 )
                 await studio.execute(
-                    "UPDATE marie_studio.hitl_request SET status='completed',responded_by=%s,response_data=%s,responded_at=now() WHERE id=%s",
+                    "UPDATE marie_runtime.hitl_request SET status='completed',responded_by=%s,response_data=%s,responded_at=now() WHERE id=%s",
                     (responder, Jsonb(response), review_id),
                 )
             results = await asyncio.gather(*attempts, return_exceptions=True)
@@ -300,8 +288,12 @@ async def test_no_request_created_from_untrusted_dispatch_data(review_db, invali
     with psycopg.connect(dsn, autocommit=True) as conn:
         try:
             conn.execute(
-                "INSERT INTO marie_studio.organization_membership VALUES (%s,%s,'member','active')",
-                (uuid4() if invalid == 'assignee' else org, reviewer),
+                SEED_MEMBER,
+                (
+                    foreign_organization(conn) if invalid == 'assignee' else org,
+                    reviewer,
+                    'member',
+                ),
             )
             args = schedule(conn, org, definition)
             # Application parameters cannot replace server admission or planner policy.
@@ -338,7 +330,7 @@ async def test_no_request_created_from_untrusted_dispatch_data(review_db, invali
             with pytest.raises(PermissionError):
                 await executor.approval(DocList[TextDoc](), parameters=args)
             assert not conn.execute(
-                "SELECT id FROM marie_studio.hitl_request WHERE job_id=%s",
+                "SELECT id FROM marie_runtime.hitl_request WHERE job_id=%s",
                 (args['job_id'],),
             ).fetchone()
         finally:
@@ -346,27 +338,35 @@ async def test_no_request_created_from_untrusted_dispatch_data(review_db, invali
 
 
 @pytest.mark.asyncio
-async def test_retry_inherits_studio_review_and_deadline(review_db):
+async def test_retry_inherits_runtime_review_and_deadline(review_db, monkeypatch):
     dsn, org = review_db
     reviewer = uuid4()
     definition = HitlApprovalQueryDefinition(
         title='Review', assigned_to={'user_ids': [str(reviewer)]}
     )
-    executor = HitlApprovalExecutor(
-        db_config=worker_database(dsn),
-        max_poll_attempts=1,
-    )
+    cfg = worker_database(dsn)
+    monkeypatch.delenv('DATABASE_URL', raising=False)
+    monkeypatch.setenv('MARIE_STUDIO_DB_HOST', 'old-studio.invalid')
+    for variable, field in (
+        ('DATABASE_HOST', 'host'),
+        ('DATABASE_PORT', 'port'),
+        ('DATABASE_NAME', 'database'),
+        ('DATABASE_USER', 'user'),
+        ('DATABASE_PASSWORD', 'password'),
+    ):
+        monkeypatch.setenv(variable, str(cfg[field]))
+    executor = HitlApprovalExecutor(max_poll_attempts=1)
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute(
-            "INSERT INTO marie_studio.organization_membership VALUES(%s,%s,'admin','active')",
-            (org, reviewer),
+            SEED_MEMBER,
+            (org, reviewer, 'admin'),
         )
         args = schedule(conn, org, definition)
         try:
             with pytest.raises(TimeoutError, match='pending'):
                 await executor.approval(DocList[TextDoc](), parameters=args)
             review, deadline = conn.execute(
-                "SELECT id,timeout_at FROM marie_studio.hitl_request WHERE job_id=%s",
+                "SELECT id,timeout_at FROM marie_runtime.hitl_request WHERE job_id=%s",
                 (args['job_id'],),
             ).fetchone()
             next_attempt = uuid4()
@@ -390,17 +390,17 @@ async def test_retry_inherits_studio_review_and_deadline(review_db):
             with pytest.raises(TimeoutError, match='pending'):
                 await executor.approval(DocList[TextDoc](), parameters=args)
             assert conn.execute(
-                "SELECT id,timeout_at FROM marie_studio.hitl_request WHERE job_id=%s",
+                "SELECT id,timeout_at FROM marie_runtime.hitl_request WHERE job_id=%s",
                 (args['job_id'],),
             ).fetchall() == [(review, deadline)]
             conn.execute(
-                "UPDATE marie_studio.hitl_request SET timeout_at=now() WHERE id=%s",
+                "UPDATE marie_runtime.hitl_request SET timeout_at=now() WHERE id=%s",
                 (review,),
             )
             with pytest.raises(TimeoutError, match='expired'):
                 await executor.approval(DocList[TextDoc](), parameters=args)
             assert conn.execute(
-                "SELECT status FROM marie_studio.hitl_request WHERE id=%s", (review,)
+                "SELECT status FROM marie_runtime.hitl_request WHERE id=%s", (review,)
             ).fetchone() == ('timeout',)
         finally:
             await executor.aclose()
@@ -431,8 +431,8 @@ async def test_review_projects_only_declared_input_from_completed_scoped_parent(
     with psycopg.connect(dsn, autocommit=True) as conn:
         try:
             conn.execute(
-                "INSERT INTO marie_studio.organization_membership VALUES(%s,%s,'member','active')",
-                (org, reviewer),
+                SEED_MEMBER,
+                (org, reviewer, 'member'),
             )
             args = schedule(conn, org, definition)
             parent = uuid4()
@@ -462,14 +462,14 @@ async def test_review_projects_only_declared_input_from_completed_scoped_parent(
                 with pytest.raises(ValueError, match='projection'):
                     await route(DocList[TextDoc](), parameters=args)
                 assert not conn.execute(
-                    "SELECT id FROM marie_studio.hitl_request WHERE job_id=%s",
+                    "SELECT id FROM marie_runtime.hitl_request WHERE job_id=%s",
                     (args['job_id'],),
                 ).fetchone()
                 return
             with pytest.raises(TimeoutError, match='pending'):
                 await route(DocList[TextDoc](), parameters=args)
             context, policy = conn.execute(
-                "SELECT context_data,request_payload FROM marie_studio.hitl_request WHERE job_id=%s",
+                "SELECT context_data,request_payload FROM marie_runtime.hitl_request WHERE job_id=%s",
                 (args['job_id'],),
             ).fetchone()
             assert (context['original'] if kind == 'correction' else context['input'])[
@@ -516,20 +516,20 @@ async def test_operator_lifecycle_is_scoped_to_ordinary_review_generation(
     with psycopg.connect(dsn, autocommit=True) as conn:
         try:
             conn.execute(
-                "INSERT INTO marie_studio.organization_membership VALUES(%s,%s,'member','active')",
-                (org, reviewer),
+                SEED_MEMBER,
+                (org, reviewer, 'member'),
             )
             args = schedule(conn, org, definition)
             with pytest.raises(TimeoutError, match='pending'):
                 await worker.approval(DocList[TextDoc](), parameters=args)
             (old,) = conn.execute(
-                "SELECT id FROM marie_studio.hitl_request WHERE job_id=%s",
+                "SELECT id FROM marie_runtime.hitl_request WHERE job_id=%s",
                 (args['job_id'],),
             ).fetchone()
             event = uuid4()
             conn.execute(
-                """INSERT INTO marie_studio.hitl_request(id,job_id,dag_id,node_task_id,request_type,status,context_data,request_payload)
-                VALUES(%s,%s,%s,%s,'approval','pending',%s,'{}')""",
+                """INSERT INTO marie_runtime.hitl_request(id,job_id,dag_id,node_task_id,request_type,status,context_data,request_payload,title,assigned_user_ids,assigned_roles,escalate_user_ids)
+                VALUES(%s,%s,%s,%s,'approval','pending',%s,'{}','Event review','{}','{}','{}')""",
                 (
                     event,
                     args['job_id'],
@@ -540,11 +540,11 @@ async def test_operator_lifecycle_is_scoped_to_ordinary_review_generation(
             )
             if terminal == 'approved-reset':
                 conn.execute(
-                    "INSERT INTO marie_studio.hitl_response(request_id,user_id,decision) VALUES(%s,%s,'approve')",
-                    (old, reviewer),
+                    INSERT_REVIEW_VOTE,
+                    (old, reviewer, 'approve'),
                 )
                 conn.execute(
-                    """UPDATE marie_studio.hitl_request SET status='completed',responded_by=%s,response_data='{"decision":"approve","selected_options":[]}',responded_at=now()
+                    """UPDATE marie_runtime.hitl_request SET status='completed',responded_by=%s,response_data='{"decision":"approve","selected_options":[]}',responded_at=now()
                               WHERE id=%s""",
                     (reviewer, old),
                 )
@@ -571,12 +571,12 @@ async def test_operator_lifecycle_is_scoped_to_ordinary_review_generation(
                     (terminal, args['job_id']),
                 )
             assert conn.execute(
-                "SELECT status FROM marie_studio.hitl_request WHERE id=%s", (old,)
+                "SELECT status FROM marie_runtime.hitl_request WHERE id=%s", (old,)
             ).fetchone() == (
                 ('completed' if terminal == 'approved-reset' else 'cancelled'),
             )
             assert conn.execute(
-                "SELECT status FROM marie_studio.hitl_request WHERE id=%s", (event,)
+                "SELECT status FROM marie_runtime.hitl_request WHERE id=%s", (event,)
             ).fetchone() == ('pending',)
             if terminal in ('reset', 'legacy-reset', 'approved-reset'):
                 new_attempt = uuid4()
@@ -593,13 +593,13 @@ async def test_operator_lifecycle_is_scoped_to_ordinary_review_generation(
                 with pytest.raises(TimeoutError, match='pending'):
                     await worker.approval(DocList[TextDoc](), parameters=args)
                 (new,) = conn.execute(
-                    "SELECT id FROM marie_studio.hitl_request WHERE job_id=%s AND id NOT IN(%s,%s)",
+                    "SELECT id FROM marie_runtime.hitl_request WHERE job_id=%s AND id NOT IN(%s,%s)",
                     (args['job_id'], old, event),
                 ).fetchone()
                 assert new != old
                 if terminal == 'approved-reset':
                     assert conn.execute(
-                        "SELECT decision FROM marie_studio.hitl_response WHERE request_id=%s",
+                        "SELECT decision FROM marie_runtime.hitl_response WHERE request_id=%s",
                         (old,),
                     ).fetchall() == [('approve',)]
         finally:

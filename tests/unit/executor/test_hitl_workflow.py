@@ -1,10 +1,11 @@
+import os
 from uuid import uuid4
 
 import pytest
 from docarray import DocList
 from docarray.documents import TextDoc
 
-from marie.executor.hitl import HitlRouterExecutor
+from marie.executor.hitl import HitlApprovalExecutor, HitlRouterExecutor
 from marie.query_planner.base import Query, QueryPlan
 from marie.query_planner.hitl import (
     HitlApprovalQueryDefinition,
@@ -14,6 +15,15 @@ from marie.query_planner.hitl import (
 from marie.query_planner.mapper import JobMetadata
 from marie.scheduler.models import WorkInfo
 from marie.scheduler.planner_util import query_plan_work_items
+
+
+def test_legacy_only_worker_requires_scheduler_connection(monkeypatch):
+    for name in tuple(os.environ):
+        if name.startswith(('DATABASE_', 'POSTGRES_')):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv('MARIE_STUDIO_DB_HOST', 'old-studio.invalid')
+    with pytest.raises(ValueError, match='DATABASE_URL or db_config'):
+        HitlApprovalExecutor()
 
 
 @pytest.mark.parametrize(

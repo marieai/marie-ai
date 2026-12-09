@@ -28,8 +28,9 @@ from marie.executor.agent import AgentExecutor
 from marie.job.common import JobInfo, JobStatus
 from marie.job.gateway_job_distributor import GatewayJobDistributor
 from marie.serve.runtimes.worker.request_handling import WorkerRequestHandler
-from tests.events.conftest import ORG, SCHEMA
+from tests.events.conftest import ORG
 from tests.events.conftest import event_database as event_database
+from tests.events.runtime_identity import INSERT_REVIEW_VOTE, SEED_MEMBER
 from tests.events.test_targets_postgres import runtime as runtime
 from tests.integration.plugins.test_agent_executor_embedded import (
     DAEMON_DIR,
@@ -146,25 +147,10 @@ async def test_invoice_requires_final_approval_of_the_producing_revision(
     router = EventRouter(pool, dispatch)
     owner = {'organization_id': str(ORG)}
     await pool.execute(
-        """
-        CREATE SCHEMA IF NOT EXISTS marie_studio;
-        CREATE TABLE IF NOT EXISTS marie_studio.organization_membership(user_id uuid,organization_id uuid,status text,PRIMARY KEY(organization_id,user_id));
-        CREATE TABLE marie_studio.hitl_response(id bigserial PRIMARY KEY,request_id uuid,user_id uuid,decision text);
-        CREATE TABLE marie_studio.hitl_request(id uuid PRIMARY KEY,job_id uuid,dag_id uuid,node_task_id text,
-          request_type text,status text,priority text,title text,assigned_user_ids uuid[],assigned_roles text[],escalate_user_ids uuid[],
-          context_data jsonb,request_payload jsonb,updated_at timestamptz,response_data jsonb,responded_by uuid);
-    """
-    )
-    await pool.execute(
-        (SCHEMA / '108_event_review_completion.sql')
-        .read_text()
-        .replace('{schema}', 'marie_scheduler')
-    )
-    await pool.execute('SELECT marie_scheduler.install_event_review_completion()')
-    await pool.execute(
-        "INSERT INTO marie_studio.organization_membership VALUES (%s,%s,'active')",
-        member,
+        SEED_MEMBER,
         ORG,
+        member,
+        'member',
     )
     for name, spec in registrations['targets'].items():
         await dispatch.provision(name, spec, organization_id=ORG)
@@ -192,7 +178,7 @@ async def test_invoice_requires_final_approval_of_the_producing_revision(
             await emit(
                 conn,
                 organization_id=ORG,
-                    source=registrations['publisher']['source'],
+                source=registrations['publisher']['source'],
                 type='example.invoice.submitted.v1',
                 id=str(uuid4()),
                 data=invoice,
@@ -214,25 +200,25 @@ async def test_invoice_requires_final_approval_of_the_producing_revision(
         await router.deliver(row)
         review = UUID(str(row['id']))
         (snapshot,) = await pool.fetchrow(
-            'SELECT request_payload FROM marie_studio.hitl_request WHERE id=%s', review
+            'SELECT request_payload FROM marie_runtime.hitl_request WHERE id=%s', review
         )
         assert snapshot == {**proposed, 'dag_id': str(dag), 'job_id': str(job)}
         assert await pool.fetchval(count_publications) == 0
         assert await router.claim() is None
         await pool.execute(
-            "UPDATE marie_studio.hitl_request SET status='in_review',response_data=%s,responded_by=%s WHERE id=%s",
+            "UPDATE marie_runtime.hitl_request SET status='in_review',response_data=%s,responded_by=%s WHERE id=%s",
             Jsonb({'decision': decision}),
             member,
             review,
         )
         await pool.execute(
-            "INSERT INTO marie_studio.hitl_response(request_id,user_id,decision) VALUES (%s,%s,%s)",
+            INSERT_REVIEW_VOTE,
             review,
             member,
             decision,
         )
         await pool.execute(
-            "UPDATE marie_studio.hitl_request SET status='completed' WHERE id=%s",
+            "UPDATE marie_runtime.hitl_request SET status='completed' WHERE id=%s",
             review,
         )
         await match_pending_events(router)

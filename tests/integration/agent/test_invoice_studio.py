@@ -1,13 +1,11 @@
-"""Opt-in cross-service qualification using Studio's schema and signed HTTP vote."""
+"""Opt-in cross-service qualification using the runtime schema and Studio's signed HTTP vote."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import os
-import re
 import signal
-import subprocess
 from pathlib import Path
 from uuid import uuid4
 
@@ -27,9 +25,9 @@ from marie.events.gateway import register_event_routes
 from marie.events.manage_access import set_grant
 from marie.events.routing import EventRouter
 from marie.events.webhook_sources import provision_source
-from tests.events.conftest import ORG, SCHEMA
+from tests.events.conftest import ORG
 from tests.events.conftest import event_database as event_database
-from tests.events.studio_identity import install_studio_identity, seed_studio_key
+from tests.events.runtime_identity import seed_runtime_key
 from tests.events.test_targets_postgres import runtime as runtime
 from tests.integration.agent.test_invoice_approval import (
     execute_job,
@@ -64,37 +62,9 @@ async def test_cloud_events_invoice_uses_studio_http_decision(
         'DATABASE_URL': database_url,
         'DOTENV_CONFIG_PATH': '/dev/null',
     }
-    ddl = subprocess.run(
-        [
-            'pnpm',
-            'exec',
-            'prisma',
-            'migrate',
-            'diff',
-            '--from-empty',
-            '--to-schema',
-            'prisma/schema.prisma',
-            '--script',
-        ],
-        cwd=studio_checkout / 'packages/@marie/db',
-        env=environment,
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    ).stdout
-    statements = re.findall(
-        r'CREATE (?:TYPE|TABLE) "marie_studio"\."(?:hitl_(?:request_status|request_type|priority|request|response|notification)|organization_membership(?:_role|_status)?)" [\s\S]*?;',
-        ddl,
-    )
-    assert len(statements) == 9, 'Studio HITL schema changed; inspect the generated DDL'
     source = f'urn:marie:organization:{ORG}:invoice-submitted'
     with psycopg.connect(dsn) as conn:
-        conn.execute('CREATE SCHEMA IF NOT EXISTS marie_studio')
-        for statement in statements:
-            conn.execute(statement)
-        install_studio_identity(conn)
-        token, key_id, reviewer = seed_studio_key(conn, ORG)
+        token, key_id, reviewer = seed_runtime_key(conn, ORG)
         set_grant(
             conn,
             uuid4(),
@@ -103,12 +73,6 @@ async def test_cloud_events_invoice_uses_studio_http_decision(
             scopes=['events:publish', 'events:read', 'events:rules:write'],
             sources=[source],
         )
-    await pool.execute(
-        (SCHEMA / '108_event_review_completion.sql')
-        .read_text()
-        .replace('{schema}', 'marie_scheduler')
-    )
-    await pool.execute('SELECT marie_scheduler.install_event_review_completion()')
     registrations = manifest(ORG, reviewer, 'checks', 'test')
     for name, spec in registrations['targets'].items():
         await dispatch.provision(name, spec, organization_id=ORG)
@@ -174,7 +138,7 @@ async def test_cloud_events_invoice_uses_studio_http_decision(
                     attempt, proposed = await execute_job(pool, job, dag, producer)
                 assert await finish(scheduler.repository, job, dag, attempt, proposed)
                 review, snapshot = await wait_for(
-                    "SELECT r.id,r.request_payload FROM marie_studio.hitl_request r JOIN marie_scheduler.event_delivery d ON d.id=r.id WHERE r.job_id=%s AND d.status='succeeded'",
+                    "SELECT r.id,r.request_payload FROM marie_runtime.hitl_request r JOIN marie_scheduler.event_delivery d ON d.id=r.id WHERE r.job_id=%s AND d.status='succeeded'",
                     job,
                 )
                 assert snapshot['note'] == 'Invoice INV-17 totals USD 119.25.'
@@ -187,7 +151,7 @@ async def test_cloud_events_invoice_uses_studio_http_decision(
                 )
                 assert (
                     await pool.fetchval(
-                        'SELECT count(*) FROM marie_studio.hitl_request WHERE job_id=%s',
+                        'SELECT count(*) FROM marie_runtime.hitl_request WHERE job_id=%s',
                         job,
                     )
                     == 1

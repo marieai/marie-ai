@@ -16,25 +16,24 @@ from marie.events.gateway import register_event_routes
 from marie.events.manage_access import bind_key, revoke_grant, set_grant
 from marie.events.webhook_sources import provision_source
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
-from tests.events.studio_identity import install_studio_identity, seed_studio_key
+from tests.events.runtime_identity import seed_runtime_key
 
 
 async def test_studio_manages_organization_grants(event_database, monkeypatch):
     dsn, org = event_database
     org_b, foreign_principal = uuid4(), uuid4()
     with psycopg.connect(dsn) as conn:
-        install_studio_identity(conn)
-        token, key, actor = seed_studio_key(conn, org)
+        token, key, actor = seed_runtime_key(conn, org)
         conn.execute(
-            "UPDATE marie_studio.api_key SET name='Extraction service' WHERE id=%s",
+            "UPDATE marie_runtime.api_key SET name='Extraction service' WHERE id=%s",
             (key,),
         )
-        replacement_token, replacement, _ = seed_studio_key(conn, org, user_id=actor)
+        replacement_token, replacement, _ = seed_runtime_key(conn, org, user_id=actor)
         conn.execute(
             "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES (%s,'Other','other',%s)",
             (org_b, uuid4()),
         )
-        _, foreign, _ = seed_studio_key(conn, org_b)
+        _, foreign, _ = seed_runtime_key(conn, org_b)
         set_grant(conn, foreign_principal, foreign, org_b, scopes=['events:read'])
     monkeypatch.setattr(APIKeyManager, '_keys', {})
     service = KeyGenerator.generate_key('mas_')
@@ -43,8 +42,8 @@ async def test_studio_manages_organization_grants(event_database, monkeypatch):
     )
     headers = {
         'Authorization': 'Bearer ' + service,
-        'X-Marie-Studio-Organization': str(org),
-        'X-Marie-Studio-User': str(actor),
+        'X-Marie-Organization-ID': str(org),
+        'X-Marie-Actor-ID': str(actor),
     }
     pool = AsyncPostgresConnectionPool()
     settings = conninfo_to_dict(dsn)
@@ -74,7 +73,7 @@ async def test_studio_manages_organization_grants(event_database, monkeypatch):
             assert (await client.get('access', headers=headers)).status_code == 403
             with psycopg.connect(dsn) as conn:
                 conn.execute(
-                    "UPDATE marie_studio.organization_membership SET role='owner' WHERE organization_id=%s AND user_id=%s",
+                    "UPDATE marie_runtime.organization_membership SET role='owner' WHERE organization_id=%s AND user_id=%s",
                     (org, actor),
                 )
             inventory = (await client.get('access', headers=headers)).json()
@@ -217,7 +216,7 @@ async def test_studio_manages_organization_grants(event_database, monkeypatch):
 
             with psycopg.connect(dsn) as conn:
                 bind_key(conn, principal, replacement)
-                _, supervisor, _ = seed_studio_key(conn, org)
+                _, supervisor, _ = seed_runtime_key(conn, org)
                 set_grant(
                     conn,
                     uuid4(),

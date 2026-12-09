@@ -29,7 +29,7 @@ from marie.events.manage_access import set_grant
 from marie.serve.discovery.etcd_client import EtcdClient
 from marie.state.semaphore_store import SemaphoreStore
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
-from tests.events.studio_identity import install_studio_identity, seed_studio_key
+from tests.events.runtime_identity import seed_runtime_key
 from tests.integration.scheduler._gateway_suspension_ha_worker import run_gateway
 from tests.integration.scheduler._queue_consumer_harness import owned_database
 
@@ -102,14 +102,13 @@ def seed_credentials(config):
         dbname=config['database'],
         user=config['username'],
     ) as conn:
-        install_studio_identity(conn)
         for _ in range(2):
             org = uuid4()
             conn.execute(
                 "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES(%s,'HA qualification',%s,%s)",
                 (org, str(org), uuid4()),
             )
-            token, key, _ = seed_studio_key(conn, org)
+            token, key, _ = seed_runtime_key(conn, org)
             set_grant(
                 conn,
                 uuid4(),

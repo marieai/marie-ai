@@ -1,5 +1,3 @@
--- Studio remains the issuer and revocation authority for both mas_ and mau_ keys.
--- Only the event-specific delegation lives in the shared runtime registry.
 CREATE TABLE IF NOT EXISTS marie_runtime.event_access_grant (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     organization_id uuid NOT NULL REFERENCES marie_runtime.organization(id) ON DELETE CASCADE,
@@ -14,7 +12,7 @@ CREATE TABLE IF NOT EXISTS marie_runtime.event_access_grant (
 );
 CREATE INDEX IF NOT EXISTS event_access_organization ON marie_runtime.event_access_grant(organization_id);
 
--- Identity is a Studio key UUID, never the bearer or a copy of its secret.
+-- Identity is a runtime key UUID, never the bearer or a copy of its secret.
 -- Several live keys can point to the same grant during rotation.
 CREATE TABLE IF NOT EXISTS marie_runtime.event_credential_binding (
     api_key_id uuid PRIMARY KEY,
@@ -34,17 +32,11 @@ CREATE INDEX IF NOT EXISTS event_access_source_origin ON marie_runtime.event_acc
     WHERE origin IS NOT NULL;
 CREATE INDEX IF NOT EXISTS event_access_source_uri ON marie_runtime.event_access_source(source);
 
--- The shared scheduler can boot before Studio is installed. Fail closed until
--- the current credential, user and organization membership are readable.
 CREATE OR REPLACE FUNCTION marie_runtime.event_access_for_key(p_key uuid, p_scope text)
 RETURNS jsonb LANGUAGE plpgsql STABLE AS $$
 DECLARE
     authority jsonb;
 BEGIN
-    IF p_key IS NULL OR to_regclass('marie_studio.api_key') IS NULL
-       OR to_regclass('marie_studio."user"') IS NULL OR to_regclass('marie_studio.organization_membership') IS NULL THEN
-        RETURN NULL;
-    END IF;
     SELECT jsonb_build_object(
         'principal_id',g.id,'credential_id',k.id,'user_id',u.id,'organization_id',g.organization_id,
         'scopes',g.scopes,
@@ -53,11 +45,11 @@ BEGIN
         'source_subtrees',coalesce((SELECT jsonb_agg(s.source) FROM marie_runtime.event_access_source s
                                   WHERE s.grant_id=g.id AND s.subtree),'[]'::jsonb)
     ) INTO authority
-    FROM marie_studio.api_key k
+    FROM marie_runtime.api_key k
     JOIN marie_runtime.event_credential_binding b ON b.api_key_id=k.id
     JOIN marie_runtime.event_access_grant g ON g.id=b.grant_id AND g.user_id=k.user_id AND g.organization_id=k.organization_id
-    JOIN marie_studio."user" u ON u.id=k.user_id
-    JOIN marie_studio.organization_membership m ON m.user_id=u.id AND m.organization_id=g.organization_id
+    JOIN marie_runtime."user" u ON u.id=k.user_id
+    JOIN marie_runtime.organization_membership m ON m.user_id=u.id AND m.organization_id=g.organization_id
     WHERE k.id=p_key AND k.enabled AND k.key_type IN ('mas','mau') AND u.is_active AND m.status='active'
         AND g.enabled AND (p_scope IS NULL OR p_scope=ANY(g.scopes));
     RETURN authority;
@@ -68,13 +60,12 @@ RETURNS jsonb LANGUAGE plpgsql STABLE AS $$
 DECLARE
     key_id uuid;
 BEGIN
-    IF to_regclass('marie_studio.api_key') IS NULL THEN RETURN NULL; END IF;
-    SELECT k.id INTO key_id FROM marie_studio.api_key k WHERE k.key_hash=p_hash AND k.enabled;
+    SELECT k.id INTO key_id FROM marie_runtime.api_key k WHERE k.key_hash=p_hash AND k.enabled;
     RETURN marie_runtime.event_access_for_key(key_id,p_scope);
 END $$;
 
 -- The trusted operator selects a principal for provisioning and rotation.
--- The organization API derives the principal from the Studio key's existing binding.
+-- The organization API derives the principal from the API key's existing binding.
 CREATE OR REPLACE FUNCTION marie_runtime.put_event_access_grant(
     p_org uuid, p_key uuid, p_principal uuid,
     p_scopes text[], p_sources jsonb
@@ -92,14 +83,14 @@ BEGIN
         RAISE EXCEPTION 'Event source namespace is reserved' USING ERRCODE='42501';
     END IF;
     SELECT k.user_id INTO owner_user
-    FROM marie_studio.api_key k
-    JOIN marie_studio."user" u ON u.id=k.user_id AND u.is_active
-    JOIN marie_studio.organization_membership m ON m.user_id=k.user_id
+    FROM marie_runtime.api_key k
+    JOIN marie_runtime."user" u ON u.id=k.user_id AND u.is_active
+    JOIN marie_runtime.organization_membership m ON m.user_id=k.user_id
         AND m.organization_id=k.organization_id AND m.status='active'
     WHERE k.organization_id=p_org
       AND k.id=p_key AND k.enabled AND k.key_type IN ('mau','mas');
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'Studio key unavailable for this organization' USING ERRCODE='P0404';
+        RAISE EXCEPTION 'API key unavailable for this organization' USING ERRCODE='P0404';
     END IF;
 
     -- Administration is infrequent. Serialize grants to prevent phantom
@@ -220,7 +211,7 @@ BEGIN
         RAISE EXCEPTION 'Key is already bound to another event principal' USING ERRCODE='P0409';
     END IF;
     IF marie_runtime.event_access_for_key(p_key,NULL) IS NULL THEN
-        RAISE EXCEPTION 'Studio key or user is inactive or outside the organization grant'
+        RAISE EXCEPTION 'API key or user is inactive or outside the organization grant'
             USING ERRCODE='P0409';
     END IF;
     RETURN principal;

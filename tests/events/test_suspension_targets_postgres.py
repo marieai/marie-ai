@@ -16,6 +16,7 @@ from marie.events.target_registry import validate_registration
 from marie.events.targets import SchedulerTargetDispatcher, TargetRejected
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 from tests.events.conftest import SCHEMA
+from tests.events.runtime_identity import INSERT_REVIEW_VOTE, SEED_MEMBER
 
 
 @pytest.fixture(scope='module')
@@ -34,19 +35,6 @@ def suspension_database(event_database):
             conn.execute(
                 (SCHEMA / name).read_text().replace('{schema}', 'marie_scheduler')
             )
-        conn.execute(
-            '''CREATE SCHEMA marie_studio;
-            CREATE TABLE marie_studio.organization_membership(
-                user_id uuid,organization_id uuid,status text,PRIMARY KEY(organization_id,user_id));
-            CREATE TABLE marie_studio.hitl_response(
-                id bigserial PRIMARY KEY,request_id uuid,user_id uuid,decision text);
-            CREATE TABLE marie_studio.hitl_request(
-                id uuid PRIMARY KEY,job_id uuid,dag_id uuid,node_task_id text,
-                request_type text,status text,priority text,title text,assigned_user_ids uuid[],
-                assigned_roles text[],escalate_user_ids uuid[],context_data jsonb,request_payload jsonb,
-                updated_at timestamptz,response_data jsonb,responded_by uuid);
-            SELECT marie_scheduler.install_event_review_completion();'''
-        )
         conn.execute(
             (SCHEMA / '120_suspended_review_completion.sql')
             .read_text()
@@ -157,9 +145,10 @@ async def seed_wait(pool, scope, *, reason='human_approval'):
         'UPDATE marie_scheduler.job SET current_suspension_id=%s WHERE id=%s', wait, job
     )
     await pool.execute(
-        "INSERT INTO marie_studio.organization_membership VALUES(%s,%s,'active')",
-        member,
+        SEED_MEMBER,
         scope['organization_id'],
+        member,
+        'member',
     )
     data = {
         **proposal,
@@ -241,7 +230,7 @@ async def test_review_accepts_only_current_persisted_suspended_proposal(runtime)
     assert receipt['review_id'] == str(row['id'])
     assert (
         await pool.fetchval(
-            'SELECT request_payload FROM marie_studio.hitl_request WHERE id=%s',
+            'SELECT request_payload FROM marie_runtime.hitl_request WHERE id=%s',
             row['id'],
         )
         == data
@@ -284,12 +273,13 @@ async def test_review_completion_does_not_wait_on_another_delivery_read_gate(run
         async def vote() -> None:
             async with pool.acquire() as voter, voter.transaction():
                 await voter.execute(
-                    "INSERT INTO marie_studio.hitl_response(request_id,user_id,decision) VALUES(%s,%s,'approve')",
+                    INSERT_REVIEW_VOTE,
                     row['id'],
                     member,
+                    'approve',
                 )
                 await voter.execute(
-                    "UPDATE marie_studio.hitl_request SET responded_by=%s,response_data='{\"decision\":\"approve\"}',status='completed' WHERE id=%s",
+                    "UPDATE marie_runtime.hitl_request SET responded_by=%s,response_data='{\"decision\":\"approve\"}',status='completed' WHERE id=%s",
                     member,
                     row['id'],
                 )
@@ -308,7 +298,7 @@ async def test_native_review_event_carries_wait_identity_and_resumes_same_job(
     )
     await router.deliver(row)
     request = await pool.fetchval(
-        'SELECT id FROM marie_studio.hitl_request WHERE id=%s', row['id']
+        'SELECT id FROM marie_runtime.hitl_request WHERE id=%s', row['id']
     )
     assert request is not None
     alias = 'resume-' + uuid4().hex
@@ -338,13 +328,13 @@ async def test_native_review_event_carries_wait_identity_and_resumes_same_job(
         },
     )
     await pool.execute(
-        'INSERT INTO marie_studio.hitl_response(request_id,user_id,decision) VALUES(%s,%s,%s)',
+        INSERT_REVIEW_VOTE,
         request,
         member,
         decision,
     )
     await pool.execute(
-        "UPDATE marie_studio.hitl_request SET responded_by=%s,response_data=%s,status='completed' WHERE id=%s",
+        "UPDATE marie_runtime.hitl_request SET responded_by=%s,response_data=%s,status='completed' WHERE id=%s",
         member,
         Jsonb({'decision': decision}),
         request,
@@ -490,7 +480,7 @@ async def test_review_rejects_unpersisted_or_stale_proposals(runtime, violation)
         await dispatcher(row['id'], row['target'], row['event'], row['input'], **scope)
     assert (
         await pool.fetchval(
-            'SELECT count(*) FROM marie_studio.hitl_request WHERE id=%s', row['id']
+            'SELECT count(*) FROM marie_runtime.hitl_request WHERE id=%s', row['id']
         )
         == 0
     )
@@ -656,12 +646,13 @@ async def test_completed_job_review_keeps_exact_completion_data(runtime):
     )
     await router.deliver(row)
     await pool.execute(
-        "INSERT INTO marie_studio.hitl_response(request_id,user_id,decision) VALUES(%s,%s,'approve')",
+        INSERT_REVIEW_VOTE,
         row['id'],
         member,
+        'approve',
     )
     await pool.execute(
-        "UPDATE marie_studio.hitl_request SET responded_by=%s,response_data='{\"decision\":\"approve\"}',status='completed' WHERE id=%s",
+        "UPDATE marie_runtime.hitl_request SET responded_by=%s,response_data='{\"decision\":\"approve\"}',status='completed' WHERE id=%s",
         member,
         row['id'],
     )
@@ -711,12 +702,13 @@ async def test_replayed_native_migration_keeps_suspension_identity(runtime):
         .replace('{schema}', 'marie_scheduler')
     )
     await pool.execute(
-        "INSERT INTO marie_studio.hitl_response(request_id,user_id,decision) VALUES(%s,%s,'reject')",
+        INSERT_REVIEW_VOTE,
         row['id'],
         member,
+        'reject',
     )
     await pool.execute(
-        "UPDATE marie_studio.hitl_request SET responded_by=%s,response_data='{\"decision\":\"reject\"}',status='completed' WHERE id=%s",
+        "UPDATE marie_runtime.hitl_request SET responded_by=%s,response_data='{\"decision\":\"reject\"}',status='completed' WHERE id=%s",
         member,
         row['id'],
     )
@@ -743,13 +735,13 @@ async def completed_review(pool, dispatcher, scope, data, member, before_vote=No
     if before_vote:
         await before_vote(str(row['id']))
     await pool.execute(
-        'INSERT INTO marie_studio.hitl_response(request_id,user_id,decision) VALUES(%s,%s,%s)',
+        INSERT_REVIEW_VOTE,
         row['id'],
         member,
         decision,
     )
     await pool.execute(
-        "UPDATE marie_studio.hitl_request SET responded_by=%s,response_data=%s,status='completed' WHERE id=%s",
+        "UPDATE marie_runtime.hitl_request SET responded_by=%s,response_data=%s,status='completed' WHERE id=%s",
         member,
         Jsonb({'decision': decision}),
         row['id'],
@@ -832,9 +824,10 @@ async def test_another_organization_cannot_review_a_job(runtime, producer):
     data, _, _ = await seed_wait(pool, scope)
     outsider = uuid4()
     await pool.execute(
-        "INSERT INTO marie_studio.organization_membership VALUES(%s,%s,'active')",
-        outsider,
+        SEED_MEMBER,
         other['organization_id'],
+        outsider,
+        'member',
     )
     source = None
     if producer == 'completed_job':
@@ -859,7 +852,7 @@ async def test_another_organization_cannot_review_a_job(runtime, producer):
         await dispatcher(row['id'], row['target'], row['event'], row['input'], **other)
     assert (
         await pool.fetchval(
-            'SELECT count(*) FROM marie_studio.hitl_request WHERE job_id=%s',
+            'SELECT count(*) FROM marie_runtime.hitl_request WHERE job_id=%s',
             data['job_id'],
         )
         == 0
@@ -872,16 +865,17 @@ async def test_review_requires_assignee_membership_in_owning_organization(runtim
     data, _, _ = await seed_wait(pool, scope)
     outsider = uuid4()
     await pool.execute(
-        "INSERT INTO marie_studio.organization_membership VALUES(%s,%s,'active')",
-        outsider,
+        SEED_MEMBER,
         other['organization_id'],
+        outsider,
+        'member',
     )
     _, row, _ = await review_delivery(pool, dispatcher, scope, data, str(outsider))
     with pytest.raises(TargetRejected, match='reviewer is unavailable'):
         await dispatcher(row['id'], row['target'], row['event'], row['input'], **scope)
     assert (
         await pool.fetchval(
-            'SELECT count(*) FROM marie_studio.hitl_request WHERE id=%s', row['id']
+            'SELECT count(*) FROM marie_runtime.hitl_request WHERE id=%s', row['id']
         )
         == 0
     )

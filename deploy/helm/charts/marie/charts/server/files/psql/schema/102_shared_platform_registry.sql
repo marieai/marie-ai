@@ -1,15 +1,6 @@
 CREATE SCHEMA IF NOT EXISTS marie_runtime;
 
 DO $$
-BEGIN
-    IF to_regclass('marie_studio.organization') IS NOT NULL
-       OR to_regclass('marie_studio.tenant') IS NOT NULL
-       OR to_regclass('marie_studio.git_repositories') IS NOT NULL THEN
-        RAISE EXCEPTION 'Shared platform records require the explicit tools/runtime/shared-platform-handoff.sql transfer before bootstrap';
-    END IF;
-END $$;
-
-DO $$
 DECLARE item RECORD;
 BEGIN
     FOR item IN SELECT * FROM (VALUES

@@ -1,5 +1,3 @@
--- The public Studio inbox can be installed after the scheduler. Only typed
--- scheduler review jobs have an inbox item to close when their run ends.
 CREATE OR REPLACE FUNCTION {schema}.close_scheduled_review()
 RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -11,17 +9,15 @@ BEGIN
         END IF;
     END IF;
 
-    IF to_regclass('marie_studio.hitl_request') IS NOT NULL THEN
-        UPDATE marie_studio.hitl_request
-           SET status = 'cancelled', updated_at = clock_timestamp()
-         WHERE job_id = OLD.id AND dag_id = OLD.dag_id AND node_task_id = OLD.id::text
-           AND status IN ('pending', 'in_review')
-           AND request_payload->>'method' = OLD.data#>>'{metadata,op_params,hitl,method}'
-           AND context_data @> jsonb_build_object(
-                'source_kind', 'scheduled_job',
-                'job_created_at_us', (extract(epoch FROM OLD.created_on) * 1000000)::bigint
-           );
-    END IF;
+    UPDATE marie_runtime.hitl_request
+       SET status = 'cancelled', updated_at = clock_timestamp()
+     WHERE job_id = OLD.id AND dag_id = OLD.dag_id AND node_task_id = OLD.id::text
+       AND status IN ('pending', 'in_review')
+       AND request_payload->>'method' = OLD.data#>>'{metadata,op_params,hitl,method}'
+       AND context_data @> jsonb_build_object(
+            'source_kind', 'scheduled_job',
+            'job_created_at_us', (extract(epoch FROM OLD.created_on) * 1000000)::bigint
+       );
 
     IF TG_OP = 'DELETE' THEN
         RETURN OLD;

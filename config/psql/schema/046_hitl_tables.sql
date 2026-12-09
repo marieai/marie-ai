@@ -1,191 +1,133 @@
--- ===================================================================
--- Human-in-the-Loop (HITL) Tables Migration
--- Schema: marie_scheduler
--- Description: Creates tables for HITL workflow support
--- ===================================================================
+-- An earlier scheduler bootstrap installed a different review record layout.
+DO $$
+BEGIN
+    IF to_regclass('marie_scheduler.hitl_request') IS NOT NULL
+       OR to_regclass('marie_scheduler.hitl_response') IS NOT NULL
+       OR to_regclass('marie_scheduler.hitl_notification') IS NOT NULL
+       OR to_regclass('marie_scheduler.hitl_metrics') IS NOT NULL THEN
+        RAISE EXCEPTION 'Legacy scheduler review tables require the explicit shared identity and HITL handoff before bootstrap';
+    END IF;
+END $$;
 
--- Create HITL enums
+CREATE SCHEMA IF NOT EXISTS marie_runtime;
+
 DO $$ BEGIN
-    CREATE TYPE marie_scheduler.hitl_request_status AS ENUM (
+    CREATE TYPE marie_runtime.hitl_request_status AS ENUM (
         'pending', 'in_review', 'completed', 'auto_approved', 'timeout', 'escalated', 'cancelled'
     );
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
 DO $$ BEGIN
-    CREATE TYPE marie_scheduler.hitl_request_type AS ENUM (
-        'approval', 'correction', 'annotation', 'review', 'escalation'
-    );
+    CREATE TYPE marie_runtime.hitl_request_type AS ENUM ('approval', 'correction', 'annotation', 'review', 'escalation');
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
 DO $$ BEGIN
-    CREATE TYPE marie_scheduler.hitl_priority AS ENUM (
-        'low', 'medium', 'high', 'critical'
-    );
+    CREATE TYPE marie_runtime.hitl_priority AS ENUM ('low', 'medium', 'high', 'critical');
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
--- ===================================================================
--- HITL Request Table
--- ===================================================================
-CREATE TABLE IF NOT EXISTS marie_scheduler.hitl_request (
+CREATE TABLE IF NOT EXISTS marie_runtime.hitl_request (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-
-    -- Link to job/dag. The composite key remains an API compatibility key.
-    job_name TEXT,
-    job_id UUID,
-    dag_id UUID REFERENCES marie_scheduler.dag(id) ON DELETE CASCADE,
-    FOREIGN KEY (job_name, job_id) REFERENCES marie_scheduler.job(name, id) ON DELETE CASCADE,
-
-    -- Request details
-    request_type marie_scheduler.hitl_request_type NOT NULL,
-    status marie_scheduler.hitl_request_status NOT NULL DEFAULT 'pending',
-    priority marie_scheduler.hitl_priority NOT NULL DEFAULT 'medium',
-
-    -- Content
-    title VARCHAR(255) NOT NULL,
+    job_id UUID NOT NULL,
+    dag_id UUID NOT NULL,
+    node_task_id TEXT NOT NULL,
+    request_type marie_runtime.hitl_request_type NOT NULL,
+    status marie_runtime.hitl_request_status NOT NULL DEFAULT 'pending',
+    priority marie_runtime.hitl_priority NOT NULL DEFAULT 'medium',
+    assigned_user_ids UUID[],
+    assigned_roles TEXT[],
+    require_all_approval BOOLEAN NOT NULL DEFAULT false,
+    title VARCHAR(500) NOT NULL,
     description TEXT,
-    context_data JSONB,
-    input_data JSONB,
-
-    -- Assignment
-    assigned_to UUID,
-    assigned_at TIMESTAMPTZ,
-
-    -- SLA/Timeout
+    context_data JSONB NOT NULL DEFAULT '{}',
+    request_payload JSONB NOT NULL DEFAULT '{}',
+    approval_options JSONB,
+    default_option TEXT,
+    ui_config JSONB,
     timeout_at TIMESTAMPTZ,
-    escalation_level INTEGER NOT NULL DEFAULT 0,
-
-    -- Audit
-    created_by VARCHAR(255),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- Indexes for hitl_request
-CREATE INDEX IF NOT EXISTS idx_hitl_request_job ON marie_scheduler.hitl_request(job_name, job_id);
-CREATE INDEX IF NOT EXISTS idx_hitl_request_dag_id ON marie_scheduler.hitl_request(dag_id);
-CREATE INDEX IF NOT EXISTS idx_hitl_request_status ON marie_scheduler.hitl_request(status);
-CREATE INDEX IF NOT EXISTS idx_hitl_request_priority ON marie_scheduler.hitl_request(priority);
-CREATE INDEX IF NOT EXISTS idx_hitl_request_assigned_to ON marie_scheduler.hitl_request(assigned_to);
-CREATE INDEX IF NOT EXISTS idx_hitl_request_timeout_at ON marie_scheduler.hitl_request(timeout_at);
-CREATE INDEX IF NOT EXISTS idx_hitl_request_created_at ON marie_scheduler.hitl_request(created_at DESC);
-
--- ===================================================================
--- HITL Response Table
--- ===================================================================
-CREATE TABLE IF NOT EXISTS marie_scheduler.hitl_response (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-
-    -- Link to request
-    request_id UUID NOT NULL REFERENCES marie_scheduler.hitl_request(id) ON DELETE CASCADE,
-
-    -- Response details
-    decision VARCHAR(50) NOT NULL,
+    timeout_strategy VARCHAR(50),
+    escalate_user_ids UUID[],
+    confidence_score DOUBLE PRECISION,
+    auto_approve_threshold DOUBLE PRECISION,
+    auto_approved BOOLEAN NOT NULL DEFAULT false,
     response_data JSONB,
-    comments TEXT,
-
-    -- Quality metrics
-    confidence_score REAL,
-    time_spent_seconds INTEGER,
-
-    -- Audit
-    responded_by UUID NOT NULL,
-    responded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    responded_by UUID,
+    responded_at TIMESTAMPTZ,
+    feedback TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    response_time_seconds INTEGER,
+    reminders_sent INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS hitl_request_job_id_dag_id_idx ON marie_runtime.hitl_request(job_id, dag_id);
+CREATE INDEX IF NOT EXISTS hitl_request_status_priority_idx ON marie_runtime.hitl_request(status, priority);
+CREATE INDEX IF NOT EXISTS hitl_request_assigned_user_ids_idx ON marie_runtime.hitl_request(assigned_user_ids);
+CREATE INDEX IF NOT EXISTS hitl_request_timeout_at_idx ON marie_runtime.hitl_request(timeout_at);
+CREATE INDEX IF NOT EXISTS hitl_request_created_at_idx ON marie_runtime.hitl_request(created_at);
+CREATE INDEX IF NOT EXISTS hitl_request_node_task_id_idx ON marie_runtime.hitl_request(node_task_id);
 
--- Indexes for hitl_response
-CREATE INDEX IF NOT EXISTS idx_hitl_response_request_id ON marie_scheduler.hitl_response(request_id);
-CREATE INDEX IF NOT EXISTS idx_hitl_response_responded_by ON marie_scheduler.hitl_response(responded_by);
-CREATE INDEX IF NOT EXISTS idx_hitl_response_responded_at ON marie_scheduler.hitl_response(responded_at DESC);
+CREATE TABLE IF NOT EXISTS marie_runtime.hitl_response (
+    id BIGSERIAL PRIMARY KEY,
+    request_id UUID NOT NULL REFERENCES marie_runtime.hitl_request(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    user_id UUID NOT NULL,
+    user_name TEXT NOT NULL,
+    user_email TEXT NOT NULL,
+    decision VARCHAR(500),
+    selected_options TEXT[],
+    corrected_data JSONB,
+    feedback TEXT,
+    response_type VARCHAR(50) NOT NULL,
+    ip_address VARCHAR(45),
+    user_agent TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS hitl_response_request_id_idx ON marie_runtime.hitl_response(request_id);
+CREATE INDEX IF NOT EXISTS hitl_response_user_id_idx ON marie_runtime.hitl_response(user_id);
+CREATE INDEX IF NOT EXISTS hitl_response_created_at_idx ON marie_runtime.hitl_response(created_at);
 
--- ===================================================================
--- HITL Notification Table
--- ===================================================================
-CREATE TABLE IF NOT EXISTS marie_scheduler.hitl_notification (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-
-    -- Link to request
-    request_id UUID NOT NULL REFERENCES marie_scheduler.hitl_request(id) ON DELETE CASCADE,
-
-    -- Notification details
-    notification_type VARCHAR(50) NOT NULL,
+CREATE TABLE IF NOT EXISTS marie_runtime.hitl_notification (
+    id BIGSERIAL PRIMARY KEY,
+    request_id UUID NOT NULL REFERENCES marie_runtime.hitl_request(id) ON DELETE CASCADE ON UPDATE CASCADE,
     channel VARCHAR(50) NOT NULL,
-    recipient UUID NOT NULL,
-
-    -- Content
-    subject VARCHAR(255),
-    body TEXT,
-
-    -- Status
-    sent_at TIMESTAMPTZ,
-    delivered_at TIMESTAMPTZ,
-    read_at TIMESTAMPTZ,
+    recipient_user_id UUID,
+    recipient_email TEXT,
+    status VARCHAR(50) NOT NULL,
     error_message TEXT,
-
-    -- Audit
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    notification_type VARCHAR(50) NOT NULL,
+    message_id TEXT,
+    sent_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    opened_at TIMESTAMPTZ
 );
+CREATE INDEX IF NOT EXISTS hitl_notification_request_id_idx ON marie_runtime.hitl_notification(request_id);
+CREATE INDEX IF NOT EXISTS hitl_notification_recipient_user_id_idx ON marie_runtime.hitl_notification(recipient_user_id);
+CREATE INDEX IF NOT EXISTS hitl_notification_status_idx ON marie_runtime.hitl_notification(status);
 
--- Indexes for hitl_notification
-CREATE INDEX IF NOT EXISTS idx_hitl_notification_request_id ON marie_scheduler.hitl_notification(request_id);
-CREATE INDEX IF NOT EXISTS idx_hitl_notification_recipient ON marie_scheduler.hitl_notification(recipient);
-CREATE INDEX IF NOT EXISTS idx_hitl_notification_sent_at ON marie_scheduler.hitl_notification(sent_at);
-
--- ===================================================================
--- HITL Metrics Table
--- ===================================================================
-CREATE TABLE IF NOT EXISTS marie_scheduler.hitl_metrics (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-
-    -- Time period
-    period_start TIMESTAMPTZ NOT NULL,
-    period_end TIMESTAMPTZ NOT NULL,
-    granularity VARCHAR(20) NOT NULL DEFAULT 'daily',
-
-    -- Metrics
+CREATE TABLE IF NOT EXISTS marie_runtime.hitl_metrics (
+    id BIGSERIAL PRIMARY KEY,
+    date DATE NOT NULL UNIQUE,
     total_requests INTEGER NOT NULL DEFAULT 0,
     completed_requests INTEGER NOT NULL DEFAULT 0,
-    timeout_requests INTEGER NOT NULL DEFAULT 0,
-    avg_response_time_seconds REAL,
-    avg_confidence_score REAL,
-
-    -- Breakdown by type
-    metrics_by_type JSONB,
-    metrics_by_priority JSONB,
-
-    -- Audit
-    calculated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    auto_approved_requests INTEGER NOT NULL DEFAULT 0,
+    timed_out_requests INTEGER NOT NULL DEFAULT 0,
+    escalated_requests INTEGER NOT NULL DEFAULT 0,
+    avg_response_time_seconds DOUBLE PRECISION,
+    median_response_time_seconds DOUBLE PRECISION,
+    p95_response_time_seconds DOUBLE PRECISION,
+    critical_requests INTEGER NOT NULL DEFAULT 0,
+    high_requests INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE INDEX IF NOT EXISTS hitl_metrics_date_idx ON marie_runtime.hitl_metrics(date);
 
--- Indexes for hitl_metrics
-CREATE INDEX IF NOT EXISTS idx_hitl_metrics_period ON marie_scheduler.hitl_metrics(period_start, period_end);
-CREATE INDEX IF NOT EXISTS idx_hitl_metrics_granularity ON marie_scheduler.hitl_metrics(granularity);
-
--- ===================================================================
--- Triggers
--- ===================================================================
-
-CREATE OR REPLACE FUNCTION marie_scheduler.update_hitl_request_updated_at()
-RETURNS TRIGGER AS $$
+CREATE OR REPLACE FUNCTION marie_runtime.set_updated_at()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
-    NEW.updated_at = NOW();
+    NEW.updated_at := CURRENT_TIMESTAMP;
     RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
+END $$;
 
-DROP TRIGGER IF EXISTS trigger_hitl_request_updated_at ON marie_scheduler.hitl_request;
-CREATE TRIGGER trigger_hitl_request_updated_at
-    BEFORE UPDATE ON marie_scheduler.hitl_request
-    FOR EACH ROW
-    EXECUTE FUNCTION marie_scheduler.update_hitl_request_updated_at();
-
--- ===================================================================
--- Comments
--- ===================================================================
-
-COMMENT ON TABLE marie_scheduler.hitl_request IS 'Human-in-the-loop requests for manual review/approval';
-COMMENT ON TABLE marie_scheduler.hitl_response IS 'Responses to HITL requests';
-COMMENT ON TABLE marie_scheduler.hitl_notification IS 'Notifications sent for HITL requests';
-COMMENT ON TABLE marie_scheduler.hitl_metrics IS 'Aggregated metrics for HITL performance';
+CREATE OR REPLACE TRIGGER trigger_hitl_request_updated_at
+    BEFORE UPDATE ON marie_runtime.hitl_request
+    FOR EACH ROW EXECUTE FUNCTION marie_runtime.set_updated_at();

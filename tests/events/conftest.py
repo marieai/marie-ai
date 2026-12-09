@@ -28,23 +28,26 @@ def event_database(request: pytest.FixtureRequest) -> Iterator[tuple[str, UUID]]
                 conn.execute(
                     'CREATE SCHEMA marie_scheduler; CREATE SCHEMA marie_runtime'
                 )
-                conn.execute(
-                    "CREATE TYPE marie_runtime.connection_visibility AS ENUM ('system','organization')"
-                )
                 for name in (
+                    '046_hitl_tables.sql',
                     '051_sensor_enums.sql',
                     '052_sensor_tables.sql',
                     '053_event_log.sql',
                     '054_notify_sensor_event.sql',
                     '055_sensor_retention.sql',
+                    '093_runtime_registry.sql',
                     '102_shared_platform_registry.sql',
+                    '102_shared_runtime_identity.sql',
                     '106_event_bus.sql',
                     '107_event_routing.sql',
+                    '108_event_review_completion.sql',
                     '109_event_access.sql',
                     '110_event_target_registry.sql',
                     '111_event_source_registry.sql',
                     '113_event_scope.sql',
                     '114_messaging_event_targets.sql',
+                    '116_native_review_completion.sql',
+                    '123_shared_review_trigger.sql',
                 ):
                     if hasattr(request, 'param') and int(name[:3]) > request.param:
                         continue

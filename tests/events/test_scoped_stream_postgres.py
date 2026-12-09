@@ -23,7 +23,7 @@ from marie.scheduler.services.notification_service import NotificationService
 from marie.serve.runtimes.gateway.marie import llm_dispatch_runtime  # noqa: F401
 from marie.serve.runtimes.servers.marie_gateway import MarieServerGateway
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
-from tests.events.studio_identity import install_studio_identity, seed_studio_key
+from tests.events.runtime_identity import seed_runtime_key
 
 
 async def test_committed_notifications_reach_only_authorized_streams(
@@ -39,8 +39,7 @@ async def test_committed_notifications_reach_only_authorized_streams(
         password='',
     )
     with psycopg.connect(dsn) as conn:
-        install_studio_identity(conn)
-        token, key_id, _ = seed_studio_key(conn, org)
+        token, key_id, _ = seed_runtime_key(conn, org)
         set_grant(conn, uuid4(), key_id, org, scopes=['events:read'])
     monkeypatch.setattr(
         APIKeyManager,
@@ -162,7 +161,7 @@ async def test_committed_notifications_reach_only_authorized_streams(
         assert await broker.authorize_stream_write('organization', org_msg)
         with psycopg.connect(dsn) as conn:
             conn.execute(
-                'UPDATE marie_studio.api_key SET enabled=false WHERE id=%s', (key_id,)
+                'UPDATE marie_runtime.api_key SET enabled=false WHERE id=%s', (key_id,)
             )
         assert not await broker.authorize_stream_write('organization', org_msg)
         assert await broker.get_replay_buffer(

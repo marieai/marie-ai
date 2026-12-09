@@ -1,7 +1,7 @@
--- A verified final review commits its own occurrence in the Studio transaction.
+-- A verified final review commits its own occurrence in the review transaction.
 -- Only the trigger derives the envelope and owner from the stored review evidence.
 CREATE OR REPLACE FUNCTION {schema}.publish_event_review_completion()
-RETURNS trigger LANGUAGE plpgsql AS $$
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     decision jsonb;
     event jsonb;
@@ -11,6 +11,9 @@ DECLARE
     receipt {schema}.event_bus_receipt%ROWTYPE;
     original jsonb;
 BEGIN
+    IF TG_RELID <> 'marie_runtime.hitl_request'::regclass THEN
+        RAISE EXCEPTION 'Invalid review trigger relation' USING ERRCODE='42501';
+    END IF;
     decision := {schema}.event_review_decision(NEW.id);
     IF decision IS NULL THEN RETURN NEW; END IF;
     depth := COALESCE((decision#>>'{origin,mariedepth}')::integer,0)+1;
@@ -64,3 +67,5 @@ BEGIN
     RETURN NEW;
 END
 $$;
+
+REVOKE ALL ON FUNCTION {schema}.publish_event_review_completion() FROM PUBLIC;

@@ -1,4 +1,4 @@
-"""Manage organization application grants through authenticated Studio administration."""
+"""Manage organization application grants for authenticated organization administrators."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ _GRANTS = """
         'source_subtrees',COALESCE((SELECT jsonb_agg(s.source ORDER BY s.source)
             FROM marie_runtime.event_access_source s WHERE s.grant_id=g.id AND s.subtree),'[]'::jsonb),
         'key_ids',COALESCE((SELECT jsonb_agg(k.id ORDER BY k.id)
-            FROM marie_runtime.event_credential_binding b JOIN marie_studio.api_key k ON k.id=b.api_key_id
+            FROM marie_runtime.event_credential_binding b JOIN marie_runtime.api_key k ON k.id=b.api_key_id
             WHERE b.grant_id=g.id AND k.organization_id=g.organization_id AND k.user_id=g.user_id),'[]'::jsonb)
     ) AS descriptor
     FROM marie_runtime.event_access_grant g
@@ -26,9 +26,9 @@ _GRANTS = """
 
 _KEYS = """
     SELECT jsonb_build_object('id',k.id,'name',COALESCE(k.name,'Unnamed key'),'enabled',k.enabled) AS descriptor
-    FROM marie_studio.api_key k
-    JOIN marie_studio."user" u ON u.id=k.user_id AND u.is_active
-    JOIN marie_studio.organization_membership m ON m.user_id=k.user_id
+    FROM marie_runtime.api_key k
+    JOIN marie_runtime."user" u ON u.id=k.user_id AND u.is_active
+    JOIN marie_runtime.organization_membership m ON m.user_id=k.user_id
       AND m.organization_id=k.organization_id AND m.status='active'
     LEFT JOIN marie_runtime.event_credential_binding b ON b.api_key_id=k.id
     LEFT JOIN marie_runtime.event_access_grant g ON g.id=b.grant_id
@@ -37,19 +37,13 @@ _KEYS = """
 """
 
 
-def _studio_owner(access) -> UUID:
-    if access.grant is not None or not access.operator.startswith('studio:'):
-        raise HTTPException(403, 'Studio administration is required')
-    return access.organization_id
-
-
-def register_access_routes(routes: APIRouter, studio_access) -> None:
-    """Register key inventory, policy replacement and revocation for Studio owners."""
+def register_access_routes(routes: APIRouter, delegated_management) -> None:
+    """Register key inventory, policy replacement and revocation for organization administrators."""
     from marie.events.gateway import _object
 
     @routes.get('/access')
-    async def list_access(access=studio_access) -> dict:
-        org = _studio_owner(access)
+    async def list_access(access=delegated_management) -> dict:
+        org = access.organization_id
         return await access.router.pool.fetchval(
             f"""SELECT jsonb_build_object(
                 'keys',(SELECT coalesce(jsonb_agg(descriptor ORDER BY descriptor->>'name',descriptor->>'id'),'[]'::jsonb) FROM ({_KEYS}) k),
@@ -58,8 +52,10 @@ def register_access_routes(routes: APIRouter, studio_access) -> None:
         )
 
     @routes.put('/access/keys/{key_id}')
-    async def put_key(key_id: UUID, request: Request, access=studio_access) -> dict:
-        org = _studio_owner(access)
+    async def put_key(
+        key_id: UUID, request: Request, access=delegated_management
+    ) -> dict:
+        org = access.organization_id
         body = await _object(request)
         if (
             set(body) - {'scopes', 'sources', 'source_subtrees'}
@@ -104,7 +100,7 @@ def register_access_routes(routes: APIRouter, studio_access) -> None:
                 ) from exc
             if exc.sqlstate == 'P0404':
                 raise HTTPException(
-                    404, 'Studio key unavailable for this organization'
+                    404, 'API key unavailable for this organization'
                 ) from exc
             if exc.sqlstate in {'P0409', '42501'}:
                 raise HTTPException(
@@ -113,8 +109,8 @@ def register_access_routes(routes: APIRouter, studio_access) -> None:
             raise
 
     @routes.post('/access/{principal_id}/revoke')
-    async def revoke(principal_id: UUID, access=studio_access) -> dict:
-        org = _studio_owner(access)
+    async def revoke(principal_id: UUID, access=delegated_management) -> dict:
+        org = access.organization_id
         disabled = await access.router.pool.fetchval(
             """UPDATE marie_runtime.event_access_grant g SET enabled=false,updated_at=now()
             WHERE g.organization_id=$1 AND g.id=$2 RETURNING g.id""",

@@ -21,6 +21,7 @@ from marie.scheduler.repository.async_job_repository import AsyncJobRepository
 from marie.scheduler.services.dag_submission_service import DagSubmissionService
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 from tests.events.conftest import ORG, SCHEMA
+from tests.events.runtime_identity import INSERT_REVIEW_VOTE, SEED_MEMBER
 
 
 @pytest.fixture
@@ -221,8 +222,7 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
     await router._finish(row, first)
     dag_id = first['execution_id']
     assert await pool.fetchrow(
-        'SELECT event_organization_id,event_depth '
-        'FROM marie_scheduler.dag WHERE id=%s',
+        'SELECT event_organization_id,event_depth FROM marie_scheduler.dag WHERE id=%s',
         UUID(dag_id),
     ) == (ORG, 1)
 
@@ -410,25 +410,11 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
 
     member = uuid4()
     job, dag = uuid4(), uuid4()
-    # These are the Studio-owned columns the target reads or writes.
     await pool.execute(
-        """CREATE SCHEMA IF NOT EXISTS marie_studio;
-        CREATE TABLE IF NOT EXISTS marie_studio.organization_membership(user_id uuid,organization_id uuid,status text, PRIMARY KEY (organization_id,user_id));
-        CREATE TABLE marie_studio.hitl_response(id bigserial PRIMARY KEY,request_id uuid,user_id uuid,decision text);
-        CREATE TABLE marie_studio.hitl_request(id uuid PRIMARY KEY,job_id uuid NOT NULL,dag_id uuid NOT NULL,node_task_id text,
-          request_type text,status text,priority text,title text,assigned_user_ids uuid[],assigned_roles text[],escalate_user_ids uuid[],
-          context_data jsonb,request_payload jsonb,updated_at timestamptz,response_data jsonb,responded_by uuid)"""
-    )
-    await pool.execute(
-        (SCHEMA / '108_event_review_completion.sql')
-        .read_text()
-        .replace('{schema}', 'marie_scheduler')
-    )
-    await pool.execute('SELECT marie_scheduler.install_event_review_completion()')
-    await pool.execute(
-        "INSERT INTO marie_studio.organization_membership(user_id,organization_id,status) VALUES (%s,%s,'active')",
-        member,
+        SEED_MEMBER,
         ORG,
+        member,
+        'member',
     )
     await pool.execute(
         "INSERT INTO marie_scheduler.job(id,dag_id,name,data,state,output) VALUES (%s,%s,'checks',%s,'completed',%s)",
@@ -547,7 +533,8 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
         review = UUID(receipt['review_id'])
         assert (
             await pool.fetchval(
-                'SELECT request_type FROM marie_studio.hitl_request WHERE id=%s', review
+                'SELECT request_type FROM marie_runtime.hitl_request WHERE id=%s',
+                review,
             )
             == 'approval'
         )
@@ -561,14 +548,14 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
                 uuid4(), agent, {'source': '/note', 'id': 'invented'}, asserted, **scope
             )
         await pool.execute(
-            "UPDATE marie_studio.hitl_request SET status='in_review',response_data=%s,responded_by=%s WHERE id=%s",
+            "UPDATE marie_runtime.hitl_request SET status='in_review',response_data=%s,responded_by=%s WHERE id=%s",
             Jsonb({'decision': decision}),
             member,
             review,
         )
         # A final status without a matching Studio vote is not decision evidence.
         await pool.execute(
-            "UPDATE marie_studio.hitl_request SET status='completed' WHERE id=%s",
+            "UPDATE marie_runtime.hitl_request SET status='completed' WHERE id=%s",
             review,
         )
         assert (
@@ -580,11 +567,11 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
             == 0
         )
         await pool.execute(
-            "UPDATE marie_studio.hitl_request SET status='in_review' WHERE id=%s",
+            "UPDATE marie_runtime.hitl_request SET status='in_review' WHERE id=%s",
             review,
         )
         await pool.execute(
-            "INSERT INTO marie_studio.hitl_response(request_id,user_id,decision) VALUES (%s,%s,%s)",
+            INSERT_REVIEW_VOTE,
             review,
             member,
             decision,
@@ -610,7 +597,7 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
             assert throttled.value.sqlstate == 'P0429'
             for status in ('completed', 'in_review', 'completed', 'completed'):
                 await pool.execute(
-                    "UPDATE marie_studio.hitl_request SET status=%s WHERE id=%s",
+                    "UPDATE marie_runtime.hitl_request SET status=%s WHERE id=%s",
                     status,
                     review,
                 )
@@ -694,7 +681,7 @@ async def test_native_publish_grant_on_fenced_job_completion(
     from marie.events.emissions import admit_workflow_event_source
     from marie.events.manage_access import set_grant, unbind_key
     from marie.events.webhook_sources import set_source_enabled
-    from tests.events.studio_identity import install_studio_identity, seed_studio_key
+    from tests.events.runtime_identity import seed_runtime_key
 
     scheduler, pool, _, name = runtime
     source = f'/native/{uuid4()}'
@@ -719,7 +706,6 @@ async def test_native_publish_grant_on_fenced_job_completion(
             organization_id=ORG,
         )
     with psycopg.connect(event_database[0]) as conn:
-        install_studio_identity(conn)
         issued_org = ORG
         if policy == 'other_organization':
             issued_org = uuid4()
@@ -727,7 +713,7 @@ async def test_native_publish_grant_on_fenced_job_completion(
                 "INSERT INTO marie_runtime.organization (id,name,slug,owner_id) VALUES(%s,'Org',%s,%s)",
                 (issued_org, str(issued_org), uuid4()),
             )
-        token, credential, _ = seed_studio_key(conn, issued_org)
+        token, credential, _ = seed_runtime_key(conn, issued_org)
         scopes = {'events:publish' if policy == 'http' else 'events:emit'}
         if policy == 'http':
             sources = {'/external/' + name}

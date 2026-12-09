@@ -22,7 +22,7 @@ from marie.events.routing import EventRouter
 from marie.events.targets import SchedulerTargetDispatcher
 from marie.scheduler.services.notification_service import NotificationService
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
-from tests.events.studio_identity import install_studio_identity, seed_studio_key
+from tests.events.runtime_identity import seed_runtime_key
 
 
 @pytest.mark.parametrize(
@@ -66,8 +66,7 @@ async def test_publish_route_archive_replay_and_organization_isolation(
     monkeypatch.setattr(APIKeyManager, '_keys', {})
     source = 'https://claims.example/acme'
     with psycopg.connect(dsn) as conn:
-        install_studio_identity(conn)
-        key, key_id, actor = seed_studio_key(conn, org)
+        key, key_id, actor = seed_runtime_key(conn, org)
         set_grant(
             conn,
             uuid4(),
@@ -248,7 +247,7 @@ async def test_publish_route_archive_replay_and_organization_isolation(
                 uuid4(),
             )
             with psycopg.connect(dsn) as conn:
-                other_key, other_id, _ = seed_studio_key(conn, other)
+                other_key, other_id, _ = seed_runtime_key(conn, other)
                 set_grant(conn, uuid4(), other_id, other, scopes=['events:read'])
             client.headers['Authorization'] = 'Bearer ' + other_key
             assert (await client.get('/api/events/events/' + eid)).status_code == 404
@@ -390,22 +389,20 @@ async def test_studio_manages_subscriptions_on_running_gateways(
                 )
             )
         with psycopg.connect(dsn) as conn:
-            install_studio_identity(conn)
-            token, key_id, user = seed_studio_key(conn, org)
+            token, key_id, user = seed_runtime_key(conn, org)
             set_grant(conn, uuid4(), key_id, org, scopes=['events:read'])
 
         admin = {
             'Authorization': 'Bearer ' + service,
-            'X-Marie-Studio-User': str(user),
-            'X-Marie-Studio-Organization': str(org),
+            'X-Marie-Actor-ID': str(user),
+            'X-Marie-Organization-ID': str(org),
         }
-        stale_context = {**admin, 'X-Marie-Studio-Tenant': str(uuid4())}
         first, second = clients
         assert (
             await first.get('/api/events/targets', headers=admin)
         ).status_code == 403
         await pool.execute(
-            "UPDATE marie_studio.organization_membership SET role='admin' WHERE user_id=$1",
+            "UPDATE marie_runtime.organization_membership SET role='admin' WHERE user_id=$1",
             user,
         )
         for unauthorized in (token, ordinary_service):
@@ -418,7 +415,7 @@ async def test_studio_manages_subscriptions_on_running_gateways(
         assert (
             await first.get(
                 '/api/events/targets',
-                headers={**admin, 'X-Marie-Studio-Organization': str(uuid4())},
+                headers={**admin, 'X-Marie-Organization-ID': str(uuid4())},
             )
         ).status_code == 403
         assert (await first.post('/api/events/put', headers=admin)).status_code == 403
@@ -427,13 +424,36 @@ async def test_studio_manages_subscriptions_on_running_gateways(
                 '/api/events/targets/new-audit', headers=admin, json={'type': 'log'}
             )
         ).status_code == 200
-        assert (
-            await first.put(
-                '/api/events/targets/new-audit',
-                headers=stale_context,
-                json={'type': 'log'},
-            )
-        ).status_code == 400
+        for stale_header in (
+            'X-Marie-Studio-Tenant',
+            'X-Marie-Studio-Workspace',
+            'X-Marie-Studio-User',
+            'X-Marie-Studio-Organization',
+            'X-Marie-Tenant-ID',
+            'X-Marie-Workspace-ID',
+        ):
+            assert (
+                await first.put(
+                    '/api/events/targets/new-audit',
+                    headers={**admin, stale_header: str(uuid4())},
+                    json={'type': 'log'},
+                )
+            ).status_code == 400
+        for invalid_headers in (
+            [('X-Marie-Actor-ID', str(user))],
+            [('X-Marie-Actor-ID', 'invalid'), ('X-Marie-Organization-ID', str(org))],
+            [
+                ('X-Marie-Actor-ID', str(user)),
+                ('X-Marie-Actor-ID', str(uuid4())),
+                ('X-Marie-Organization-ID', str(org)),
+            ],
+        ):
+            assert (
+                await first.get(
+                    '/api/events/targets',
+                    headers=[('Authorization', 'Bearer ' + service), *invalid_headers],
+                )
+            ).status_code == 403
         for selector in ('tenant_id', 'workspace_id', 'tenant_filter'):
             assert (
                 await second.get(
@@ -454,7 +474,7 @@ async def test_studio_manages_subscriptions_on_running_gateways(
                 '/api/events/targets',
                 headers={
                     'Authorization': 'Bearer ' + token,
-                    'X-Marie-Studio-Organization': str(uuid4()),
+                    'X-Marie-Organization-ID': str(uuid4()),
                 },
             )
         ).status_code == 400
@@ -475,7 +495,11 @@ async def test_studio_manages_subscriptions_on_running_gateways(
         assert rule.status_code == 200, rule.text
         path = '/api/events/rules/' + rule.json()['id']
         assert (await second.get(path, headers=admin)).json()['name'] == 'Ops audit'
-        assert (await second.get(path, headers=stale_context)).status_code == 400
+        assert (
+            await second.get(
+                path, headers={**admin, 'X-Marie-Studio-Tenant': str(uuid4())}
+            )
+        ).status_code == 400
         secret = secrets.token_hex(24)
         reply = await first.put(
             '/api/events/sources/webhook/scanner',
@@ -497,7 +521,7 @@ async def test_studio_manages_subscriptions_on_running_gateways(
         ] is False
         assert (await first.delete(path, headers=admin)).status_code == 200
         await pool.execute(
-            "UPDATE marie_studio.organization_membership SET status='inactive' WHERE user_id=$1",
+            "UPDATE marie_runtime.organization_membership SET status='suspended' WHERE user_id=$1",
             user,
         )
         assert (

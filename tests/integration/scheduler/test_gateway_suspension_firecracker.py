@@ -12,7 +12,6 @@ import base64
 import hashlib
 import json
 import os
-import re
 import signal
 import socket
 import subprocess
@@ -49,7 +48,7 @@ from marie.query_planner.base import (
 from marie.scheduler import planner_util, psql
 from marie.scheduler.repository import JobRepository
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
-from tests.events.studio_identity import install_studio_identity, seed_studio_key
+from tests.events.runtime_identity import seed_runtime_key
 from tests.integration.scheduler._queue_consumer_harness import owned_database
 from tests.integration.scheduler.test_gateway_suspension_stress import (
     Tickets,
@@ -168,7 +167,12 @@ class AgentBoundary(WorkerBoundary):
 
 
 async def studio_vote(
-    checkout: Path, environment: dict, review: str, reviewer: str, decision: str, organization_id: str
+    checkout: Path,
+    environment: dict,
+    review: str,
+    reviewer: str,
+    decision: str,
+    organization_id: str,
 ) -> None:
     process = await asyncio.create_subprocess_exec(
         str(checkout / "packages/api/node_modules/.bin/tsx"),
@@ -352,31 +356,6 @@ async def test_gateway_agent_native_multicycle_review(
         monkeypatch.setenv(
             "MARIE_TEST_INVOICE_CHECKPOINT", base64.b64encode(os.urandom(32)).decode()
         )
-        ddl = await asyncio.to_thread(
-            subprocess.run,
-            [
-                "pnpm",
-                "exec",
-                "prisma",
-                "migrate",
-                "diff",
-                "--from-empty",
-                "--to-schema",
-                "prisma/schema.prisma",
-                "--script",
-            ],
-            cwd=checkout / "packages/@marie/db",
-            env=environment,
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        statements = re.findall(
-            r'CREATE (?:TYPE|TABLE) "marie_studio"\."(?:hitl_(?:request_status|request_type|priority|request|response|notification)|organization_membership(?:_role|_status)?)" [\s\S]*?;',
-            ddl.stdout,
-        )
-        assert len(statements) == 9
         org = uuid4()
         await pool.execute(
             "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES(%s,'Native',%s,%s)",
@@ -385,12 +364,7 @@ async def test_gateway_agent_native_multicycle_review(
             uuid4(),
         )
         with psycopg.connect(dsn) as studio:
-            studio.execute("CREATE SCHEMA IF NOT EXISTS marie_studio")
-            for statement in statements:
-                studio.execute(statement)
-            install_studio_identity(studio)
-            _, _, reviewer = seed_studio_key(studio, org)
-        await pool.execute("SELECT marie_scheduler.install_event_review_completion()")
+            _, _, reviewer = seed_runtime_key(studio, org)
         loop = asyncio.get_running_loop()
 
         def authorize(job, attempt, owner, task_digest, *, claim):
@@ -559,7 +533,7 @@ async def test_gateway_agent_native_multicycle_review(
 
                     async def waiting():
                         return await pool.fetchrow(
-                            "SELECT r.id,s.session_id FROM marie_studio.hitl_request r JOIN marie_scheduler.job_suspension s ON s.id=(r.context_data->>'suspension_id')::uuid WHERE s.job_id=%s AND r.status='pending' AND s.state='waiting' AND s.cleanup_confirmed_at IS NOT NULL",
+                            "SELECT r.id,s.session_id FROM marie_runtime.hitl_request r JOIN marie_scheduler.job_suspension s ON s.id=(r.context_data->>'suspension_id')::uuid WHERE s.job_id=%s AND r.status='pending' AND s.state='waiting' AND s.cleanup_confirmed_at IS NOT NULL",
                             ids[1],
                         )
 
@@ -594,7 +568,12 @@ async def test_gateway_agent_native_multicycle_review(
                     router_task = None
                     await scheduler.stop()
                     await studio_vote(
-                        checkout, environment, str(review), str(reviewer), decision, str(org)
+                        checkout,
+                        environment,
+                        str(review),
+                        str(reviewer),
+                        decision,
+                        str(org),
                     )
                     assert not live and list(runs.iterdir()) == []
                     assert (
@@ -660,7 +639,7 @@ async def test_gateway_agent_native_multicycle_review(
                     )
                 assert (
                     await pool.fetchval(
-                        "SELECT count(*) FROM marie_studio.hitl_response"
+                        "SELECT count(*) FROM marie_runtime.hitl_response"
                     )
                     == 2
                 )

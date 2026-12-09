@@ -68,7 +68,14 @@ _OWNER_SELECTORS = {
 def _check_request_owner(request: Request) -> None:
     if _OWNER_SELECTORS.intersection(request.query_params) or any(
         header in request.headers
-        for header in ('x-marie-studio-tenant', 'x-marie-studio-workspace')
+        for header in (
+            'x-marie-studio-tenant',
+            'x-marie-studio-workspace',
+            'x-marie-studio-user',
+            'x-marie-studio-organization',
+            'x-marie-tenant-id',
+            'x-marie-workspace-id',
+        )
     ):
         raise HTTPException(
             400, 'Event ownership comes from the authenticated organization'
@@ -152,23 +159,26 @@ def register_event_routes(
                 raise HTTPException(503, 'Event bus unavailable')
             try:
                 token = credential.credentials
-                if request.headers.get('x-marie-studio-user') is not None:
+                if 'x-marie-actor-id' in request.headers:
                     if scope in {
                         'events:emit',
                         'events:publish',
                     } or not APIKeyManager.can_delegate_event_management(token):
-                        raise HTTPException(403, 'Studio management access denied')
+                        raise HTTPException(403, 'Management delegation denied')
                     try:
-                        actor = UUID(request.headers.get('x-marie-studio-user', ''))
-                        org = UUID(
-                            request.headers.get('x-marie-studio-organization', '')
+                        (actor_header,) = request.headers.getlist('x-marie-actor-id')
+                        (org_header,) = request.headers.getlist(
+                            'x-marie-organization-id'
                         )
+                        actor, org = UUID(actor_header), UUID(org_header)
                     except ValueError as exc:
-                        raise HTTPException(403, 'Invalid Studio context') from exc
+                        raise HTTPException(
+                            403, 'Expected one actor ID and organization ID'
+                        ) from exc
                     active = await router.pool.fetchval(
                         """
-                        SELECT EXISTS(SELECT FROM marie_studio.organization_membership m
-                        JOIN marie_studio."user" u ON u.id=m.user_id
+                        SELECT EXISTS(SELECT FROM marie_runtime.organization_membership m
+                        JOIN marie_runtime."user" u ON u.id=m.user_id
                         WHERE m.organization_id=$1 AND m.user_id=$2 AND m.status='active'
                         AND m.role IN ('owner','admin') AND u.is_active)
                         """,
@@ -179,10 +189,12 @@ def register_event_routes(
                         raise HTTPException(
                             403, 'Active organization administrator required'
                         )
-                    admitted = _Access(router, org, f'studio:{actor}')
+                    admitted = _Access(router, org, f'user:{actor}')
                 else:
                     if scope == EVENT_MANAGEMENT_SCOPE:
-                        raise HTTPException(403, 'Studio administrator access required')
+                        raise HTTPException(
+                            403, 'Delegated organization administrator required'
+                        )
                     grant = await resolve_event_grant(router.pool, token)
                     if grant is None:
                         raise HTTPException(
@@ -192,7 +204,7 @@ def register_event_routes(
                         )
                     if scope not in grant.scopes:
                         raise HTTPException(403, 'Missing event permission')
-                    if 'x-marie-studio-organization' in request.headers:
+                    if 'x-marie-organization-id' in request.headers:
                         raise HTTPException(
                             400, 'Organization is bound to the event credential'
                         )

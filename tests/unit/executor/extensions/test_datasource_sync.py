@@ -34,7 +34,7 @@ async def sync(tmp_path, monkeypatch):
         autocommit=True,
     )
     await pool.execute(
-        'DROP SCHEMA IF EXISTS marie_studio CASCADE; CREATE SCHEMA marie_studio; CREATE SCHEMA IF NOT EXISTS marie_runtime; DROP TABLE IF EXISTS marie_runtime.tenant; CREATE SCHEMA IF NOT EXISTS marie_scheduler'
+        'DROP SCHEMA IF EXISTS marie_studio CASCADE; CREATE SCHEMA marie_studio; CREATE SCHEMA IF NOT EXISTS marie_runtime; DROP TABLE IF EXISTS marie_runtime.tenant, marie_runtime."user", marie_runtime.organization_membership; CREATE SCHEMA IF NOT EXISTS marie_scheduler'
     )
     await pool.execute(
         'DROP TABLE IF EXISTS marie_scheduler.kb_source,marie_scheduler.kb_index CASCADE; DROP TABLE IF EXISTS marie_scheduler.kb_text_section CASCADE; DROP TABLE IF EXISTS marie_scheduler.kb_item_state CASCADE; DROP TABLE IF EXISTS marie_scheduler.job CASCADE'
@@ -52,8 +52,8 @@ async def sync(tmp_path, monkeypatch):
         '''CREATE TABLE marie_runtime.tenant(id uuid PRIMARY KEY,organization_id uuid,status text);
     CREATE TABLE IF NOT EXISTS marie_scheduler.resource_workflow_binding(resource_type text,resource_id uuid,tenant_id uuid,run_params jsonb);
     TRUNCATE marie_scheduler.resource_workflow_binding;
-    CREATE TABLE marie_studio."user"(id uuid PRIMARY KEY,is_active boolean);
-    CREATE TABLE marie_studio.organization_membership(user_id uuid,organization_id uuid,status text);
+    CREATE TABLE marie_runtime."user"(id uuid PRIMARY KEY,is_active boolean);
+    CREATE TABLE marie_runtime.organization_membership(user_id uuid,organization_id uuid,status text);
     CREATE TABLE marie_scheduler.kb_index(id uuid PRIMARY KEY,tenant_id uuid,workspace_id uuid,metadata jsonb,
       chunk_size int,chunk_overlap int,segmentation_mode text,multimodal_enabled boolean,
       embedding_model text DEFAULT 'runtime-model',embedding_dim int DEFAULT 1024);
@@ -88,9 +88,9 @@ async def sync(tmp_path, monkeypatch):
             'attempt',
         )
     }
-    await pool.execute('INSERT INTO marie_studio."user" VALUES($1,true)', ids['user'])
+    await pool.execute('INSERT INTO marie_runtime."user" VALUES($1,true)', ids['user'])
     await pool.execute(
-        "INSERT INTO marie_studio.organization_membership VALUES($1,$2,'active')",
+        "INSERT INTO marie_runtime.organization_membership VALUES($1,$2,'active')",
         ids['user'],
         ids['organization'],
     )
@@ -495,13 +495,13 @@ async def test_bucket_must_match_the_existing_storage_connection(sync):
 async def test_disabled_schedule_principal_cannot_run(sync):
     pool, ids, _, worker, parameters, _, calls = sync
     await pool.execute(
-        'CREATE TABLE IF NOT EXISTS marie_studio."user"(id uuid PRIMARY KEY,is_active boolean)'
+        'CREATE TABLE IF NOT EXISTS marie_runtime."user"(id uuid PRIMARY KEY,is_active boolean)'
     )
     await pool.execute(
-        'CREATE TABLE IF NOT EXISTS marie_studio.organization_membership(user_id uuid,organization_id uuid,status text)'
+        'CREATE TABLE IF NOT EXISTS marie_runtime.organization_membership(user_id uuid,organization_id uuid,status text)'
     )
     await pool.execute(
-        'UPDATE marie_studio."user" SET is_active=false WHERE id=$1', ids['user']
+        'UPDATE marie_runtime."user" SET is_active=false WHERE id=$1', ids['user']
     )
     with pytest.raises(ValueError, match='principal|member'):
         await worker.invoke_plugin(DocList[TextDoc](), parameters)
@@ -590,9 +590,12 @@ async def test_datasource_worker_cleans_vectors_in_its_configured_schema(
         await worker.invoke_plugin(DocList[TextDoc](), parameters)
         assert await pool.fetchval(f'SELECT count(*) FROM {expected}.kb_vectors') == 0
         assert await pool.fetchval('SELECT count(*) FROM public.kb_vectors') == 1
-        assert await pool.fetchval(
-            'SELECT cleanup_state FROM marie_scheduler.kb_item_state'
-        ) == 'complete'
+        assert (
+            await pool.fetchval(
+                'SELECT cleanup_state FROM marie_scheduler.kb_item_state'
+            )
+            == 'complete'
+        )
     finally:
         for schema in (expected, 'public'):
             await pool.execute(f'DROP TABLE {schema}.kb_vectors CASCADE')

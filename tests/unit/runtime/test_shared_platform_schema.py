@@ -202,12 +202,21 @@ def test_transfer_preserves_ids_types_incoming_foreign_keys_and_hierarchy(databa
     )
 
 
-def test_bootstrap_refuses_legacy_tables_instead_of_creating_a_second_catalog(database):
-    legacy(database)
-    with pytest.raises(psycopg.Error, match='handoff|transfer'):
-        database.execute(DDL.read_text())
-    assert objects(database, 'marie_runtime') == {}
-    assert len(objects(database, 'marie_studio')) == 3
+def test_bootstrap_requires_no_access_to_the_application_schema(database):
+    database.execute('CREATE SCHEMA marie_studio')
+    database.execute(
+        psycopg.sql.SQL('GRANT CREATE ON DATABASE {} TO pg_monitor').format(
+            psycopg.sql.Identifier(database.info.dbname)
+        )
+    )
+    database.execute('SET ROLE pg_monitor')
+    try:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            database.execute("SELECT to_regclass('marie_studio.organization')")
+        install(database)
+        assert set(objects(database, 'marie_runtime')) == set(TABLES)
+    finally:
+        database.execute('RESET ROLE')
 
 
 def test_transfer_refuses_populated_dual_catalogs_without_changing_legacy(database):

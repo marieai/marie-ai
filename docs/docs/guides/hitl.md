@@ -58,7 +58,7 @@ The completed job contains `review_id` and `corrected_data`. The decision checks
 
 ## Display part of a completed parent result
 
-When the review data comes from an upstream worker, set the approval or correction definition's `input_source` to a JSONPath selecting one object. For example, `input_source="$.execution_results.*.proposal"` with one parent that returns `{"proposal": {"city": "Austin"}, "notes": "..."}` presents `{"city": "Austin"}`. Reviewers see that object in the approval context or correction form. Studio retains it in the request for audit. A retry verifies that its projected input still matches the original request.
+When the review data comes from an upstream worker, set the approval or correction definition's `input_source` to a JSONPath selecting one object. For example, `input_source="$.execution_results.*.proposal"` with one parent that returns `{"proposal": {"city": "Austin"}, "notes": "..."}` presents `{"city": "Austin"}`. Reviewers see that object in the approval context or correction form. The shared review request retains it for audit. A retry verifies that its projected input still matches the original request.
 
 The executor resolves the projection from completed direct dependencies in the same DAG, queue and authenticated scope. An empty, missing or ambiguous projection fails the gate. Explicit `params.context_data` or `params.original_data` takes precedence when populated.
 
@@ -90,10 +90,10 @@ Here the switch has one parent and selects `human_review`. A missing confidence 
 
 ## Storage and recovery
 
-Approval and correction use a PostgreSQL database shared with Studio. Set `db_config` on each worker with `host`, `port`, `database`, `user`, and `password` from deployment configuration. Workers also support `DATABASE_URL` and the existing `MARIE_STUDIO_DB_*` settings.
+Approval and correction use the scheduler PostgreSQL database. Set `db_config` on each worker with `host`, `port`, `database`, `user`, and `password` from deployment configuration. Workers also accept `DATABASE_URL` or the gateway deployment settings `DATABASE_HOST`, `DATABASE_PORT`, `DATABASE_NAME`, `DATABASE_USER` and `DATABASE_PASSWORD`.
 
-The gateway binds an organization at admission. Each poll checks the active scheduler job and attempt, the lease owner, mapped route and organization. The inbox uses `marie_studio.hitl_request` and `marie_studio.hitl_response` from the Studio schema. The request ID is stable across retries of the same job generation. Cancellation, failure, expiry or deletion closes its pending inbox item. An operator reset starts a new generation and requires a new decision, while earlier responses remain in the audit trail. A stale attempt cannot consume a decision. Pending reviews occupy a worker slot, with no database connection held during the polling interval.
+The gateway binds an organization at admission. Each poll checks the active scheduler job and attempt, the lease owner, mapped route and organization. The inbox uses `marie_runtime.hitl_request` and `marie_runtime.hitl_response` installed by the scheduler. The request ID is stable across retries of the same job generation. Cancellation, failure, expiry or deletion closes its pending inbox item. An operator reset starts a new generation and requires a new decision, while earlier responses remain in the audit trail. A stale attempt cannot consume a decision. Pending reviews occupy a worker slot, with no database connection held during the polling interval.
 
-A CloudEvents `human_review` target uses the same Studio queue. It accepts an authorized event for a completed producing job and returns a review receipt asynchronously. A typed workflow gate stays active until its own review has a valid outcome.
+A CloudEvents `human_review` target uses the same runtime review queue. It accepts an authorized event for a completed producing job and returns a review receipt asynchronously. A typed workflow gate stays active until its own review has a valid outcome.
 
 For signed waitpoint links, configure `HITL_WAITPOINT_SECRET` or `JWT_ACCESS_SECRET` on Studio. The signed-in panel and waitpoint both submit through the same completion service. Configure `organization_id` on the gateway credential for ordinary scheduled reviews. [Gateway authentication](../../gateway-authentication.md)

@@ -61,10 +61,9 @@ executors:
 
 ## Register the workflow for the organization
 
-Use a shared PostgreSQL database containing the current Marie scheduler, event registries and Studio tables. Set `ORG` and `REVIEWER` to the organization and reviewer UUIDs, and `FABRIC` and `QUEUE` to deployed names. Select the database using normal libpq settings. The reviewer must be an active organization member. With the Studio tables installed, activate the shared completion trigger.
+Use a shared PostgreSQL database containing the current Marie scheduler and shared runtime tables. Set `ORG` and `REVIEWER` to the organization and reviewer UUIDs, and `FABRIC` and `QUEUE` to deployed names. Select the database using normal libpq settings. The reviewer must be an active organization member. Scheduler bootstrap installs the review completion trigger.
 
 ```bash
-psql -X -v ON_ERROR_STOP=1 -c 'SELECT marie_scheduler.install_event_review_completion()'
 python -m marie_workflow_examples.invoice.registrations \
   --org "$ORG" --reviewer "$REVIEWER" \
   --fabric "$FABRIC" --queue "$QUEUE" > invoice-registrations.json
@@ -109,7 +108,7 @@ Open the assigned approval in Studio. It should show **Invoice INV-17 totals USD
 
 ## Verify locally
 
-Use a disposable local PostgreSQL instance. The test creates and drops a database and exercises the actual packaged plugin through the embedded daemon. It supplies Studio's approval table contract and writes the final response in SQL to exercise the same completion trigger as the UI.
+Use a disposable local PostgreSQL instance. The test creates and drops a database and exercises the actual packaged plugin through the embedded daemon. It uses the runtime review tables and writes the final response in SQL to exercise the same completion trigger as the UI.
 
 ```bash
 MARIE_EVENT_BUS_TEST_PORT=5433 python -m pytest -q packages/marie-workflow-examples/tests tests/integration/agent/test_invoice_approval.py
@@ -119,9 +118,8 @@ MARIE_EVENT_BUS_TEST_PORT=5433 python -m pytest -q packages/marie-workflow-examp
 
 The cross-service test uses the gateway's event HTTP routes, a background event
 router, PostgreSQL, the proposal executor, Studio's signed HTTP waitpoint and the
-packaged publication action. It projects the review and membership table/type
-definitions from the selected Studio checkout's Prisma schema (without its full
-foreign-key/index installation) and runs its actual completion service. It checks
+packaged publication action. It runs the Studio completion service against the review and membership tables
+installed by the scheduler. It checks
 duplicate submissions, missing or tampered credentials, invalid votes, repeated final votes,
 approval and rejection. It also stops event routing before the vote and starts a
 fresh router afterward to verify that the committed decision survives that gap.

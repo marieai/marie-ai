@@ -1,4 +1,4 @@
-"""Admit a human review into the existing assigned-user Studio queue."""
+"""Admit a human review into the shared assigned-user review queue."""
 
 from __future__ import annotations
 
@@ -130,15 +130,16 @@ async def admit_review(pool, delivery_id, binding, event, payload):
             await lock_delivery_target(conn, delivery_id, org)
             # Keep assignment and producing-job authorization valid through the insert.
             member = await conn.fetchval(
-                """SELECT 1 FROM marie_studio.organization_membership
-                   WHERE organization_id=%s::uuid AND user_id=%s AND status='active' FOR SHARE""",
+                """SELECT 1 FROM marie_runtime.organization_membership m
+                   JOIN marie_runtime."user" u ON u.id=m.user_id AND u.is_active
+                   WHERE m.organization_id=%s::uuid AND m.user_id=%s AND m.status='active' FOR SHARE""",
                 org,
                 assignee,
             )
             if not member:
                 raise TargetRejected('Assigned reviewer is unavailable')
             existing = await conn.fetchrow(
-                """SELECT id, context_data, job_id, dag_id, request_payload=%s::jsonb FROM marie_studio.hitl_request WHERE id=%s::uuid""",
+                """SELECT id, context_data, job_id, dag_id, request_payload=%s::jsonb FROM marie_runtime.hitl_request WHERE id=%s::uuid""",
                 Jsonb(payload, dumps=dumps),
                 delivery_id,
             )
@@ -172,7 +173,7 @@ async def admit_review(pool, delivery_id, binding, event, payload):
                         'Producing job unavailable in this organization'
                     )
                 await conn.execute(
-                    """INSERT INTO marie_studio.hitl_request
+                    """INSERT INTO marie_runtime.hitl_request
                         (id,job_id,dag_id,node_task_id,request_type,status,priority,title,assigned_user_ids,
                          assigned_roles,escalate_user_ids,context_data,request_payload,updated_at)
                        VALUES (%s::uuid,%s,%s,%s,'approval','pending','medium',%s,%s::uuid[],'{}','{}',%s,%s,NOW())
@@ -187,7 +188,7 @@ async def admit_review(pool, delivery_id, binding, event, payload):
                     Jsonb(payload, dumps=dumps),
                 )
                 existing = await conn.fetchrow(
-                    """SELECT id, context_data, job_id, dag_id, request_payload=%s::jsonb FROM marie_studio.hitl_request WHERE id=%s::uuid""",
+                    """SELECT id, context_data, job_id, dag_id, request_payload=%s::jsonb FROM marie_runtime.hitl_request WHERE id=%s::uuid""",
                     Jsonb(payload, dumps=dumps),
                     delivery_id,
                 )
@@ -224,7 +225,7 @@ async def validate_suspension_review(
     record: dict[str, Any],
     binding: dict[str, Any],
 ) -> None:
-    """Verify both approval and denial against Studio's audited final vote."""
+    """Verify both approval and denial against the audited final vote."""
     org = binding['organization_id']
     try:
         review_id = str(UUID(str(payload['review_id'])))
@@ -239,9 +240,10 @@ async def validate_suspension_review(
     ):
         raise TargetRejected('Resume requires the native review authority')
     await conn.fetchrow(
-        '''SELECT r.id FROM marie_studio.hitl_request r JOIN marie_studio.organization_membership m
+        '''SELECT r.id FROM marie_runtime.hitl_request r JOIN marie_runtime.organization_membership m
            ON m.organization_id=%s::uuid AND m.user_id=r.responded_by
-           WHERE r.id=%s::uuid FOR SHARE OF r,m''',
+           JOIN marie_runtime."user" u ON u.id=m.user_id AND u.is_active
+           WHERE r.id=%s::uuid FOR SHARE OF r,m,u''',
         org,
         review_id,
     )
@@ -282,9 +284,10 @@ async def validate_suspension_review(
 async def approved_input(conn, review: tuple[str, str, str, str, int, str]):
     review_id, org, binding, document_id, revision, source = review
     await conn.fetchrow(
-        """SELECT r.id FROM marie_studio.hitl_request r JOIN marie_studio.organization_membership m
+        """SELECT r.id FROM marie_runtime.hitl_request r JOIN marie_runtime.organization_membership m
            ON m.organization_id=%s::uuid AND m.user_id=r.responded_by
-           WHERE r.id=%s::uuid FOR SHARE OF r,m""",
+           JOIN marie_runtime."user" u ON u.id=m.user_id AND u.is_active
+           WHERE r.id=%s::uuid FOR SHARE OF r,m,u""",
         org,
         review_id,
     )

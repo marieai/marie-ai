@@ -1,4 +1,4 @@
-"""Provision organization event grants for existing Studio API keys using an operator DB connection."""
+"""Provision organization event grants for existing runtime API keys using an operator DB connection."""
 
 from __future__ import annotations
 
@@ -28,12 +28,12 @@ def _bind_key(conn: Connection, principal_id: UUID, key_id: UUID) -> None:
         'SELECT marie_runtime.event_access_for_key(%s,NULL)', (key_id,)
     ).fetchone()[0]:
         raise ValueError(
-            'Studio key, user or organization membership is inactive or outside the grant'
+            'API key, user or organization membership is inactive or outside the grant'
         )
 
 
 def bind_key(conn: Connection, principal_id: UUID, key_id: UUID) -> None:
-    """Attach a replacement Studio key to an existing active event principal."""
+    """Attach a replacement API key to an existing active event principal."""
     with conn.transaction():
         _bind_key(conn, principal_id, key_id)
 
@@ -48,7 +48,7 @@ def set_grant(
     sources: Iterable[str] = (),
     source_subtrees: Iterable[str] = (),
 ) -> None:
-    """Replace an event policy and bind its initial Studio key in one transaction."""
+    """Replace an event policy and bind its initial API key in one transaction."""
     parameters = grant_parameters(
         organization_id,
         key_id,

@@ -12,14 +12,13 @@ import psycopg
 import pytest
 from psycopg.conninfo import conninfo_to_dict
 
-from tests.events.studio_identity import install_studio_identity, seed_studio_key
+from tests.events.runtime_identity import seed_runtime_key
 
 
 def test_operator_registration_commands(event_database, tmp_path):
     dsn, org = event_database
     with psycopg.connect(dsn) as conn:
-        install_studio_identity(conn)
-        _, key_id, _ = seed_studio_key(conn, org)
+        _, key_id, _ = seed_runtime_key(conn, org)
     db = conninfo_to_dict(dsn)
     env = dict(
         os.environ,

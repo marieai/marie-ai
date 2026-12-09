@@ -13,10 +13,8 @@ import base64
 import hashlib
 import json
 import os
-import re
 import signal
 import socket
-import subprocess
 import threading
 import time
 from contextlib import contextmanager
@@ -26,7 +24,6 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
-import psycopg
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from psycopg.rows import tuple_row
@@ -44,8 +41,8 @@ from marie.job.gateway_job_distributor import GatewayJobDistributor
 from marie.query_planner.base import ExecutorEndpointQueryDefinition, Query, QueryPlan
 from marie.serve.discovery.etcd_client import EtcdClient
 from marie.serve.runtimes.gateway.marie.llm_dispatch_runtime import (
-    GatewayLlmDispatchRuntime,
-)  # noqa: F401
+    GatewayLlmDispatchRuntime,  # noqa: F401
+)
 from marie.state.semaphore_store import SemaphoreStore
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 from tests.integration.scheduler._queue_consumer_harness import owned_database
@@ -379,42 +376,12 @@ async def test_native_wait_survives_gateway_sigkill(
         monkeypatch.setenv(
             "MARIE_NATIVE_HA_CHECKPOINT", base64.b64encode(os.urandom(32)).decode()
         )
-        ddl = await asyncio.to_thread(
-            subprocess.run,
-            [
-                "pnpm",
-                "exec",
-                "prisma",
-                "migrate",
-                "diff",
-                "--from-empty",
-                "--to-schema",
-                "prisma/schema.prisma",
-                "--script",
-            ],
-            cwd=checkout / "packages/@marie/db",
-            env=environment,
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        statements = re.findall(
-            r'CREATE (?:TYPE|TABLE) "marie_studio"\."(?:hitl_(?:request_status|request_type|priority|request|response|notification)|organization_membership(?:_role|_status)?)" [\s\S]*?;',
-            ddl.stdout,
-        )
-        assert len(statements) == 9
-        with psycopg.connect(dsn) as studio:
-            studio.execute("CREATE SCHEMA IF NOT EXISTS marie_studio")
-            for statement in statements:
-                studio.execute(statement)
         scopes, tokens = seed_credentials(config)
         scope = scopes[0]
         reviewer = await pool.fetchval(
-            "SELECT user_id FROM marie_studio.organization_membership WHERE organization_id=%s LIMIT 1",
+            "SELECT user_id FROM marie_runtime.organization_membership WHERE organization_id=%s LIMIT 1",
             scope["organization_id"],
         )
-        await pool.execute("SELECT marie_scheduler.install_event_review_completion()")
         dispatch = SchedulerTargetDispatcher(
             SimpleNamespace(repository=SimpleNamespace(_pool=pool)),
             pool,
@@ -650,7 +617,7 @@ async def test_native_wait_survives_gateway_sigkill(
                         async def waiting():
                             await no_errors()
                             return await pool.fetchrow(
-                                "SELECT r.id,s.job_id,s.session_id FROM marie_studio.hitl_request r JOIN marie_scheduler.job_suspension s ON s.id=(r.context_data->>'suspension_id')::uuid WHERE s.dag_id=%s AND r.status='pending' AND s.state='waiting' AND s.cleanup_confirmed_at IS NOT NULL",
+                                "SELECT r.id,s.job_id,s.session_id FROM marie_runtime.hitl_request r JOIN marie_scheduler.job_suspension s ON s.id=(r.context_data->>'suspension_id')::uuid WHERE s.dag_id=%s AND r.status='pending' AND s.state='waiting' AND s.cleanup_confirmed_at IS NOT NULL",
                                 dag,
                             )
 
@@ -808,7 +775,7 @@ async def test_native_wait_survives_gateway_sigkill(
                     )
                     assert (
                         await pool.fetchval(
-                            "SELECT count(*) FROM marie_studio.hitl_response"
+                            "SELECT count(*) FROM marie_runtime.hitl_response"
                         )
                         == 2
                     )

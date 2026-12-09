@@ -6,10 +6,11 @@ from uuid import UUID, uuid4
 
 import psycopg
 import pytest
-from psycopg import Connection
+from psycopg import Connection, sql
 from psycopg.types.json import Jsonb
 
 from tests.events.conftest import SCHEMA
+from tests.events.runtime_identity import INSERT_REVIEW_VOTE, SEED_MEMBER
 
 
 def install(conn: Connection, *names: str) -> None:
@@ -18,7 +19,7 @@ def install(conn: Connection, *names: str) -> None:
 
 
 def test_reinstall_preserves_bound_source_provenance(
-    event_database: tuple[str, UUID]
+    event_database: tuple[str, UUID],
 ) -> None:
     dsn, org = event_database
     external, workflow, webhook, native = ('/' + uuid4().hex for _ in range(4))
@@ -91,7 +92,7 @@ def test_reinstall_preserves_bound_source_provenance(
 
 
 def test_scheduler_job_source_requires_its_own_organization(
-    event_database: tuple[str, UUID]
+    event_database: tuple[str, UUID],
 ) -> None:
     dsn, org = event_database
     uri = f'urn:marie:job:{org}'
@@ -130,17 +131,10 @@ def test_review_completion_preserves_archived_receipt(
     review, reviewer, event = (uuid4() for _ in range(3))
     with psycopg.connect(dsn) as conn, conn.transaction(force_rollback=True):
         install(
-            conn, '108_event_review_completion.sql', '116_native_review_completion.sql'
-        )
-        conn.execute(
-            """
-            CREATE SCHEMA marie_studio;
-            CREATE TABLE marie_studio.organization_membership(organization_id uuid,user_id uuid,status text);
-            CREATE TABLE marie_studio.hitl_response(id bigint,request_id uuid,user_id uuid,decision text);
-            CREATE TABLE marie_studio.hitl_request(id uuid,status text,request_payload jsonb,assigned_user_ids uuid[],
-                response_data jsonb,responded_by uuid,context_data jsonb);
-            SELECT marie_scheduler.install_event_review_completion();
-            """
+            conn,
+            '108_event_review_completion.sql',
+            '116_native_review_completion.sql',
+            '123_shared_review_trigger.sql',
         )
         rule = conn.execute(
             "INSERT INTO marie_scheduler.event_rule(organization_id,name) VALUES (%s,'reviews') RETURNING id",
@@ -170,11 +164,15 @@ def test_review_completion_preserves_archived_receipt(
             ),
         )
         conn.execute(
-            "INSERT INTO marie_studio.organization_membership VALUES(%s,%s,'active')",
-            (org, reviewer),
+            SEED_MEMBER,
+            (org, reviewer, 'member'),
         )
         conn.execute(
-            "INSERT INTO marie_studio.hitl_request VALUES(%s,'in_review',%s,ARRAY[%s],%s,%s,%s)",
+            """INSERT INTO marie_runtime.hitl_request
+               (id,status,request_payload,assigned_user_ids,response_data,responded_by,context_data,
+                job_id,dag_id,node_task_id,request_type,title,assigned_roles,escalate_user_ids)
+               VALUES(%s,'in_review',%s,ARRAY[%s],%s,%s,%s,gen_random_uuid(),gen_random_uuid(),
+                      'review','approval','Review','{}','{}')""",
             (
                 review,
                 payload,
@@ -185,11 +183,25 @@ def test_review_completion_preserves_archived_receipt(
             ),
         )
         conn.execute(
-            "INSERT INTO marie_studio.hitl_response VALUES(1,%s,%s,'approve')",
-            (review, reviewer),
+            INSERT_REVIEW_VOTE,
+            (review, reviewer, 'approve'),
         )
-        complete = "UPDATE marie_studio.hitl_request SET status='completed' WHERE id=%s"
+        complete = (
+            "UPDATE marie_runtime.hitl_request SET status='completed' WHERE id=%s"
+        )
+        writer = sql.Identifier('review_writer_' + uuid4().hex)
+        conn.execute(sql.SQL('CREATE ROLE {}').format(writer))
+        conn.execute(
+            sql.SQL('GRANT USAGE ON SCHEMA marie_runtime TO {}').format(writer)
+        )
+        conn.execute(
+            sql.SQL(
+                'GRANT SELECT(id),UPDATE(status) ON marie_runtime.hitl_request TO {}'
+            ).format(writer)
+        )
+        conn.execute(sql.SQL('SET LOCAL ROLE {}').format(writer))
         conn.execute(complete, (review,))
+        conn.execute('RESET ROLE')
         identity = 'SELECT event_id,event_log_id,source FROM marie_scheduler.event_bus_receipt WHERE ce_id=%s'
         [original] = conn.execute(identity, (str(review),)).fetchall()
         assert original[2] == f'urn:marie:review:{org}'
@@ -201,19 +213,22 @@ def test_review_completion_preserves_archived_receipt(
             "SELECT marie_scheduler.event_bus_archive(now()+interval '1 day',1)"
         ).fetchone() == (1,)
         install(
-            conn, '108_event_review_completion.sql', '116_native_review_completion.sql'
+            conn,
+            '108_event_review_completion.sql',
+            '116_native_review_completion.sql',
+            '123_shared_review_trigger.sql',
         )
         conn.execute(
-            "UPDATE marie_studio.hitl_request SET status='in_review' WHERE id=%s",
+            "UPDATE marie_runtime.hitl_request SET status='in_review' WHERE id=%s",
             (review,),
         )
         if changed_decision:
             conn.execute(
-                "INSERT INTO marie_studio.hitl_response VALUES(2,%s,%s,'reject')",
-                (review, reviewer),
+                INSERT_REVIEW_VOTE,
+                (review, reviewer, 'reject'),
             )
             conn.execute(
-                "UPDATE marie_studio.hitl_request SET response_data=%s WHERE id=%s",
+                "UPDATE marie_runtime.hitl_request SET response_data=%s WHERE id=%s",
                 (Jsonb({'decision': 'reject'}), review),
             )
             with pytest.raises(psycopg.errors.UniqueViolation), conn.transaction():
@@ -231,7 +246,7 @@ def test_review_completion_preserves_archived_receipt(
 
 
 def test_event_schema_exposes_only_organization_ownership(
-    event_database: tuple[str, UUID]
+    event_database: tuple[str, UUID],
 ) -> None:
     dsn, _ = event_database
     with psycopg.connect(dsn) as conn:

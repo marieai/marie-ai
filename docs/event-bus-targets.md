@@ -2,7 +2,7 @@
 
 An organization registers each event source and destination once in `marie_runtime`. An organization subscription references its destination by alias. On save, the gateway resolves the alias within the organization and pins the registration ID and configuration digest. A changed executable definition requires a new rule revision. Use a distinct alias to support two definitions concurrently.
 
-Active organization owners and administrators can create organization log destinations, HTTPS destinations and incoming webhooks in Studio at `/automation/event-subscriptions`. Use the trusted operator CLI for scheduler jobs, DAGs, agents, human reviews, gRPC methods and named-node workflow publication. [Studio access and issuer setup](event-bus.md#enable-the-shared-deployment)
+Active organization owners and administrators can create organization log destinations, HTTPS destinations and incoming webhooks in Studio at `/automation/event-subscriptions`. Use the trusted operator CLI for scheduler jobs, DAGs, agents, human reviews, gRPC methods and named-node workflow publication. [Organization access and credential setup](event-bus.md#enable-the-shared-deployment)
 
 ## Operator commands
 
@@ -137,17 +137,13 @@ A successful fenced node transition and the projected event commit in the same t
 
 ## Human review and agents
 
-Register a `human_review` target with a Studio `assigned_user_id` and `title`. Map the committed `document_id`, integer `document_revision`, `dag_id` and `job_id` to the target. Return the reviewed fields and durable references in the producing executor's explicit `job_output` object. The scheduler persists that object with the successful attempt. Marie verifies the active reviewer membership, producing job ownership and values against that output before writing an approval request to `marie_studio.hitl_request`. A producing job inherits review scope from its authenticated event registration or scoped gateway credential. The delivery receipt includes `review_id`. This requires the Studio review and membership tables in the scheduler database.
+Register a `human_review` target with a runtime `assigned_user_id` and `title`. Map the committed `document_id`, integer `document_revision`, `dag_id` and `job_id` to the target. Return the reviewed fields and durable references in the producing executor's explicit `job_output` object. The scheduler persists that object with the successful attempt. Marie verifies the active reviewer membership, producing job ownership and values against that output before writing an approval request to `marie_runtime.hitl_request`. A producing job inherits review scope from its authenticated event registration or scoped gateway credential. The delivery receipt includes `review_id`.
 
 Register an `agent` with `queue`, `fabric_group_id`, a versioned `agent_ref` such as `field-suggestion@v2` and a matching `revision` of `v2`. Configure that exact route on the agent executor and pin its deployment artifact. The dispatcher submits an `agent_executor://agent/run` node with the delivery ID as its idempotency key. The scheduler receipt confirms admission. The agent runtime executes the tools and manages subsequent retries.
 
-For an agent requiring human approval, set `approval_binding` to the registered review alias. After the Studio and scheduler schemas are installed in the same database, an operator can enable atomic completion publication.
+For an agent requiring human approval, set `approval_binding` to the registered review alias. Scheduler bootstrap installs the completion trigger on the shared review table.
 
-```sql
-SELECT marie_scheduler.install_event_review_completion();
-```
-
-For a new suspended job, subscribe to `ai.marie.review.completed.v1` from `urn:marie:review:<organization UUID>`. Configure the event pattern with `data.decision` matching `approve` and `data.binding` matching the review alias. Map `$.data` to the agent. The completion trigger checks the original delivery and receipt, current assignee and membership, final Studio response and immutable review payload. The agent adapter checks the evidence and document revision again before admission. The review decision and its native event commit together, including when the public publishing quota is exhausted. An organization subscription can resume the current wait through its pinned organization destination. Retain the delivery and ownership evidence for the lifetime of the review.
+For a new suspended job, subscribe to `ai.marie.review.completed.v1` from `urn:marie:review:<organization UUID>`. Configure the event pattern with `data.decision` matching `approve` and `data.binding` matching the review alias. Map `$.data` to the agent. The completion trigger checks the original delivery and receipt, current assignee and membership, final recorded response and immutable review payload. The agent adapter checks the evidence and document revision again before admission. The review decision and its native event commit together, including when the public publishing quota is exhausted. An organization subscription can resume the current wait through its pinned organization destination. Retain the delivery and ownership evidence for the lifetime of the review.
 
 ## Register incoming and outgoing webhooks
 

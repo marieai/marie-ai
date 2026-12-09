@@ -229,7 +229,7 @@ async def test_shared_external_registration_uses_authenticated_organization(
     from marie.events.access import resolve_event_grant
     from marie.events.envelope import decode_entries
     from marie.events.manage_access import set_grant
-    from tests.events.studio_identity import install_studio_identity, seed_studio_key
+    from tests.events.runtime_identity import seed_runtime_key
 
     conn = source_db
     other_org = uuid4()
@@ -253,17 +253,16 @@ async def test_shared_external_registration_uses_authenticated_organization(
             signing_secret='organization-test-key',
         )
     with psycopg.connect(event_database[0]) as c:
-        install_studio_identity(c)
         c.execute(
             "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES (%s,'Other',%s,%s)",
             (other_org, str(other_org), uuid4()),
         )
         tokens = []
         for _ in range(2):
-            token, key, _ = seed_studio_key(c, ORG)
+            token, key, _ = seed_runtime_key(c, ORG)
             set_grant(c, uuid4(), key, ORG, scopes=['events:publish'], sources=[uri])
             tokens.append(token)
-        _, foreign, _ = seed_studio_key(c, other_org)
+        _, foreign, _ = seed_runtime_key(c, other_org)
         with pytest.raises((psycopg.Error, ValueError)), c.transaction():
             set_grant(
                 c,
