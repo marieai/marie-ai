@@ -3,6 +3,9 @@
 
 # Global settings applied to all subcharts
 global:
+  # Dedicated Secret with MARIE_GATEWAY_API_KEY and MARIE_GATEWAY_USER_API_KEY.
+  gatewayAuth:
+    existingSecret: ""
   lifecycle:
     managed: false
     phase: active

@@ -1,26 +1,32 @@
 # Configure gateway authentication
 
-Marie gateway startup requires at least one enabled API key. Missing keys, malformed keys and the published example keys in `APIKeyManager` documentation cause startup to fail with a redacted `auth_boot_*` error. Authentication is loaded before HTTP/gRPC listener setup.
+Marie gateway startup requires at least one enabled API key. Missing keys, malformed keys and keys published in the API examples or older service profiles cause startup to fail with a redacted `auth_boot_*` error. Authentication is loaded before HTTP/gRPC listener setup.
 
-Provide the existing authentication block in your gateway configuration:
+The packaged gateway, extraction, G5, mock and legacy Flow profiles read two distinct credentials. Set `MARIE_GATEWAY_API_KEY` for the service identity and `MARIE_GATEWAY_USER_API_KEY` for the user or testing identity. The single-key `marie-dev-job.yml` profile uses only the user key. The Helm mock-sandbox executor uses only the service key. The standalone KB code service uses its existing `MARIE_API_KEY` variable. Custom profiles can continue to define their own named keys, scopes and allowed fabrics.
 
-```yaml
-auth:
-  keys:
-    - name: gateway
-      api_key: ${{ ENV.MARIE_GATEWAY_API_KEY }}
-      enabled: true
-```
-
-Generate a key once and provision it through your deployment's existing secret delivery:
+For a local launch, generate the keys once in the shell that launches the service and its clients:
 
 ```bash
-python -c "import secrets; print('mas_' + secrets.token_urlsafe(40))"
+export MARIE_GATEWAY_API_KEY="$(python -c "import secrets; print('mas_' + secrets.token_urlsafe(40))")"
+export MARIE_GATEWAY_USER_API_KEY="$(python -c "import secrets; print('mau_' + secrets.token_urlsafe(40))")"
 ```
 
-Keep the generated value out of source control and logs. Use the same provisioned credential in authorized clients. Restart the gateway after correcting its configuration.
+For a deployment, provision persistent values through your secret manager. The gateway, extraction and all-in-one Compose files pass both variables to their respective containers. When using a mounted copy of an older profile, replace its published key values with the corresponding environment references and retain its names and policies.
 
-Local development also requires a generated key. This first step adds no authentication bypass, automatic key generation at startup or credential rotation. Existing scopes and fabric restrictions still apply; startup validation does not replace request authorization.
+For Helm, provision a dedicated Secret in the release namespace with entries named `MARIE_GATEWAY_API_KEY` and `MARIE_GATEWAY_USER_API_KEY`. Set `global.gatewayAuth.existingSecret` to its name so the gateway and executor pods receive the values. Keep credential values out of Helm values and ConfigMaps.
+
+Custom gateway files put `auth` under `with`. Flow files started with `marie server` put it at the top level. For example, a single-key gateway can use:
+
+```yaml
+with:
+  auth:
+    keys:
+      - name: gateway
+        api_key: ${{ ENV.MARIE_GATEWAY_API_KEY }}
+        enabled: true
+```
+
+Restart the service after changing its configuration. Give each client the credential with its intended permissions.
 
 For event subscription management, assign the `event-management` scope to Studio's existing Runtime Fabric service connection. It lets the gateway accept the signed-in user's identity from that service. Organization owners and administrators enroll applications and register destinations for their tenants in Studio. [Event bus setup](event-bus.md#enable-the-shared-deployment)
 

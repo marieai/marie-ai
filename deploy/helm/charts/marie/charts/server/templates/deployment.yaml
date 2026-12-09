@@ -106,6 +106,12 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{ include "server.fullname" . }}-env
+            {{- with $.Values.global.gatewayAuth }}
+            {{- with .existingSecret }}
+            - secretRef:
+                name: {{ . | quote }}
+            {{- end }}
+            {{- end }}
           env:
             # Stub env vars for the amazon_mq shared_config anchor in
             # marie-gateway-4.0.0.yml.  The anchor is defined but never

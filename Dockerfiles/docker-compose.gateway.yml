@@ -27,6 +27,8 @@ services:
       --traces-exporter-port 4317
 
     environment:
+      - MARIE_GATEWAY_API_KEY
+      - MARIE_GATEWAY_USER_API_KEY
       - PYTHONUNBUFFERED=1
       - MARIE_CACHE_SKIP_LOAD=true
       - MARIE_DEFAULT_MOUNT=/etc/marie

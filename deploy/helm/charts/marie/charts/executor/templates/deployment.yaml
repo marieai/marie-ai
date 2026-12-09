@@ -97,6 +97,12 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{ $.Release.Name }}-config
+            {{- with $.Values.global.gatewayAuth }}
+            {{- with .existingSecret }}
+            - secretRef:
+                name: {{ . | quote }}
+            {{- end }}
+            {{- end }}
           env:
             - name: POD_UID
               valueFrom:

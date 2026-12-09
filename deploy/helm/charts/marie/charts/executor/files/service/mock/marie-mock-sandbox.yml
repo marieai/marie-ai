@@ -33,6 +33,12 @@ with:
       methods: [POST]
       summary: Exercise mock executor setup
 
+auth:
+  keys:
+    - name: mock-executor
+      api_key: ${{ ENV.MARIE_GATEWAY_API_KEY }}
+      enabled: true
+
 executors:
   - name: mock_executor_a
     uses:
