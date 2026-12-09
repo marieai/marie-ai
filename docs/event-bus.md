@@ -100,6 +100,8 @@ The provider posts its raw JSON to `/api/events/webhooks/{registration_id}` with
 
 ## Retry, redrive and replay
 
+Tenant deliveries share a 20-delivery in-flight limit per organization. Platform deliveries have the same limit per fabric. A stalled platform destination on one fabric leaves the other fabrics' capacity available.
+
 Each rule can fan out to one to five independently configured targets. The default is one initial call plus up to nine retries and a maximum retry age of 86,400 seconds. Configure `retry.max_retries` and `retry.max_age_seconds` on a target. The retry clock starts at the first target attempt. Redriving opens a new window at the operator request. Transient failures back off with jitter. Permanent errors such as an invalid input transform can go directly to the dead-letter list. Receivers should record the delivery ID alongside their side effect because a worker can lose its acknowledgement after the receiver accepts the call.
 
 With a `subject`, an ordered target serializes live deliveries for the same source and subject. A dead delivery blocks that lane by default. A tenant suspension also holds delivery. Events accepted before the suspension keep their matches and become eligible after reactivation. Other subjects and targets can proceed. Set `on_dead: skip` if later deliveries should proceed automatically.

@@ -687,7 +687,7 @@ class EventRouter:
 
     async def claim(self) -> dict | None:
         async with self.pool.acquire() as conn, conn.transaction():
-            # Serialize short claim decisions across replicas so the per-org count
+            # Serialize short claim decisions across replicas so the concurrency limit
             # and the lane predecessor predicate include the preceding claim.
             if not await conn.fetchval(
                 "SELECT pg_try_advisory_xact_lock(hashtextextended('marie:event-claim',0))"
@@ -713,8 +713,11 @@ class EventRouter:
                 AND (d.target->>'delivery_fabric' IS NULL OR d.target->>'delivery_fabric'=$1::text)
                 AND (d.scope='PLATFORM' OR EXISTS (SELECT FROM marie_runtime.tenant t WHERE t.organization_id=d.organization_id
                     AND t.id=d.tenant_id AND t.status='active'))
-                AND (SELECT count(*) FROM {_DB}.event_delivery busy WHERE busy.organization_id IS NOT DISTINCT FROM d.organization_id
-                    AND busy.status='in_flight') < 20
+                AND CASE WHEN d.scope='PLATFORM' THEN
+                    (SELECT count(*) FROM {_DB}.event_delivery busy WHERE busy.scope='PLATFORM'
+                        AND busy.target->>'delivery_fabric'=$1 AND busy.status='in_flight')
+                    ELSE (SELECT count(*) FROM {_DB}.event_delivery busy WHERE busy.organization_id=d.organization_id
+                        AND busy.status='in_flight') END < 20
                 AND (d.order_key IS NULL OR NOT EXISTS (SELECT FROM {_DB}.event_delivery prior
                     WHERE (prior.rule_id,prior.target_id,prior.bus,prior.run_scope,prior.order_key)
                         =(d.rule_id,d.target_id,d.bus,d.run_scope,d.order_key)
