@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any, Literal, NotRequired, TypedDict, Unpack
 from uuid import UUID
+
+from psycopg.errors import InsufficientPrivilege
 
 from marie.events.envelope import Entry, InvalidEvent, decode_entries
 from marie.events.json_codec import dumps
@@ -14,38 +17,61 @@ class EventConflict(ValueError):
     """An occurrence identity already has different content."""
 
 
+def _results(entries: list[Entry], receipts: Iterator[dict]) -> list[dict[str, Any]]:
+    results = []
+    for index, entry in enumerate(entries):
+        if entry.error is not None:
+            results.append({'index': index, 'status': 'invalid', 'error': entry.error})
+        else:
+            results.append(
+                dict(
+                    next(receipts),
+                    index=index,
+                    source=entry.envelope['source'],
+                    id=entry.envelope['id'],
+                )
+            )
+    return results
+
+
+async def publish_external_entries(
+    conn: AsyncPostgresConnection,
+    organization_id: UUID,
+    entries: list[Entry],
+) -> list[dict[str, Any]]:
+    """Admit the external sources and publish valid members in request order."""
+    valid = [entry.wire for entry in entries if entry.error is None]
+    rows = []
+    if valid:
+        try:
+            rows = await conn.fetch(
+                'SELECT to_jsonb(r) FROM marie_scheduler.event_bus_publish_external_batch($1,$2::jsonb) r',
+                organization_id,
+                '[' + ','.join(valid) + ']',
+            )
+        except InsufficientPrivilege as error:
+            raise PermissionError(
+                'Source is reserved or outside the publish grant'
+            ) from error
+    return _results(entries, (row[0] for row in rows))
+
+
 async def publish_entries(
     conn: AsyncPostgresConnection,
     organization_id: UUID,
     entries: list[Entry],
 ) -> list[dict[str, Any]]:
-    """Append validated members atomically; the caller owns the transaction."""
-    valid = [entry.wire for entry in entries if entry.error is None]
-    if valid:
-        await conn.execute(
-            'SELECT marie_scheduler.event_bus_lock_entries($1, $2::jsonb)',
-            organization_id,
-            '[' + ','.join(valid) + ']',
-        )
-    results = []
-    for index, entry in enumerate(entries):
-        if entry.error:
-            results.append({'index': index, 'status': 'invalid', 'error': entry.error})
-            continue
-        row = await conn.fetchval(
-            'SELECT to_jsonb(receipt) FROM marie_scheduler.event_bus_publish($1, $2::jsonb) receipt',
+    """Append native organization events inside the producer's transaction."""
+    receipts = [
+        await conn.fetchval(
+            'SELECT to_jsonb(r) FROM marie_scheduler.event_bus_publish($1,$2::jsonb) r',
             organization_id,
             entry.wire,
         )
-        results.append(
-            dict(
-                row,
-                index=index,
-                source=entry.envelope['source'],
-                id=entry.envelope['id'],
-            )
-        )
-    return results
+        for entry in entries
+        if entry.error is None
+    ]
+    return _results(entries, iter(receipts))
 
 
 class _Occurrence(TypedDict):

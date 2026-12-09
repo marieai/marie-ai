@@ -6,13 +6,11 @@ ALTER TABLE {schema}.dag
 -- The caller supplies only an admitted DAG and phase. Ownership and envelope
 -- fields come from scheduler state; public publishing retains its own rate limit.
 CREATE OR REPLACE FUNCTION {schema}.event_bus_publish_dag_phase(p_dag uuid, phase text)
-RETURNS void LANGUAGE plpgsql AS $$
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     job record;
     uri text;
     envelope jsonb;
-    original jsonb;
-    stored record;
 BEGIN
     IF phase IS NULL OR phase NOT IN ('accepted','scheduled','started','completed','failed') THEN
         RAISE EXCEPTION 'Invalid scheduler lifecycle phase' USING ERRCODE='22023';
@@ -33,28 +31,15 @@ BEGIN
     envelope := jsonb_build_object('specversion','1.0','source',uri,'type',job.queue || '.' || phase,
         'id',p_dag::text || '/' || phase,'subject',p_dag::text,'correlationid',p_dag::text,
         'datacontenttype','application/json','mariedepth',job.depth,'data',jsonb_build_object('job_id',p_dag::text,'status',phase));
-    SELECT e.payload INTO original FROM {schema}.event_bus_receipt r
-        JOIN {schema}.event_bus_readable e USING(event_log_id)
-        WHERE r.organization_id=job.org AND r.source=uri AND r.ce_id=envelope->>'id';
-    IF FOUND THEN
-        IF original<>envelope THEN
-            RAISE EXCEPTION 'Conflicting scheduler lifecycle occurrence' USING ERRCODE='23505';
-        END IF;
-        RETURN;
-    END IF;
     INSERT INTO {schema}.event_bus_source(source,organization_id)
         VALUES (uri,job.org) ON CONFLICT DO NOTHING;
     IF NOT EXISTS (SELECT FROM {schema}.event_bus_source s WHERE s.source=uri AND s.organization_id=job.org
         AND s.producer_kind='unclassified') THEN
         RAISE EXCEPTION 'Lifecycle source is bound to another producer' USING ERRCODE='42501';
     END IF;
-    INSERT INTO {schema}.event_log(scope,bus,organization_id,source,payload,received_at)
-        VALUES ('ORGANIZATION','default',job.org,uri,envelope,clock_timestamp())
-        RETURNING event_id,event_log_id INTO stored;
-    INSERT INTO {schema}.event_bus_receipt(bus,organization_id,source,ce_id,event_id,event_log_id)
-        VALUES ('default',job.org,uri,envelope->>'id',stored.event_id,stored.event_log_id);
-    INSERT INTO {schema}.event_bus_pending(event_log_id) VALUES (stored.event_log_id);
-    PERFORM pg_notify('event_bus','{}');
+    IF (SELECT a.status FROM {schema}.event_bus_append(job.org,envelope,'{}'::jsonb) a)='conflict' THEN
+        RAISE EXCEPTION 'Conflicting scheduler lifecycle occurrence' USING ERRCODE='23505';
+    END IF;
 END $$;
 REVOKE ALL ON FUNCTION {schema}.event_bus_publish_dag_phase(uuid,text) FROM PUBLIC;
 
@@ -70,7 +55,7 @@ CREATE INDEX IF NOT EXISTS event_log_workflow_dag ON {schema}.event_log
     WHERE bus='default' AND length(payload->>'producerdagid')=36;
 CREATE INDEX IF NOT EXISTS event_archive_job_subject ON {schema}.event_log_archive
     (organization_id,(payload->>'subject'),received_at,event_log_id)
-    WHERE bus='default' AND length(payload->>'subject')=36 AND source LIKE 'urn:marie:job:%';
+    WHERE length(payload->>'subject')=36 AND source LIKE 'urn:marie:job:%';
 CREATE INDEX IF NOT EXISTS event_archive_workflow_dag ON {schema}.event_log_archive
     (organization_id,(payload->>'producerdagid'),received_at,event_log_id)
-    WHERE bus='default' AND length(payload->>'producerdagid')=36;
+    WHERE length(payload->>'producerdagid')=36;

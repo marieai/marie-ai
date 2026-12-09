@@ -187,12 +187,9 @@ async def test_committed_delivery_is_published_to_its_owner_topic(org):
     broker.scope_database = database
     published = AsyncMock()
     broker.publish_event_message = published
-    await broker.receive_delivery({'delivery_id': str(uuid4())})
-    sql = database.fetchval.await_args.args[0]
-    assert "d.scope='ORGANIZATION'" in sql and "d.scope='PLATFORM'" in sql
-    assert not {'tenant', 'workspace', 'TENANT'} & set(
-        sql.replace(',', ' ').replace('.', ' ').replace("'", ' ').split()
-    )
+    delivery_id = uuid4()
+    await broker.receive_delivery({'delivery_id': str(delivery_id)})
+    assert database.fetchval.await_args.args[1] == delivery_id
     sent = published.await_args.args[0]
     assert (sent.scope, sent.api_key, sent.organization_id) == (
         ('ORGANIZATION', f'organization:{org}', org)

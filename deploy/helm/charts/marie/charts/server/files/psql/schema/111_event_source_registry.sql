@@ -45,14 +45,11 @@ BEGIN
         SELECT DISTINCT uri COLLATE "C", p_org,
                CASE WHEN external_publish THEN 'external' ELSE 'unclassified' END
           FROM unnest(sources) uri ORDER BY 1 ON CONFLICT DO NOTHING;
-    IF EXISTS (
-        SELECT FROM unnest(sources) uri JOIN {schema}.event_bus_source s ON s.source=uri
-        WHERE s.organization_id<>p_org
-           OR (external_publish AND s.producer_kind<>'external')
-    ) THEN
-        RAISE EXCEPTION 'CloudEvent source is reserved for another owner or producer' USING ERRCODE='42501';
-    END IF;
     IF external_publish THEN
+        IF EXISTS (SELECT FROM {schema}.event_bus_source s WHERE s.organization_id=p_org
+                   AND s.source=ANY(sources) AND s.producer_kind<>'external') THEN
+            RAISE EXCEPTION 'CloudEvent source is reserved for another producer' USING ERRCODE='42501';
+        END IF;
         -- Disablement and admission serialize on the registration row, including
         -- grants minted before the source was disabled.
         PERFORM 1 FROM marie_runtime.event_source_registration r WHERE
@@ -62,19 +59,6 @@ BEGIN
             RAISE EXCEPTION 'Event source registration is disabled' USING ERRCODE='42501';
         END IF;
     END IF;
-END $$;
-
--- Native appends bind ownership without conferring external publishing rights.
-CREATE OR REPLACE FUNCTION {schema}.event_bus_lock_entries(p_org uuid, entries jsonb)
-RETURNS void LANGUAGE plpgsql AS $$
-BEGIN
-    IF jsonb_typeof(entries) IS DISTINCT FROM 'array' OR jsonb_array_length(entries) NOT BETWEEN 1 AND 100 THEN
-        RAISE EXCEPTION 'Expected a batch of 1 to 100 events' USING ERRCODE = '22023';
-    END IF;
-    IF EXISTS (SELECT FROM jsonb_array_elements(entries) e WHERE jsonb_typeof(e->'source') IS DISTINCT FROM 'string') THEN
-        RAISE EXCEPTION 'A CloudEvent source is required' USING ERRCODE = '22023';
-    END IF;
-    PERFORM {schema}.event_bus_lock_sources(p_org,ARRAY(SELECT e->>'source' FROM jsonb_array_elements(entries) e),false);
 END $$;
 
 CREATE TABLE IF NOT EXISTS marie_runtime.event_source_registration (
@@ -93,7 +77,7 @@ CREATE TABLE IF NOT EXISTS marie_runtime.event_source_registration (
     CHECK (NOT self_service OR (kind='webhook' AND source='urn:marie:webhook:' || organization_id::text || ':' || alias))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS event_source_org_alias ON marie_runtime.event_source_registration(organization_id, alias);
-CREATE UNIQUE INDEX IF NOT EXISTS event_external_source_uri ON marie_runtime.event_source_registration(source)
+CREATE UNIQUE INDEX IF NOT EXISTS event_external_source_uri ON marie_runtime.event_source_registration(organization_id, source)
     WHERE kind='external';
 CREATE INDEX IF NOT EXISTS event_source_workflow_node_idx ON marie_runtime.event_source_registration
     (organization_id, (spec->>'queue'), (spec->>'planner'), (spec->>'node'))

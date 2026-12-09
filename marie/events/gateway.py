@@ -30,10 +30,9 @@ from marie.events.envelope import (
 )
 from marie.events.json_codec import dumps, loads
 from marie.events.pattern import compile_pattern
-from marie.events.publish import publish_entries
+from marie.events.publish import publish_entries, publish_external_entries
 from marie.events.routing import EventRouter
 from marie.events.webhook_sources import (
-    authorize_external_sources,
     list_sources,
     load_webhook,
     provision_source,
@@ -271,13 +270,9 @@ def register_event_routes(
                     raise HTTPException(
                         403, 'Source is outside the active publish grant'
                     )
-                publishable_sources = {
-                    entry.envelope['source'] for entry in entries if entry.error is None
-                }
-                await authorize_external_sources(
-                    conn, access.organization_id, sorted(publishable_sources)
+                results = await publish_external_entries(
+                    conn, access.organization_id, entries
                 )
-                results = await publish_entries(conn, access.organization_id, entries)
             span.set_attribute('messaging.batch.message_count', len(entries))
             for result in results:
                 _PUBLISHED.add(1, {'status': result['status']})

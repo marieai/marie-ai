@@ -37,7 +37,7 @@ python -m marie.events.manage_access grant \
   --scope events:publish --source "$SOURCE"
 ```
 
-Grant that same URI to each authorized application's Studio key, using its application principal. The gateway derives the organization from the current grant. The registration does not authorize a bearer by itself. Disabling the registration stops publishing for every grant using it.
+Grant that same URI to each authorized application's Studio key, using its application principal. The gateway derives the organization from the current grant. Disabling the registration stops publication to this URI in that organization. Other organizations can register the same URI and alias and manage their own grants and registrations independently.
 
 ## Messaging destinations
 

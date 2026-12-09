@@ -117,6 +117,51 @@ async def bus(request):
         await admin.close()
 
 
+async def test_concurrent_dag_phase_retries_keep_publication_rule_revision(bus):
+    for name in ('007_dag.sql', '115_job_event_scope.sql'):
+        await bus.pool.execute(
+            (bus.schema / name).read_text().replace('{schema}', 'marie_scheduler')
+        )
+    dag = uuid4()
+    await bus.pool.execute(
+        "INSERT INTO marie_scheduler.dag(id,name,event_organization_id) VALUES ($1,'check',$2)",
+        dag,
+        bus.org,
+    )
+    definition = {
+        'name': 'phase',
+        'pattern': {'type': ['check.started']},
+        'targets': [{'type': 'log', 'binding': 'one', 'id': 'review'}],
+    }
+    rule = await bus.router.save_rule(bus.org, definition)
+    phase = "SELECT marie_scheduler.event_bus_publish_dag_phase($1,'started')"
+    async with bus.pool.acquire() as first, first.transaction():
+        await first.execute(phase, dag)
+        edit = asyncio.create_task(
+            bus.router.save_rule(bus.org, {**definition, 'enabled': False}, rule['id'])
+        )
+        retries = [asyncio.create_task(bus.pool.execute(phase, dag)) for _ in range(3)]
+        async with asyncio.timeout(5):
+            while (
+                await first.fetchval(
+                    """SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype='advisory'
+                   AND database=(SELECT oid FROM pg_database WHERE datname=current_database())"""
+                )
+                < len(retries) + 1
+            ):
+                await asyncio.sleep(0.01)
+    await asyncio.gather(edit, *retries)
+    await bus.router.match_pending()
+    revisions = await bus.pool.fetch(
+        """SELECT d.revision FROM marie_scheduler.event_bus_receipt r
+           LEFT JOIN marie_scheduler.event_delivery d USING(event_log_id)
+           WHERE r.organization_id=$1 AND r.ce_id=$2""",
+        bus.org,
+        f'{dag}/started',
+    )
+    assert revisions == [(1,)]
+
+
 async def test_toast_publishes_in_transaction_and_only_worker_delivers(bus):
     from marie.messaging import Toast
 
@@ -436,6 +481,12 @@ async def test_platform_scope_isolated_across_routing_retry_and_archive(bus):
     rule = await subs.put(platform, expected_revision=0)
     assert await subs.put(platform, expected_revision=1) == rule
     org_rule = await bus.router.save_rule(bus.org, bus.body)
+    other_org = str(uuid4())
+    await bus.pool.execute(
+        "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES ($1,'Other','other',$1)",
+        other_org,
+    )
+    other_rule = await bus.router.save_rule(other_org, bus.body)
     occurrence = dict(
         source='urn:marie:cluster:test',
         type='test.updated',
@@ -449,7 +500,8 @@ async def test_platform_scope_isolated_across_routing_retry_and_archive(bus):
             await emit(conn, scope='PLATFORM', **occurrence),
             await emit(conn, organization_id=bus.org, **occurrence),
         )
-        assert accepted['event_id'] != organization['event_id']
+        other = await emit(conn, organization_id=other_org, **occurrence)
+        assert len({row['event_id'] for row in (accepted, organization, other)}) == 3
         await emit(
             conn, scope='PLATFORM', **{**occurrence, 'id': 'two', 'type': 'unmatched'}
         )
@@ -459,7 +511,12 @@ async def test_platform_scope_isolated_across_routing_retry_and_archive(bus):
         await bus.router.get_rule(bus.org, rule['id'])
     while await bus.router.match_pending():
         pass
-    claimed = [await bus.router.claim(), await bus.router.claim()]
+    # Identical subjects and target IDs in different owners' rules use independent lanes.
+    claimed = [await bus.router.claim() for _ in range(3)]
+    assert {row['bus'] for row in claimed} == {'default'}
+    other_delivery = next(row for row in claimed if row['organization_id'] == other_org)
+    assert other_delivery['rule_id'] == other_rule['id']
+    await bus.router.deliver(other_delivery)
     platform_delivery = next(row for row in claimed if row['scope'] == 'PLATFORM')
     assert platform_delivery['rule_id'] == rule['id']
     assert platform_delivery['organization_id'] is None
@@ -478,14 +535,20 @@ async def test_platform_scope_isolated_across_routing_retry_and_archive(bus):
         await bus.pool.fetchval(
             "SELECT marie_scheduler.event_bus_archive(now()+interval '1 hour',100)"
         )
-        == 2
+        == 3
     )
-    assert (
-        await bus.pool.fetchval(
-            "SELECT scope FROM marie_scheduler.event_log_archive WHERE event_id=$1",
-            accepted['event_id'],
-        )
-        == 'PLATFORM'
+    assert await bus.pool.fetchrow(
+        'SELECT scope,bus FROM marie_scheduler.event_bus_readable WHERE event_id=$1 AND archived',
+        accepted['event_id'],
+    ) == ('PLATFORM', 'default')
+    replay = await bus.router.replay(
+        other_org, other_rule['id'], {'from': 0, 'to': 100, 'request_id': 'only-other'}
+    )
+    assert replay['created_deliveries'] == 1
+    replayed = await bus.router.claim()
+    assert (replayed['organization_id'], replayed['event_id']) == (
+        other_org,
+        other['event_id'],
     )
     async with bus.pool.acquire() as conn:
         assert (await emit(conn, scope='PLATFORM', **occurrence))[
@@ -559,7 +622,7 @@ async def test_typed_publish_and_disabled_platform_subscription(bus):
                 """
             SELECT count(*) FROM marie_scheduler.event_bus_pending p
             JOIN marie_scheduler.event_log e USING(event_log_id)
-            WHERE e.scope='PLATFORM' AND p.match_shard <> marie_scheduler.event_match_shard(e)
+            WHERE e.bus='default' AND e.organization_id IS NULL AND p.match_shard <> marie_scheduler.event_match_shard(e)
         """
             )
             == 0
@@ -573,32 +636,43 @@ async def test_typed_publish_and_disabled_platform_subscription(bus):
 
 async def test_addressed_sensor_event_stays_off_the_bus(bus):
     position = await bus.pool.fetchval(
-        "INSERT INTO marie_scheduler.event_log(source,payload) VALUES ('sensor','{}') RETURNING event_log_id"
+        "INSERT INTO marie_scheduler.event_log(source,payload,sensor_external_id) "
+        "VALUES ('sensor','{}',gen_random_uuid()) RETURNING event_log_id"
     )
-    assert await bus.pool.fetchval(
-        'SELECT scope IS NULL FROM marie_scheduler.event_log WHERE event_log_id=$1',
+    assert await bus.pool.fetchrow(
+        'SELECT bus,organization_id FROM marie_scheduler.event_log WHERE event_log_id=$1',
+        position,
+    ) == (None, None)
+    assert not await bus.pool.fetchval(
+        'SELECT EXISTS (SELECT FROM marie_scheduler.event_bus_readable WHERE event_log_id=$1)',
         position,
     )
+    with pytest.raises(psycopg.errors.NoDataFound):
+        await bus.pool.execute(
+            'INSERT INTO marie_scheduler.event_bus_pending(event_log_id) VALUES ($1)',
+            position,
+        )
     assert await bus.router.match_pending() == 0
 
 
 async def test_database_ownership_checks_and_platform_append_privilege(bus):
     bad_owners = [
-        ('ORGANIZATION', None),
-        ('PLATFORM', bus.org),
-        ('TENANT', bus.org),
-        ('unknown', None),
+        (None, bus.org, None),
+        ('default', '00000000-0000-0000-0000-000000000000', None),
+        ('default', None, uuid4()),
+        ('other', None, None),
     ]
     async with bus.pool.acquire() as conn:
-        for scope, org in bad_owners:
+        for bus_name, org, sensor in bad_owners:
             with pytest.raises(psycopg.errors.CheckViolation):
                 await conn.execute(
                     """
-                    INSERT INTO marie_scheduler.event_log(scope,bus,source,payload,organization_id)
-                    VALUES ($1,'default','/test','{}',$2)
+                    INSERT INTO marie_scheduler.event_log(bus,source,payload,organization_id,sensor_external_id)
+                    VALUES ($1,'/test','{}',$2,$3)
                 """,
-                    scope,
+                    bus_name,
                     org,
+                    sensor,
                 )
         role = 'event_reader_' + uuid4().hex
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -702,7 +776,7 @@ async def test_gateway_retires_legacy_psql_without_reseeding(bus, another_bindin
     pattern = {'fabricgroupid': ['east'], 'type': ['alert']}
     async with bus.pool.acquire() as conn, conn.transaction():
         row_id = await conn.fetchval(
-            "INSERT INTO marie_scheduler.event_rule(scope,name) VALUES ('PLATFORM','gateway.east.platform-notifications') RETURNING id"
+            "INSERT INTO marie_scheduler.event_rule(name) VALUES ('gateway.east.platform-notifications') RETURNING id"
         )
         await conn.execute(
             'INSERT INTO marie_scheduler.event_rule_revision(rule_id,revision,after_position,enabled,pattern,targets) '

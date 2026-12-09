@@ -229,7 +229,7 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
     async def phases():
         return await pool.fetch(
             """SELECT payload->>'type',payload->'data',scope,payload->'mariedepth'
-               FROM marie_scheduler.event_log WHERE payload->>'subject'=%s ORDER BY event_log_id""",
+               FROM marie_scheduler.event_bus_readable WHERE payload->>'subject'=%s ORDER BY event_log_id""",
             dag_id,
         )
 

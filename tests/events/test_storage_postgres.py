@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 import psycopg
 import pytest
-from psycopg import Connection
+from psycopg import Connection, sql
 from psycopg.types.json import Jsonb
 
 from tests.events.conftest import ORG
@@ -83,16 +83,16 @@ def test_scope_and_rollback(database: str) -> None:
 
 
 def test_concurrent_repeats_and_reverse_batches(database: str) -> None:
-    left = {**EVENT, 'id': 'concurrent-a', 'subject': 'subject-a'}
-    right = {**EVENT, 'id': 'concurrent-b', 'subject': 'subject-b'}
+    left = {**EVENT, 'id': 'concurrent-a', 'source': '/concurrent/a'}
+    right = {**EVENT, 'id': 'concurrent-b', 'source': '/concurrent/b'}
 
     def batch(entries: list[dict]) -> dict[str, tuple]:
         with psycopg.connect(database) as conn:
-            conn.execute(
-                'SELECT marie_scheduler.event_bus_lock_entries(%s,%s)',
+            rows = conn.execute(
+                'SELECT * FROM marie_scheduler.event_bus_publish_external_batch(%s,%s)',
                 (ORG, Jsonb(entries)),
-            )
-            return {entry['id']: publish(conn, entry) for entry in entries}
+            ).fetchall()
+            return dict(zip((entry['id'] for entry in entries), rows, strict=True))
 
     with ThreadPoolExecutor(max_workers=8) as workers:
         results = list(workers.map(batch, [[left, right], [right, left]] * 8))
@@ -162,8 +162,8 @@ def test_archive_eligibility_and_legacy_retention(database: str) -> None:
         ).fetchone()[0]
         delivery = conn.execute(
             """INSERT INTO marie_scheduler.event_delivery
-               (rule_id,revision,target_id,organization_id,bus,event_id,event_log_id,run_scope,block_on_dead,event,target,input,status)
-               VALUES(%s,1,'sink',%s,'default',%s,%s,'live',true,'{}','{}','{}','retrying') RETURNING id""",
+               (rule_id,revision,target_id,organization_id,event_id,event_log_id,run_scope,block_on_dead,event,target,input,status)
+               VALUES(%s,1,'sink',%s,%s,%s,'live',true,'{}','{}','{}','retrying') RETURNING id""",
             (rule, ORG, accepted[1], accepted[2]),
         ).fetchone()[0]
         assert conn.execute(archive).fetchone() == (0,)
@@ -329,28 +329,217 @@ def test_receipt_identity_byte_limits(database: str) -> None:
                 platform(oversized)
 
 
-def test_native_source_reused_within_organization_and_foreign_batch_rolled_back(
+def test_external_batch_rejects_disabled_retry_and_rolls_back_new_sources(
     database: str,
 ) -> None:
     with psycopg.connect(database) as conn:
-        event = {**EVENT, 'source': '/owner-boundary'}
-        accepted = publish(conn, event)
-        foreign_org = uuid4()
+        uri = '/batch/disabled'
         conn.execute(
-            "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES (%s,'Foreign',%s,%s)",
-            (foreign_org, str(foreign_org), uuid4()),
+            """INSERT INTO marie_runtime.event_source_registration
+               (organization_id,alias,kind,source,spec) VALUES (%s,'disabled','external',%s,'{}')""",
+            (ORG, uri),
         )
+        entry = {**EVENT, 'source': uri}
+        batch = 'SELECT * FROM marie_scheduler.event_bus_publish_external_batch(%s,%s)'
+        [receipt] = conn.execute(batch, (ORG, Jsonb([entry]))).fetchall()
+        conn.execute(
+            'UPDATE marie_runtime.event_source_registration SET enabled=false WHERE organization_id=%s AND source=%s',
+            (ORG, uri),
+        )
+        other = {**entry, 'source': '/batch/rollback'}
         with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
-            publish(conn, event, foreign_org)
-        with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
-            conn.execute(
-                'SELECT marie_scheduler.event_bus_lock_entries(%s,%s)',
-                (
-                    foreign_org,
-                    Jsonb([{'source': '/rollback-test'}, event]),
-                ),
-            )
+            conn.execute(batch, (ORG, Jsonb([other, entry])))
         assert conn.execute(
-            "SELECT count(*) FROM marie_scheduler.event_bus_source WHERE source='/rollback-test'"
+            'SELECT count(*) FROM marie_scheduler.event_bus_source WHERE source=%s',
+            (other['source'],),
         ).fetchone() == (0,)
-        assert publish(conn, event) == ('duplicate', *accepted[1:])
+        assert conn.execute(
+            'SELECT event_id FROM marie_scheduler.event_bus_receipt WHERE source=%s',
+            (uri,),
+        ).fetchone() == (receipt[1],)
+
+
+def test_external_batch_takes_one_admission_and_charges_only_new_receipts(
+    database: str,
+) -> None:
+    batch = 'SELECT * FROM marie_scheduler.event_bus_publish_external_batch(%s,%s)'
+    first = {**EVENT, 'source': '/batch/admission'}
+    second = {**first, 'source': '/batch/second-source'}
+    with psycopg.connect(database) as conn, conn.transaction(force_rollback=True):
+        conn.execute("SET LOCAL track_functions='pl'")
+        conn.execute(
+            """INSERT INTO marie_scheduler.event_bus_quota(organization_id,tokens,refilled_at)
+               VALUES (%s,2,now()+interval '1 hour')
+               ON CONFLICT (organization_id) DO UPDATE SET tokens=2,refilled_at=EXCLUDED.refilled_at""",
+            (ORG,),
+        )
+        quota_updates = """SELECT n_tup_upd FROM pg_stat_xact_user_tables
+                          WHERE schemaname='marie_scheduler' AND relname='event_bus_quota'"""
+        before_updates = conn.execute(quota_updates).fetchone()[0]
+        rows = conn.execute(
+            batch,
+            (ORG, Jsonb([first, first, {**first, 'type': 'changed'}, second])),
+        ).fetchall()
+        assert [row[0] for row in rows] == [
+            'accepted',
+            'duplicate',
+            'conflict',
+            'accepted',
+        ]
+        assert rows[0][1:] == rows[1][1:] == rows[2][1:]
+        assert conn.execute(quota_updates).fetchone()[0] == before_updates + 1
+        assert (
+            conn.execute(
+                """SELECT calls FROM pg_stat_xact_user_functions
+               WHERE schemaname='marie_scheduler' AND funcname='event_bus_lock_sources'"""
+            ).fetchone()
+            == (1,)
+        )
+        assert conn.execute(
+            'SELECT tokens FROM marie_scheduler.event_bus_quota WHERE organization_id=%s',
+            (ORG,),
+        ).fetchone() == (0,)
+        retries = conn.execute(
+            batch, (ORG, Jsonb([second, {**first, 'type': 'changed'}]))
+        ).fetchall()
+        assert [row[0] for row in retries] == ['duplicate', 'conflict']
+        position = "SELECT currval(pg_get_serial_sequence('marie_scheduler.event_log', 'event_log_id'))"
+        before = conn.execute(position).fetchone()
+        conn.execute(
+            'UPDATE marie_scheduler.event_bus_quota SET tokens=1 WHERE organization_id=%s',
+            (ORG,),
+        )
+        with pytest.raises(psycopg.DatabaseError) as exc, conn.transaction():
+            conn.execute(
+                batch,
+                (ORG, Jsonb([{**first, 'id': 'third'}, {**first, 'id': 'fourth'}])),
+            )
+        assert exc.value.sqlstate == 'P0429'
+        assert conn.execute(position).fetchone() == before
+        assert conn.execute(
+            'SELECT count(*) FROM marie_scheduler.event_bus_receipt WHERE source=ANY(%s)',
+            ([first['source'], second['source']],),
+        ).fetchone() == (2,)
+        assert conn.execute(
+            'SELECT tokens FROM marie_scheduler.event_bus_quota WHERE organization_id=%s',
+            (ORG,),
+        ).fetchone() == (1,)
+
+
+async def test_external_batch_preserves_wire_numbers_and_member_positions(
+    database: str,
+) -> None:
+    from marie.events.envelope import decode_entries
+    from marie.events.publish import publish_external_entries
+    from marie.storage.database.postgres_pool import AsyncPostgresConnection
+
+    raw = b'{"specversion":"1.0","id":"1","type":"test","source":"/batch/precision","data":{"amount":1.0000000000000000001}}'
+    entries = decode_entries(
+        b'[null,' + raw + b',' + raw.replace(b'001}', b'002}') + b']', batch=True
+    )
+    async with await psycopg.AsyncConnection.connect(database) as connection:
+        conn = AsyncPostgresConnection(connection)
+        receipts = await publish_external_entries(conn, ORG, entries)
+        assert [(r['index'], r['status']) for r in receipts] == [
+            (0, 'invalid'),
+            (1, 'accepted'),
+            (2, 'conflict'),
+        ]
+        assert (
+            await conn.fetchval(
+                "SELECT payload#>>'{data,amount}' FROM marie_scheduler.event_log WHERE event_id=$1",
+                receipts[1]['event_id'],
+            )
+            == '1.0000000000000000001'
+        )
+
+
+def test_external_database_role_can_only_publish_admitted_external_events(
+    database: str,
+) -> None:
+    batch = 'SELECT * FROM marie_scheduler.event_bus_publish_external_batch(%s,%s)'
+    with psycopg.connect(database) as conn, conn.transaction(force_rollback=True):
+        role = sql.Identifier('external_publisher_' + uuid4().hex)
+        conn.execute(sql.SQL('CREATE ROLE {}').format(role))
+        conn.execute(
+            sql.SQL('GRANT USAGE ON SCHEMA marie_scheduler TO {}').format(role)
+        )
+        conn.execute(
+            sql.SQL(
+                'GRANT EXECUTE ON FUNCTION marie_scheduler.event_bus_publish_external_batch(uuid,jsonb) TO {}'
+            ).format(role)
+        )
+        native = {**EVENT, 'source': '/native/registered'}
+        conn.execute(
+            "SELECT marie_runtime.reserve_event_source(%s,%s,'workflow')",
+            (ORG, native['source']),
+        )
+        conn.execute(sql.SQL('SET LOCAL ROLE {}').format(role))
+        entry = {**EVENT, 'source': '/role/external'}
+        assert conn.execute(batch, (ORG, Jsonb([entry]))).fetchone()[0] == 'accepted'
+        for query, parameters in (
+            (batch, (None, Jsonb([entry]))),
+            (batch, (ORG, Jsonb([native]))),
+            (batch, (ORG, Jsonb([{**entry, 'source': f'urn:marie:review:{ORG}'}]))),
+            (
+                'SELECT * FROM marie_scheduler.event_bus_publish(%s,%s)',
+                (ORG, Jsonb(native)),
+            ),
+            (
+                'SELECT * FROM marie_scheduler.event_bus_publish_platform(%s)',
+                (Jsonb(entry),),
+            ),
+            (
+                'SELECT * FROM marie_scheduler.event_bus_append(%s,%s)',
+                (ORG, Jsonb(native)),
+            ),
+            (
+                'SELECT * FROM marie_scheduler.event_bus_append_metered(%s,ARRAY[%s::jsonb])',
+                (ORG, Jsonb(native)),
+            ),
+        ):
+            with (
+                pytest.raises(psycopg.errors.InsufficientPrivilege),
+                conn.transaction(),
+            ):
+                conn.execute(query, parameters)
+
+
+@pytest.mark.parametrize('platform', [False, True], ids=['organization', 'platform'])
+def test_trusted_database_publisher_uses_its_own_entry_point(
+    database: str, platform: bool
+) -> None:
+    function = (
+        'event_bus_publish_platform(jsonb)'
+        if platform
+        else 'event_bus_publish(uuid,jsonb)'
+    )
+    event = Jsonb({**EVENT, 'source': '/role/trusted'})
+    with psycopg.connect(database) as conn, conn.transaction(force_rollback=True):
+        role = sql.Identifier('trusted_publisher_' + uuid4().hex)
+        conn.execute(sql.SQL('CREATE ROLE {}').format(role))
+        conn.execute(
+            sql.SQL('GRANT USAGE ON SCHEMA marie_scheduler TO {}').format(role)
+        )
+        conn.execute(
+            sql.SQL('GRANT EXECUTE ON FUNCTION marie_scheduler.{} TO {}').format(
+                sql.SQL(function), role
+            )
+        )
+        conn.execute(sql.SQL('SET LOCAL ROLE {}').format(role))
+        organization_query = (
+            'SELECT * FROM marie_scheduler.event_bus_publish(%s,%s)',
+            (ORG, event),
+        )
+        platform_query = (
+            'SELECT * FROM marie_scheduler.event_bus_publish_platform(%s)',
+            (event,),
+        )
+        permitted, forbidden = (
+            (platform_query, organization_query)
+            if platform
+            else (organization_query, platform_query)
+        )
+        assert conn.execute(*permitted).fetchone()[0] == 'accepted'
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+            conn.execute(*forbidden)

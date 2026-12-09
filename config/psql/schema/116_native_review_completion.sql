@@ -8,8 +8,6 @@ DECLARE
     depth integer;
     org uuid;
     uri text;
-    receipt {schema}.event_bus_receipt%ROWTYPE;
-    original jsonb;
 BEGIN
     IF TG_RELID <> 'marie_runtime.hitl_request'::regclass THEN
         RAISE EXCEPTION 'Invalid review trigger relation' USING ERRCODE='42501';
@@ -34,7 +32,7 @@ BEGIN
             'suspension_id',decision#>'{data,suspension_id}'));
     END IF;
     -- Match the publisher's top-level null normalization.
-    SELECT jsonb_object_agg(key,value) INTO event FROM jsonb_each(event) WHERE value <> 'null'::jsonb;
+    event := {schema}.event_bus_envelope(event);
     -- Completion belongs to an admitted delivery and bypasses the public publish quota.
     PERFORM pg_advisory_xact_lock_shared(hashtextextended('event-rule:' || org::text,0));
     PERFORM 1 FROM marie_runtime.organization WHERE id=org FOR SHARE;
@@ -47,23 +45,9 @@ BEGIN
         AND s.producer_kind='unclassified') THEN
         RAISE EXCEPTION 'Review source is bound to another owner or producer' USING ERRCODE='42501';
     END IF;
-    SELECT r.* INTO receipt FROM {schema}.event_bus_receipt r
-        WHERE r.organization_id=org AND r.source=uri AND r.ce_id=NEW.id::text;
-    IF FOUND THEN
-        SELECT e.payload INTO STRICT original FROM {schema}.event_bus_lookup(org,receipt.event_id) e;
-        original := '{"datacontenttype":"application/json"}'::jsonb || original;
-        IF original <> event THEN
-            RAISE EXCEPTION 'Conflicting review completion occurrence' USING ERRCODE='23505';
-        END IF;
-        RETURN NEW;
+    IF (SELECT a.status FROM {schema}.event_bus_append(org,event) a)='conflict' THEN
+        RAISE EXCEPTION 'Conflicting review completion occurrence' USING ERRCODE='23505';
     END IF;
-    INSERT INTO {schema}.event_log(scope,bus,organization_id,source,payload,received_at)
-        VALUES ('ORGANIZATION','default',org,uri,event,clock_timestamp())
-        RETURNING event_id,event_log_id INTO receipt.event_id,receipt.event_log_id;
-    INSERT INTO {schema}.event_bus_receipt(bus,organization_id,source,ce_id,event_id,event_log_id)
-        VALUES ('default',org,uri,NEW.id::text,receipt.event_id,receipt.event_log_id);
-    INSERT INTO {schema}.event_bus_pending(event_log_id) VALUES (receipt.event_log_id);
-    PERFORM pg_notify('event_bus','{}');
     RETURN NEW;
 END
 $$;

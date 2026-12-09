@@ -100,14 +100,12 @@ async def test_publish_route_archive_replay_and_organization_isolation(
             )
         )
         client.headers['Authorization'] = 'Bearer ' + key
-        rule = await client.post(
-            '/api/events/rules',
-            json=dict(
-                name='audit',
-                pattern={'type': ['ai.marie.ready.v1']},
-                targets=[{'id': 'audit', 'binding': 'audit', 'type': 'log'}],
-            ),
+        rule_body = dict(
+            name='audit',
+            pattern={'type': ['ai.marie.ready.v1']},
+            targets=[{'id': 'audit', 'binding': 'audit', 'type': 'log'}],
         )
+        rule = await client.post('/api/events/rules', json=rule_body)
         assert rule.status_code == 200, rule.text
         rid = rule.json()['id']
         event = dict(
@@ -169,10 +167,12 @@ async def test_publish_route_archive_replay_and_organization_isolation(
         worker = asyncio.create_task(router.run())
         try:
 
-            async def completions(n):
+            async def completions(n, rule_id=rid):
                 async with asyncio.timeout(6):
                     while True:
-                        result = await client.get(f'/api/events/rules/{rid}/deliveries')
+                        result = await client.get(
+                            f'/api/events/rules/{rule_id}/deliveries'
+                        )
                         assert result.status_code == 200, result.text
                         rows = result.json()
                         if len(rows) == n and all(
@@ -246,13 +246,60 @@ async def test_publish_route_archive_replay_and_organization_isolation(
                 other,
                 uuid4(),
             )
+            other_principal = uuid4()
             with psycopg.connect(dsn) as conn:
                 other_key, other_id, _ = seed_runtime_key(conn, other)
-                set_grant(conn, uuid4(), other_id, other, scopes=['events:read'])
+                set_grant(
+                    conn, other_principal, other_id, other, scopes=['events:read']
+                )
             client.headers['Authorization'] = 'Bearer ' + other_key
             assert (await client.get('/api/events/events/' + eid)).status_code == 404
             assert (await client.get(f'/api/events/rules/{rid}')).status_code == 404
             assert (await put(event)).status_code == 403
+            with psycopg.connect(dsn) as conn:
+                set_grant(
+                    conn,
+                    other_principal,
+                    other_id,
+                    other,
+                    scopes=[
+                        'events:read',
+                        'events:publish',
+                        'events:rules:write',
+                        'events:deliveries:write',
+                    ],
+                    source_subtrees=[source],
+                )
+            await dispatch.provision('audit', {'type': 'log'}, organization_id=other)
+            other_rule = await client.post('/api/events/rules', json=rule_body)
+            assert other_rule.status_code == 200, other_rule.text
+            other_rid = other_rule.json()['id']
+            assert other_rid != rid
+            other_event = dict(event, data={'revision': 101})
+            received = await put(other_event)
+            assert received.status_code == 200, received.text
+            receipt = received.json()
+            assert receipt['status'] == 'accepted' and receipt['event_id'] != eid
+            assert (await put(other_event)).json()['status'] == 'duplicate'
+            other_deliveries = await completions(1, other_rid)
+            assert other_deliveries[0]['event_id'] == receipt['event_id']
+            await pool.fetchval(
+                "SELECT marie_scheduler.event_bus_archive(now() + interval '1 second',200)"
+            )
+            preview = await client.post(
+                f'/api/events/rules/{other_rid}/replay',
+                json={'from': pos, 'to': receipt['event_log_id'], 'dry_run': True},
+            )
+            assert preview.status_code == 200, preview.text
+            assert preview.json() == {
+                'dry_run': True,
+                'matched': 1,
+                'sample': [other_event],
+            }
+            client.headers['Authorization'] = 'Bearer ' + key
+            assert (
+                await client.get('/api/events/events/' + receipt['event_id'])
+            ).status_code == 404
             del client.headers['Authorization']
             assert (await put(event)).status_code == 401
         finally:

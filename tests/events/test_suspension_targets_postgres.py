@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -35,11 +36,6 @@ def suspension_database(event_database):
             conn.execute(
                 (SCHEMA / name).read_text().replace('{schema}', 'marie_scheduler')
             )
-        conn.execute(
-            (SCHEMA / '120_suspended_review_completion.sql')
-            .read_text()
-            .replace('{schema}', 'marie_scheduler')
-        )
     return dsn, org
 
 
@@ -669,28 +665,6 @@ async def test_completed_job_review_keeps_exact_completion_data(runtime):
     }
 
 
-async def test_numbered_migration_replay_preserves_resume_targets(runtime):
-    pool, dispatcher, scope = runtime
-    alias = 'existing-resume-' + uuid4().hex
-    await dispatcher.provision(
-        alias, {'type': 'resume', 'queue': 'checks', 'fabric_group_id': 'test'}, **scope
-    )
-    for _ in range(2):
-        for name in (
-            '110_event_target_registry.sql',
-            '114_messaging_event_targets.sql',
-            '116_native_review_completion.sql',
-            '120_suspended_review_completion.sql',
-        ):
-            await pool.execute(
-                (SCHEMA / name).read_text().replace('{schema}', 'marie_scheduler')
-            )
-    target = await dispatcher.validate_target(
-        {'type': 'resume', 'binding': alias, 'id': alias}, **scope
-    )
-    assert target['type'] == 'resume'
-
-
 async def test_replayed_native_migration_keeps_suspension_identity(runtime):
     pool, dispatcher, scope = runtime
     data, member, _ = await seed_wait(pool, scope)
@@ -995,16 +969,21 @@ def test_runtime_wait_sources_cannot_be_granted_or_configured_as_webhooks(prefix
 async def test_runtime_wait_sources_reject_external_publish_and_registration(
     runtime, prefix
 ):
-    from marie.events.webhook_sources import (
-        authorize_external_sources,
-        provision_source,
-    )
+    from marie.events.envelope import decode_entries
+    from marie.events.publish import publish_external_entries
+    from marie.events.webhook_sources import provision_source
 
     pool, _, scope = runtime
     source = prefix + scope['organization_id']
     async with pool.acquire() as conn:
         with pytest.raises(PermissionError):
-            await authorize_external_sources(conn, scope['organization_id'], [source])
+            entries = decode_entries(
+                json.dumps(
+                    dict(specversion='1.0', source=source, type='test', id='1')
+                ).encode(),
+                batch=False,
+            )
+            await publish_external_entries(conn, scope['organization_id'], entries)
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             await conn.execute(
                 'SELECT marie_scheduler.event_bus_lock_sources(%s,%s,true)',

@@ -104,11 +104,22 @@ Allow both `approve` and `reject`: denial must resume the interrupted agent so i
 can report the denied tool result. Narrow rules to the intended workflow's public
 proposal fields when several workflows share an organization.
 
-Studio records the assigned reviewer's response and emits the authoritative
-completion CloudEvent in its transaction. The generic event dispatcher verifies
-that recorded decision, scope, binding and current suspension UUID before waking
-the existing job. Publishing an event that merely claims approval is insufficient.
-There is no dedicated HITL trigger or continuation endpoint.
+### Approve a pending tool call
+
+In Studio, the assigned reviewer opens the **HITL Inbox** at `/hitl`, selects the
+request, and reviews the proposed invoice note. Choose **Approve** or **Reject**
+and click **Submit Response**. Studio writes the vote to shared runtime storage.
+The database verifies the completed request with `event_review_decision` and
+emits the completion event in that transaction.
+
+The resume target verifies the decision and its binding to the current suspension.
+The executor restores the interrupted Strands call and supplies the decision.
+Approval lets the tool publish the reviewed note. Its `job_tool_effect` receipt
+lets a retry return the original result. Rejection resumes the agent with a denied
+tool result and creates no artifact.
+
+A normal Strands tool returns its result directly. For a standalone example that
+asks for approval in the terminal, see [human_in_the_loop.py](../../examples/agents/human_in_the_loop.py).
 
 ## Observe and recover waits
 

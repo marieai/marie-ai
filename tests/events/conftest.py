@@ -45,7 +45,6 @@ def event_database(request: pytest.FixtureRequest) -> Iterator[tuple[str, UUID]]
                     '110_event_target_registry.sql',
                     '111_event_source_registry.sql',
                     '113_event_scope.sql',
-                    '114_messaging_event_targets.sql',
                     '116_native_review_completion.sql',
                     '123_shared_review_trigger.sql',
                 ):

@@ -15,7 +15,11 @@ Gateways collect capacity measurements every five seconds. Current values are av
 
 ## Enable the shared deployment
 
-The gateway enables the bus by default. The scheduler applies PostgreSQL migrations through 122. If the gateway connects with a separate trusted publisher role, grant that role EXECUTE on `marie_scheduler.event_bus_publish_platform(jsonb)` along with its usual event-table privileges. Grant a separate trusted scheduler role EXECUTE on `marie_scheduler.event_bus_publish_dag_phase(uuid,text)` for admitted DAG lifecycle events. To disable the bus explicitly, set `event_bus.enabled: false` in the gateway configuration.
+The gateway enables the bus by default. To disable it, set `event_bus.enabled: false` in the gateway configuration.
+
+For this pre-release branch, point the gateway at a freshly bootstrapped database when testing organization-local sources. An earlier development database can report the same scheduler revision while still enforcing global source uniqueness.
+
+The schema owner can publish after bootstrap. If services connect as separate database roles, give each trusted role `USAGE` on `marie_scheduler` and `EXECUTE` on the functions it calls. The HTTP gateway uses `event_bus_publish_external_batch(uuid,jsonb)` after authenticating the account and its source grants. Native organization producers, including the signed webhook receiver, use `event_bus_publish(uuid,jsonb)`. Trusted platform publishers use `event_bus_publish_platform(jsonb)`. The scheduler uses `event_bus_publish_dag_phase(uuid,text)` for admitted DAGs. These functions run with their owner's table privileges. The two functions that take an organization UUID trust their database caller to establish that organization. Application clients use the authenticated HTTP endpoint. Publication requires no grant on the internal append functions.
 
 The scheduler installs the shared identity tables in `marie_runtime`. Studio manages users, membership and API keys there. Event grants bind the existing key IDs to an organization and its permitted operations. Gateways and workers read registrations from `marie_runtime`. A new source, target or key takes effect on subsequent requests without a gateway restart. For signed webhooks, provide the same deployment-level wrapping key to the provisioning process, gateways and delivery workers. [Signing credentials and rotation](event-bus-targets.md#webhook-signing-credentials)
 
@@ -40,7 +44,7 @@ python -m marie.events.manage_access grant \
   --scope events:publish --source "$SOURCE"
 ```
 
-`grant` sets the complete policy for that principal. Use `--source` for an exact URI or `--source-subtree` for an HTTP(S) origin and path prefix matched on path-segment boundaries. Each registered source belongs to one organization and producer kind. Use distinct source URIs for API publication, provider webhooks and native workflow facts. The gateway checks the key and active organization membership on every request.
+`grant` sets the complete policy for that principal. Use `--source` for an exact URI or `--source-subtree` for an HTTP(S) origin and path prefix matched on path-segment boundaries. Within an organization, a source URI identifies one producer kind. Use distinct source URIs for API publication, provider webhooks and native workflow facts in the same organization. Other organizations can register the same external URI and alias, grant access to their own publishers and replay their own occurrences independently. The gateway checks the key and active organization membership on every request.
 
 For rotation, issue a replacement Studio key to the same user and organization, bind it to the existing principal, move the caller to the new key, then remove the old binding. To stop all keys on the principal and lock Studio reactivation, run `revoke`. To disable additional principals previously granted access under the same subtree, revoke them individually. Source reservations retain their owner and producer kind when a credential is revoked. These commands operate on IDs and take no bearer secret.
 

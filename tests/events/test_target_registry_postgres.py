@@ -2,9 +2,11 @@ import base64
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import psycopg
 import pytest
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import tuple_row
+from psycopg.types.json import Jsonb
 
 from marie.events.target_registry import TargetRejected
 from marie.events.targets import SchedulerTargetDispatcher
@@ -37,6 +39,59 @@ async def registry(event_database):
         )
     finally:
         await pool.close()
+
+
+@pytest.mark.parametrize(
+    ('spec', 'manager', 'constraint'),
+    [
+        ({'type': 'messaging', 'transport': transport}, 'operator', None)
+        for transport in ('native', 'rabbitmq', 'otel', 'grpc_stream')
+    ]
+    + [
+        ({'type': 'messaging'}, 'operator', 'event_target_messaging_spec'),
+        (
+            {'type': 'messaging', 'transport': 'unknown'},
+            'operator',
+            'event_target_messaging_spec',
+        ),
+        (
+            {'type': 'messaging', 'transport': 'native'},
+            'organization',
+            'event_target_messaging_spec',
+        ),
+        (
+            {'type': 'resume', 'queue': 'review', 'fabric_group_id': 'east'},
+            'operator',
+            None,
+        ),
+        (
+            {'type': 'resume', 'queue': 'review', 'fabric_group_id': 'east'},
+            'organization',
+            'event_target_resume_spec',
+        ),
+        ({'type': 'resume', 'queue': 'review'}, 'operator', 'event_target_resume_spec'),
+        (
+            {'type': 'resume', 'queue': '', 'fabric_group_id': 'east'},
+            'operator',
+            'event_target_resume_spec',
+        ),
+    ],
+)
+def test_bootstrap_enforces_operator_target_specs(
+    event_database, spec, manager, constraint
+):
+    dsn, org = event_database
+    with psycopg.connect(dsn) as conn:
+        sql = """INSERT INTO marie_runtime.event_target_registration
+                 (organization_id,alias,spec,managed_by,binding_digest)
+                 VALUES (%s,%s,%s,%s,repeat('0',64))"""
+        args = (org, uuid4().hex, Jsonb(spec), manager)
+        if constraint is None:
+            conn.execute(sql, args)
+        else:
+            with pytest.raises(psycopg.errors.CheckViolation) as error:
+                conn.execute(sql, args)
+            assert error.value.diag.constraint_name == constraint
 
 
 async def test_organization_alias_isolation_and_live_replacement(registry):

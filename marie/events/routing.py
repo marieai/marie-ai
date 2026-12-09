@@ -45,7 +45,7 @@ _RULE = f"""
     SELECT r.id,r.organization_id,
            r.name,r.deleted,r.revision,r.created_at,r.updated_at,
            v.enabled,v.pattern,v.targets,v.after_position,
-           lower(r.scope) AS scope,'default' AS bus
+           lower({_DB}.event_owner_scope(r.organization_id)) AS scope,'default' AS bus
     FROM {_DB}.event_rule r JOIN {_DB}.event_rule_revision v
     ON v.rule_id=r.id AND v.revision=r.revision"""
 _ACTIVE_OWNER = (
@@ -207,7 +207,7 @@ async def _revision(
     await conn.execute(
         f'''INSERT INTO {_DB}.event_rule_revision(rule_id,revision,after_position,enabled,pattern,targets)
         SELECT $1,$2,COALESCE(MAX(event_log_id),0),$4,$5,$6 FROM {_DB}.event_bus_receipt
-        WHERE organization_id=$3 OR ($3::uuid IS NULL AND scope='PLATFORM')''',
+        WHERE organization_id=$3 OR ($3::uuid IS NULL AND organization_id IS NULL)''',
         rule_id,
         revision,
         org,
@@ -279,8 +279,8 @@ async def _apply_disposition(
 
 
 _DELIVERY_FOR_UPDATE = f'SELECT d.id,d.status,d.last_error,d.attempts,d.exhausted_limit FROM {_DB}.event_delivery d'
-_PLATFORM_DELIVERY = f"""d.scope='PLATFORM' AND d.event->>'fabricgroupid'=$1 AND
-    d.rule_id=(SELECT id FROM {_DB}.event_rule WHERE scope='PLATFORM' AND name=$2)"""
+_PLATFORM_DELIVERY = f"""d.organization_id IS NULL AND d.event->>'fabricgroupid'=$1 AND
+    d.rule_id=(SELECT id FROM {_DB}.event_rule WHERE organization_id IS NULL AND name=$2)"""
 
 
 class PlatformSubscriptions:
@@ -298,7 +298,7 @@ class PlatformSubscriptions:
         self.name = f'gateway.{fabric}.platform-notifications'
         if len(self.name) > 256:
             raise ValueError('Fabric ID exceeds the maximum subscription name length')
-        self.query = _RULE + " WHERE r.scope='PLATFORM' AND r.name=$1"
+        self.query = _RULE + ' WHERE r.organization_id IS NULL AND r.name=$1'
 
     async def get(self) -> dict:
         return await _one(self.pool, self.query, self.name)
@@ -410,7 +410,7 @@ class PlatformSubscriptions:
                 )
             else:
                 rule_id = await conn.fetchval(
-                    f"INSERT INTO {_DB}.event_rule(scope,name) VALUES ('PLATFORM',$1) RETURNING id",
+                    f'INSERT INTO {_DB}.event_rule(name) VALUES ($1) RETURNING id',
                     self.name,
                 )
             await _revision(
@@ -501,8 +501,8 @@ class EventRouter:
                 if count >= 300:
                     raise ValueError('Organization rule quota reached')
                 rule_id = await conn.fetchval(
-                    f'''INSERT INTO {_DB}.event_rule(organization_id,name,scope)
-                    VALUES ($1,$2,'ORGANIZATION') RETURNING id''',
+                    f'''INSERT INTO {_DB}.event_rule(organization_id,name)
+                    VALUES ($1,$2) RETURNING id''',
                     organization_id,
                     name,
                 )
@@ -585,15 +585,14 @@ class EventRouter:
                 payload, status, reason = None, 'dead', 'invalid_input_mapping'
             row = await conn.fetchval(
                 f'''INSERT INTO {_DB}.event_delivery
-                (rule_id,revision,target_id,organization_id,bus,event_id,event_log_id,
-                 run_scope,order_key,block_on_dead,event,target,input,status,last_error,max_attempts,max_age_seconds,scope)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+                (rule_id,revision,target_id,organization_id,event_id,event_log_id,
+                 run_scope,order_key,block_on_dead,event,target,input,status,last_error,max_attempts,max_age_seconds)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
                 ON CONFLICT(rule_id,target_id,event_id,run_scope) DO NOTHING RETURNING id''',
                 rule['id'],
                 rule['revision'],
                 target['id'],
                 event['organization_id'],
-                event['bus'],
                 event['event_id'],
                 event['event_log_id'],
                 run_scope,
@@ -606,7 +605,6 @@ class EventRouter:
                 reason,
                 target.get('retry', {}).get('max_retries', 9) + 1,
                 target.get('retry', {}).get('max_age_seconds', 86400),
-                event['scope'],
             )
             count += row is not None
         return count
@@ -629,7 +627,7 @@ class EventRouter:
                 return 0
             events = await _rows(
                 conn,
-                f'''SELECT e.scope,e.bus,e.organization_id,e.event_id,e.event_log_id,e.payload
+                f'''SELECT e.organization_id,e.event_id,e.event_log_id,e.payload
                 FROM {_DB}.event_bus_pending p JOIN {_DB}.event_log e USING(event_log_id)
                 WHERE p.match_shard=$1 ORDER BY p.event_log_id LIMIT {_BATCH} FOR UPDATE OF p''',
                 shard,
@@ -642,11 +640,10 @@ class EventRouter:
                     FROM {_DB}.event_rule r CROSS JOIN LATERAL (
                         SELECT * FROM {_DB}.event_rule_revision s WHERE s.rule_id=r.id AND s.after_position<$2
                         ORDER BY s.after_position DESC,s.revision DESC LIMIT 1
-                    ) v WHERE ((r.scope='PLATFORM' AND $3::text='PLATFORM')
-                        OR r.organization_id=$1) AND v.enabled''',
+                    ) v WHERE (r.organization_id=$1 OR ($1::uuid IS NULL AND r.organization_id IS NULL))
+                        AND v.enabled''',
                     event['organization_id'],
                     event['event_log_id'],
-                    event['scope'],
                 )
                 for rule in rules:
                     if _matches(rule['pattern'], event['payload']):
@@ -688,23 +685,24 @@ class EventRouter:
                 SELECT d.id FROM {_DB}.event_delivery d
                 WHERE d.status IN ('pending','retrying') AND d.next_attempt_at<=now()
                 AND (d.target->>'delivery_fabric' IS NULL OR d.target->>'delivery_fabric'=$1::text)
-                AND (d.scope='PLATFORM'
+                AND (d.organization_id IS NULL
                     OR EXISTS (SELECT FROM marie_runtime.organization o WHERE o.id=d.organization_id))
-                AND CASE WHEN d.scope='PLATFORM' THEN
-                    (SELECT count(*) FROM {_DB}.event_delivery busy WHERE busy.scope='PLATFORM'
+                AND CASE WHEN d.organization_id IS NULL THEN
+                    (SELECT count(*) FROM {_DB}.event_delivery busy WHERE busy.organization_id IS NULL
                         AND busy.target->>'delivery_fabric'=$1 AND busy.status='in_flight')
                     ELSE (SELECT count(*) FROM {_DB}.event_delivery busy WHERE busy.organization_id=d.organization_id
                         AND busy.status='in_flight') END < 20
                 AND (d.order_key IS NULL OR NOT EXISTS (SELECT FROM {_DB}.event_delivery prior
-                    WHERE (prior.rule_id,prior.target_id,prior.bus,prior.run_scope,prior.order_key)
-                        =(d.rule_id,d.target_id,d.bus,d.run_scope,d.order_key)
+                    WHERE (prior.rule_id,prior.target_id,prior.run_scope,prior.order_key)
+                        =(d.rule_id,d.target_id,d.run_scope,d.order_key)
                     AND prior.event_log_id<d.event_log_id AND (prior.status IN ('pending','retrying','in_flight')
                     OR (prior.status='dead' AND prior.block_on_dead))))
                 ORDER BY d.next_attempt_at,d.event_log_id,d.id LIMIT 1 FOR UPDATE OF d SKIP LOCKED
                 ) UPDATE {_DB}.event_delivery d SET status='in_flight',attempts=attempts+1,total_attempts=total_attempts+1,
                   retry_started_at=COALESCE(d.retry_started_at,now()),
                   lease_token=gen_random_uuid(),lease_until=now()+interval '2 minutes' FROM due
-                  WHERE d.id=due.id RETURNING to_jsonb(d)::text''',
+                  WHERE d.id=due.id RETURNING (to_jsonb(d) || jsonb_build_object(
+                      'scope',{_DB}.event_owner_scope(d.organization_id),'bus','default'))::text''',
                 getattr(self.dispatch, 'fabric', None),
             )
             if row is None:
@@ -849,7 +847,7 @@ class EventRouter:
     ) -> list[dict]:
         records = await _rows(
             self.pool,
-            f'''SELECT d.*, COALESCE((
+            f'''SELECT d.*, 'ORGANIZATION' AS scope,'default' AS bus,COALESCE((
             SELECT jsonb_agg(to_jsonb(a) ORDER BY number) FROM {_DB}.event_delivery_attempt a WHERE a.delivery_id=d.id
             ),'[]') AS attempt_history, COALESCE((SELECT jsonb_agg(to_jsonb(o) ORDER BY created_at)
             FROM {_DB}.event_delivery_disposition o WHERE o.delivery_id=d.id),'[]') AS dispositions FROM {_DB}.event_delivery d WHERE organization_id=$1
@@ -1025,7 +1023,7 @@ class EventRouter:
         receipts = await _rows(
             conn,
             f'''SELECT e.event_log_id FROM {_DB}.event_bus_receipt r JOIN {_DB}.event_bus_readable e USING(event_log_id)
-            WHERE e.organization_id=$1 AND e.bus='default'
+            WHERE e.organization_id=$1
             AND e.event_log_id>$2 AND e.event_log_id<=$5 AND {predicate}
             ORDER BY e.event_log_id LIMIT {_BATCH}
             {"FOR SHARE OF r" if lock else ""}''',

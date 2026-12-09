@@ -149,9 +149,9 @@ def test_review_completion_preserves_archived_receipt(
         )
         conn.execute(
             """INSERT INTO marie_scheduler.event_delivery
-                (id,rule_id,revision,target_id,organization_id,bus,event_id,event_log_id,
+                (id,rule_id,revision,target_id,organization_id,event_id,event_log_id,
                  run_scope,block_on_dead,event,target,input,receipt,status)
-                VALUES (%s,%s,1,'review',%s,'default',%s,1,'live',true,%s,%s,%s,%s,'succeeded')""",
+                VALUES (%s,%s,1,'review',%s,%s,1,'live',true,%s,%s,%s,%s,'succeeded')""",
             (
                 review,
                 rule,
@@ -265,7 +265,7 @@ def test_event_schema_exposes_only_organization_ownership(
             (
                 [
                     'event_bus_publish',
-                    'event_bus_lock_entries',
+                    'event_bus_publish_external_batch',
                     'event_bus_lock_sources',
                     'event_bus_lookup',
                     'put_event_access_grant',
@@ -274,10 +274,10 @@ def test_event_schema_exposes_only_organization_ownership(
             ),
         ).fetchall()
         assert signatures == [
-            ('event_bus_lock_entries', 'uuid, jsonb'),
             ('event_bus_lock_sources', 'uuid, text[], boolean'),
             ('event_bus_lookup', 'uuid, uuid'),
             ('event_bus_publish', 'uuid, jsonb'),
+            ('event_bus_publish_external_batch', 'uuid, jsonb'),
             ('put_event_access_grant', 'uuid, uuid, uuid, text[], jsonb'),
             ('reserve_event_source', 'uuid, text, text'),
         ]

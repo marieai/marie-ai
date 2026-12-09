@@ -1,51 +1,22 @@
-CREATE UNIQUE INDEX IF NOT EXISTS event_platform_rule_name ON {schema}.event_rule(name) WHERE scope='PLATFORM';
+CREATE UNIQUE INDEX IF NOT EXISTS event_platform_rule_name ON {schema}.event_rule(name) WHERE organization_id IS NULL;
 
 CREATE INDEX IF NOT EXISTS event_platform_log_time ON {schema}.event_log(received_at DESC,event_log_id DESC)
-    WHERE scope='PLATFORM';
+    WHERE bus='default' AND organization_id IS NULL;
 CREATE INDEX IF NOT EXISTS event_organization_log_time ON {schema}.event_log(organization_id,received_at DESC,event_log_id DESC)
-    WHERE scope='ORGANIZATION';
+    WHERE bus='default' AND organization_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS event_platform_archive_time ON {schema}.event_log_archive(received_at DESC,event_log_id DESC)
-    WHERE scope='PLATFORM';
+    WHERE organization_id IS NULL;
 
 -- Only trusted deployment publishers may call this entry point.
 CREATE OR REPLACE FUNCTION {schema}.event_bus_publish_platform(envelope jsonb)
-RETURNS TABLE(status text,event_id uuid,event_log_id bigint) LANGUAGE plpgsql AS $$
+RETURNS TABLE(status text,event_id uuid,event_log_id bigint)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
-    accepted jsonb;
-    original jsonb;
-    receipt {schema}.event_bus_receipt%ROWTYPE;
+    accepted jsonb := {schema}.event_bus_envelope(envelope);
 BEGIN
-    IF jsonb_typeof(envelope) IS DISTINCT FROM 'object'
-       OR envelope->'specversion' IS DISTINCT FROM '"1.0"'::jsonb
-       OR EXISTS (SELECT FROM unnest(ARRAY['source','id','type']) k
-                  WHERE jsonb_typeof(envelope->k) IS DISTINCT FROM 'string' OR envelope->>k='')
-       OR (envelope ? 'data' AND jsonb_typeof(envelope->'data') <> 'object')
-       OR envelope ? 'data_base64' THEN
-        RAISE EXCEPTION 'Invalid structured CloudEvent' USING ERRCODE='22023';
-    END IF;
-    IF octet_length(envelope->>'source') > 2048 OR octet_length(envelope->>'id') > 512 THEN
-        RAISE EXCEPTION 'CloudEvent source exceeds 2048 bytes or id exceeds 512 bytes' USING ERRCODE='22023';
-    END IF;
-    SELECT jsonb_object_agg(key,value) INTO accepted FROM jsonb_each(envelope) WHERE value <> 'null'::jsonb;
     -- Serialize cluster publications and rule updates before allocating a position.
     PERFORM pg_advisory_xact_lock(hashtextextended('event-rule:platform',0));
-    SELECT r.* INTO receipt FROM {schema}.event_bus_receipt r
-        WHERE r.organization_id IS NULL AND r.source=accepted->>'source' AND r.ce_id=accepted->>'id';
-    IF FOUND THEN
-        SELECT e.payload INTO STRICT original FROM {schema}.event_bus_readable e WHERE e.event_log_id=receipt.event_log_id;
-        RETURN QUERY SELECT CASE WHEN ('{"datacontenttype":"application/json"}'::jsonb || original)
-            = ('{"datacontenttype":"application/json"}'::jsonb || accepted) THEN 'duplicate' ELSE 'conflict' END,
-            receipt.event_id, receipt.event_log_id;
-        RETURN;
-    END IF;
-    INSERT INTO {schema}.event_log AS l(scope,bus,source,payload)
-        VALUES ('PLATFORM','default',accepted->>'source',accepted)
-        RETURNING l.event_id,l.event_log_id INTO receipt.event_id,receipt.event_log_id;
-    INSERT INTO {schema}.event_bus_receipt(scope,bus,source,ce_id,event_id,event_log_id)
-        VALUES ('PLATFORM','default',accepted->>'source',accepted->>'id',receipt.event_id,receipt.event_log_id);
-    INSERT INTO {schema}.event_bus_pending(event_log_id) VALUES (receipt.event_log_id);
-    PERFORM pg_notify('event_bus','{}');
-    RETURN QUERY SELECT 'accepted'::text,receipt.event_id,receipt.event_log_id;
+    RETURN QUERY SELECT * FROM {schema}.event_bus_append(NULL,accepted);
 END $$;
 REVOKE ALL ON FUNCTION {schema}.event_bus_publish_platform(jsonb) FROM PUBLIC;
 
@@ -69,8 +40,8 @@ BEGIN
     ) candidate;
     -- Recheck after acquiring the locks, using a fresh READ COMMITTED snapshot.
     WITH archived AS (
-        INSERT INTO {schema}.event_log_archive(event_log_id,event_id,bus,organization_id,received_at,source,payload,scope)
-            SELECT l.event_log_id,l.event_id,l.bus,l.organization_id,l.received_at,l.source,l.payload,l.scope
+        INSERT INTO {schema}.event_log_archive(event_log_id,event_id,organization_id,received_at,source,payload)
+            SELECT l.event_log_id,l.event_id,l.organization_id,l.received_at,l.source,l.payload
             FROM {schema}.event_log l WHERE l.event_log_id=ANY(selected)
               AND l.bus='default' AND l.received_at < cutoff
               AND NOT EXISTS (SELECT FROM {schema}.event_bus_pending p WHERE p.event_log_id=l.event_log_id)

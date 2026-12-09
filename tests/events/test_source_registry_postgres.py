@@ -3,16 +3,19 @@ from __future__ import annotations
 import asyncio
 import base64
 import hmac
+import json
 import os
 from uuid import uuid4
 
 import psycopg
 import pytest
 
-from marie.events.publish import publish_entries
+from marie.events.access import resolve_event_grant
+from marie.events.envelope import Entry, decode_entries
+from marie.events.manage_access import set_grant
+from marie.events.publish import publish_entries, publish_external_entries
 from marie.events.signing_keys import unseal
 from marie.events.webhook_sources import (
-    authorize_external_sources,
     list_sources,
     load_webhook,
     provision_source,
@@ -20,6 +23,12 @@ from marie.events.webhook_sources import (
 )
 from marie.storage.database.postgres_pool import AsyncPostgresConnection
 from tests.events.conftest import ORG, SCHEMA
+from tests.events.runtime_identity import seed_runtime_key
+
+
+def external_event(source: str, occurrence: str = 'once') -> list[Entry]:
+    event = dict(specversion='1.0', type='data', source=source, id=occurrence)
+    return decode_entries(json.dumps(event).encode(), batch=False)
 
 
 @pytest.fixture
@@ -41,7 +50,7 @@ async def source_db(event_database, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_reinstall_preserves_source_authorization(source_db):
-    definition = "SELECT pg_get_functiondef('marie_scheduler.event_bus_lock_entries(uuid,jsonb)'::regprocedure)"
+    definition = "SELECT pg_get_functiondef('marie_scheduler.event_bus_lock_sources(uuid,text[],boolean)'::regprocedure)"
     before = await source_db.fetchval(definition)
     await source_db.execute(
         (SCHEMA / '106_event_bus.sql')
@@ -182,7 +191,7 @@ async def test_every_source_reservation_serializes_against_external_publish(
         )
 
     async def external(c: AsyncPostgresConnection):
-        await authorize_external_sources(c, ORG, [uri])
+        await publish_external_entries(c, ORG, external_event(uri))
 
     first, second = (native, external) if native_first else (external, native)
     async with await psycopg.AsyncConnection.connect(
@@ -203,7 +212,8 @@ async def test_every_source_reservation_serializes_against_external_publish(
             await pending
     if native_first:
         registration = await conn.fetchval(
-            'SELECT id FROM marie_runtime.event_source_registration WHERE source=$1',
+            'SELECT id FROM marie_runtime.event_source_registration WHERE organization_id=$1 AND source=$2',
+            ORG,
             uri,
         )
         assert await set_source_enabled(conn, registration, False, organization_id=ORG)
@@ -212,7 +222,7 @@ async def test_every_source_reservation_serializes_against_external_publish(
                 await external(conn)
     for reserved in ('urn:marie:review:any', 'urn:marie:webhook:any'):
         with pytest.raises(PermissionError):
-            await authorize_external_sources(conn, ORG, [reserved])
+            await publish_external_entries(conn, ORG, external_event(reserved))
         with pytest.raises(PermissionError):
             await provision_source(
                 conn,
@@ -226,78 +236,73 @@ async def test_every_source_reservation_serializes_against_external_publish(
 async def test_shared_external_registration_uses_authenticated_organization(
     source_db, event_database
 ):
-    from marie.events.access import resolve_event_grant
-    from marie.events.envelope import decode_entries
-    from marie.events.manage_access import set_grant
-    from tests.events.runtime_identity import seed_runtime_key
-
     conn = source_db
+    dsn, org = event_database
     other_org = uuid4()
     uri = 'https://partner.example/' + uuid4().hex
     alias = uuid4().hex
-    registration = await provision_source(
-        conn,
-        alias,
-        'external',
-        {'source': uri},
-        organization_id=ORG,
-    )
+    with psycopg.connect(dsn) as c:
+        c.execute(
+            "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES (%s,'Other',%s,%s)",
+            (other_org, str(other_org), uuid4()),
+        )
+        credentials = [seed_runtime_key(c, owner) for owner in (org, org, other_org)]
+
+    # The second account can register the same alias and URI before the first commits.
+    async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as raw:
+        other = AsyncPostgresConnection(raw)
+        async with conn.transaction(), other.transaction():
+            first_id = await provision_source(
+                conn, alias, 'external', {'source': uri}, organization_id=org
+            )
+            await other.execute("SET LOCAL lock_timeout='2s'")
+            second_id = await provision_source(
+                other, alias, 'external', {'source': uri}, organization_id=other_org
+            )
+    assert first_id != second_id
+    for owner, registration in ((org, first_id), (other_org, second_id)):
+        sources = await list_sources(conn, organization_id=owner, kind='external')
+        assert [source['id'] for source in sources if source['alias'] == alias] == [
+            str(registration)
+        ]
     with pytest.raises(PermissionError):
         await provision_source(
             conn,
             alias,
             'webhook',
             dict(type='partner', id_path='$.id', data_path='$.data'),
-            organization_id=ORG,
+            organization_id=org,
             self_service=True,
             signing_secret='organization-test-key',
         )
-    with psycopg.connect(event_database[0]) as c:
-        c.execute(
-            "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES (%s,'Other',%s,%s)",
-            (other_org, str(other_org), uuid4()),
-        )
-        tokens = []
-        for _ in range(2):
-            token, key, _ = seed_runtime_key(c, ORG)
-            set_grant(c, uuid4(), key, ORG, scopes=['events:publish'], sources=[uri])
-            tokens.append(token)
-        _, foreign, _ = seed_runtime_key(c, other_org)
-        with pytest.raises((psycopg.Error, ValueError)), c.transaction():
-            set_grant(
-                c,
-                uuid4(),
-                foreign,
-                other_org,
-                scopes=['events:publish'],
-                sources=[uri],
-            )
-    for token, status in zip(tokens, ('accepted', 'duplicate')):
+    with psycopg.connect(dsn) as c:
+        for (_, key, _), owner in zip(credentials, (org, org, other_org)):
+            set_grant(c, uuid4(), key, owner, scopes=['events:publish'], sources=[uri])
+
+    receipts = []
+    for (token, _, _), owner in zip(credentials, (org, org, other_org)):
         grant = await resolve_event_grant(conn, token, 'events:publish')
-        assert grant.organization_id == ORG and grant.allows(uri)
-        async with conn.transaction():
-            await authorize_external_sources(conn, grant.organization_id, [uri])
-            entries = decode_entries(
-                (
-                    '{"specversion":"1.0","id":"once","type":"data","source":"'
-                    + uri
-                    + '"}'
-                ).encode(),
-                batch=False,
-            )
-            [receipt] = await publish_entries(conn, grant.organization_id, entries)
-            assert receipt['status'] == status
-    assert set(
-        await conn.fetch(
-            'SELECT organization_id FROM marie_scheduler.event_log WHERE source=$1',
-            uri,
+        assert grant.organization_id == owner and grant.allows(uri)
+        [receipt] = await publish_external_entries(
+            conn, grant.organization_id, external_event(uri)
         )
-    ) == {(ORG,)}
+        receipts.append(receipt)
+    assert [r['status'] for r in receipts] == ['accepted', 'duplicate', 'accepted']
+    assert receipts[0]['event_id'] == receipts[1]['event_id'] != receipts[2]['event_id']
+
+    assert not await set_source_enabled(
+        conn, first_id, False, organization_id=other_org
+    )
+    assert await set_source_enabled(conn, first_id, False, organization_id=org)
     with pytest.raises(PermissionError):
-        await authorize_external_sources(conn, other_org, [uri])
-    await set_source_enabled(conn, registration, False, organization_id=ORG)
-    with pytest.raises(PermissionError):
-        await authorize_external_sources(conn, ORG, [uri])
+        await publish_external_entries(conn, org, external_event(uri, 'next'))
+    [receipt] = await publish_external_entries(
+        conn, other_org, external_event(uri, 'next')
+    )
+    assert receipt['status'] == 'accepted'
+    assert await set_source_enabled(conn, first_id, True, organization_id=org)
+    [receipt] = await publish_external_entries(conn, org, external_event(uri, 'next'))
+    assert receipt['status'] == 'accepted'
 
 
 async def test_org_webhook_publishes_without_tenant_and_ignores_payload_owner(
@@ -333,6 +338,6 @@ async def test_org_webhook_publishes_without_tenant_and_ignores_payload_owner(
             )
             assert receipt['status'] == status
     assert await source_db.fetchrow(
-        'SELECT scope,organization_id FROM marie_scheduler.event_log WHERE event_id=$1',
+        'SELECT scope,organization_id FROM marie_scheduler.event_bus_readable WHERE event_id=$1',
         receipt['event_id'],
     ) == ('ORGANIZATION', ORG)

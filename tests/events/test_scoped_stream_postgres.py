@@ -123,7 +123,7 @@ async def test_committed_notifications_reach_only_authorized_streams(
         platform_msg = await asyncio.wait_for(queues['east'].get(), 3)
         org_msg = await asyncio.wait_for(queues['organization'].get(), 3)
         assert org_msg.event.timestamp == await pool.fetchval(
-            "SELECT floor(extract(epoch from created_at)*1000)::bigint FROM marie_scheduler.event_delivery WHERE scope='ORGANIZATION' AND organization_id=$1",
+            "SELECT floor(extract(epoch from created_at)*1000)::bigint FROM marie_scheduler.event_delivery WHERE organization_id=$1",
             org,
         )
         assert (platform_msg.event.event, platform_msg.topic) == (

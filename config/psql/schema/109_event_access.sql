@@ -28,9 +28,8 @@ CREATE TABLE IF NOT EXISTS marie_runtime.event_access_source (
     operator_authorized boolean NOT NULL,
     PRIMARY KEY (grant_id, source, subtree)
 );
-CREATE INDEX IF NOT EXISTS event_access_source_origin ON marie_runtime.event_access_source(origin)
-    WHERE origin IS NOT NULL;
-CREATE INDEX IF NOT EXISTS event_access_source_uri ON marie_runtime.event_access_source(source);
+CREATE INDEX IF NOT EXISTS event_access_delegated_subtree ON marie_runtime.event_access_source(grant_id, origin)
+    WHERE subtree AND operator_authorized;
 
 CREATE OR REPLACE FUNCTION marie_runtime.event_access_for_key(p_key uuid, p_scope text)
 RETURNS jsonb LANGUAGE plpgsql STABLE AS $$
@@ -93,9 +92,8 @@ BEGIN
         RAISE EXCEPTION 'API key unavailable for this organization' USING ERRCODE='P0404';
     END IF;
 
-    -- Administration is infrequent. Serialize grants to prevent phantom
-    -- overlapping subtree registrations and races creating a principal by key.
-    PERFORM pg_advisory_xact_lock(hashtextextended('event-access-source-policy',0));
+    -- Serialize key binding and subtree delegation within this organization.
+    PERFORM pg_advisory_xact_lock(hashtextextended('event-access:' || p_org::text, 0));
     SELECT grant_id INTO bound FROM marie_runtime.event_credential_binding WHERE api_key_id=p_key;
     IF bound IS NOT NULL AND p_principal IS NOT NULL AND bound<>p_principal THEN
         RAISE EXCEPTION 'Key is already bound to another event principal' USING ERRCODE='P0409';
@@ -165,27 +163,6 @@ BEGIN
         WHERE g.user_id=excluded.user_id AND g.organization_id=excluded.organization_id;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'Existing grant belongs to a different user or organization' USING ERRCODE='P0409';
-    END IF;
-
-    -- Python computes the HTTP origin with the same URI parser as authorization.
-    -- Within a common origin, compare the case-sensitive path on segment boundaries.
-    IF EXISTS (
-        SELECT FROM jsonb_to_recordset(p_sources) n(source text, subtree boolean, origin text)
-        JOIN marie_runtime.event_access_source s ON
-            s.source=n.source OR s.origin=n.origin
-        JOIN marie_runtime.event_access_grant g ON g.id=s.grant_id
-        CROSS JOIN LATERAL (SELECT
-            rtrim(regexp_replace(n.source,'^[^:]+://[^/]*',''),'/')||'/' AS new_path,
-            rtrim(regexp_replace(s.source,'^[^:]+://[^/]*',''),'/')||'/' AS old_path
-        ) paths
-        WHERE g.organization_id<>p_org AND g.enabled AND (
-            s.source=n.source OR (s.origin=n.origin AND (
-                (n.subtree AND starts_with(paths.old_path,paths.new_path)) OR
-                (s.subtree AND starts_with(paths.new_path,paths.old_path))
-            ))
-        )
-    ) THEN
-        RAISE EXCEPTION 'Event source policy overlaps another organization' USING ERRCODE='P0409';
     END IF;
 
     DELETE FROM marie_runtime.event_access_source s WHERE s.grant_id=principal AND NOT EXISTS (

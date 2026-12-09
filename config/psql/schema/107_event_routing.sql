@@ -8,7 +8,7 @@ CREATE OR REPLACE FUNCTION {schema}.set_event_match_shard() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
     SELECT {schema}.event_match_shard(e) INTO STRICT NEW.match_shard
-    FROM {schema}.event_log e WHERE e.event_log_id=NEW.event_log_id;
+    FROM {schema}.event_log e WHERE e.event_log_id=NEW.event_log_id AND e.bus='default';
     RETURN NEW;
 END $$;
 DROP TRIGGER IF EXISTS event_match_shard ON {schema}.event_bus_pending;
@@ -20,8 +20,7 @@ CREATE INDEX IF NOT EXISTS event_match_shard_head ON {schema}.event_bus_pending(
 -- broker position even when a new rule is enabled while the matcher is behind.
 CREATE TABLE IF NOT EXISTS {schema}.event_rule (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    organization_id uuid,
-    scope text NOT NULL DEFAULT 'ORGANIZATION' CHECK ({schema}.valid_event_owner(scope,organization_id)),
+    organization_id uuid CHECK (organization_id <> '00000000-0000-0000-0000-000000000000'),
     name text NOT NULL,
     deleted boolean NOT NULL DEFAULT false,
     revision integer NOT NULL DEFAULT 1,
@@ -63,9 +62,7 @@ CREATE TABLE IF NOT EXISTS {schema}.event_delivery (
     rule_id uuid NOT NULL REFERENCES {schema}.event_rule(id),
     revision integer NOT NULL,
     target_id text NOT NULL,
-    organization_id uuid,
-    scope text NOT NULL DEFAULT 'ORGANIZATION' CHECK ({schema}.valid_event_owner(scope,organization_id)),
-    bus text NOT NULL,
+    organization_id uuid CHECK (organization_id <> '00000000-0000-0000-0000-000000000000'),
     event_id uuid NOT NULL,
     event_log_id bigint NOT NULL,
     run_scope text NOT NULL,
@@ -95,7 +92,7 @@ CREATE TABLE IF NOT EXISTS {schema}.event_delivery (
 CREATE INDEX IF NOT EXISTS event_delivery_due ON {schema}.event_delivery(next_attempt_at, event_log_id)
     WHERE status IN ('pending','retrying');
 CREATE INDEX IF NOT EXISTS event_delivery_leases ON {schema}.event_delivery(lease_until) WHERE status='in_flight';
-CREATE INDEX IF NOT EXISTS event_delivery_lane ON {schema}.event_delivery(rule_id,target_id,bus,organization_id,run_scope,order_key,event_log_id)
+CREATE INDEX IF NOT EXISTS event_delivery_lane ON {schema}.event_delivery(rule_id,target_id,run_scope,order_key,event_log_id)
     WHERE status IN ('pending','retrying','in_flight','dead');
 CREATE INDEX IF NOT EXISTS event_delivery_scoped ON {schema}.event_delivery(organization_id,created_at DESC);
 CREATE INDEX IF NOT EXISTS event_delivery_event ON {schema}.event_delivery(event_id);
@@ -139,7 +136,7 @@ RETURNS boolean LANGUAGE sql STABLE AS $$
         WHERE event_id=$1 AND status NOT IN ('succeeded','skipped')
     ) AND NOT EXISTS (
         SELECT FROM {schema}.event_bus_receipt e JOIN {schema}.event_rule r
-            ON r.scope=e.scope AND r.organization_id IS NOT DISTINCT FROM e.organization_id
+            ON r.organization_id IS NOT DISTINCT FROM e.organization_id
         JOIN {schema}.event_replay p ON p.rule_id=r.id AND p.status='running'
         WHERE e.event_id=$1 AND e.event_log_id>p.cursor_position AND e.event_log_id<=p.through_position
     )

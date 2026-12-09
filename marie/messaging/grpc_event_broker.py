@@ -345,13 +345,13 @@ class GrpcEventBroker:
                  FROM marie_scheduler.event_delivery d
                 WHERE d.id=$1 AND d.target->>'type'='messaging'
                   AND ((d.organization_id IS NULL
-                        AND d.scope='PLATFORM' AND d.target->>'binding'='grpc_stream')
-                       OR (d.scope='ORGANIZATION' AND EXISTS (SELECT FROM marie_runtime.event_target_registration t
+                        AND d.target->>'binding'='grpc_stream')
+                       OR EXISTS (SELECT FROM marie_runtime.event_target_registration t
                           WHERE t.organization_id=d.organization_id
                             AND t.id::text=d.target->>'binding_id' AND t.alias=d.target->>'binding'
                             AND t.binding_digest=d.target->>'binding_digest' AND t.enabled
                             AND t.managed_by='operator' AND t.spec->>'type'='messaging'
-                            AND t.spec->>'transport'='grpc_stream')))""",
+                            AND t.spec->>'transport'='grpc_stream'))""",
             delivery_id,
         )
         if row is None:

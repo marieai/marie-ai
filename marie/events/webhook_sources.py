@@ -9,7 +9,6 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID, uuid4
 
-from psycopg.errors import InsufficientPrivilege
 from psycopg.types.json import Jsonb
 
 from marie.events.envelope import (
@@ -101,28 +100,6 @@ class WebhookSource:
         if entry.error:
             raise InvalidEvent(entry.error)
         return entry
-
-
-async def authorize_external_sources(
-    conn: AsyncPostgresConnection,
-    organization_id: UUID,
-    sources: list[str],
-) -> None:
-    """Reserve authorized external URIs under the same locks as the subsequent append."""
-    if not sources:
-        return
-    if any(is_runtime_event_source(source) for source in sources):
-        raise PermissionError('Event source namespace is reserved')
-    try:
-        await conn.execute(
-            'SELECT marie_scheduler.event_bus_lock_sources($1,$2::text[],true)',
-            organization_id,
-            list(set(sources)),
-        )
-    except InsufficientPrivilege as error:
-        raise PermissionError(
-            'Source is reserved or outside the publish grant'
-        ) from error
 
 
 async def provision_source(

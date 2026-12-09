@@ -14,7 +14,16 @@ CREATE TABLE IF NOT EXISTS marie_runtime.event_target_registration (
     enabled boolean NOT NULL DEFAULT true,
     revision bigint NOT NULL DEFAULT 1,
     created_at timestamptz NOT NULL DEFAULT now(),
-    updated_at timestamptz NOT NULL DEFAULT now()
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT event_target_messaging_spec CHECK (spec->>'type' <> 'messaging' OR (
+        managed_by='operator' AND spec ? 'transport' AND jsonb_typeof(spec->'transport')='string'
+        AND spec->>'transport' IN ('native','rabbitmq','otel','grpc_stream')
+    )),
+    CONSTRAINT event_target_resume_spec CHECK (spec->>'type' <> 'resume' OR (
+        managed_by='operator' AND spec ?& ARRAY['queue','fabric_group_id']
+        AND jsonb_typeof(spec->'queue')='string' AND length(spec->>'queue')>0
+        AND jsonb_typeof(spec->'fabric_group_id')='string' AND length(spec->>'fabric_group_id')>0
+    ))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS event_target_org_alias
     ON marie_runtime.event_target_registration(organization_id, alias);
