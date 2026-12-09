@@ -40,6 +40,16 @@ async def source_db(event_database, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_reinstall_preserves_source_authorization(source_db):
+    definition = "SELECT pg_get_functiondef('marie_scheduler.event_bus_lock_entries(uuid,uuid,jsonb)'::regprocedure)"
+    before = await source_db.fetchval(definition)
+    await source_db.execute(
+        (SCHEMA / '106_event_bus.sql').read_text().replace('{schema}', 'marie_scheduler')
+    )
+    assert await source_db.fetchval(definition) == before
+
+
+@pytest.mark.asyncio
 async def test_tenant_provider_rotation_revocation_and_ownership(source_db):
     conn = source_db
     second = uuid4()

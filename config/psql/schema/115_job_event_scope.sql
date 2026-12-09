@@ -47,7 +47,7 @@ BEGIN
         RAISE EXCEPTION 'Invalid scheduler lifecycle phase' USING ERRCODE='22023';
     END IF;
     SELECT event_organization_id AS org, event_tenant_id AS tenant, event_workspace_id AS workspace,
-           submission_name AS queue, event_depth AS depth INTO job FROM {schema}.dag
+           COALESCE(NULLIF(submission_name,''),name) AS queue, event_depth AS depth INTO job FROM {schema}.dag
         WHERE id=p_dag AND event_tenant_id IS NOT NULL;
     IF NOT FOUND THEN RETURN; END IF;
 
@@ -86,6 +86,9 @@ BEGIN
     PERFORM pg_notify('event_bus','{}');
 END $$;
 REVOKE ALL ON FUNCTION {schema}.event_bus_publish_dag_phase(uuid,text) FROM PUBLIC;
+
+CREATE INDEX IF NOT EXISTS dag_owned_workflow_name ON {schema}.dag
+    (event_organization_id,name,created_on DESC,id) WHERE event_tenant_id IS NOT NULL;
 
 -- Studio resolves these subjects within an authorized tenant, in both hot and archived history.
 CREATE INDEX IF NOT EXISTS event_log_job_subject ON {schema}.event_log

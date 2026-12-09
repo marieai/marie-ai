@@ -361,11 +361,20 @@ async def test_retry_limits_redrive_audit_and_age(bus):
         )
 
 
-async def test_worker_recovers_with_notifications_disabled(bus):
+@pytest.mark.parametrize("fail_matching", [False, True])
+async def test_worker_recovers_with_notifications_disabled(bus, monkeypatch, fail_matching):
     rule = await bus.router.save_rule(bus.org, bus.tenant, bus.body)
+    await bus.publish(7)
+    if fail_matching:
+        await bus.router.match_pending()
+
+        async def unavailable():
+            raise RuntimeError('temporarily unavailable')
+
+        monkeypatch.setattr(bus.router, 'match_pending', unavailable)
+        monkeypatch.setattr(bus.router, '_advance_replay', unavailable)
     task = asyncio.create_task(bus.router.run())
     try:
-        await bus.publish(7)
         async with asyncio.timeout(5):
             while True:
                 rows = await bus.router.deliveries(bus.org, bus.tenant, rule['id'])
@@ -603,7 +612,7 @@ async def test_typed_publish_and_disabled_platform_subscription(bus):
                 """
             SELECT count(*) FROM marie_scheduler.event_bus_pending p
             JOIN marie_scheduler.event_log e USING(event_log_id)
-            WHERE e.scope='PLATFORM' AND p.match_shard BETWEEN 0 AND 63
+            WHERE e.scope='PLATFORM' AND p.match_shard <> marie_scheduler.event_match_shard(e)
         """
             )
             == 0
@@ -801,3 +810,72 @@ async def test_gateway_retires_legacy_psql_without_reseeding(bus, another_bindin
         )
         == targets
     )
+
+
+async def test_platform_operator_recovers_ordered_deliveries_only_on_its_fabric(
+    bus, monkeypatch, capsys
+):
+    import json
+    import sys
+
+    from marie.events.platform_subscription import main
+    from marie.events.publish import publish_platform
+
+    for setting, value in (
+        ('PGHOST', '127.0.0.1'),
+        ('PGPORT', bus.port),
+        ('PGDATABASE', bus.database),
+        ('PGUSER', 'postgres'),
+    ):
+        monkeypatch.setenv(setting, value)
+
+    async def cli(fabric, *args):
+        monkeypatch.setattr(
+            sys, 'argv', ['platform_subscription', '--fabric', fabric, *args]
+        )
+        await asyncio.to_thread(main)
+        return json.loads(capsys.readouterr().out)
+
+    bus.dispatch.fabric = 'east'
+    await PlatformSubscriptions(bus.pool, 'east').seed(['native'])
+    async with bus.pool.acquire() as conn:
+        for position in (1, 2):
+            await publish_platform(
+                conn,
+                source='/gateway',
+                type='gateway.status',
+                id=str(position),
+                subject='node',
+                extensions={'fabricgroupid': 'east'},
+                data={'revision': position},
+            )
+    await bus.router.match_pending()
+    head = await bus.router.claim()
+    await bus.router._finish(head, error=PermanentDeliveryError())
+    assert await bus.router.claim() is None
+    [dead] = await cli('east', 'deliveries', '--dead-only')
+    assert dead['id'] == head['id'] and dead['total_attempts'] == 1
+    assert await cli('west', 'deliveries') == []
+    with pytest.raises(SystemExit):
+        await cli('west', 'redrive', head['id'], '--request-id', 'repair')
+    with pytest.raises(LookupError):
+        await bus.router.skip(bus.org, bus.tenant, head['id'])
+
+    retry = await cli('east', 'redrive', head['id'], '--request-id', 'repair')
+    assert await cli('east', 'redrive', head['id'], '--request-id', 'repair') == retry
+    claimed = await bus.router.claim()
+    assert claimed['id'] == head['id'] and claimed['total_attempts'] == 2
+    with pytest.raises(SystemExit):
+        await cli('east', 'skip', head['id'], '--request-id', 'during-lease')
+    await bus.router._finish(claimed, error=PermanentDeliveryError())
+    with pytest.raises(SystemExit):
+        await cli('east', 'skip', head['id'], '--request-id', 'repair')
+    assert (await cli('east', 'skip', head['id'], '--request-id', 'release'))[
+        'status'
+    ] == 'skipped'
+    successor = await bus.router.claim()
+    assert successor['event_log_id'] > head['event_log_id']
+    assert await bus.pool.fetch(
+        'SELECT request_id,action,actor FROM marie_scheduler.event_delivery_disposition WHERE delivery_id=$1 ORDER BY created_at',
+        head['id'],
+    ) == [('repair', 'pending', 'postgres'), ('release', 'skipped', 'postgres')]

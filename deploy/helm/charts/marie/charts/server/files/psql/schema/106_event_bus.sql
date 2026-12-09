@@ -138,6 +138,9 @@ CREATE TABLE IF NOT EXISTS {schema}.event_bus_quota (
 -- The shared quota row serializes publishing transactions within one organization.
 -- Acquire it before allocating positions or checking any identities in a batch.
 -- Other organizations proceed independently.
+DO $install_lock_entries$
+BEGIN
+    IF to_regprocedure('{schema}.event_bus_lock_sources(uuid,uuid,text[],boolean)') IS NULL THEN
 CREATE OR REPLACE FUNCTION {schema}.event_bus_lock_entries(p_org uuid, p_tenant uuid, entries jsonb)
 RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
@@ -174,6 +177,8 @@ BEGIN
         RAISE EXCEPTION 'CloudEvent source is bound to another owner' USING ERRCODE = '42501';
     END IF;
 END $$;
+    END IF;
+END $install_lock_entries$;
 
 CREATE OR REPLACE FUNCTION {schema}.event_bus_publish(p_org uuid, p_tenant uuid, envelope jsonb, p_workspace_id uuid DEFAULT NULL)
 RETURNS TABLE(status text, event_id uuid, event_log_id bigint) LANGUAGE plpgsql AS $$

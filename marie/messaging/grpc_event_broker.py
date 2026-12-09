@@ -341,7 +341,7 @@ class GrpcEventBroker:
         row = await self.scope_database.fetchval(
             """SELECT jsonb_build_object('event',d.event,'input',d.input,
                        'org',d.organization_id,'tenant',d.tenant_id,'workspace',d.workspace_id,
-                       'time',extract(epoch from d.created_at)::bigint)::text
+                       'time',floor(extract(epoch from d.created_at)*1000)::bigint)::text
                  FROM marie_scheduler.event_delivery d
                 WHERE d.id=$1 AND d.target->>'type'='messaging'
                   AND ((d.organization_id IS NULL AND d.tenant_id IS NULL

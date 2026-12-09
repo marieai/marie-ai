@@ -7,7 +7,6 @@ TRUNCATE marie_scheduler.job CASCADE ;
 TRUNCATE marie_scheduler.job_history;
 TRUNCATE kv_store_worker;
 TRUNCATE kv_store_worker_history;
-TRUNCATE  event_tracking
 -------------------------------------
 
 DROP SCHEMA marie_scheduler CASCADE;

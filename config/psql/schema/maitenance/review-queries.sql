@@ -144,14 +144,14 @@ SELECT COUNT(1)   FROM marie_scheduler.dag
 SELECT serialized_dag, *  FROM marie_scheduler.dag
     n
 
-SELECT * FROM event_tracking
+SELECT * FROM marie_scheduler.event_bus_readable ORDER BY received_at DESC LIMIT 100;
 SELECT * FROM kv_store_worker
 
 SELECT * FROM marie_scheduler.dag WHERE id = '06904957-b13f-780a-8000-debc9b22acb5'
 SELECT * FROM marie_scheduler.job WHERE id = '06904957-d288-7314-8000-1e713bca5bc5'
 
 SELECT * FROM marie_scheduler.dag WHERE id = '068f3977-9477-706a-8000-fd0b40b58417'
-SELECT * FROM event_tracking WHERE ref_id = '068f3977-9477-706a-8000-fd0b40b58417'
+SELECT * FROM marie_scheduler.event_bus_readable WHERE payload->>'subject' = '068f3977-9477-706a-8000-fd0b40b58417'
 
 select * from kv_store_worker where key = 'marie_internal/job_info_06904957-d288-7314-8000-1e713bca5bc5'
 
