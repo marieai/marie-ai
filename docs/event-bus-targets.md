@@ -163,7 +163,7 @@ For an agent requiring human approval, set `approval_binding` to the registered 
 SELECT marie_scheduler.install_event_review_completion();
 ```
 
-Subscribe to `ai.marie.review.completed.v1` from `urn:marie:review:<organization UUID>:<tenant UUID>` with `data.decision` matching `approve` and `data.binding` matching the review alias. Map `$.data` to the agent. The completion trigger checks the original delivery and receipt, current assignee and membership, final Studio response and immutable review payload. The agent adapter checks the evidence and document revision again before admission. Retain the delivery and ownership evidence for the lifetime of the review.
+Subscribe to `ai.marie.review.completed.v1` from `urn:marie:review:<organization UUID>:<tenant UUID>` with `data.decision` matching `approve` and `data.binding` matching the review alias. Map `$.data` to the agent. The completion trigger checks the original delivery and receipt, current assignee and membership, final Studio response and immutable review payload. The agent adapter checks the evidence and document revision again before admission. The review decision and its native event commit together, including when the public publishing quota is exhausted. A suspended tenant can finish an already assigned review. The worker waits until the tenant is active before claiming the resulting delivery. Retain the delivery and ownership evidence for the lifetime of the review.
 
 ## Register incoming and outgoing webhooks
 

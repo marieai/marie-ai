@@ -41,6 +41,7 @@ _ATTEMPTS = _METER.create_counter('event_bus_delivery_attempts')
 _TARGET_SECONDS = _METER.create_histogram('event_bus_target_seconds', unit='s')
 _DB = 'marie_scheduler'
 _BATCH = 100
+_SCOPED_WORKER = "SET LOCAL marie.scoped_event_worker = 'on'"
 _RULE = f"""
     SELECT r.id,r.organization_id,r.tenant_id,r.workspace_id,r.name,r.deleted,r.revision,r.created_at,r.updated_at,
            v.enabled,v.pattern,v.targets,v.after_position,lower(r.scope) AS scope,'default' AS bus
@@ -676,6 +677,7 @@ class EventRouter:
                         matches += 1
                         total += await self._fanout(conn, event, rule, 'live')
             if events:
+                await conn.execute(_SCOPED_WORKER)
                 await conn.execute(
                     f'DELETE FROM {_DB}.event_bus_pending WHERE event_log_id=ANY($1::bigint[])',
                     [e['event_log_id'] for e in events],
@@ -693,6 +695,7 @@ class EventRouter:
                 "SELECT pg_try_advisory_xact_lock(hashtextextended('marie:event-claim',0))"
             ):
                 return None
+            await conn.execute(_SCOPED_WORKER)
             await conn.execute(
                 f'''WITH expired AS (
                 UPDATE {_DB}.event_delivery SET status=CASE WHEN attempts>=max_attempts OR retry_deadline<=now()
@@ -753,6 +756,8 @@ class EventRouter:
         if not isinstance(code, (int, str)) or len(str(code)) > 64:
             code = None
         async with self.pool.acquire() as conn, conn.transaction():
+            if row['target']['type'] == 'messaging':
+                await conn.execute(_SCOPED_WORKER)
             status = await conn.fetchval(
                 f'''UPDATE {_DB}.event_delivery SET status=CASE
                 WHEN $3::text IS NULL THEN 'succeeded'

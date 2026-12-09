@@ -47,10 +47,12 @@ async def runtime(event_database, monkeypatch):
             '062_job_search_document.sql',
             '065_job_attempt.sql',
             '107_event_routing.sql',
+            '108_event_review_completion.sql',
             '109_event_access.sql',
             '110_event_target_registry.sql',
             '111_event_source_registry.sql',
             '115_job_event_scope.sql',
+            '116_native_review_completion.sql',
             'lease/013_resolve_dag_state.sql',
         ):
             await pool.execute(
@@ -533,6 +535,23 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
             member,
             review,
         )
+        # A final status without a matching Studio vote is not decision evidence.
+        await pool.execute(
+            "UPDATE marie_studio.hitl_request SET status='completed' WHERE id=%s",
+            review,
+        )
+        assert (
+            await pool.fetchval(
+                "SELECT count(*) FROM marie_scheduler.event_bus_receipt WHERE source=%s AND ce_id=%s",
+                f'urn:marie:review:{ORG}:{TENANT}',
+                str(review),
+            )
+            == 0
+        )
+        await pool.execute(
+            "UPDATE marie_studio.hitl_request SET status='in_review' WHERE id=%s",
+            review,
+        )
         await pool.execute(
             "INSERT INTO marie_studio.hitl_response(request_id,user_id,decision) VALUES (%s,%s,%s)",
             review,
@@ -540,13 +559,64 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
             decision,
         )
         await pool.execute(
-            "UPDATE marie_studio.hitl_request SET status='completed' WHERE id=%s",
-            review,
+            "UPDATE marie_scheduler.event_bus_quota SET tokens=0,refilled_at=now()+interval '1 hour' WHERE organization_id=%s",
+            ORG,
         )
-        await pool.execute(
-            "UPDATE marie_studio.hitl_request SET status='completed' WHERE id=%s",
-            review,
-        )
+        try:
+            with pytest.raises(psycopg.DatabaseError) as throttled:
+                await pool.execute(
+                    "SELECT * FROM marie_scheduler.event_bus_publish(%s,%s,%s)",
+                    ORG,
+                    TENANT,
+                    Jsonb(
+                        {
+                            'specversion': '1.0',
+                            'source': f'urn:marie:review:{ORG}:{TENANT}',
+                            'type': 'ai.marie.review.completed.v1',
+                            'id': str(review),
+                        }
+                    ),
+                )
+            assert throttled.value.sqlstate == 'P0429'
+            if decision == 'approve':
+                await pool.execute(
+                    "UPDATE marie_runtime.tenant SET status='suspended' WHERE id=%s",
+                    TENANT,
+                )
+            for status in ('completed', 'in_review', 'completed', 'completed'):
+                await pool.execute(
+                    "UPDATE marie_studio.hitl_request SET status=%s WHERE id=%s",
+                    status,
+                    review,
+                )
+            assert (
+                await pool.fetchval(
+                    "SELECT count(*) FROM marie_scheduler.event_bus_receipt r "
+                    "JOIN marie_scheduler.event_bus_pending p USING(event_log_id) "
+                    "WHERE r.source=%s AND r.ce_id=%s",
+                    f'urn:marie:review:{ORG}:{TENANT}',
+                    str(review),
+                )
+                == 1
+            )
+            assert (
+                await pool.fetchval(
+                    "SELECT tokens FROM marie_scheduler.event_bus_quota WHERE organization_id=%s",
+                    ORG,
+                )
+                == 0
+            )
+            if decision == 'approve':
+                assert await router.match_pending()
+                assert await router.claim() is None
+        finally:
+            await pool.execute(
+                "UPDATE marie_runtime.tenant SET status='active' WHERE id=%s", TENANT
+            )
+            await pool.execute(
+                "UPDATE marie_scheduler.event_bus_quota SET tokens=burst_size,refilled_at=now() WHERE organization_id=%s",
+                ORG,
+            )
         await router.match_pending()
         if decision == 'reject':
             assert await router.claim() is None

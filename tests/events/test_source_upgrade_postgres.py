@@ -313,3 +313,112 @@ def test_scheduler_job_sources_preserve_legacy_reservations(legacy_database):
             grant_parameters(
                 None, TENANT, uuid4(), None, None, ['events:publish'], [canonical], []
             )
+
+
+@pytest.mark.parametrize('legacy_binding', ['review', None, 'other-review'])
+def test_review_completion_reuses_archived_pre_upgrade_receipt(
+    legacy_database, legacy_binding
+):
+    review, reviewer, workspace, event = (uuid4() for _ in range(4))
+    with psycopg.connect(legacy_database) as conn:
+        conn.execute(
+            """
+            CREATE SCHEMA marie_studio;
+            CREATE TABLE marie_studio.organization_membership(organization_id uuid,user_id uuid,status text);
+            CREATE TABLE marie_studio.hitl_response(id bigint,request_id uuid,user_id uuid,decision text);
+            CREATE TABLE marie_studio.hitl_request(id uuid,status text,request_payload jsonb,assigned_user_ids uuid[],
+                response_data jsonb,responded_by uuid,context_data jsonb);
+            SELECT marie_scheduler.install_event_review_completion();
+        """
+        )
+        rule = conn.execute(
+            "INSERT INTO marie_scheduler.event_rule(organization_id,tenant_id,name) "
+            "VALUES (%s,%s,'reviews') RETURNING id",
+            (ORG, TENANT),
+        ).fetchone()[0]
+        payload = Jsonb({'document_id': 'd17', 'document_revision': 7})
+        conn.execute(
+            """INSERT INTO marie_scheduler.event_delivery
+                (id,rule_id,revision,target_id,organization_id,tenant_id,workspace_id,bus,event_id,event_log_id,
+                 run_scope,block_on_dead,event,target,input,receipt,status)
+                VALUES (%s,%s,1,'review',%s,%s,%s,'default',%s,1,'live',true,%s,%s,%s,%s,'succeeded')""",
+            (
+                review,
+                rule,
+                ORG,
+                TENANT,
+                workspace,
+                event,
+                Jsonb({'id': str(event), 'source': '/invoice'}),
+                Jsonb({'type': 'human_review', 'binding': 'review'}),
+                payload,
+                Jsonb({'review_id': str(review)}),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO marie_studio.organization_membership VALUES(%s,%s,'active')",
+            (ORG, reviewer),
+        )
+        conn.execute(
+            "INSERT INTO marie_studio.hitl_request VALUES(%s,'in_review',%s,ARRAY[%s],%s,%s,%s)",
+            (
+                review,
+                payload,
+                reviewer,
+                Jsonb({'decision': 'approve'}),
+                reviewer,
+                Jsonb(
+                    {
+                        'organization_id': str(ORG),
+                        'tenant_id': str(TENANT),
+                        'workspace_id': str(workspace),
+                    }
+                ),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO marie_studio.hitl_response VALUES(1,%s,%s,'approve')",
+            (review, reviewer),
+        )
+        complete = "UPDATE marie_studio.hitl_request SET status='completed' WHERE id=%s"
+        conn.execute(complete, (review,))
+        receipts = 'SELECT event_id,event_log_id,workspace_id FROM marie_scheduler.event_bus_receipt'
+        [original] = conn.execute(receipts).fetchall()
+        assert original[2] == workspace
+        # next's 108 omitted data.binding. Strands' 108 included it.
+        if legacy_binding is None:
+            conn.execute(
+                "UPDATE marie_scheduler.event_log SET payload=payload #- '{data,binding}'"
+            )
+        else:
+            conn.execute(
+                "UPDATE marie_scheduler.event_log SET payload=jsonb_set(payload,'{data,binding}',to_jsonb(%s::text))",
+                (legacy_binding,),
+            )
+        conn.execute('DELETE FROM marie_scheduler.event_bus_pending')
+        assert conn.execute(
+            "SELECT marie_scheduler.event_bus_archive(now()+interval '1 day',1)"
+        ).fetchone() == (1,)
+        for script in (
+            '109_event_access.sql',
+            '110_event_target_registry.sql',
+            '111_event_source_registry.sql',
+            '113_event_scope.sql',
+            '116_native_review_completion.sql',
+        ):
+            conn.execute(
+                (SCHEMA / script).read_text().replace('{schema}', 'marie_scheduler')
+            )
+        conn.execute(
+            "UPDATE marie_studio.hitl_request SET status='in_review' WHERE id=%s",
+            (review,),
+        )
+        if legacy_binding == 'other-review':
+            with pytest.raises(psycopg.errors.UniqueViolation), conn.transaction():
+                conn.execute(complete, (review,))
+        else:
+            conn.execute(complete, (review,))
+        assert conn.execute(receipts).fetchall() == [original]
+        assert conn.execute(
+            'SELECT count(*) FROM marie_scheduler.event_bus_pending'
+        ).fetchone() == (0,)
