@@ -50,6 +50,8 @@ async def runtime(event_database, monkeypatch):
             '109_event_access.sql',
             '110_event_target_registry.sql',
             '111_event_source_registry.sql',
+            '114_job_event_scope.sql',
+            'lease/013_resolve_dag_state.sql',
         ):
             await pool.execute(
                 (SCHEMA / name).read_text().replace('{schema}', 'marie_scheduler')
@@ -195,6 +197,20 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
     assert await router.match_pending()
     row = await router.claim()
     scope = dict(organization_id=ORG, tenant_id=TENANT)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            scheduler.repository,
+            '_publish_dag_event',
+            AsyncMock(side_effect=RuntimeError('append unavailable')),
+        )
+        with pytest.raises(RuntimeError, match='append unavailable'):
+            await dispatcher(
+                row['id'], row['target'], row['event'], row['input'], **scope
+            )
+    assert not await pool.fetchval(
+        "SELECT EXISTS(SELECT FROM marie_scheduler.job WHERE data#>>'{metadata,ref_id}'=%s)",
+        str(row['id']),
+    )
     first = await dispatcher(
         row['id'], row['target'], row['event'], row['input'], **scope
     )
@@ -205,6 +221,40 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
     )
     await router._finish(row, first)
     dag_id = first['execution_id']
+    assert await pool.fetchrow(
+        'SELECT event_organization_id,event_tenant_id,event_workspace_id,event_depth '
+        'FROM marie_scheduler.dag WHERE id=%s',
+        UUID(dag_id),
+    ) == (ORG, TENANT, None, 1)
+
+    async def phases():
+        return await pool.fetch(
+            """SELECT payload->>'type',payload->'data',scope,payload->'mariedepth'
+               FROM marie_scheduler.event_log WHERE payload->>'subject'=%s ORDER BY event_log_id""",
+            dag_id,
+        )
+
+    assert await phases() == [
+        ('checks.scheduled', {'job_id': dag_id, 'status': 'scheduled'}, 'TENANT', 1)
+    ]
+    repo = scheduler.repository
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            repo,
+            '_publish_dag_event',
+            AsyncMock(side_effect=RuntimeError('unavailable')),
+        )
+        with pytest.raises(RuntimeError, match='unavailable'):
+            await repo.mark_dag_as_active(dag_id, subscribed_queues=None)
+    assert (
+        await pool.fetchval(
+            'SELECT state FROM marie_scheduler.dag WHERE id=%s', UUID(dag_id)
+        )
+        == 'created'
+    )
+    for _ in range(2):
+        assert await repo.mark_dag_as_active(dag_id, subscribed_queues=None)
+    assert [row[0] for row in await phases()] == ['checks.scheduled', 'checks.started']
     job_id, meta = await pool.fetchrow(
         "SELECT id,data->'metadata' FROM marie_scheduler.job WHERE dag_id=%s AND data#>>'{metadata,name}'='Validate extracted fields'",
         (UUID(dag_id)),
@@ -234,7 +284,7 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
     # An unavailable publish rolls the accepted terminal transition and its audit back.
     with monkeypatch.context() as patch:
         patch.setattr(
-            'marie.events.emissions.emit',
+            'marie.events.emissions.publish_tenant',
             AsyncMock(side_effect=RuntimeError('unavailable')),
         )
         with pytest.raises(RuntimeError, match='unavailable'):
@@ -249,7 +299,8 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
     assert not (await scheduler.repository.transition_job_attempt_terminal(**terminal))[
         0
     ]
-    assert await router.match_pending()
+    while await router.match_pending():
+        pass
     next_row = await router.claim()
     assert next_row['input'] == {'revision': 4}
     assert (
@@ -270,6 +321,39 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
         )
         == 'created'
     )
+    await pool.execute(
+        "UPDATE marie_scheduler.job SET state='completed' WHERE dag_id=%s", UUID(dag_id)
+    )
+    # Execution facts commit even if publication is throttled or the admitted tenant is suspended.
+    await pool.execute(
+        "UPDATE marie_scheduler.event_bus_quota SET tokens=0, refilled_at=now()+interval '1 hour' WHERE organization_id=%s",
+        ORG,
+    )
+    await pool.execute(
+        "UPDATE marie_runtime.tenant SET status='suspended' WHERE id=%s", TENANT
+    )
+    try:
+        for _ in range(2):
+            assert await repo.resolve_dag_state(dag_id) == 'completed'
+        assert [row[0] for row in await phases()] == [
+            'checks.scheduled',
+            'checks.started',
+            'checks.completed',
+        ]
+        assert (
+            await pool.fetchval(
+                'SELECT state FROM marie_scheduler.dag WHERE id=%s', UUID(dag_id)
+            )
+            == 'completed'
+        )
+    finally:
+        await pool.execute(
+            "UPDATE marie_runtime.tenant SET status='active' WHERE id=%s", TENANT
+        )
+        await pool.execute(
+            "UPDATE marie_scheduler.event_bus_quota SET tokens=burst_size,refilled_at=now() WHERE organization_id=%s",
+            ORG,
+        )
     # Even after the scheduler forgets an old DAG, the admission receipt belongs to the delivery.
     await pool.execute("DELETE FROM marie_scheduler.job WHERE dag_id=%s", UUID(dag_id))
     assert (
@@ -399,7 +483,8 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
                 id=str(uuid4()),
                 data=original,
             )
-        await router.match_pending()
+        while await router.match_pending():
+            pass
         row = await router.claim()
         assert row['rule_id'] == str(review_rule['id']) or str(row['rule_id']) == str(
             review_rule['id']

@@ -7,7 +7,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from marie.events.access import EventGrant, resolve_event_actor
 from marie.events.pattern import transform_input, validate_mapping
-from marie.events.publish import emit
+from marie.events.publish import publish_tenant
 from marie.storage.database.postgres_pool import AsyncPostgresConnection
 
 
@@ -166,7 +166,7 @@ async def emit_workflow_completion(
             extensions.update(
                 causationid=origin['id'], causationsource=origin['source']
             )
-        await emit(
+        await publish_tenant(
             conn,
             organization_id=org,
             tenant_id=tenant,

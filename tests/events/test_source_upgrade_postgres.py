@@ -107,8 +107,10 @@ async def test_classify_historical_owner_only_sources(
             == 4
         )
         if previous_external_default:
-            await conn.execute("""ALTER TABLE marie_scheduler.event_bus_source ADD COLUMN producer_kind text NOT NULL
-                                  DEFAULT 'external' CHECK(producer_kind IN ('external','workflow','webhook'))""")
+            await conn.execute(
+                """ALTER TABLE marie_scheduler.event_bus_source ADD COLUMN producer_kind text NOT NULL
+                                  DEFAULT 'external' CHECK(producer_kind IN ('external','workflow','webhook'))"""
+            )
         for script in (
             '109_event_access.sql',
             '110_event_target_registry.sql',
@@ -257,3 +259,52 @@ async def test_classify_historical_owner_only_sources(
             )
             == 4
         )
+
+
+def test_scheduler_job_sources_preserve_legacy_reservations(legacy_database):
+    legacy = 'urn:marie:job:inventory'
+    canonical = f'urn:marie:job:{ORG}:{TENANT}'
+    migration = (
+        (SCHEMA / '114_job_event_scope.sql')
+        .read_text()
+        .replace('{schema}', 'marie_scheduler')
+    )
+    with psycopg.connect(legacy_database, autocommit=True) as conn:
+        for name in (
+            '002_enums.sql',
+            '007_dag.sql',
+            '109_event_access.sql',
+            '110_event_target_registry.sql',
+            '111_event_source_registry.sql',
+            '112_event_scope.sql',
+        ):
+            conn.execute(
+                (SCHEMA / name).read_text().replace('{schema}', 'marie_scheduler')
+            )
+        reserve = "SELECT marie_runtime.reserve_event_source(%s,%s,%s,'external')"
+        conn.execute(reserve, (ORG, TENANT, legacy))
+        with pytest.raises(
+            psycopg.errors.CheckViolation, match='historical event producer'
+        ):
+            with conn.transaction():
+                conn.execute(reserve, (ORG, TENANT, canonical))
+                conn.execute(migration)
+        conn.execute(migration)
+        conn.execute(reserve, (ORG, TENANT, legacy))
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(reserve, (ORG, TENANT, canonical))
+        envelope = Jsonb(
+            dict(specversion='1.0', source=canonical, id='test', type='test')
+        )
+        conn.execute(
+            'SELECT * FROM marie_scheduler.event_bus_publish(%s,%s,%s)',
+            (ORG, TENANT, envelope),
+        )
+        conn.execute(migration)
+        grant_parameters(
+            None, TENANT, uuid4(), None, None, ['events:publish'], [legacy], []
+        )
+        with pytest.raises(ValueError, match='trusted runtime'):
+            grant_parameters(
+                None, TENANT, uuid4(), None, None, ['events:publish'], [canonical], []
+            )

@@ -12,7 +12,7 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
-from marie.events.envelope import valid_uri
+from marie.events.envelope import is_job_event_source, valid_uri
 
 
 def _subtree(uri: str) -> tuple[str, str, tuple[str, ...]] | None:
@@ -77,6 +77,8 @@ class EventGrant:
     source_subtrees: frozenset[str]
 
     def allows(self, source: str) -> bool:
+        if is_job_event_source(source):
+            return False
         return source in self.sources or any(
             _contains(root, source) for root in self.source_subtrees
         )
@@ -91,8 +93,11 @@ def validate_event_policy(
         raise ValueError('Workspace event credentials support publishing only')
     if not all(isinstance(v, str) and valid_uri(v) for v in sources | subtrees):
         raise ValueError('Invalid event source URI')
-    if any(v.lower().startswith('urn:marie:review:') for v in sources):
-        raise ValueError('Review event sources belong to the trusted runtime')
+    if any(
+        v.lower().startswith('urn:marie:review:') or is_job_event_source(v)
+        for v in sources
+    ):
+        raise ValueError('Review and job event sources belong to the trusted runtime')
     if any(_subtree(v) is None for v in subtrees):
         raise ValueError('Event source subtree must be an absolute HTTP(S) path')
     if scopes & _PUBLISH_SCOPES and not (sources or subtrees):

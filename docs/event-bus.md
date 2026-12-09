@@ -1,15 +1,23 @@
 # Run the Marie event bus
 
-The gateway commits each accepted CloudEvent to PostgreSQL and returns a receipt. A worker matches committed events against subscriptions on the tenant's default bus. Each matching target gets its own delivery, retry history and receipt. A subscription can start another DAG, create a review, admit an agent, call a receiver or log the event identity. [Target and workflow guide](event-bus-targets.md)
+The gateway commits each accepted CloudEvent to PostgreSQL and returns a receipt. The delivery worker matches committed events to subscriptions of the same scope. Each matching destination gets its own delivery and retry history. [Target and workflow guide](event-bus-targets.md)
+
+## Event ownership and delivery
+
+| Scope | Publisher and owner | Who receives it |
+| --- | --- | --- |
+| TENANT | A tenant publisher with an authorized source, or a scheduler transaction with trusted organization and tenant IDs | Matching subscriptions in that tenant and workspace. Reading the gRPC stream requires a current `events:read` grant. |
+| PLATFORM | A trusted gateway publishes a fabric's infrastructure state transition. Organization, tenant and workspace are null. | Deployment-managed subscriptions on that fabric. Reading the gRPC stream requires `runtime-observability` for that fabric. |
+
+Use `marie.events.publish.publish_tenant` or `marie.events.publish.publish_platform` inside the producer's database transaction. `Toast.notify()` also appends to this log. A rollback discards the event. The worker owns transport calls, independent retries and delivery receipts. Platform and tenant subscriptions share the same worker and default bus.
+
+Gateways collect capacity measurements every five seconds. Current values are available through the gateway capacity API and observable gauges. LLM dashboard snapshots use the live gRPC stream and its bounded in-memory replay buffer. The durable bus records observed transitions into and out of capacity exhaustion and LLM snapshot unavailability. The gateway instance is the subject of each observation.
 
 ## Enable the shared deployment
 
-Enable the bus in the gateway's existing `with:` block. The scheduler installs the numbered PostgreSQL schemas, including 106–111 for the event log, routing and runtime registries. The default gateway leaves the bus disabled.
+The gateway enables the bus by default. The scheduler applies PostgreSQL migrations through 114. If the gateway connects with a separate trusted publisher role, grant that role EXECUTE on `marie_scheduler.event_bus_publish_platform(jsonb)` along with its usual event-table privileges. To disable the bus explicitly, set `event_bus.enabled: false` in the gateway configuration.
 
-```yaml
-event_bus:
-  enabled: true
-```
+When introducing messaging destinations on an existing installation, stop gateways running the older tenant-only worker before upgrading the scheduler schema and enabling those subscriptions. A worker from revision 111 can claim a tenant messaging delivery on its fabric and record a successful log delivery without sending it. Run the same worker version on all replicas sharing the database.
 
 Use the shared database containing `marie_runtime.organization`, `marie_runtime.tenant` and Studio's identity tables in `marie_studio`. Grants bind existing Studio key IDs to active tenants. Gateways and workers read registrations from `marie_runtime`. A new tenant, source, target or key takes effect on subsequent requests without a gateway restart. For signed webhooks, provide the same deployment-level wrapping key to the provisioning process, gateways and delivery workers. [Signing credentials and rotation](event-bus-targets.md#webhook-signing-credentials)
 
@@ -75,6 +83,14 @@ jq . <<<"$receipt"
 The receipt includes the producer's `source` and `id`, Marie's `event_id` UUID, the integer `event_log_id` and a status. Repeat the request to get `duplicate` with the same identifiers. Reusing the occurrence with changed content returns HTTP 409. In Studio, inspect the subscription's deliveries. API consumers can inspect `GET /api/events/events/{event_id}` or `GET /api/events/rules/{rule_id}/deliveries` with a principal granted `events:read`.
 
 The gateway accepts structured UTF-8 CloudEvents 1.0 JSON with object-valued or absent `data`, up to 256 KiB per event. Send an array of up to 100 events with `application/cloudevents-batch+json`. Inspect each member's status and index. Invalid members and identity conflicts can coexist with accepted members. Unauthorized sources cause HTTP 403 and roll back the entire request. On HTTP 429 honor `Retry-After` and retry with the original IDs. The initial organization quota is 100 new events per second with a burst of 500.
+
+## Subscribe to job lifecycle events
+
+An admitted job publishes `<queue>.scheduled` with its DAG and jobs in one transaction. Set `MARIE_GATEWAY_PUBLISH_ACCEPTED_EVENT=true` to also append `<queue>.accepted` in that transaction. Activation appends `<queue>.started`. Terminal resolution appends `<queue>.completed` or `<queue>.failed` in the state change transaction. Repeating a transition returns the same occurrence. A failed submission can emit `<queue>.failed` before the DAG exists.
+
+The source is `urn:marie:job:<organization-uuid>:<tenant-uuid>`. The subject and correlation ID carry the submission UUID. The occurrence ID is `<submission-uuid>/<phase>`. The JSON data contains `job_id` and `status`. For example, a rule can match `{"type":["extract.completed"]}` and read the completed DAG ID at `$.data.job_id`.
+
+For gateway submissions and direct REST executor requests, bind the deployment's submitting API key to an active tenant by setting `organization_id` and `tenant_id` on its server-side key configuration. Add `workspace_id` for workspace ownership. A registered workflow inherits its authorized source registration, and a job launched by a bus target inherits its delivery binding. The scheduler persists this ownership on the DAG. Jobs submitted with unbound keys and DAGs created before the ownership migration execute without tenant lifecycle events. Gateway admissions report an `event_notifications` explanation for unbound keys. Setting `event_bus.enabled: false` suppresses job lifecycle publication on that gateway and scheduler.
 
 ## Receive a provider webhook
 

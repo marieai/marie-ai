@@ -202,7 +202,6 @@ def build_scheduler(
         max_active_dags=scheduler.max_concurrent_dags,
         admission_lock=scheduler._dag_admission_lock,
         job_cache=scheduler._job_cache,
-        terminal_event_callback=scheduler._emit_dag_terminal_event,
         resolution_retry_limit=scheduler._dag_resolution_retry_limit,
         resolution_retry_delay=scheduler._dag_resolution_retry_delay,
         resolution_retry_backoff=scheduler._dag_resolution_retry_backoff,
@@ -221,7 +220,6 @@ def build_scheduler(
         run_ttl_seconds=scheduler.run_ttl_seconds,
         gateway_instance_id=scheduler.gateway_instance_id,
         notify_callback=notify_event,
-        runtime=scheduler.runtime,
         subscribed_queues=None,
     )
     scheduler.attempt_lifecycle_service = AttemptLifecycleService(
@@ -256,20 +254,6 @@ async def test_resolve_dag_status_failed_finalizes_frontier_and_cancels_pending_
         {failed_job.id: failed_job, sibling_job.id: sibling_job}
     )
 
-    failed_toasts: list[dict] = []
-    complete_toasts: list[dict] = []
-
-    async def record_failed_toast(**kwargs):
-        failed_toasts.append(kwargs)
-        return True
-
-    async def record_complete_toast(**kwargs):
-        complete_toasts.append(kwargs)
-        return True
-
-    monkeypatch.setattr(scheduler_psql, "mark_as_failed_toast", record_failed_toast)
-    monkeypatch.setattr(scheduler_psql, "mark_as_complete_toast", record_complete_toast)
-
     handled = await scheduler.dag_service.resolve_dag_status(failed_job.id, failed_job)
 
     assert handled is True
@@ -287,10 +271,6 @@ async def test_resolve_dag_status_failed_finalizes_frontier_and_cancels_pending_
     assert failed_job.id not in scheduler._job_cache
     assert sibling_job.id not in scheduler._job_cache
     assert await frontier.get_jobs_by_dag_id(dag_id) == []
-    assert len(failed_toasts) == 1
-    assert failed_toasts[0]["job_id"] == dag_id
-    assert failed_toasts[0]["status"] == "FAILED"
-    assert complete_toasts == []
 
 
 @pytest.mark.asyncio
@@ -308,19 +288,6 @@ async def test_resolve_dag_status_failed_is_idempotent(monkeypatch):
         {failed_job.id: failed_job, sibling_job.id: sibling_job}
     )
 
-    failed_toasts: list[dict] = []
-
-    async def record_failed_toast(**kwargs):
-        failed_toasts.append(kwargs)
-        return True
-
-    monkeypatch.setattr(scheduler_psql, "mark_as_failed_toast", record_failed_toast)
-    monkeypatch.setattr(
-        scheduler_psql,
-        "mark_as_complete_toast",
-        lambda **kwargs: pytest.fail("unexpected completion toast"),
-    )
-
     first = await scheduler.dag_service.resolve_dag_status(failed_job.id, failed_job)
     second = await scheduler.dag_service.resolve_dag_status(sibling_job.id, sibling_job)
 
@@ -329,7 +296,6 @@ async def test_resolve_dag_status_failed_is_idempotent(monkeypatch):
     assert repository.resolve_calls == [dag_id, dag_id]
     assert len(repository.cancel_calls) == 1
     assert frontier.finalize_calls == [dag_id]
-    assert len(failed_toasts) == 1
 
 
 @pytest.mark.asyncio
@@ -349,19 +315,6 @@ async def test_resolve_dag_status_retries_after_transient_error_and_succeeds(
         {failed_job.id: failed_job, sibling_job.id: sibling_job}
     )
 
-    failed_toasts: list[dict] = []
-
-    async def record_failed_toast(**kwargs):
-        failed_toasts.append(kwargs)
-        return True
-
-    monkeypatch.setattr(scheduler_psql, "mark_as_failed_toast", record_failed_toast)
-    monkeypatch.setattr(
-        scheduler_psql,
-        "mark_as_complete_toast",
-        lambda **kwargs: pytest.fail("unexpected completion toast"),
-    )
-
     handled = await scheduler.dag_service.resolve_dag_status_with_retry(
         failed_job.id,
         failed_job,
@@ -376,7 +329,6 @@ async def test_resolve_dag_status_retries_after_transient_error_and_succeeds(
     assert scheduler.dag_service._terminal_dag_states == {dag_id: "failed"}
     assert failed_job.id not in scheduler._job_cache
     assert sibling_job.id not in scheduler._job_cache
-    assert len(failed_toasts) == 1
 
 
 @pytest.mark.asyncio
@@ -531,14 +483,6 @@ async def test_terminal_notification_does_not_suppress_resolution_side_effects(
     scheduler = build_scheduler(repository, frontier)
     scheduler.active_dags[dag_id] = object()
 
-    failed_toasts: list[dict] = []
-
-    async def record_failed_toast(**kwargs):
-        failed_toasts.append(kwargs)
-        return True
-
-    monkeypatch.setattr(scheduler_psql, "mark_as_failed_toast", record_failed_toast)
-
     await scheduler.dag_service.handle_state_change(
         {"op": "UPDATE", "dag_id": dag_id, "state": "failed"}
     )
@@ -547,7 +491,6 @@ async def test_terminal_notification_does_not_suppress_resolution_side_effects(
     assert handled is True
     assert repository.cancel_calls[0]["dag_id"] == dag_id
     assert scheduler.dag_service._terminal_dag_states == {dag_id: "failed"}
-    assert failed_toasts[0]["job_id"] == dag_id
 
 
 @pytest.mark.asyncio
@@ -777,19 +720,6 @@ async def test_recovered_failure_updates_frontier_and_dag_failure_path(monkeypat
 
     repository.get_job_by_id = get_job_by_id
 
-    failed_toasts: list[dict] = []
-
-    async def record_failed_toast(**kwargs):
-        failed_toasts.append(kwargs)
-        return True
-
-    monkeypatch.setattr(scheduler_psql, "mark_as_failed_toast", record_failed_toast)
-    monkeypatch.setattr(
-        scheduler_psql,
-        "mark_as_complete_toast",
-        lambda **kwargs: pytest.fail("unexpected completion toast"),
-    )
-
     await scheduler._reconcile_recovered_run_leases(
         [
             RecoveredRunLease(
@@ -814,7 +744,6 @@ async def test_recovered_failure_updates_frontier_and_dag_failure_path(monkeypat
     assert failed_job.id not in scheduler._job_cache
     assert sibling_job.id not in scheduler._job_cache
     assert await frontier.get_jobs_by_dag_id(dag_id) == []
-    assert len(failed_toasts) == 1
     assert (
         scheduler._scheduler_counters[scheduler_psql.RUN_LEASE_RECOVERED_FAILED_TOTAL]
         == 1
@@ -1110,6 +1039,9 @@ async def test_scheduler_start_initializes_notifications_before_admission(
     class Repo:
         async def initialize(self):
             order.append("initialize")
+
+        async def initialize_cron(self):
+            order.append("initialize_cron")
 
         async def is_installed(self, _schema):
             order.append("is_installed")
@@ -1501,7 +1433,6 @@ async def test_process_control_flow_node_notifies_after_unblocking_children(
     service = object.__new__(ControlFlowExecutionService)
     service.subscribed_queues = None
     service.logger = FakeLogger()
-    service._runtime = SchedulerRuntime(service.logger)
     service.dag_service = SimpleNamespace(
         active_dags={"dag-cf": object()},
         resolve_dag_status_with_retry=None,
@@ -1550,16 +1481,6 @@ async def test_process_control_flow_node_notifies_after_unblocking_children(
         control_flow_module, "get_node_from_dag", lambda *_args, **_kwargs: object()
     )
 
-    started_calls: list[dict] = []
-
-    async def mark_started_toast(**kwargs):
-        started_calls.append(kwargs)
-        return True
-
-    monkeypatch.setattr(
-        control_flow_module, "mark_as_started_toast", mark_started_toast
-    )
-
     work_item = WorkInfo(
         id="noop-root",
         dag_id="dag-cf",
@@ -1589,7 +1510,6 @@ async def test_process_control_flow_node_notifies_after_unblocking_children(
         "frontier_completed:noop-root",
         "notify_event",
     ]
-    assert len(started_calls) == 1
 
 
 @pytest.mark.asyncio

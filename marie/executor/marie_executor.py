@@ -15,7 +15,7 @@ from marie.executor.mixin import StorageMixin
 from marie.logging_core.logger import MarieLogger
 from marie.runtime import Executor, requests
 from marie.serve.executors import __dry_run_endpoint__
-from marie.utils.server_runtime import setup_storage, setup_toast_events
+from marie.utils.server_runtime import setup_storage
 
 # Optional NVML
 try:
@@ -195,8 +195,7 @@ class MarieExecutor(Executor, StorageMixin):
             self.logger.warning(f"Failed to configure LLM tracking: {e}")
 
     def setup_executor(self, config: Dict[str, Any]) -> None:
-        """Setup executor with toast events, storage, and asset tracking"""
-        setup_toast_events(config.get("toast", {}))
+        """Set up executor storage and asset tracking"""
 
         # Setup storage and asset tracking via StorageMixin
         storage_config = config.get("storage", {})

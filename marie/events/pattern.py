@@ -15,7 +15,16 @@ from typing import Any
 from marie.events.json_codec import dumps
 
 _MISSING = object()
-_TOP = {'id', 'source', 'type', 'specversion', 'subject', 'data', '$or'}
+_TOP = {
+    'id',
+    'source',
+    'type',
+    'specversion',
+    'subject',
+    'data',
+    'fabricgroupid',
+    '$or',
+}
 _NUMERIC = {
     '=': operator.eq,
     '>': operator.gt,

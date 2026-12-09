@@ -2,7 +2,6 @@ import asyncio
 import time
 import traceback
 from collections import defaultdict, deque
-from collections.abc import Awaitable
 from typing import Any, Callable, Dict, List, Optional
 
 from marie.logging_core.logger import MarieLogger
@@ -41,9 +40,6 @@ class DAGManagementService:
         admission_lock: Optional[asyncio.Lock] = None,
         slot_snapshot_provider: Optional[Callable[[], Dict[str, int]]] = None,
         job_cache: Optional[dict[str, WorkInfo]] = None,
-        terminal_event_callback: Optional[
-            Callable[[str, WorkInfo], Awaitable[None]]
-        ] = None,
         resolution_retry_limit: int = 3,
         resolution_retry_delay: float = 1.0,
         resolution_retry_backoff: bool = True,
@@ -73,7 +69,6 @@ class DAGManagementService:
         self._admission_lock = admission_lock or asyncio.Lock()
         self._slot_snapshot_provider = slot_snapshot_provider or (lambda: {})
         self._job_cache = job_cache if job_cache is not None else {}
-        self._terminal_event_callback = terminal_event_callback
         self._dag_resolution_lock = AsyncJobLock()
         self._terminal_dag_states: dict[str, str] = {}
         self._resolution_retry_limit = max(0, resolution_retry_limit)
@@ -825,8 +820,6 @@ class DAGManagementService:
                     clear_terminal_state=False,
                 )
                 await self.request_admission("dag_terminal")
-                if self._terminal_event_callback:
-                    await self._terminal_event_callback(dag_state, work_info)
                 active_limit = self.max_active_dags or "unbounded"
                 self.logger.info(
                     f"[dag] terminal dag_id={dag_id} state={dag_state} "

@@ -1,1 +1,1 @@
-"""Durable, tenant-scoped CloudEvents on the Marie scheduler database."""
+"""Durable, platform and tenant CloudEvents on the Marie scheduler database."""

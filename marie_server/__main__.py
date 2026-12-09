@@ -18,9 +18,6 @@ from marie.constants import (
 from marie.importer import ImportExtensions
 from marie.logging_core.mdc import MDC
 from marie.logging_core.predefined import default_logger as logger
-from marie.messaging import Toast
-from marie.messaging.events import EngineEventData, MarieEvent
-from marie.messaging.publisher import event_builder
 from marie.runtime import Deployment, Flow, __version__
 from marie.utils.device import gpu_device_count
 from marie.utils.server_runtime import (
@@ -28,7 +25,6 @@ from marie.utils.server_runtime import (
     setup_llm_tracking,
     setup_sensor_worker,
     setup_storage,
-    setup_toast_events,
 )
 from marie.utils.types import strtobool
 
@@ -257,33 +253,6 @@ def __main__(
 
     filter_endpoint()
     setup_server(config)
-    if False:
-        api_key = "main"
-        job_id = "main"
-        event = "server_start"
-        job_tag = "main"
-        status = "start"
-        timestamp = None
-        payload = {}
-
-        Toast.notify_sync(
-            "server_start",
-            event_builder(api_key, job_id, event, job_tag, status, timestamp, payload),
-        )
-
-        if False:
-            MarieEvent.engine_event(
-                f"Starting server with config {yml_config} and env {env}",
-                EngineEventData(
-                    metadata={
-                        "config": yml_config,
-                        "env": env,
-                        "context": context,
-                        "prefetch": prefetch,
-                    }
-                ),
-            )
-
     with f:
         f.block()
 
@@ -293,7 +262,6 @@ def setup_server(config: Dict[str, Any]) -> None:
     Set up the server
     :param config: the config
     """
-    setup_toast_events(config.get("toast", {}))
     setup_storage(config.get("storage", {}))
     setup_auth(config.get("auth", {}))
     setup_llm_tracking(config.get("llm_tracking", {}))

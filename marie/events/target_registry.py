@@ -29,7 +29,9 @@ _DESCRIPTOR = """(jsonb_strip_nulls(jsonb_build_object('id',id,'alias',alias,'ty
     'enabled',enabled,'revision',revision,'binding_digest',binding_digest,'managed_by',managed_by,
     'url',CASE WHEN managed_by='tenant' THEN spec->>'url' END,
     'timeout_seconds',CASE WHEN managed_by='tenant' THEN spec->'timeout_seconds' END)) || jsonb_build_object('workspace_id',workspace_id))"""
+MESSAGING_TRANSPORTS = frozenset({'native', 'rabbitmq', 'otel', 'grpc_stream'})
 _REQUIRED = {
+    'messaging': {'transport'},
     'job': {'queue', 'planner', 'fabric_group_id'},
     'dag': {'queue', 'planner', 'fabric_group_id', 'revision', 'plan_sha256'},
     'agent': {'queue', 'fabric_group_id', 'agent_ref', 'revision'},
@@ -39,6 +41,7 @@ _REQUIRED = {
     'log': set(),
 }
 _OPTIONAL = {
+    'messaging': {'fabric_group_id'},
     'job': {'priority'},
     'dag': {'priority'},
     'agent': {'priority', 'approval_binding'},
@@ -49,6 +52,36 @@ _OPTIONAL = {
 
 class TargetRejected(ValueError):
     retryable = False
+
+
+def platform_messaging_target(target: dict, fabric: str | None) -> dict:
+    from marie.events.pattern import validate_mapping
+
+    if (
+        not isinstance(target, dict)
+        or target.get('type') != 'messaging'
+        or not isinstance(target.get('binding'), str)
+        or not isinstance(target.get('id'), str)
+        or not 1 <= len(target['id']) <= 128
+        or set(target)
+        - {
+            'type',
+            'binding',
+            'delivery_fabric',
+            'id',
+            'input',
+            'input_path',
+            'input_paths',
+            'input_template',
+        }
+    ):
+        raise TargetRejected('Platform rules require a deployment messaging binding')
+    if target['binding'] not in MESSAGING_TRANSPORTS:
+        raise TargetRejected('Unknown platform messaging transport')
+    if not fabric or target.get('delivery_fabric', fabric) != fabric:
+        raise TargetRejected('Platform target requires its deployment fabric')
+    validate_mapping(target)
+    return {**target, 'delivery_fabric': fabric}
 
 
 def _digest(value: Any) -> str:
@@ -113,6 +146,11 @@ def validate_registration(spec: dict, *, self_service: bool = False) -> dict:
         raise ValueError('Expected a target definition revision')
     if kind == 'dag' and not re.fullmatch(r'[a-f0-9]{64}', saved['plan_sha256']):
         raise ValueError('Expected a published plan SHA-256 digest')
+    if kind == 'messaging':
+        if saved['transport'] not in MESSAGING_TRANSPORTS:
+            raise ValueError('Unknown messaging transport')
+        if 'fabric_group_id' in saved:
+            _alias(saved['fabric_group_id'])
     if kind == 'agent':
         if '@' not in saved['agent_ref'] or saved['agent_ref'].rsplit('@', 1)[1] != str(
             saved['revision']
@@ -338,6 +376,7 @@ async def resolve_registration(
     *,
     lock: bool = False,
     pinned: bool = False,
+    messaging_fabric: str | None = None,
 ) -> tuple[dict, dict]:
     """Resolve the effective alias or an already-pinned, authorized registration."""
     fields = {
@@ -395,6 +434,17 @@ async def resolve_registration(
     ):
         raise TargetRejected('Event target registration changed')
     fabric = binding.get('fabric_group_id')
+    if binding['type'] == 'messaging':
+        fabric = fabric or messaging_fabric
+        if (
+            not fabric
+            or fabric != messaging_fabric
+            or pinned
+            and target.get('delivery_fabric') != fabric
+        ):
+            raise TargetRejected(
+                'Messaging target requires its registered delivery fabric'
+            )
     if 'delivery_fabric' in target and target['delivery_fabric'] != fabric:
         raise TargetRejected('Target fabric differs from its registration')
     if 'timeout_seconds' in binding:

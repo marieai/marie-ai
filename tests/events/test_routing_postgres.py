@@ -11,7 +11,11 @@ import pytest
 from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
 
-from marie.events.routing import EventRouter, PermanentDeliveryError
+from marie.events.routing import (
+    EventRouter,
+    PermanentDeliveryError,
+    PlatformSubscriptions,
+)
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 
 
@@ -31,7 +35,7 @@ class Probe:
 
 
 @pytest.fixture
-async def bus():
+async def bus(request):
     port = os.getenv('MARIE_EVENT_BUS_TEST_PORT')
     if not port:
         pytest.skip(
@@ -64,7 +68,10 @@ async def bus():
             '102_shared_platform_registry.sql',
             '106_event_bus.sql',
             '107_event_routing.sql',
+            '112_event_scope.sql',
         ]:
+            if int(migration[:3]) > getattr(request, 'param', 112):
+                continue
             await pool.execute(
                 (schema / migration).read_text().replace('{schema}', 'marie_scheduler')
             )
@@ -115,6 +122,39 @@ async def bus():
         await pool.close()
         await admin.execute(f'DROP DATABASE {database} WITH (FORCE)')
         await admin.close()
+
+
+async def test_toast_publishes_in_transaction_and_only_worker_delivers(bus):
+    from marie.messaging import Toast
+
+    await bus.router.save_rule(bus.org, bus.tenant, bus.body)
+    occurrence = dict(
+        organization_id=bus.org,
+        tenant_id=bus.tenant,
+        source='urn:marie:test',
+        type='test.updated',
+        id='one',
+        data={'revision': 1},
+    )
+    async with bus.pool.acquire() as conn:
+        with pytest.raises(RuntimeError, match='rollback'):
+            async with conn.transaction():
+                await Toast.notify(conn, **occurrence)
+                assert await bus.router.match_pending() == 0
+                raise RuntimeError('rollback')
+        assert await bus.router.match_pending() == 0
+        first = await Toast.notify(conn, **occurrence)
+        retry = await Toast.notify(conn, **occurrence)
+        assert first['status'] == 'accepted'
+        assert retry['status'] == 'duplicate'
+        assert retry['event_id'] == first['event_id']
+
+    assert bus.dispatch.seen == {}
+    assert await bus.router.match_pending() == 1
+    delivery = await bus.router.claim()
+    await bus.router.deliver(delivery)
+    assert len(bus.dispatch.seen) == 1
+    assert await bus.router.claim() is None
 
 
 async def test_rule_revision_fences_retry_receipts_and_replay(bus):
@@ -416,3 +456,348 @@ async def test_ordered_successor_gets_its_retry_window_at_first_claim(bus):
     claimed = await bus.router.claim()
     assert claimed['id'] == successor['id'] and claimed['retry_deadline'] is not None
     await bus.router.deliver(claimed)
+
+
+async def test_platform_scope_isolated_across_routing_retry_and_archive(bus):
+    from marie.events.publish import EventConflict, emit
+
+    bus.dispatch.fabric = 'east'
+    subs = PlatformSubscriptions(bus.pool, 'east')
+    target = {**bus.body['targets'][0], 'type': 'messaging', 'binding': 'native'}
+    platform = {'pattern': bus.body['pattern'], 'targets': [target]}
+    rule = await subs.put(platform, expected_revision=0)
+    assert await subs.put(platform, expected_revision=1) == rule
+    tenant_rule = await bus.router.save_rule(bus.org, bus.tenant, bus.body)
+    occurrence = dict(
+        source='urn:marie:cluster:test',
+        type='test.updated',
+        id='one',
+        subject='node',
+        extensions={'fabricgroupid': 'east'},
+        data={'revision': 1},
+    )
+    async with bus.pool.acquire() as conn:
+        accepted, tenant = (
+            await emit(conn, scope='PLATFORM', **occurrence),
+            await emit(
+                conn, organization_id=bus.org, tenant_id=bus.tenant, **occurrence
+            ),
+        )
+        assert accepted['event_id'] != tenant['event_id']
+        await emit(
+            conn, scope='PLATFORM', **{**occurrence, 'id': 'two', 'type': 'unmatched'}
+        )
+
+    assert [r['id'] for r in await bus.router.list_rules(bus.org, bus.tenant)] == [
+        tenant_rule['id']
+    ]
+    with pytest.raises(LookupError):
+        await bus.router.get_rule(bus.org, bus.tenant, rule['id'])
+    while await bus.router.match_pending():
+        pass
+    claimed = [await bus.router.claim(), await bus.router.claim()]
+    platform_delivery = next(row for row in claimed if row['scope'] == 'PLATFORM')
+    assert platform_delivery['rule_id'] == rule['id']
+    assert (
+        platform_delivery['organization_id'] is platform_delivery['tenant_id'] is None
+    )
+    [visible] = await bus.router.deliveries(bus.org, bus.tenant)
+    assert visible['scope'] == 'TENANT' and visible['rule_id'] == tenant_rule['id']
+    await bus.router._finish(platform_delivery, error=TimeoutError())
+    await bus.pool.execute(
+        "UPDATE marie_scheduler.event_delivery SET next_attempt_at=now() WHERE id=$1",
+        platform_delivery['id'],
+    )
+    retry = await bus.router.claim()
+    assert retry['id'] == platform_delivery['id'] and retry['attempts'] == 2
+    await bus.router.deliver(retry)
+    assert await bus.router.claim() is None
+    assert (
+        await bus.pool.fetchval(
+            "SELECT marie_scheduler.event_bus_archive(now()+interval '1 hour',100)"
+        )
+        == 2
+    )
+    assert (
+        await bus.pool.fetchval(
+            "SELECT scope FROM marie_scheduler.event_log_archive WHERE event_id=$1",
+            accepted['event_id'],
+        )
+        == 'PLATFORM'
+    )
+    async with bus.pool.acquire() as conn:
+        assert (await emit(conn, scope='PLATFORM', **occurrence))[
+            'status'
+        ] == 'duplicate'
+        with pytest.raises(EventConflict):
+            await emit(
+                conn, scope='PLATFORM', **{**occurrence, 'data': {'revision': 7}}
+            )
+        assert not await conn.fetchval(
+            "SELECT count(*) FROM marie_scheduler.event_bus_lookup($1,$2,$3)",
+            bus.org,
+            bus.tenant,
+            accepted['event_id'],
+        )
+
+
+async def test_explicit_platform_scope_and_deployment_targets_only(bus):
+    from marie.events.publish import emit
+
+    async with bus.pool.acquire() as conn:
+        for owner in (
+            {},
+            {'scope': 'PLATFORM', 'tenant_id': bus.tenant},
+            {'scope': 'PLATFORM', 'workspace_id': str(uuid4())},
+            {'scope': 'OTHER'},
+        ):
+            with pytest.raises(ValueError):
+                await emit(conn, **owner, source='/s', type='updated', id='one')
+    with pytest.raises(ValueError):
+        await PlatformSubscriptions(bus.pool, 'east').put(
+            {'pattern': {}, 'targets': bus.body['targets']}, expected_revision=0
+        )
+    with pytest.raises(ValueError):
+        await bus.router.save_rule(
+            bus.org, bus.tenant, {**bus.body, 'scope': 'PLATFORM'}
+        )
+
+
+async def test_typed_publish_and_disabled_platform_subscription(bus):
+    from marie.events.publish import publish_platform, publish_tenant
+
+    event = dict(
+        source='/runtime',
+        id='start',
+        type='test.updated',
+        data={'revision': 1},
+        extensions={'fabricgroupid': 'east'},
+    )
+
+    bus.dispatch.fabric = 'east'
+    subs = PlatformSubscriptions(bus.pool, 'east')
+    body = {
+        'pattern': bus.body['pattern'],
+        'targets': [
+            {**bus.body['targets'][0], 'type': 'messaging', 'binding': 'native'}
+        ],
+    }
+    rule = await subs.put(body, expected_revision=0)
+    async with bus.pool.acquire() as conn:
+        platform = await publish_platform(conn, **event)
+        await publish_tenant(
+            conn, organization_id=bus.org, tenant_id=bus.tenant, **event
+        )
+        disabled = {**body, 'enabled': False, 'targets': []}
+        revision = await subs.put(disabled, expected_revision=1)
+        assert (
+            revision['id'] == rule['id']
+            and revision['revision'] == rule['revision'] + 1
+        )
+        assert await subs.put(disabled, expected_revision=2) == revision
+        await publish_platform(conn, **{**event, 'id': 'next'})
+        with pytest.raises(ValueError):
+            await subs.put({**disabled, 'enabled': True}, expected_revision=2)
+        assert (
+            await conn.fetchval(
+                """
+            SELECT count(*) FROM marie_scheduler.event_bus_pending p
+            JOIN marie_scheduler.event_log e USING(event_log_id)
+            WHERE e.scope='PLATFORM' AND p.match_shard BETWEEN 0 AND 63
+        """
+            )
+            == 0
+        )
+    while await bus.router.match_pending():
+        pass
+    claimed = await bus.router.claim()
+    assert claimed['event_id'] == platform['event_id']
+    assert await bus.router.claim() is None
+
+
+@pytest.mark.parametrize('bus', [107], indirect=True)
+async def test_scope_upgrade_preserves_old_sensor_and_tenant_events(bus):
+    archived = await bus.publish(1)
+    await bus.pool.execute(
+        'DELETE FROM marie_scheduler.event_bus_pending WHERE event_log_id=$1', archived
+    )
+    assert (
+        await bus.pool.fetchval(
+            "SELECT marie_scheduler.event_bus_archive(now()+interval '1 hour',10)"
+        )
+        == 1
+    )
+    pending = await bus.publish(2)
+    legacy = await bus.pool.fetchval(
+        "INSERT INTO marie_scheduler.event_log(source,payload) VALUES ('sensor','{}') RETURNING event_log_id"
+    )
+    upgrade = (
+        (bus.schema / '112_event_scope.sql')
+        .read_text()
+        .replace('{schema}', 'marie_scheduler')
+    )
+    for _ in range(2):
+        await bus.pool.execute(upgrade)
+    for table, position in [('event_log_archive', archived), ('event_log', pending)]:
+        assert (
+            await bus.pool.fetchval(
+                f"SELECT scope FROM marie_scheduler.{table} WHERE event_log_id=$1 AND organization_id=$2 AND tenant_id=$3",
+                position,
+                bus.org,
+                bus.tenant,
+            )
+            == 'TENANT'
+        )
+    assert await bus.pool.fetchval(
+        'SELECT scope IS NULL FROM marie_scheduler.event_log WHERE event_log_id=$1',
+        legacy,
+    )
+    assert await bus.router.match_pending() == 1
+    assert await bus.router.claim() is None
+
+
+async def test_database_ownership_checks_and_platform_append_privilege(bus):
+    bad_owners = [
+        ('TENANT', bus.org, None, None),
+        ('TENANT', None, bus.tenant, None),
+        ('PLATFORM', bus.org, bus.tenant, None),
+        ('PLATFORM', None, None, str(uuid4())),
+        ('unknown', None, None, None),
+    ]
+    async with bus.pool.acquire() as conn:
+        for scope, org, tenant, workspace in bad_owners:
+            with pytest.raises(psycopg.errors.CheckViolation):
+                await conn.execute(
+                    """
+                    INSERT INTO marie_scheduler.event_log(scope,bus,source,payload,organization_id,tenant_id,workspace_id)
+                    VALUES ($1,'default','/test','{}',$2,$3,$4)
+                """,
+                    scope,
+                    org,
+                    tenant,
+                    workspace,
+                )
+        role = 'event_reader_' + uuid4().hex
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            async with conn.transaction():
+                await conn.execute(f'CREATE ROLE {role}')
+                await conn.execute(f'GRANT USAGE ON SCHEMA marie_scheduler TO {role}')
+                await conn.execute(f'SET LOCAL ROLE {role}')
+                await conn.execute(
+                    "SELECT * FROM marie_scheduler.event_bus_publish_platform('{}')"
+                )
+
+
+async def test_platform_rule_revision_preserves_json_value_types(bus):
+    subs = PlatformSubscriptions(bus.pool, 'east')
+    body = {'targets': [{'type': 'messaging', 'binding': 'native', 'id': 'journal'}]}
+    original = await subs.put(
+        {**body, 'pattern': {'data': {'revision': [True]}}}, expected_revision=0
+    )
+    updated = await subs.put(
+        {**body, 'pattern': {'data': {'revision': [1]}}}, expected_revision=1
+    )
+    assert updated['revision'] == original['revision'] + 1
+
+
+async def test_gateway_seeds_once_and_preserves_operator_policy(bus):
+    east = PlatformSubscriptions(bus.pool, 'east')
+    west = PlatformSubscriptions(bus.pool, 'west')
+    created, concurrent = await asyncio.gather(
+        east.seed(['grpc_stream']), east.seed(['grpc_stream'])
+    )
+    assert created == concurrent
+    assert created['revision'] == 1
+    assert created['name'] == 'gateway.east.platform-notifications'
+    assert created['pattern'] == {'fabricgroupid': ['east']}
+    assert created['targets'] == [
+        {
+            'id': 'grpc_stream',
+            'type': 'messaging',
+            'binding': 'grpc_stream',
+            'delivery_fabric': 'east',
+        }
+    ]
+    spec = {
+        'enabled': False,
+        'pattern': {'type': ['alert']},
+        'targets': [
+            {
+                'id': 'amqp',
+                'binding': 'rabbitmq',
+                'type': 'messaging',
+                'retry': {'max_retries': 2},
+            }
+        ],
+    }
+    edited = await east.put(spec, expected_revision=1)
+    assert edited['revision'] == 2
+    assert edited['pattern'] == {'type': ['alert'], 'fabricgroupid': ['east']}
+    assert edited['targets'][0]['delivery_fabric'] == 'east'
+    assert await east.seed([]) == await east.seed(['otel']) == edited
+    assert await east.get() == edited
+    assert (await west.seed([]))['enabled'] is False
+    assert (await west.seed(['native', 'otel']))['targets'] == []
+    assert [
+        target['binding']
+        for target in (
+            await PlatformSubscriptions(bus.pool, 'south').seed(['otel', 'native'])
+        )['targets']
+    ] == ['native', 'otel']
+    with pytest.raises(ValueError, match='revision'):
+        await east.put({**spec, 'enabled': True}, expected_revision=1)
+    with pytest.raises(ValueError, match='fabric'):
+        await east.put(
+            {**spec, 'pattern': {'fabricgroupid': ['west']}}, expected_revision=2
+        )
+    with pytest.raises(ValueError, match='fabric'):
+        await east.put(
+            {**spec, 'targets': [{**spec['targets'][0], 'delivery_fabric': 'west'}]},
+            expected_revision=2,
+        )
+    assert (await west.get())['revision'] == 1
+    assert await east.get() == edited
+
+
+@pytest.mark.parametrize('another_binding', [False, True])
+async def test_gateway_retires_legacy_psql_without_reseeding(bus, another_binding):
+    subs = PlatformSubscriptions(bus.pool, 'east')
+    legacy = {
+        'type': 'messaging',
+        'id': 'psql',
+        'binding': 'psql',
+        'delivery_fabric': 'east',
+    }
+    grpc = {
+        'type': 'messaging',
+        'id': 'live',
+        'binding': 'grpc_stream',
+        'delivery_fabric': 'east',
+        'retry': {'max_retries': 3},
+    }
+    targets = [legacy, grpc] if another_binding else [legacy]
+    pattern = {'fabricgroupid': ['east'], 'type': ['alert']}
+    async with bus.pool.acquire() as conn, conn.transaction():
+        row_id = await conn.fetchval(
+            "INSERT INTO marie_scheduler.event_rule(scope,name) VALUES ('PLATFORM','gateway.east.platform-notifications') RETURNING id"
+        )
+        await conn.execute(
+            'INSERT INTO marie_scheduler.event_rule_revision(rule_id,revision,after_position,enabled,pattern,targets) '
+            'VALUES ($1,1,0,true,$2,$3)',
+            row_id,
+            Jsonb(pattern),
+            Jsonb(targets),
+        )
+    saved, again = await asyncio.gather(subs.seed(['otel']), subs.seed([]))
+    assert saved == again
+    assert saved['revision'] == 2
+    assert saved['enabled'] == another_binding
+    assert saved['pattern'] == pattern
+    assert saved['targets'] == ([grpc] if another_binding else [])
+    assert (
+        await bus.pool.fetchval(
+            'SELECT targets FROM marie_scheduler.event_rule_revision WHERE rule_id=$1 AND revision=1',
+            row_id,
+        )
+        == targets
+    )

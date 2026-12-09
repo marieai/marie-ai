@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from jsonschema import Draft202012Validator
@@ -13,9 +13,14 @@ from marie.events.json_codec import loads
 from marie.events.target_registry import (
     TargetRegistry,
     TargetRejected,
+    platform_messaging_target,
     resolve_registration,
 )
 from marie.events.target_registry import _digest as _digest
+from marie.messaging.publisher import JobEventScope
+
+if TYPE_CHECKING:
+    from marie.messaging.worker_targets import WorkerMessagingTargets
 
 logger = logging.getLogger(__name__)
 
@@ -82,23 +87,45 @@ async def persist_execution_receipt(
 
 class SchedulerTargetDispatcher(TargetRegistry):
     def __init__(
-        self, job_scheduler, pool, *, fabric_group_id: str | None = None
+        self,
+        job_scheduler,
+        pool,
+        *,
+        fabric_group_id: str | None = None,
+        messaging_targets: WorkerMessagingTargets | None = None,
     ) -> None:
         super().__init__(pool)
         self.scheduler = job_scheduler
         self.fabric = fabric_group_id
+        self.messaging_targets = messaging_targets
+
+    def _messaging(self, transport: str) -> WorkerMessagingTargets:
+        if (
+            self.messaging_targets is None
+            or transport not in self.messaging_targets.enabled
+        ):
+            raise TargetRejected('Messaging transport unavailable')
+        return self.messaging_targets
+
+    async def validate_platform_target(self, target: dict) -> dict:
+        resolved = platform_messaging_target(target, self.fabric)
+        self._messaging(resolved['binding'])
+        return resolved
 
     async def validate_target(
         self, target: dict, *, organization_id, tenant_id, workspace_id=None, conn=None
     ) -> dict:
-        resolved, _ = await resolve_registration(
+        resolved, binding = await resolve_registration(
             conn or self.pool,
             target,
             organization_id,
             tenant_id,
             workspace_id,
             lock=conn is not None,
+            messaging_fabric=self.fabric,
         )
+        if binding['type'] == 'messaging':
+            self._messaging(binding['transport'])
         return resolved
 
     async def __call__(
@@ -112,12 +139,37 @@ class SchedulerTargetDispatcher(TargetRegistry):
         tenant_id,
         workspace_id=None,
     ) -> dict:
+        delivery_id = str(UUID(str(delivery_id)))
+        if organization_id is None or tenant_id is None:
+            if (
+                organization_id is not None
+                or tenant_id is not None
+                or workspace_id is not None
+            ):
+                raise TargetRejected('Incomplete event delivery scope')
+            if 'delivery_fabric' not in target:
+                raise TargetRejected('Platform delivery has no pinned fabric')
+            await self.validate_platform_target(target)
+            return await self._messaging(target['binding']).deliver(
+                target['binding'],
+                delivery_id,
+                event,
+                payload,
+                organization_id=None,
+                tenant_id=None,
+                workspace_id=None,
+            )
         if 'binding_digest' not in target:
             raise TargetRejected('Event delivery has no pinned registration')
         target, binding = await resolve_registration(
-            self.pool, target, organization_id, tenant_id, workspace_id, pinned=True
+            self.pool,
+            target,
+            organization_id,
+            tenant_id,
+            workspace_id,
+            pinned=True,
+            messaging_fabric=self.fabric,
         )
-        delivery_id = str(UUID(str(delivery_id)))
         if 'input_schema' in binding and not Draft202012Validator(
             binding['input_schema']
         ).is_valid(payload):
@@ -125,6 +177,16 @@ class SchedulerTargetDispatcher(TargetRegistry):
                 'Transformed input does not match the registered schema'
             )
         kind = binding['type']
+        if kind == 'messaging':
+            return await self._messaging(binding['transport']).deliver(
+                binding['transport'],
+                delivery_id,
+                event,
+                payload,
+                organization_id=organization_id,
+                tenant_id=tenant_id,
+                workspace_id=workspace_id,
+            )
         if kind in {'job', 'dag', 'agent'}:
             return await self._admit(
                 delivery_id, target, binding, event, payload, workspace_id
@@ -163,6 +225,8 @@ class SchedulerTargetDispatcher(TargetRegistry):
             return await send_webhook(
                 binding, delivery_id, payload, transformed, signing_secret=secret
             )
+        if kind != 'log':
+            raise TargetRejected(f'Unsupported delivery target type: {kind}')
         logger.info(
             'Event delivery %s source=%r id=%r',
             delivery_id,
@@ -246,6 +310,10 @@ class SchedulerTargetDispatcher(TargetRegistry):
         chain = event.get('mariedepth', 0)
         if type(chain) is not int or not 0 <= chain < 16:
             raise TargetRejected('Invalid or exhausted workflow event depth')
+        work._job_event_scope = JobEventScope.from_binding(
+            {**binding, 'workspace_id': workspace_id}
+        )
+        work._job_event_depth = chain + 1
         work.data['run_config'] = payload
         work.data['metadata'] = {
             'organization_id': binding['organization_id'],

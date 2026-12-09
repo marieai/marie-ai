@@ -20,6 +20,7 @@ from psycopg.types.json import Jsonb
 from marie.constants import __default_psql_dir__, __default_schema_dir__
 from marie.excepts import RuntimeFailToStart
 from marie.logging_core.logger import MarieLogger
+from marie.messaging.publisher import JobPhase
 from marie.query_planner.base import QueryPlan
 from marie.scheduler.fixtures import create_sql_from_file
 from marie.scheduler.llm_routing import PlannedLlmRoute
@@ -57,7 +58,7 @@ from marie.storage.submission.types import SubmissionDocument
 from marie.utils.scheduler_trace import scheduler_trace
 
 DEFAULT_SCHEMA = "marie_scheduler"
-SCHEDULER_SCHEMA_VERSION = 111
+SCHEDULER_SCHEMA_VERSION = 114
 
 _WORK_INFO_COLUMNS = (
     "id, name, priority, state, retry_limit, start_after, "
@@ -191,7 +192,7 @@ class AsyncJobRepository:
         self._config = config
         self._pool = pool or AsyncPostgresConnectionPool()
         self._owns_pool = pool is None
-        self._event_bus_enabled = config.get('event_bus_enabled', False)
+        self.event_bus_enabled = config.get('event_bus_enabled', False)
         self._closed = False
 
     async def initialize(self) -> None:
@@ -2013,11 +2014,14 @@ class AsyncJobRepository:
         self, dag_id: str, *, subscribed_queues: frozenset[str] | None
     ) -> bool:
         async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                mark_as_active_dags(
-                    DEFAULT_SCHEMA, [dag_id], subscribed_queues=subscribed_queues
+            async with conn.transaction():
+                rows = await conn.fetch(
+                    mark_as_active_dags(
+                        DEFAULT_SCHEMA, [dag_id], subscribed_queues=subscribed_queues
+                    )
                 )
-            )
+                if rows and self.event_bus_enabled:
+                    await self._publish_dag_event(conn, dag_id, 'started')
         return bool(rows)
 
     async def lease_jobs(
@@ -2289,7 +2293,7 @@ class AsyncJobRepository:
         allow_retry: bool = True,
         schema: str = DEFAULT_SCHEMA,
     ) -> tuple[bool, Optional[str]]:
-        emit_events = terminal_status == "SUCCEEDED" and self._event_bus_enabled
+        emit_events = terminal_status == "SUCCEEDED" and self.event_bus_enabled
         returning_event = (
             ", job.dag_id, CASE WHEN job.data ?| ARRAY['event_binding','event_credential_id'] "
             "THEN job.data END AS event_input"
@@ -2939,15 +2943,27 @@ class AsyncJobRepository:
             )
         return skipped_ids
 
+    async def _publish_dag_event(
+        self, conn: AsyncPostgresConnection, dag_id: str, phase: JobPhase
+    ) -> None:
+        await conn.execute(
+            f'SELECT {DEFAULT_SCHEMA}.event_bus_publish_dag_phase(%s::uuid, %s)',
+            dag_id,
+            phase,
+        )
+
     async def resolve_dag_state(self, dag_id: str) -> Optional[str]:
         operation_started = time.perf_counter()
         pool_wait_started = time.perf_counter()
         async with self._pool.acquire() as conn:
             acquired_at = time.perf_counter()
             sql_started = time.perf_counter()
-            value = await conn.fetchval(
-                f"SELECT {DEFAULT_SCHEMA}.resolve_dag_state(%s::uuid)", dag_id
-            )
+            async with conn.transaction():
+                value = await conn.fetchval(
+                    f"SELECT {DEFAULT_SCHEMA}.resolve_dag_state(%s::uuid)", dag_id
+                )
+                if self.event_bus_enabled and value in ('completed', 'failed'):
+                    await self._publish_dag_event(conn, dag_id, value)
             sql_ms = (time.perf_counter() - sql_started) * 1000.0
         scheduler_trace(
             "terminal_db_operation_completed",
@@ -2956,7 +2972,7 @@ class AsyncJobRepository:
             pool_wait_ms=(acquired_at - pool_wait_started) * 1000.0,
             sql_ms=sql_ms,
             commit_ms=None,
-            autocommit=True,
+            autocommit=False,
             total_ms=(time.perf_counter() - operation_started) * 1000.0,
         )
         return str(value) if value is not None else None
@@ -3067,6 +3083,20 @@ class AsyncJobRepository:
                 )
                 if transaction_callback is not None:
                     await transaction_callback(conn)
+                if self.event_bus_enabled and (scope := work_info._job_event_scope):
+                    await conn.execute(
+                        f"""UPDATE {DEFAULT_SCHEMA}.dag SET event_organization_id=%s,
+                            event_tenant_id=%s, event_workspace_id=%s, event_depth=%s
+                            WHERE id=%s::uuid""",
+                        scope.organization_id,
+                        scope.tenant_id,
+                        scope.workspace_id,
+                        work_info._job_event_depth,
+                        dag_id,
+                    )
+                    if work_info._publish_accepted_event:
+                        await self._publish_dag_event(conn, dag_id, 'accepted')
+                    await self._publish_dag_event(conn, dag_id, 'scheduled')
                 if route_records:
                     inserted = await conn.fetch(
                         insert_llm_routes(DEFAULT_SCHEMA), Jsonb(route_records)

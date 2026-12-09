@@ -7,12 +7,10 @@ from typing import Any, Dict, Optional
 from marie.constants import __cache_path__
 from marie.logging_core.predefined import default_logger as logger
 from marie.messaging.grpc_event_broker import GrpcEventBroker
-from marie.messaging.grpc_toast_handler import GrpcToastHandler
 from marie.messaging.native_handler import NativeToastHandler
 from marie.messaging.otel_toast_handler import OTELToastHandler
-from marie.messaging.psql_handler import PsqlToastHandler
 from marie.messaging.rabbit_handler import RabbitMQToastHandler
-from marie.messaging.toast_registry import Toast
+from marie.messaging.toast_handler import ToastHandler
 from marie.serve.instrumentation import GATEWAY_SERVICE_NAME
 from marie.storage import S3StorageHandler, StorageManager
 from marie.utils.types import strtobool
@@ -35,68 +33,41 @@ def setup_auth(auth_config: Dict[str, Any] | None) -> None:
     APIKeyManager.from_config(auth_config)
 
 
-def setup_toast_events(toast_config: Dict[str, Any]) -> Optional[GrpcEventBroker]:
-    """
-    Setup the toast events for the server notification system.
-
-    :param toast_config: The toast config
-    :return: GrpcEventBroker or None
-    """
-    if toast_config is None or not toast_config:
-        logger.warning("No toast config provided")
-        return None
-
-    psql_cfg = toast_config.get("psql")
-    rabbitmq_cfg = toast_config.get("rabbitmq")
-    grpc_cfg = toast_config.get("grpc", {})
-
-    Toast.configure(
-        warn_qsize_threshold=256,  # absolute threshold wins
-        warn_interval_s=3.0,  # rate-limit warnings
+def setup_messaging_targets(
+    config: dict,
+) -> tuple[dict[str, ToastHandler | None], GrpcEventBroker | None]:
+    """Build deployment-owned destinations for the delivery worker."""
+    handlers: dict[str, ToastHandler | None] = {}
+    if not config:
+        return handlers, None
+    native = config.get('native') or {}
+    if strtobool(native.get('enabled', True)):
+        handlers['native'] = NativeToastHandler(
+            native.get('path') or os.path.join(__cache_path__, 'events.json')
+        )
+    for name, handler in (
+        ('rabbitmq', RabbitMQToastHandler),
+        ('otel', OTELToastHandler),
+    ):
+        settings = config.get(name) or {}
+        if strtobool(settings.get('enabled', False)):
+            handlers[name] = handler(settings)
+    grpc_settings = config.get('grpc', {})
+    if grpc_settings is None or not strtobool(grpc_settings.get('enabled', True)):
+        return handlers, None
+    handlers['grpc_stream'] = None
+    broker_cfg = grpc_settings.get('broker') or {}
+    return handlers, GrpcEventBroker(
+        replay_size=int(broker_cfg.get("replay_size", 200)),
+        max_in_flight=int(broker_cfg.get("max_in_flight", 100)),
+        ack_timeout_s=float(broker_cfg.get("ack_timeout_s", 30.0)),
+        heartbeat_interval_s=float(broker_cfg.get("heartbeat_interval_s", 15.0)),
+        redelivery_delay_s=float(broker_cfg.get("redelivery_delay_s", 5.0)),
+        backpressure_threshold_pct=int(
+            broker_cfg.get("backpressure_threshold_pct", 80)
+        ),
+        max_redelivery_attempts=int(broker_cfg.get("max_redelivery_attempts", 5)),
     )
-
-    Toast.register(
-        NativeToastHandler(os.path.join(__cache_path__, "events.json")), native=True
-    )
-
-    if psql_cfg is not None:
-        if bool(psql_cfg.get("enabled", False)):
-            Toast.register(PsqlToastHandler(psql_cfg), native=False)
-
-    if rabbitmq_cfg is not None:
-        if bool(rabbitmq_cfg.get("enabled", False)):
-            Toast.register(RabbitMQToastHandler(rabbitmq_cfg), native=False)
-
-    otel_cfg = toast_config.get("otel")
-    if otel_cfg is not None:
-        if bool(otel_cfg.get("enabled", False)):
-            logger.info("Setting up OTEL toast handler")
-            Toast.register(OTELToastHandler(otel_cfg), native=False)
-
-    grpc_broker = None
-    if grpc_cfg is not None:
-        if bool(grpc_cfg.get("enabled", True)):
-            logger.info("Setting up gRPC event broker")
-            broker_cfg = grpc_cfg.get("broker", {}) or {}
-            grpc_broker = GrpcEventBroker(
-                replay_size=int(broker_cfg.get("replay_size", 200)),
-                max_in_flight=int(broker_cfg.get("max_in_flight", 100)),
-                ack_timeout_s=float(broker_cfg.get("ack_timeout_s", 30.0)),
-                heartbeat_interval_s=float(
-                    broker_cfg.get("heartbeat_interval_s", 15.0)
-                ),
-                redelivery_delay_s=float(broker_cfg.get("redelivery_delay_s", 5.0)),
-                backpressure_threshold_pct=int(
-                    broker_cfg.get("backpressure_threshold_pct", 80)
-                ),
-                max_redelivery_attempts=int(
-                    broker_cfg.get("max_redelivery_attempts", 5)
-                ),
-            )
-            handler = GrpcToastHandler(grpc_cfg, broker=grpc_broker)
-            Toast.register(handler, native=False)
-
-    return grpc_broker
 
 
 def setup_storage(storage_config: Dict[str, Any]) -> None:

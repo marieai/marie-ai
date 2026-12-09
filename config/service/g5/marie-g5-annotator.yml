@@ -43,10 +43,6 @@ toast:
   rabbitmq:
     <<: *rabbitmq_conf_shared
     enabled : True
-  psql:
-    <<: *psql_conf_shared
-    default_table: event_tracking
-    enabled : True
 
 # Document Storage
 # The storage service is used to store the data that is being processed

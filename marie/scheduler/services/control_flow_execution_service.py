@@ -9,7 +9,6 @@ from enum import Enum
 from typing import Any
 
 from marie.logging_core.logger import MarieLogger
-from marie.messaging import mark_as_started as mark_as_started_toast
 from marie.query_planner.base import QueryPlan
 from marie.query_planner.branching import (
     BranchQueryDefinition,
@@ -28,11 +27,9 @@ from marie.scheduler.models import WorkInfo
 from marie.scheduler.planner_util import get_node_from_dag
 from marie.scheduler.repository import JobRepository
 from marie.scheduler.services.dag_management_service import DAGManagementService
-from marie.scheduler.services.scheduler_runtime import SchedulerRuntime
 from marie.scheduler.state import WorkState
 from marie.scheduler.util import queue_is_subscribed, validate_queue_scope
 from marie.utils.scheduler_trace import scheduler_trace
-from marie.utils.utils import current_milli_time
 
 
 def exclusive_skip_closure(
@@ -90,7 +87,6 @@ class ControlFlowExecutionService:
         run_ttl_seconds: int,
         gateway_instance_id: str,
         notify_callback: Callable[[], Awaitable[bool]],
-        runtime: SchedulerRuntime,
         *,
         subscribed_queues: frozenset[str] | None,
     ) -> None:
@@ -107,7 +103,6 @@ class ControlFlowExecutionService:
         self._run_ttl_seconds = run_ttl_seconds
         self._gateway_instance_id = gateway_instance_id
         self._notify_callback = notify_callback
-        self._runtime = runtime
         self._branch_evaluator = BranchEvaluator()
 
     @staticmethod
@@ -447,7 +442,6 @@ class ControlFlowExecutionService:
             try:
                 levels = self._job_levels(work_item)
                 job_levels[work_item.id] = levels
-                self._schedule_started_toast(work_item, levels)
                 attempts[work_item.id] = (work_item.name, work_item.run_attempt_id)
             except Exception as error:
                 outcomes[work_item.id] = await self._handle_node_error(work_item, error)
@@ -530,7 +524,6 @@ class ControlFlowExecutionService:
         durably_completed = False
         try:
             job_levels = self._job_levels(work_item)
-            self._schedule_started_toast(work_item, job_levels)
             skipped_ids: list[str] = []
             if node_type in ('branch', 'switch'):
                 # A completed parent must never expose an uncommitted branch decision.
@@ -567,36 +560,6 @@ class ControlFlowExecutionService:
             work_item.dag_id,
         )
         return job_levels
-
-    def _schedule_started_toast(
-        self, work_item: WorkInfo, job_levels: dict[str, int]
-    ) -> None:
-        if work_item.job_level != max(job_levels.values()):
-            return
-
-        metadata = work_item.data.get('metadata', {})
-        task = asyncio.create_task(
-            mark_as_started_toast(
-                api_key=work_item.data.get('api_key'),
-                job_id=work_item.dag_id,
-                event_name=work_item.data.get('name', work_item.name),
-                job_tag=metadata.get('ref_type'),
-                status='OK',
-                timestamp=current_milli_time(),
-                payload=metadata,
-            ),
-            name=f"control-flow-toast-{work_item.dag_id}",
-        )
-        self._runtime.track_event_task(task)
-        task.add_done_callback(self._toast_done)
-
-    def _toast_done(self, task: asyncio.Task[Any]) -> None:
-        self._runtime.discard_event_task(task)
-        if task.cancelled():
-            return
-        error = task.exception()
-        if error is not None:
-            self.logger.warning("Control-flow started notification failed: %s", error)
 
     async def _finish_completed_node(
         self,

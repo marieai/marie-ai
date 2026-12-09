@@ -1,8 +1,14 @@
+from __future__ import annotations
+
 import re
 import secrets
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from marie.logging_core.predefined import default_logger as logger
+
+if TYPE_CHECKING:
+    from marie.messaging.publisher import JobEventScope
+
 
 EVENT_MANAGEMENT_SCOPE = 'event-management'
 
@@ -121,7 +127,13 @@ class APIKeyManager:
             )
         ):
             raise ValueError('Event management requires a deployment service key')
+        from marie.messaging.publisher import JobEventScope
+
+        job_scope = None
+        if key_conf.get('organization_id') and key_conf.get('tenant_id'):
+            job_scope = JobEventScope.from_binding(key_conf)
         cls._keys[key_conf["api_key"]] = {
+            "job_event_scope": job_scope,
             "name": key_conf["name"],
             "api_key": key_conf["api_key"],
             "enabled": enabled,
@@ -157,6 +169,13 @@ class APIKeyManager:
             and 'runtime-routing-admin' in policy.get('scopes', ())
             and fabric_id in policy.get('allowed_fabrics', ())
         )
+
+    @classmethod
+    def job_event_scope(cls, key: str | None) -> JobEventScope | None:
+        """Return lifecycle ownership from the deployment's active key binding."""
+        if key and cls.is_valid(key):
+            return cls._keys.get(key, {}).get('job_event_scope')
+        return None
 
     @classmethod
     def key_name(cls, key: str) -> str | None:

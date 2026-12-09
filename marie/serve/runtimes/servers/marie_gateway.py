@@ -7,7 +7,7 @@ import sys
 import time
 import traceback
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, AsyncGenerator, AsyncIterator, Dict, Literal, Optional
@@ -35,6 +35,7 @@ from marie.constants import (
     __marie_home__,
     __model_path__,
 )
+from marie.events.publish import publish_platform
 from marie.excepts import BadConfigSource, RuntimeFailToStart
 from marie.helper import get_or_reuse_loop
 from marie.jaml import JAML
@@ -44,7 +45,7 @@ from marie.kb.catalog_routes import register_kb_catalog_routes
 from marie.kb.gateway_routes import register_kb_routes
 from marie.kb.submission import KbSubmissionHooks
 from marie.logging_core.predefined import default_logger as logger
-from marie.messaging import Toast, mark_as_accepted, mark_as_failed
+from marie.messaging import Toast
 from marie.messaging.events import (
     EngineEventData,
     EventMessage,
@@ -52,6 +53,12 @@ from marie.messaging.events import (
     MarieEventType,
 )
 from marie.messaging.grpc_event_broker import GrpcEventBroker
+from marie.messaging.publisher import (
+    DISABLED_JOB_EVENTS,
+    UNBOUND_JOB_EVENTS,
+    JobEventScope,
+    publish_job_event,
+)
 from marie.proto import jina_pb2, jina_pb2_grpc
 from marie.sandbox.blueprints.gateway_routes import register_blueprint_routes
 from marie.scheduler import PostgreSQLJobScheduler
@@ -105,12 +112,11 @@ from marie.utils.server_runtime import (
     attach_sensor_worker_scheduler,
     setup_auth,
     setup_llm_tracking,
+    setup_messaging_targets,
     setup_sensor_worker,
     setup_storage,
-    setup_toast_events,
 )
 from marie.utils.types import strtobool
-from marie.utils.utils import current_milli_time
 
 ROOT = "deployments/"
 
@@ -295,9 +301,9 @@ def _llm_dispatch_runtime_event_message(
         ),
     )
 
-    return Toast.marie_event_to_message(
+    message = Toast.marie_event_to_message(
         event,
-        api_key="system:gateway",
+        api_key=f"platform:{fabric_group_id}",
         node="gateway",
         jobid=LLM_DISPATCH_RUNTIME_JOB_ID,
         extra_payload={
@@ -309,6 +315,8 @@ def _llm_dispatch_runtime_event_message(
             "result": result,
         },
     )
+
+    return replace(message, scope="PLATFORM", fabric_group_id=fabric_group_id)
 
 
 class MarieServerGateway(CompositeServer):
@@ -359,6 +367,10 @@ class MarieServerGateway(CompositeServer):
             "accepting_traffic": {},
             "selection_count": {},
         }
+        self._capacity_event_lock = asyncio.Lock()
+        self._capacity_exhausted: bool | None = None
+        self._runtime_snapshot_unavailable = False
+        self._platform_rules_ready = False
         self._last_capacity_info_log_at = 0.0
         self.desired_map: Dict[tuple[str, str], DesiredDoc] = {}
         self.status_map: Dict[tuple[str, str], StatusDoc] = {}
@@ -471,8 +483,9 @@ class MarieServerGateway(CompositeServer):
             ),
         )
         self.event_router = None
+        self.messaging_targets = None
         event_config = self.args.get("event_bus") or {}
-        event_enabled = event_config.get("enabled", False)
+        event_enabled = event_config.get("enabled", True)
         if not isinstance(event_enabled, bool):
             raise ValueError("event_bus.enabled must be a boolean")
         unsupported = event_config.keys() - {
@@ -486,8 +499,8 @@ class MarieServerGateway(CompositeServer):
                 "Tenant event registrations belong in marie_runtime; remove unsupported event_bus settings: "
                 + ", ".join(sorted(unsupported))
             )
+        job_scheduler_kwargs["event_bus_enabled"] = event_enabled
         if event_enabled:
-            job_scheduler_kwargs["event_bus_enabled"] = True
             job_scheduler_kwargs["event_bus_archive"] = event_config.get("archive", {})
         elif "event_bus" in self.args:
             job_scheduler_kwargs["event_bus_archive"] = {"enabled": False}
@@ -1141,11 +1154,11 @@ class MarieServerGateway(CompositeServer):
                         )
 
                     set_span_input(trace.get_current_span(), payload)
-
-                    header = payload.get("header", {})
                     message = payload.get("parameters", {})
-
-                    if "api_key" not in message or message["api_key"] is None:
+                    invoke_action = message.get("invoke_action")
+                    if isinstance(invoke_action, dict):
+                        invoke_action["api_key"] = token
+                    elif message.get("api_key") is None:
                         message["api_key"] = token
 
                     req = DataRequest()
@@ -1750,7 +1763,6 @@ class MarieServerGateway(CompositeServer):
         :return: The response.
         """
         message = request.parameters
-        self.logger.debug(f"Message details : {message}")
 
         if "invoke_action" not in message:
             response = Response()
@@ -1864,13 +1876,11 @@ class MarieServerGateway(CompositeServer):
             yield self.error_response(f"Action not recognized : {action}")
 
     async def _submit_event_workflow(self, registration: dict, body: dict) -> dict:
-        identity = registration['credential_id']
         command = {
             'action_type': 'command',
             'command': 'job',
             'action': 'submit',
             'name': registration['queue'],
-            'api_key': identity,
             'metadata': {
                 'organization_id': registration['organization_id'],
                 'tenant_id': registration['tenant_id'],
@@ -1903,7 +1913,7 @@ class MarieServerGateway(CompositeServer):
         :return: The response with the submission result.
         """
         start_time = time.time()
-        self.logger.debug(f"Handling job submit command : {message}")
+        self.logger.debug("Handling job submission")
         silence_exceptions = strtobool(
             os.environ.get("MARIE_SILENCE_EXCEPTIONS", False)
         )
@@ -1925,11 +1935,23 @@ class MarieServerGateway(CompositeServer):
             message['event_source_registration_id'] = event_registration[
                 'registration_id'
             ]
-        api_key = message["api_key"]
+        credential = message.pop("api_key", None)
+        scope = (
+            JobEventScope.from_binding(event_registration)
+            if event_registration
+            else APIKeyManager.job_event_scope(credential)
+        )
 
         now = datetime.now(timezone.utc)
         submission_model = JobSubmissionModel(**message)
         metadata = submission_model.metadata
+        if scope is not None:
+            metadata['organization_id'] = str(scope.organization_id)
+            metadata['tenant_id'] = str(scope.tenant_id)
+            if scope.workspace_id is None:
+                metadata.pop('workspace_id', None)
+            else:
+                metadata['workspace_id'] = str(scope.workspace_id)
         fabric_group_id = self.llm_dispatch_runtime.config.fabric_group_id
         if fabric_group_id:
             metadata['fabric_group_id'] = fabric_group_id
@@ -1954,8 +1976,6 @@ class MarieServerGateway(CompositeServer):
         except ValueError as exc:
             return self.error_response(str(exc), None, silence_exceptions)
 
-        # ensure that project_id, ref_type, ref_id are int  metadata of the submission model
-        # we need this as this what we will use for Toast events
         if not ref_type or not ref_id or not project_id:
             return self.error_response(
                 "Project ID , Reference Type and Reference ID are required in the metadata",
@@ -1983,7 +2003,11 @@ class MarieServerGateway(CompositeServer):
             name=event_name,
             # Persisted priority is the operator override. SLA urgency is derived later in the planner.
             priority=priority,
-            data={**message, 'submission_trace_context': inject_trace_context()},
+            data={
+                **message,
+                'metadata': metadata,
+                'submission_trace_context': inject_trace_context(),
+            },
             state=WorkState.CREATED,
             retry_limit=retry.retry_limit,
             retry_delay=retry.retry_delay,
@@ -2000,6 +2024,9 @@ class MarieServerGateway(CompositeServer):
             ),
             routing_override=routing_override,
         )
+
+        work_info._job_event_scope = scope if self.event_router is not None else None
+        work_info._publish_accepted_event = publish_accepted_event
 
         try:
             scheduler_trace(
@@ -2044,31 +2071,14 @@ class MarieServerGateway(CompositeServer):
                 "job_id": job_id,
             }
             self.logger.info(f"Job submitted with id {job_id}")
-            if publish_accepted_event:
-                try:
-                    published = await mark_as_accepted(
-                        api_key=api_key,
-                        job_id=job_id,
-                        event_name=event_name,
-                        job_tag=ref_type,
-                        status="OK",
-                        timestamp=current_milli_time(),
-                        payload=metadata,
-                    )
-                    scheduler_trace(
-                        "gateway_submit_accepted_notified",
-                        dag_id=job_id,
-                        event_name=event_name,
-                        ref_id=ref_id,
-                        ref_type=ref_type,
-                        published=published,
-                        gateway_instance_id=self.gateway_instance_id,
-                    )
-                except Exception as notification_error:
-                    self.logger.error(
-                        f"Failed to publish accepted event for durable job "
-                        f"{job_id}: {notification_error}"
-                    )
+            if work_info._job_event_scope is None:
+                result = dict(response.parameters)
+                result["event_notifications"] = (
+                    DISABLED_JOB_EVENTS
+                    if self.event_router is None
+                    else UNBOUND_JOB_EVENTS
+                )
+                response.parameters = result
 
             return response
         except BaseException as ex:
@@ -2083,25 +2093,19 @@ class MarieServerGateway(CompositeServer):
             response = self.error_response(
                 f"Failed to submit job. {ex}", ex, silence_exceptions
             )
-            if scheduler_owns_failure_notification:
-                return response
-
-            try:
-                exc_msg = response.parameters.get("exception", "Unknown error")
-                job_key = f"failed/{ref_type}/{ref_id}"
-
-                self.logger.error(f"Marking job as failed: {job_key}")
-                await mark_as_failed(
-                    api_key=project_id,
-                    job_id=job_key,
-                    event_name=work_info.name,
-                    job_tag=ref_type,
-                    status="FAILED",
-                    timestamp=current_milli_time(),
-                    payload=exc_msg,
-                )
-            except Exception as e:
-                self.logger.error(f"Failed to mark job as failed: {e}")
+            if (
+                work_info._job_event_scope is not None
+                and not scheduler_owns_failure_notification
+            ):
+                try:
+                    async with self.job_scheduler.repository._pool.acquire() as conn:
+                        await publish_job_event(
+                            conn, scope, work_info.id, work_info.name, 'failed'
+                        )
+                except Exception:
+                    self.logger.exception(
+                        "Could not publish submission failure for %s", work_info.id
+                    )
             return response
         finally:
             elapsed_time = time.time() - start_time
@@ -2224,7 +2228,20 @@ class MarieServerGateway(CompositeServer):
         setup_auth(self.args.get("auth", {}))
         await super().setup_server()
 
-        self.grpc_broker = setup_toast_events(self.args.get("toast", {}))
+        if self.event_router is not None:
+            from marie.messaging.worker_targets import WorkerMessagingTargets
+
+            handlers, self.grpc_broker = setup_messaging_targets(
+                self.args.get("toast", {})
+            )
+            pool = self.job_scheduler.repository._pool
+            self.messaging_targets = WorkerMessagingTargets(pool, handlers)
+            self.event_router.dispatch.messaging_targets = self.messaging_targets
+            if self.grpc_broker:
+                self.grpc_broker.scope_database = pool
+                self.job_scheduler.notification_service.register_handler(
+                    "event_stream_delivery", self.grpc_broker.receive_delivery
+                )
 
         # Register EventStreamService on the gRPC server if broker is configured
         if self.grpc_broker:
@@ -2285,6 +2302,8 @@ class MarieServerGateway(CompositeServer):
             if getattr(self, 'event_router', None) is not None:
                 self.event_router.stop()
             await self._stop_control_plane_tasks()
+            if getattr(self, "messaging_targets", None) is not None:
+                await self.messaging_targets.close()
 
             try:
                 await self.job_scheduler.stop()
@@ -2347,7 +2366,7 @@ class MarieServerGateway(CompositeServer):
                 name="gateway-capacity-broadcast",
             ),
         }
-        if self.grpc_broker:
+        if self.event_router is not None:
             self._control_plane_tasks.add(
                 asyncio.create_task(
                     self._llm_dispatch_broadcast_loop(interval_s=1.0),
@@ -2437,6 +2456,31 @@ class MarieServerGateway(CompositeServer):
             },
         }
 
+    async def _configure_platform_subscriptions(self) -> None:
+        from marie.events.routing import PlatformSubscriptions
+
+        fabric = self.llm_dispatch_runtime.config.fabric_group_id
+        await PlatformSubscriptions(self.event_router.pool, fabric).seed(
+            self.messaging_targets.enabled
+        )
+        self._platform_rules_ready = True
+
+    async def _publish_platform_event(self, event_type: str, data: dict) -> bool:
+        if not self._platform_rules_ready:
+            return False
+        fabric = self.llm_dispatch_runtime.config.fabric_group_id
+        async with self.event_router.pool.acquire() as conn:
+            await publish_platform(
+                conn,
+                source='gateway://control-plane',
+                id=str(uuid.uuid4()),
+                type=event_type,
+                subject=f'gateway/{self.gateway_instance_id}',
+                data={**data, 'fabric_group_id': fabric},
+                extensions={'fabricgroupid': fabric},
+            )
+        return True
+
     async def _publish_capacity_event(self) -> None:
         """Publish current capacity state as an event."""
         try:
@@ -2478,24 +2522,18 @@ class MarieServerGateway(CompositeServer):
             node_stats = self._node_capacity_snapshot()
             self._set_node_observations(node_stats)
 
-            capacity_stats = (rows, totals)
-            self.logger.debug(f"Publishing capacity stats: {capacity_stats}")
-            event = MarieEvent.engine_event(
-                "gateway://control-plane",
-                "Cluster capacity updated",
-                EngineEventData(
-                    metadata={
-                        "stats": JsonMetadataValue(capacity_stats),
-                        "capacity": JsonMetadataValue(capacity_stats),
-                    },
-                    marker_start=MarieEventType.RESOURCE_EXECUTOR_UPDATED,
-                ),
-            )
-            await Toast.notify(
-                event,
-                api_key="system:gateway",
-                node="gateway",
-            )
+            async with self._capacity_event_lock:
+                exhausted = totals["available"] <= 0
+                if exhausted != self._capacity_exhausted:
+                    if self._capacity_exhausted is None and not exhausted:
+                        self._capacity_exhausted = False
+                    elif await self._publish_platform_event(
+                        'gateway.capacity.exhausted'
+                        if exhausted
+                        else 'gateway.capacity.restored',
+                        totals,
+                    ):
+                        self._capacity_exhausted = exhausted
         except Exception as ex:
             if _is_known_connection_error(ex):
                 self.logger.debug(
@@ -2532,11 +2570,26 @@ class MarieServerGateway(CompositeServer):
             'repository',
             None,
         )
-        snapshot = await read_operator_runtime_snapshot(
-            fabric_group_id=self.llm_dispatch_runtime.config.fabric_group_id,
-            limit=50,
-            policy_repository=repository,
-        )
+        try:
+            snapshot = await read_operator_runtime_snapshot(
+                fabric_group_id=self.llm_dispatch_runtime.config.fabric_group_id,
+                limit=50,
+                policy_repository=repository,
+            )
+        except SnapshotUnavailable:
+            if not self._runtime_snapshot_unavailable:
+                self._runtime_snapshot_unavailable = await self._publish_platform_event(
+                    'llm.dispatch.runtime.snapshot.unavailable',
+                    {},
+                )
+            raise
+        if self._runtime_snapshot_unavailable and await self._publish_platform_event(
+            'llm.dispatch.runtime.snapshot.restored',
+            {},
+        ):
+            self._runtime_snapshot_unavailable = False
+        if self.grpc_broker is None:
+            return
         fingerprint = _llm_dispatch_runtime_event_fingerprint(snapshot)
         now = time.monotonic()
         if not _should_publish_llm_dispatch_runtime_event(
@@ -2548,11 +2601,10 @@ class MarieServerGateway(CompositeServer):
         ):
             return
 
-        event = _llm_dispatch_runtime_event_message(
-            snapshot=snapshot,
-            queue_config=self.llm_dispatch_runtime.config,
+        message = _llm_dispatch_runtime_event_message(
+            snapshot=snapshot, queue_config=self.llm_dispatch_runtime.config
         )
-        await Toast.notify(event.event, event)
+        await self.grpc_broker.publish_event_message(message)
         self._last_llm_dispatch_event_fingerprint = fingerprint
         self._last_llm_dispatch_event_monotonic = now
 
@@ -2592,6 +2644,7 @@ class MarieServerGateway(CompositeServer):
 
         await self.job_scheduler.start()
         if getattr(self, 'event_router', None) is not None:
+            await self._configure_platform_subscriptions()
             self._control_plane_tasks.add(
                 asyncio.create_task(self.event_router.run(), name='gateway-event-bus')
             )

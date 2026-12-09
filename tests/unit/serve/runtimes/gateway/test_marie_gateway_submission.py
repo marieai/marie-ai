@@ -27,6 +27,7 @@ def build_gateway() -> tuple[MarieServerGateway, list[Any]]:
     gateway.llm_dispatch_runtime = SimpleNamespace(
         config=SimpleNamespace(fabric_group_id='default')
     )
+    gateway.event_router = object()
     gateway.gateway_instance_id = 'gateway-1'
     gateway.logger = MagicMock()
     return gateway, submitted
@@ -114,9 +115,7 @@ async def test_gateway_generates_job_id_without_publishing_acceptance_by_default
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     gateway, submitted = build_gateway()
-    accepted = AsyncMock(return_value=True)
     monkeypatch.delenv('MARIE_GATEWAY_PUBLISH_ACCEPTED_EVENT', raising=False)
-    monkeypatch.setattr(gateway_module, 'mark_as_accepted', accepted)
 
     response = await gateway.handle_job_submit_command(submission_message())
 
@@ -124,7 +123,10 @@ async def test_gateway_generates_job_id_without_publishing_acceptance_by_default
     job_id = submitted[0].id
     assert UUID(job_id).version == 7
     assert response.parameters['job_id'] == job_id
-    accepted.assert_not_awaited()
+    assert submitted[0]._publish_accepted_event is False
+    assert submitted[0]._job_event_scope is None
+    assert 'event_notifications' in response.parameters
+    assert 'api_key' not in submitted[0].data
 
 
 @pytest.mark.asyncio
@@ -132,53 +134,54 @@ async def test_gateway_can_publish_optional_accepted_event(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     gateway, submitted = build_gateway()
-    accepted = AsyncMock(return_value=True)
+    from uuid import uuid4
+
+    from marie.auth.api_key_manager import APIKeyManager, KeyGenerator
+
+    token = KeyGenerator.generate_key('mas_')
+    org, tenant, workspace = uuid4(), uuid4(), uuid4()
+    monkeypatch.setattr(APIKeyManager, '_keys', {})
+    APIKeyManager.add_key(
+        dict(
+            name='submit',
+            api_key=token,
+            organization_id=org,
+            tenant_id=tenant,
+            workspace_id=workspace,
+        )
+    )
     monkeypatch.setenv('MARIE_GATEWAY_PUBLISH_ACCEPTED_EVENT', 'true')
-    monkeypatch.setattr(gateway_module, 'mark_as_accepted', accepted)
-
-    response = await gateway.handle_job_submit_command(submission_message())
-
-    job_id = submitted[0].id
-    assert response.parameters['job_id'] == job_id
-    accepted.assert_awaited_once()
-    accepted_kwargs = dict(accepted.await_args.kwargs)
-    timestamp = accepted_kwargs.pop('timestamp')
-    assert isinstance(timestamp, int)
-    assert accepted_kwargs == {
-        'api_key': 'project-1',
-        'job_id': job_id,
-        'event_name': 'extract',
-        'job_tag': 'invoice',
-        'status': 'OK',
-        'payload': {
-            'project_id': 'project-1',
-            'ref_type': 'invoice',
-            'ref_id': 'document-1',
-            'planner': 'extract',
-        },
-    }
+    message = submission_message()
+    message['metadata'].update(organization_id=str(uuid4()), tenant_id=str(uuid4()))
+    message['api_key'] = token
+    response = await gateway.handle_job_submit_command(message)
+    assert response.parameters['job_id'] == submitted[0].id
+    assert submitted[0]._publish_accepted_event is True
+    assert submitted[0]._job_event_scope == gateway_module.JobEventScope(
+        org, tenant, workspace
+    )
+    assert submitted[0].data['metadata']['organization_id'] == str(org)
+    assert submitted[0].data['metadata']['tenant_id'] == str(tenant)
+    assert submitted[0].data['metadata']['workspace_id'] == str(workspace)
+    assert token not in str(submitted[0].data)
 
 
 @pytest.mark.asyncio
-async def test_gateway_keeps_durable_success_when_accepted_event_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_disabled_event_bus_keeps_scoped_work_executable(monkeypatch):
+    from uuid import uuid4
+
     gateway, submitted = build_gateway()
-    monkeypatch.setenv('MARIE_GATEWAY_PUBLISH_ACCEPTED_EVENT', 'true')
+    gateway.event_router = None
+    scope = gateway_module.JobEventScope(uuid4(), uuid4())
     monkeypatch.setattr(
-        gateway_module,
-        'mark_as_accepted',
-        AsyncMock(side_effect=RuntimeError('toast unavailable')),
+        gateway_module.APIKeyManager, 'job_event_scope', lambda _: scope
     )
-
     response = await gateway.handle_job_submit_command(submission_message())
-
     assert response.parameters['status'] == 'ok'
-    assert response.parameters['job_id'] == submitted[0].id
-    gateway.logger.error.assert_called_once_with(
-        f'Failed to publish accepted event for durable job '
-        f'{submitted[0].id}: toast unavailable'
+    assert (
+        response.parameters['event_notifications'] == gateway_module.DISABLED_JOB_EVENTS
     )
+    assert submitted[0]._job_event_scope is None
 
 
 @pytest.mark.asyncio
@@ -190,7 +193,7 @@ async def test_gateway_does_not_duplicate_delegated_submission_failure(
         side_effect=RuntimeError('database unavailable')
     )
     failed = AsyncMock(return_value=True)
-    monkeypatch.setattr(gateway_module, 'mark_as_failed', failed)
+    monkeypatch.setattr(gateway_module, 'publish_job_event', failed)
 
     response = await gateway.handle_job_submit_command(submission_message())
 
@@ -237,7 +240,10 @@ async def test_event_registration_pins_workflow_identity_before_persistence() ->
     assert data['metadata']['planner'] == 'invoices' and data['run_config'] == {
         'revision': 7
     }
-    assert data['api_key'] == spec['credential_id']
+    assert 'api_key' not in data
+    assert submitted[0]._job_event_scope == gateway_module.JobEventScope.from_binding(
+        spec
+    )
     await gateway.handle_job_submit_command(
         {
             **submission_message(),

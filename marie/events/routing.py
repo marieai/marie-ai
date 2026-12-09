@@ -7,7 +7,7 @@ import hashlib
 import logging
 import random
 import time
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from datetime import datetime
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
@@ -23,6 +23,7 @@ from marie.events.pattern import (
     transform_input,
     validate_mapping,
 )
+from marie.events.target_registry import platform_messaging_target
 from marie.storage.database.postgres_pool import (
     AsyncPostgresConnection,
     AsyncPostgresConnectionPool,
@@ -41,7 +42,8 @@ _TARGET_SECONDS = _METER.create_histogram('event_bus_target_seconds', unit='s')
 _DB = 'marie_scheduler'
 _BATCH = 100
 _RULE = f"""
-    SELECT r.*, v.enabled,v.pattern,v.targets,v.after_position,'tenant' AS scope,'default' AS bus
+    SELECT r.id,r.organization_id,r.tenant_id,r.workspace_id,r.name,r.deleted,r.revision,r.created_at,r.updated_at,
+           v.enabled,v.pattern,v.targets,v.after_position,lower(r.scope) AS scope,'default' AS bus
     FROM {_DB}.event_rule r JOIN {_DB}.event_rule_revision v
     ON v.rule_id=r.id AND v.revision=r.revision"""
 _ACTIVE_OWNER = """EXISTS (SELECT FROM marie_runtime.tenant t
@@ -122,6 +124,193 @@ def _replay_range(low: Any, high: Any) -> tuple[str, Any, Any]:
     return predicate, low, high
 
 
+def _rule_definition(
+    body: dict, scope: str
+) -> tuple[str, bool, dict, list[tuple[dict, dict]]]:
+    if not isinstance(body, dict) or set(body) - {
+        'name',
+        'enabled',
+        'scope',
+        'bus',
+        'pattern',
+        'targets',
+    }:
+        raise ValueError('Unsupported rule property')
+    if (
+        body.get('scope', scope) not in (scope, scope.lower())
+        or body.get('bus', 'default') != 'default'
+    ):
+        raise ValueError(f'Expected a {scope.lower()} rule on the default bus')
+    name = body.get('name')
+    if not isinstance(name, str) or not name.strip() or len(name) > 256:
+        raise ValueError('A rule name of 1 to 256 characters is required')
+    enabled = body.get('enabled', True)
+    if type(enabled) is not bool:
+        raise ValueError('enabled must be boolean')
+    pattern = body.get('pattern')
+    compile_pattern(pattern)
+    targets = body.get('targets')
+    minimum = 0 if scope == 'PLATFORM' and not enabled else 1
+    if not isinstance(targets, list) or not minimum <= len(targets) <= 5:
+        raise ValueError(f'A rule requires {minimum} to 5 targets')
+    inputs = []
+    ids = set()
+    for target in targets:
+        if not isinstance(target, dict):
+            raise ValueError('Expected a target object')
+        identifier = target.get('id')
+        if (
+            not isinstance(identifier, str)
+            or not identifier
+            or len(identifier) > 128
+            or identifier in ids
+        ):
+            raise ValueError(
+                'Each target needs a distinct id of at most 128 characters'
+            )
+        ids.add(identifier)
+        validate_mapping(target)
+        policy = {k: target[k] for k in ('ordered', 'on_dead', 'retry') if k in target}
+        if type(policy.get('ordered', True)) is not bool or policy.get(
+            'on_dead', 'block'
+        ) not in ('block', 'skip'):
+            raise ValueError('Invalid target ordering or failure disposition')
+        retry = policy.get('retry', {})
+        if not isinstance(retry, dict) or set(retry) - {
+            'max_retries',
+            'max_age_seconds',
+        }:
+            raise ValueError('Unknown retry policy')
+        for field, low, high, default in (
+            ('max_retries', 0, 100, 9),
+            ('max_age_seconds', 1, 86400, 86400),
+        ):
+            value = retry.get(field, default)
+            if type(value) is not int or not low <= value <= high:
+                raise ValueError(f'{field} must be an integer between {low} and {high}')
+        inputs.append(({k: v for k, v in target.items() if k not in policy}, policy))
+    return name, enabled, pattern, inputs
+
+
+async def _revision(
+    conn: AsyncPostgresConnection,
+    rule_id: RecordId,
+    revision: int,
+    org: RecordId | None,
+    enabled: bool,
+    pattern: dict,
+    targets: list[dict],
+) -> None:
+    await conn.execute(
+        f'''INSERT INTO {_DB}.event_rule_revision(rule_id,revision,after_position,enabled,pattern,targets)
+        SELECT $1,$2,COALESCE(MAX(event_log_id),0),$4,$5,$6 FROM {_DB}.event_bus_receipt
+        WHERE organization_id=$3 OR ($3::uuid IS NULL AND scope='PLATFORM')''',
+        rule_id,
+        revision,
+        org,
+        enabled,
+        Jsonb(pattern, dumps=dumps),
+        Jsonb(targets, dumps=dumps),
+    )
+
+
+class PlatformSubscriptions:
+    """Manage the fabric's default subscription under the platform publisher lock."""
+
+    def __init__(self, pool: AsyncPostgresConnectionPool, fabric: str) -> None:
+        self.pool = pool
+        if (
+            not isinstance(fabric, str)
+            or not fabric.strip()
+            or fabric != fabric.strip()
+        ):
+            raise ValueError('Expected a fabric ID')
+        self.fabric = fabric
+        self.name = f'gateway.{fabric}.platform-notifications'
+        if len(self.name) > 256:
+            raise ValueError('Fabric ID exceeds the maximum subscription name length')
+        self.query = _RULE + " WHERE r.scope='PLATFORM' AND r.name=$1"
+
+    async def get(self) -> dict:
+        return await _one(self.pool, self.query, self.name)
+
+    async def seed(self, available: Collection[str]) -> dict:
+        targets = [
+            {'id': binding, 'type': 'messaging', 'binding': binding}
+            for binding in sorted(available)
+        ]
+        return await self._save(
+            {'pattern': {}, 'targets': targets, 'enabled': bool(targets)},
+            expected_revision=None,
+        )
+
+    async def put(self, spec: dict, *, expected_revision: int) -> dict:
+        if type(expected_revision) is not int or expected_revision < 0:
+            raise ValueError('Expected a nonnegative subscription revision')
+        return await self._save(spec, expected_revision=expected_revision)
+
+    async def _save(self, spec: dict, *, expected_revision: int | None) -> dict:
+        if not isinstance(spec, dict) or set(spec) - {'enabled', 'pattern', 'targets'}:
+            raise ValueError(
+                'Expected a platform subscription with enabled, pattern and targets'
+            )
+        _, enabled, pattern, inputs = _rule_definition(
+            {**spec, 'name': self.name}, 'PLATFORM'
+        )
+        if pattern.get('fabricgroupid', [self.fabric]) != [self.fabric]:
+            raise ValueError('Subscription pattern must select only its own fabric')
+        pattern = {**pattern, 'fabricgroupid': [self.fabric]}
+        targets = [
+            {**platform_messaging_target(target, self.fabric), **policy}
+            for target, policy in inputs
+        ]
+
+        async with self.pool.acquire() as conn, conn.transaction():
+            # Publication takes the same lock before assigning the next log position.
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended('event-rule:platform',0))"
+            )
+            rows = await _rows(conn, self.query, self.name)
+            rule = rows[0] if rows else None
+            revision = rule['revision'] if rule else 0
+            if expected_revision is not None and revision != expected_revision:
+                raise ValueError(
+                    f'Subscription revision changed (current revision {revision})'
+                )
+            if rule:
+                if expected_revision is None:
+                    # An older gateway could seed a redundant PostgreSQL tracking copy.
+                    targets = [t for t in rule['targets'] if t.get('binding') != 'psql']
+                    if len(targets) == len(rule['targets']):
+                        return rule
+                    enabled = rule['enabled'] and bool(targets)
+                    pattern = rule['pattern']
+                elif await conn.fetchval(
+                    f"""SELECT enabled=$3 AND pattern=$4::jsonb AND targets=$5::jsonb
+                        FROM {_DB}.event_rule_revision WHERE rule_id=$1 AND revision=$2""",
+                    rule['id'],
+                    revision,
+                    enabled,
+                    Jsonb(pattern, dumps=dumps),
+                    Jsonb(targets, dumps=dumps),
+                ):
+                    return rule
+                rule_id = rule['id']
+                await conn.execute(
+                    f'UPDATE {_DB}.event_rule SET revision=revision+1,updated_at=clock_timestamp() WHERE id=$1',
+                    rule_id,
+                )
+            else:
+                rule_id = await conn.fetchval(
+                    f"INSERT INTO {_DB}.event_rule(scope,name) VALUES ('PLATFORM',$1) RETURNING id",
+                    self.name,
+                )
+            await _revision(
+                conn, rule_id, revision + 1, None, enabled, pattern, targets
+            )
+            return await _one(conn, self.query, self.name)
+
+
 class EventRouter:
     """Consume committed publish markers and dispatch durable target occurrences."""
 
@@ -183,73 +372,7 @@ class EventRouter:
         *,
         workspace_id: RecordId | None = None,
     ) -> dict:
-        if not isinstance(body, dict) or set(body) - {
-            'name',
-            'enabled',
-            'scope',
-            'bus',
-            'pattern',
-            'targets',
-        }:
-            raise ValueError('Unsupported rule property')
-        if (
-            body.get('scope', 'tenant') != 'tenant'
-            or body.get('bus', 'default') != 'default'
-        ):
-            raise ValueError('Only tenant rules on the default bus are supported')
-        name = body.get('name')
-        if not isinstance(name, str) or not name.strip() or len(name) > 256:
-            raise ValueError('A rule name of 1 to 256 characters is required')
-        enabled = body.get('enabled', True)
-        if type(enabled) is not bool:
-            raise ValueError('enabled must be boolean')
-        pattern = body.get('pattern')
-        compile_pattern(pattern)
-        targets = body.get('targets')
-        if not isinstance(targets, list) or not 1 <= len(targets) <= 5:
-            raise ValueError('A rule requires one to five targets')
-        inputs = []
-        ids = set()
-        for target in targets:
-            if not isinstance(target, dict):
-                raise ValueError('Expected a target object')
-            identifier = target.get('id')
-            if (
-                not isinstance(identifier, str)
-                or not identifier
-                or len(identifier) > 128
-                or identifier in ids
-            ):
-                raise ValueError(
-                    'Each target needs a distinct id of at most 128 characters'
-                )
-            ids.add(identifier)
-            validate_mapping(target)
-            policy = {
-                k: target[k] for k in ('ordered', 'on_dead', 'retry') if k in target
-            }
-            if type(policy.get('ordered', True)) is not bool or policy.get(
-                'on_dead', 'block'
-            ) not in ('block', 'skip'):
-                raise ValueError('Invalid target ordering or failure disposition')
-            retry = policy.get('retry', {})
-            if not isinstance(retry, dict) or set(retry) - {
-                'max_retries',
-                'max_age_seconds',
-            }:
-                raise ValueError('Unknown retry policy')
-            for field, low, high, default in (
-                ('max_retries', 0, 100, 9),
-                ('max_age_seconds', 1, 86400, 86400),
-            ):
-                value = retry.get(field, default)
-                if type(value) is not int or not low <= value <= high:
-                    raise ValueError(
-                        f'{field} must be an integer between {low} and {high}'
-                    )
-            inputs.append(
-                ({k: v for k, v in target.items() if k not in policy}, policy)
-            )
+        name, enabled, pattern, inputs = _rule_definition(body, 'TENANT')
         async with self.pool.acquire() as conn, conn.transaction():
             await _org_gate(conn, organization_id)
             active = await conn.fetchval(
@@ -306,31 +429,10 @@ class EventRouter:
                 )
                 if revision is None:
                     raise LookupError('Rule not found')
-            await self._revision(
+            await _revision(
                 conn, rule_id, revision, organization_id, enabled, pattern, resolved
             )
             return await _one(conn, _RULE + ' WHERE r.id=$1', rule_id)
-
-    async def _revision(
-        self,
-        conn: AsyncPostgresConnection,
-        rule_id: RecordId,
-        revision: int,
-        org: RecordId,
-        enabled: bool,
-        pattern: dict,
-        targets: list[dict],
-    ) -> None:
-        await conn.execute(
-            f'''INSERT INTO {_DB}.event_rule_revision(rule_id,revision,after_position,enabled,pattern,targets)
-            SELECT $1,$2,COALESCE(MAX(event_log_id),0),$4,$5,$6 FROM {_DB}.event_bus_receipt WHERE organization_id=$3''',
-            rule_id,
-            revision,
-            org,
-            enabled,
-            Jsonb(pattern, dumps=dumps),
-            Jsonb(targets, dumps=dumps),
-        )
 
     async def _change(
         self,
@@ -355,7 +457,7 @@ class EventRouter:
                 rule_id,
                 deleted,
             )
-            await self._revision(
+            await _revision(
                 conn,
                 rule_id,
                 rule['revision'] + 1,
@@ -398,8 +500,8 @@ class EventRouter:
             row = await conn.fetchval(
                 f'''INSERT INTO {_DB}.event_delivery
                 (rule_id,revision,target_id,organization_id,tenant_id,workspace_id,bus,event_id,event_log_id,
-                 run_scope,order_key,block_on_dead,event,target,input,status,last_error,max_attempts,max_age_seconds)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+                 run_scope,order_key,block_on_dead,event,target,input,status,last_error,max_attempts,max_age_seconds,scope)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
                 ON CONFLICT(rule_id,target_id,event_id,run_scope) DO NOTHING RETURNING id''',
                 rule['id'],
                 rule['revision'],
@@ -420,16 +522,19 @@ class EventRouter:
                 reason,
                 target.get('retry', {}).get('max_retries', 9) + 1,
                 target.get('retry', {}).get('max_age_seconds', 86400),
+                event['scope'],
             )
             count += row is not None
         return count
 
     async def match_pending(self) -> int:
         async with self.pool.acquire() as conn, conn.transaction():
-            shards = await conn.fetch(f"""SELECT s.shard FROM generate_series(0,63) s(shard)
+            shards = await conn.fetch(
+                f"""SELECT s.shard FROM generate_series(0,127) s(shard)
                 CROSS JOIN LATERAL (SELECT event_log_id FROM {_DB}.event_bus_pending p
                     WHERE p.match_shard=s.shard ORDER BY p.event_log_id LIMIT 1) head
-                ORDER BY head.event_log_id""")
+                ORDER BY head.event_log_id"""
+            )
             for record in shards:
                 shard = _first(record)
                 if await conn.fetchval(
@@ -440,7 +545,7 @@ class EventRouter:
                 return 0
             events = await _rows(
                 conn,
-                f'''SELECT e.bus,e.organization_id,e.tenant_id,e.workspace_id,e.event_id,e.event_log_id,e.payload
+                f'''SELECT e.scope,e.bus,e.organization_id,e.tenant_id,e.workspace_id,e.event_id,e.event_log_id,e.payload
                 FROM {_DB}.event_bus_pending p JOIN {_DB}.event_log e USING(event_log_id)
                 WHERE p.match_shard=$1 ORDER BY p.event_log_id LIMIT {_BATCH} FOR UPDATE OF p''',
                 shard,
@@ -453,11 +558,13 @@ class EventRouter:
                     FROM {_DB}.event_rule r CROSS JOIN LATERAL (
                         SELECT * FROM {_DB}.event_rule_revision s WHERE s.rule_id=r.id AND s.after_position<$3
                         ORDER BY s.after_position DESC,s.revision DESC LIMIT 1
-                    ) v WHERE r.organization_id=$1 AND r.tenant_id=$2 AND (r.workspace_id IS NULL OR r.workspace_id=$4) AND v.enabled''',
+                    ) v WHERE r.scope=$5 AND (r.scope='PLATFORM' OR (r.organization_id=$1 AND r.tenant_id=$2))
+                    AND (r.workspace_id IS NULL OR r.workspace_id=$4) AND v.enabled''',
                     event['organization_id'],
                     event['tenant_id'],
                     event['event_log_id'],
                     event['workspace_id'],
+                    event['scope'],
                 )
                 for rule in rules:
                     if _matches(rule['pattern'], event['payload']):
@@ -481,27 +588,31 @@ class EventRouter:
                 "SELECT pg_try_advisory_xact_lock(hashtextextended('marie:event-claim',0))"
             ):
                 return None
-            await conn.execute(f'''WITH expired AS (
+            await conn.execute(
+                f'''WITH expired AS (
                 UPDATE {_DB}.event_delivery SET status=CASE WHEN attempts>=max_attempts OR retry_deadline<=now()
                     THEN 'dead' ELSE 'retrying' END, exhausted_limit=CASE WHEN attempts>=max_attempts THEN 'attempts'
                     WHEN retry_deadline<=now() THEN 'age' END, lease_token=NULL,lease_until=NULL,next_attempt_at=now(),last_error='lease expired'
                 WHERE status='in_flight' AND lease_until<=now() RETURNING id,total_attempts)
                 UPDATE {_DB}.event_delivery_attempt a SET outcome='lease_expired',error='lease expired',finished_at=now()
-                FROM expired x WHERE a.delivery_id=x.id AND a.number=x.total_attempts AND a.finished_at IS NULL''')
-            await conn.execute(f'''UPDATE {_DB}.event_delivery SET status='dead',last_error='retry_deadline_exceeded',exhausted_limit='age'
-                WHERE status IN ('pending','retrying') AND retry_deadline<=now()''')
+                FROM expired x WHERE a.delivery_id=x.id AND a.number=x.total_attempts AND a.finished_at IS NULL'''
+            )
+            await conn.execute(
+                f'''UPDATE {_DB}.event_delivery SET status='dead',last_error='retry_deadline_exceeded',exhausted_limit='age'
+                WHERE status IN ('pending','retrying') AND retry_deadline<=now()'''
+            )
             row = await conn.fetchval(
                 f'''WITH due AS (
                 SELECT d.id FROM {_DB}.event_delivery d
                 WHERE d.status IN ('pending','retrying') AND d.next_attempt_at<=now()
                 AND (d.target->>'delivery_fabric' IS NULL OR d.target->>'delivery_fabric'=$1::text)
-                AND EXISTS (SELECT FROM marie_runtime.tenant t WHERE t.organization_id=d.organization_id
-                    AND t.id=d.tenant_id AND t.status='active')
-                AND (SELECT count(*) FROM {_DB}.event_delivery busy WHERE busy.organization_id=d.organization_id
+                AND (d.scope='PLATFORM' OR EXISTS (SELECT FROM marie_runtime.tenant t WHERE t.organization_id=d.organization_id
+                    AND t.id=d.tenant_id AND t.status='active'))
+                AND (SELECT count(*) FROM {_DB}.event_delivery busy WHERE busy.organization_id IS NOT DISTINCT FROM d.organization_id
                     AND busy.status='in_flight') < 20
                 AND (d.order_key IS NULL OR NOT EXISTS (SELECT FROM {_DB}.event_delivery prior
-                    WHERE (prior.rule_id,prior.target_id,prior.bus,prior.organization_id,prior.tenant_id,prior.run_scope,prior.order_key)
-                        =(d.rule_id,d.target_id,d.bus,d.organization_id,d.tenant_id,d.run_scope,d.order_key)
+                    WHERE (prior.rule_id,prior.target_id,prior.bus,prior.run_scope,prior.order_key)
+                        =(d.rule_id,d.target_id,d.bus,d.run_scope,d.order_key)
                     AND prior.event_log_id<d.event_log_id AND (prior.status IN ('pending','retrying','in_flight')
                     OR (prior.status='dead' AND prior.block_on_dead))))
                 ORDER BY d.next_attempt_at,d.event_log_id,d.id LIMIT 1 FOR UPDATE OF d SKIP LOCKED
@@ -905,7 +1016,7 @@ class EventRouter:
             return []
         return await _rows(
             conn,
-            f'''SELECT e.* FROM {_DB}.event_bus_readable e
+            f'''SELECT e.*, 'TENANT' AS scope FROM {_DB}.event_bus_readable e
             WHERE e.organization_id=$1 AND e.tenant_id=$2 AND e.event_log_id=ANY($3::bigint[]) ORDER BY e.event_log_id''',
             rule['organization_id'],
             rule['tenant_id'],

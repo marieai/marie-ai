@@ -21,6 +21,7 @@ def build_service(*, running: list[bool] | None = None) -> DagSubmissionService:
     running = running or [True]
     return DagSubmissionService(
         repository=SimpleNamespace(
+            event_bus_enabled=True,
             create_queue=AsyncMock(),
             get_job_by_policy=AsyncMock(return_value=None),
             create_dag_with_jobs=AsyncMock(return_value=(True, 'dag-1')),
@@ -41,6 +42,9 @@ def work_item(job_id: str) -> SimpleNamespace:
         policy='ALLOW_ALL',
         data={'metadata': {}},
         routing_override=None,
+        _job_event_scope=None,
+        _job_event_depth=0,
+        _event_delivery=None,
     )
 
 
@@ -353,56 +357,19 @@ async def test_submit_propagates_persistence_failure_and_publishes_failure(
         'metadata': {'ref_type': 'invoice'},
     }
     service.persist = AsyncMock(side_effect=RuntimeError('database unavailable'))
-    scheduled = AsyncMock(return_value=True)
-    failure = AsyncMock(return_value=True)
-    monkeypatch.setattr(submission_module, 'mark_as_scheduled_toast', scheduled)
-    monkeypatch.setattr(submission_module, 'mark_as_failed_toast', failure)
-
+    submitted._job_event_scope = object()
+    pool = MagicMock()
+    service.repository._pool = pool
+    conn = pool.acquire.return_value.__aenter__.return_value
+    failure = AsyncMock()
+    monkeypatch.setattr(submission_module, 'publish_job_event', failure)
     with pytest.raises(RuntimeError, match='database unavailable'):
         await service.submit(submitted)
 
-    scheduled.assert_not_awaited()
-    failure.assert_awaited_once()
+    failure.assert_awaited_once_with(
+        conn, submitted._job_event_scope, 'job-1', 'extract', 'failed', 0
+    )
     assert service.submission_count == 0
-
-
-@pytest.mark.asyncio
-async def test_submit_publishes_scheduled_only_after_persistence(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    service = build_service()
-    submitted = work_item('job-1')
-    submitted.data = {
-        'api_key': 'project-1',
-        'name': 'extract',
-        'metadata': {'ref_type': 'invoice', 'ref_id': 'document-1'},
-    }
-    calls: list[str] = []
-
-    async def persist(*_: object) -> str:
-        calls.append('persist')
-        return 'job-1'
-
-    async def publish(**kwargs: object) -> bool:
-        calls.append('scheduled')
-        timestamp = kwargs.pop('timestamp')
-        assert isinstance(timestamp, int)
-        assert kwargs == {
-            'api_key': 'project-1',
-            'job_id': 'job-1',
-            'event_name': 'extract',
-            'job_tag': 'invoice',
-            'status': 'OK',
-            'payload': {'ref_type': 'invoice', 'ref_id': 'document-1'},
-        }
-        return True
-
-    service.persist = persist
-    monkeypatch.setattr(submission_module, 'mark_as_scheduled_toast', publish)
-
-    assert await service.submit(submitted) == 'job-1'
-
-    assert calls == ['persist', 'scheduled']
 
 
 @pytest.mark.asyncio
@@ -418,18 +385,10 @@ async def test_post_commit_reporting_failures_do_not_fail_submission(
     }
     service.persist = AsyncMock(return_value='job-1')
     service._submission_processed_callback.side_effect = RuntimeError('counter failed')
-    monkeypatch.setattr(
-        submission_module,
-        'mark_as_scheduled_toast',
-        AsyncMock(side_effect=RuntimeError('toast failed')),
-    )
 
     assert await service.submit(submitted) == 'job-1'
 
     assert service.submission_count == 1
-    service.logger.error.assert_any_call(
-        'Failed to send scheduled toast for job-1: toast failed'
-    )
     service.logger.error.assert_any_call(
         'Failed to record submission count for job-1: counter failed'
     )

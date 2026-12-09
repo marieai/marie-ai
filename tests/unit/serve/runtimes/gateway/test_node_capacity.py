@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -118,10 +119,9 @@ async def test_capacity_event_logs_slot_table_every_ten_seconds(
         "marie.serve.runtimes.servers.marie_gateway.time.monotonic",
         lambda: now[0],
     )
-    notify = AsyncMock()
-    monkeypatch.setattr(
-        "marie.serve.runtimes.servers.marie_gateway.Toast.notify", notify
-    )
+    gateway._capacity_event_lock = asyncio.Lock()
+    gateway._capacity_exhausted = None
+    notify = gateway._publish_platform_event = AsyncMock(return_value=True)
 
     await gateway._publish_capacity_event()
     now[0] = 15.0
@@ -140,4 +140,12 @@ async def test_capacity_event_logs_slot_table_every_ten_seconds(
         )
         == 1
     )
-    assert notify.await_count == 3
+    notify.assert_not_awaited()
+    totals["available"] = 0
+    await gateway._publish_capacity_event()
+    await gateway._publish_capacity_event()
+    totals["available"] = 5
+    await gateway._publish_capacity_event()
+    assert [call.args[0] for call in notify.await_args_list] == [
+        "gateway.capacity.exhausted", "gateway.capacity.restored",
+    ]

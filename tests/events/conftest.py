@@ -44,6 +44,8 @@ def event_database() -> Iterator[tuple[str, UUID, UUID]]:
                     '109_event_access.sql',
                     '110_event_target_registry.sql',
                     '111_event_source_registry.sql',
+                    '112_event_scope.sql',
+                    '113_messaging_event_targets.sql',
                 ):
                     conn.execute(
                         (SCHEMA / name)
