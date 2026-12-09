@@ -214,6 +214,72 @@ async def _revision(
     )
 
 
+async def _apply_disposition(
+    conn: AsyncPostgresConnection,
+    row: dict,
+    action: str,
+    operator: str | None,
+    request_id: str | None,
+) -> dict:
+    delivery_id = row['id']
+    if operator is None:
+        operator = 'internal'
+    if request_id is None:
+        request_id = str(uuid4())
+    if (
+        not isinstance(operator, str)
+        or not 1 <= len(operator) <= 256
+        or not isinstance(request_id, str)
+        or not 1 <= len(request_id) <= 128
+    ):
+        raise ValueError(
+            'Expected an operator identity and a stable disposition request_id'
+        )
+    old = await _rows(
+        conn,
+        f'''SELECT * FROM {_DB}.event_delivery_disposition
+        WHERE delivery_id=$1 AND request_id=$2''',
+        delivery_id,
+        request_id,
+    )
+    response = {'id': delivery_id, 'status': action, 'request_id': request_id}
+    if old:
+        if old[0]['action'] != action or old[0]['actor'] != operator:
+            raise ValueError('Conflicting disposition request_id')
+        return response
+    if action == 'pending' and row['last_error'] == 'invalid_input_mapping':
+        raise ValueError(
+            'Replay with a corrected rule to change an invalid pinned mapping'
+        )
+    if row['status'] != 'dead':
+        raise ValueError('Only a dead delivery accepts an operator disposition')
+    await conn.execute(
+        f'''INSERT INTO {_DB}.event_delivery_disposition
+        (delivery_id,request_id,actor,action,previous_attempts,previous_error,previous_exhausted_limit)
+        VALUES ($1,$2,$3,$4,$5,$6,$7)''',
+        delivery_id,
+        request_id,
+        operator,
+        action,
+        row['attempts'],
+        row['last_error'],
+        row['exhausted_limit'],
+    )
+    await conn.execute(
+        f'''UPDATE {_DB}.event_delivery SET status=$2, attempts=0,retry_started_at=now(),exhausted_limit=NULL,
+        next_attempt_at=now(),completed_at=CASE WHEN $2='skipped' THEN now() ELSE NULL END WHERE id=$1''',
+        delivery_id,
+        action,
+    )
+    await conn.execute("SELECT pg_notify('event_delivery','{}')")
+    return response
+
+
+_DELIVERY_FOR_UPDATE = f'SELECT d.id,d.status,d.last_error,d.attempts,d.exhausted_limit FROM {_DB}.event_delivery d'
+_PLATFORM_DELIVERY = f"""d.scope='PLATFORM' AND d.event->>'fabricgroupid'=$1 AND
+    d.rule_id=(SELECT id FROM {_DB}.event_rule WHERE scope='PLATFORM' AND name=$2)"""
+
+
 class PlatformSubscriptions:
     """Manage the fabric's default subscription under the platform publisher lock."""
 
@@ -233,6 +299,45 @@ class PlatformSubscriptions:
 
     async def get(self) -> dict:
         return await _one(self.pool, self.query, self.name)
+
+    async def deliveries(
+        self, *, dead_only: bool = False, limit: int = 100
+    ) -> list[dict]:
+        return await _rows(
+            self.pool,
+            f"""SELECT d.id,d.event_id,d.event_log_id,d.target_id,d.status,d.attempts,d.total_attempts,
+                d.last_error,d.exhausted_limit,d.created_at FROM {_DB}.event_delivery d
+                WHERE {_PLATFORM_DELIVERY} AND (NOT $3 OR d.status='dead')
+                ORDER BY d.created_at DESC,d.id LIMIT $4""",
+            self.fabric,
+            self.name,
+            dead_only,
+            _limit(limit),
+        )
+
+    async def dispose_delivery(
+        self, delivery_id: RecordId, action: str, request_id: str
+    ) -> dict:
+        if action not in ('redrive', 'skip') or not request_id:
+            raise ValueError(
+                'Expected a redrive or skip action and a stable request ID'
+            )
+        async with self.pool.acquire() as conn, conn.transaction():
+            row = await _one(
+                conn,
+                f'{_DELIVERY_FOR_UPDATE} WHERE {_PLATFORM_DELIVERY} AND d.id=$3 FOR UPDATE',
+                self.fabric,
+                self.name,
+                _uuid(delivery_id),
+            )
+            actor = await conn.fetchval('SELECT session_user::text')
+            return await _apply_disposition(
+                conn,
+                row,
+                'pending' if action == 'redrive' else 'skipped',
+                actor,
+                request_id,
+            )
 
     async def seed(self, available: Collection[str]) -> dict:
         targets = [
@@ -530,7 +635,7 @@ class EventRouter:
     async def match_pending(self) -> int:
         async with self.pool.acquire() as conn, conn.transaction():
             shards = await conn.fetch(
-                f"""SELECT s.shard FROM generate_series(0,127) s(shard)
+                f"""SELECT s.shard FROM generate_series(0,63) s(shard)
                 CROSS JOIN LATERAL (SELECT event_log_id FROM {_DB}.event_bus_pending p
                     WHERE p.match_shard=s.shard ORDER BY p.event_log_id LIMIT 1) head
                 ORDER BY head.event_log_id"""
@@ -720,9 +825,16 @@ class EventRouter:
         try:
             while not self._stopped:
                 self._wake.clear()
+                processed = replay = False
                 try:
                     processed = await self.match_pending()
+                except Exception:
+                    _LOG.exception('Event matching failed')
+                try:
                     replay = await self._advance_replay()
+                except Exception:
+                    _LOG.exception('Event replay failed')
+                try:
                     while len(running) < self.concurrency and not self._stopped:
                         row = await self.claim()
                         if row is None:
@@ -730,10 +842,10 @@ class EventRouter:
                         task = asyncio.create_task(self.deliver(row))
                         running.add(task)
                         task.add_done_callback(done)
-                    if processed or replay:
-                        continue
                 except Exception:
-                    _LOG.exception('Event routing cycle failed')
+                    _LOG.exception('Event delivery claim failed')
+                if processed or replay:
+                    continue
                 if not self._stopped:
                     try:
                         await asyncio.wait_for(self._wake.wait(), self.poll_seconds)
@@ -794,69 +906,18 @@ class EventRouter:
         tenant: RecordId,
         delivery_id: RecordId,
         action: str,
-        operator: str,
-        request_id: str,
+        operator: str | None,
+        request_id: str | None,
     ) -> dict:
-        if operator is None:
-            operator = 'internal'
-        if request_id is None:
-            request_id = str(uuid4())
-        if (
-            not isinstance(operator, str)
-            or not 1 <= len(operator) <= 256
-            or not isinstance(request_id, str)
-            or not 1 <= len(request_id) <= 128
-        ):
-            raise ValueError(
-                'Expected an operator identity and a stable disposition request_id'
-            )
         async with self.pool.acquire() as conn, conn.transaction():
             row = await _one(
                 conn,
-                f'''SELECT id,status,last_error,attempts,exhausted_limit FROM {_DB}.event_delivery
-                WHERE id=$1 AND organization_id=$2 AND tenant_id=$3 FOR UPDATE''',
+                f'{_DELIVERY_FOR_UPDATE} WHERE d.id=$1 AND d.organization_id=$2 AND d.tenant_id=$3 FOR UPDATE',
                 _uuid(delivery_id),
                 org,
                 tenant,
             )
-            old = await _rows(
-                conn,
-                f'''SELECT * FROM {_DB}.event_delivery_disposition
-                WHERE delivery_id=$1 AND request_id=$2''',
-                delivery_id,
-                request_id,
-            )
-            response = {'id': row['id'], 'status': action, 'request_id': request_id}
-            if old:
-                if old[0]['action'] != action or old[0]['actor'] != operator:
-                    raise ValueError('Conflicting disposition request_id')
-                return response
-            if action == 'pending' and row['last_error'] == 'invalid_input_mapping':
-                raise ValueError(
-                    'Replay with a corrected rule to change an invalid pinned mapping'
-                )
-            if row['status'] != 'dead':
-                raise ValueError('Only a dead delivery accepts an operator disposition')
-            await conn.execute(
-                f'''INSERT INTO {_DB}.event_delivery_disposition
-                (delivery_id,request_id,actor,action,previous_attempts,previous_error,previous_exhausted_limit)
-                VALUES ($1,$2,$3,$4,$5,$6,$7)''',
-                delivery_id,
-                request_id,
-                operator,
-                action,
-                row['attempts'],
-                row['last_error'],
-                row['exhausted_limit'],
-            )
-            await conn.execute(
-                f'''UPDATE {_DB}.event_delivery SET status=$2, attempts=0,retry_started_at=now(),exhausted_limit=NULL,
-                next_attempt_at=now(),completed_at=CASE WHEN $2='skipped' THEN now() ELSE NULL END WHERE id=$1''',
-                delivery_id,
-                action,
-            )
-            await conn.execute("SELECT pg_notify('event_delivery','{}')")
-            return response
+            return await _apply_disposition(conn, row, action, operator, request_id)
 
     async def redrive(
         self,

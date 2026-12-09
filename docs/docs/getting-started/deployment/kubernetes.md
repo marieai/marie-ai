@@ -1451,16 +1451,6 @@ CREATE TABLE IF NOT EXISTS job_queue (
     hard_deadline TIMESTAMP
 );
 
--- Event tracking table
-CREATE TABLE IF NOT EXISTS event_tracking (
-    id SERIAL PRIMARY KEY,
-    event_id VARCHAR(255) UNIQUE NOT NULL,
-    event_type VARCHAR(100) NOT NULL,
-    source VARCHAR(255),
-    payload JSONB,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
 -- Document metadata table
 CREATE TABLE IF NOT EXISTS store_metadata (
     id SERIAL PRIMARY KEY,
@@ -1487,7 +1477,6 @@ CREATE TABLE IF NOT EXISTS extract_metadata (
 -- Create indexes
 CREATE INDEX IF NOT EXISTS idx_job_queue_status ON job_queue(status);
 CREATE INDEX IF NOT EXISTS idx_job_queue_priority ON job_queue(priority DESC);
-CREATE INDEX IF NOT EXISTS idx_event_tracking_type ON event_tracking(event_type);
 CREATE INDEX IF NOT EXISTS idx_store_metadata_doc_id ON store_metadata(doc_id);
 EOF
 ```
@@ -1549,17 +1538,13 @@ data:
           tls: False
           virtualhost: /
 
-    # Event tracking
+    # Local delivery transports available to event subscriptions
     toast:
       native:
         enabled: True
         path: /tmp/marie/events.json
       rabbitmq:
         <<: *rabbitmq_conf_shared
-        enabled: True
-      psql:
-        <<: *psql_conf_shared
-        default_table: event_tracking
         enabled: True
 
     # Document Storage
@@ -1936,7 +1921,6 @@ kubectl wait --for=condition=ready pod -l app=rabbitmq -n marie-infra --timeout=
 echo "Initializing database..."
 kubectl exec -n marie-infra deployment/postgresql -- psql -U postgres -d marie -c "
 CREATE TABLE IF NOT EXISTS job_queue (id SERIAL PRIMARY KEY, job_id VARCHAR(255) UNIQUE);
-CREATE TABLE IF NOT EXISTS event_tracking (id SERIAL PRIMARY KEY, event_id VARCHAR(255) UNIQUE);
 "
 
 # Apply Marie configuration

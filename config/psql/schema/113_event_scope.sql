@@ -52,6 +52,9 @@ CREATE INDEX IF NOT EXISTS event_platform_archive_time ON {schema}.event_log_arc
     WHERE scope='PLATFORM';
 
 -- Only trusted deployment publishers may call this entry point.
+-- Reuse the existing matcher shards, including pending events from early scope builds.
+UPDATE {schema}.event_bus_pending SET match_shard=match_shard-64 WHERE match_shard BETWEEN 64 AND 127;
+
 CREATE OR REPLACE FUNCTION {schema}.event_bus_publish_platform(envelope jsonb)
 RETURNS TABLE(status text,event_id uuid,event_log_id bigint) LANGUAGE plpgsql AS $$
 DECLARE
@@ -89,9 +92,6 @@ BEGIN
     INSERT INTO {schema}.event_bus_receipt(scope,bus,source,ce_id,identity_digest,event_id,event_log_id)
         VALUES ('PLATFORM','default',accepted->>'source',accepted->>'id',digest,receipt.event_id,receipt.event_log_id);
     INSERT INTO {schema}.event_bus_pending(event_log_id) VALUES (receipt.event_log_id);
-    -- Older matchers only understand tenant ownership and drain shards 0–63.
-    -- Keep platform markers in the upper half during a rolling upgrade.
-    UPDATE {schema}.event_bus_pending p SET match_shard=p.match_shard+64 WHERE p.event_log_id=receipt.event_log_id;
     PERFORM pg_notify('event_bus','{}');
     RETURN QUERY SELECT 'accepted'::text,receipt.event_id,receipt.event_log_id;
 END $$;

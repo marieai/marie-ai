@@ -122,6 +122,9 @@ async def test_committed_notifications_reach_only_authorized_streams(
             await router.deliver(row)
         platform_msg = await asyncio.wait_for(queues['east'].get(), 3)
         tenant_msg = await asyncio.wait_for(queues['tenant'].get(), 3)
+        assert tenant_msg.event.timestamp == await pool.fetchval(
+            "SELECT floor(extract(epoch from created_at)*1000)::bigint FROM marie_scheduler.event_delivery WHERE scope='TENANT'"
+        )
         assert (platform_msg.event.event, platform_msg.topic) == (
             'gateway.capacity.exhausted',
             'platform:east',

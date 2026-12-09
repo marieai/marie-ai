@@ -42,13 +42,15 @@ platform put policy.json --expected-revision "$(jq -r .revision current.json)"
 
 Use `--expected-revision 0` to provision a fabric before its first gateway starts. A concurrent edit or startup seed changes the revision and causes stale writes to fail. Read the current revision before retrying. To pause delivery, set `enabled` to `false` and retain the targets for later use. Supported bindings are `native`, `rabbitmq`, `otel` and `grpc_stream`. Enable each selected transport on the fabric's workers before routing events to it.
 
+List failed platform deliveries with `platform deliveries --dead-only`. After repairing a destination, run `platform redrive "$DELIVERY_ID" --request-id repair-17` to reopen the same delivery. Run `platform skip "$DELIVERY_ID" --request-id release-18` to release an ordered lane. Each action records the PostgreSQL login and request ID. Repeat the same ID when retrying the same action.
+
 For example, enable the RabbitMQ transport in the gateway configuration and register a destination in the existing tenant:
 
 ```bash
 printf '%s\n' '{"type":"messaging","transport":"rabbitmq","fabric_group_id":"east"}' | registry target put rabbit-events -
 ```
 
-Select `rabbit-events` as a destination when saving a tenant subscription. The RabbitMQ adapter declares a durable all-events queue for the scope and publishes with the event type as its routing key. The sender waits for a broker confirmation. Delivery is at least once. Consumers can deduplicate using the stable delivery ID. A gRPC stream receipt acknowledges the live handoff. Connected gateways use PostgreSQL LISTEN to receive that handoff and verify each subscriber's permissions. Offline subscribers can use available in-memory replay or the durable bus replay mechanisms where authorized.
+Select `rabbit-events` as a destination when saving a tenant subscription. The RabbitMQ adapter declares a durable all-events queue for the scope and publishes with the event type as its routing key. The sender waits for a broker confirmation. Delivery is at least once. Consumers can deduplicate using the stable delivery ID. A gRPC stream receipt acknowledges the live handoff. Connected gateways use PostgreSQL LISTEN to receive that handoff and verify each subscriber's permissions. Studio uses its pooled gateway credential for connection status and explicitly authorized fabric topics. Tenant streams use a tenant-bound credential. Stream timestamps are Unix milliseconds. Offline subscribers can use available in-memory replay or the durable bus replay mechanisms where authorized.
 
 ## Classify existing sources when upgrading from revisions 106–108
 
