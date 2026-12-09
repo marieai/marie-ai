@@ -24,6 +24,32 @@ registry source list --kind webhook
 
 `target put` and `source put` take a JSON file or `-` for standard input. Reapplying the same alias updates its registration. It preserves a prior explicit disable. Targets take an optional `--workspace-id UUID` on all commands. A workspace override takes precedence over the tenant alias. Source workspace is selected at registration and is immutable. Disable a source by its registration ID with `registry source disable "$REGISTRATION_ID"` and re-enable it with `registry source enable "$REGISTRATION_ID"`. A disabled source retains its URI reservation.
 
+## Messaging destinations
+
+Configure each worker's journal path, RabbitMQ connection, OTLP endpoint and gRPC broker in the gateway's `toast` deployment settings. Supply credentials through deployment secret references. Keep these settings consistent across each fabric's workers. PostgreSQL already keeps committed events in the event log.
+
+PostgreSQL stores tenant destination aliases in `marie_runtime.event_target_registration`. Subscription filters, targets, retry policies and enabled state live in `marie_scheduler.event_rule` and `event_rule_revision`. When a new fabric first starts, the gateway seeds one platform notification subscription with its enabled transports. With no enabled transports, the initial subscription is disabled. Further restarts preserve the stored policy. If an older default contains a `psql` binding, the first upgraded gateway removes that binding in a new revision. A rule left without targets becomes disabled. Earlier events and revisions keep their history. Upgrade all gateways on a fabric before making operator edits.
+
+Use a trusted libpq connection to read the fabric's subscription and save edits. The CLI pins both the event filter and the delivery targets to the named fabric. A successful edit applies to subsequent publications.
+
+```bash
+platform() { python -m marie.events.platform_subscription --fabric east "$@"; }
+platform get > current.json
+jq '{enabled, pattern, targets} | .pattern.type = ["gateway.capacity.exhausted"]
+    | .targets = [{"id":"live","type":"messaging","binding":"grpc_stream"}]' current.json > policy.json
+platform put policy.json --expected-revision "$(jq -r .revision current.json)"
+```
+
+Use `--expected-revision 0` to provision a fabric before its first gateway starts. A concurrent edit or startup seed changes the revision and causes stale writes to fail. Read the current revision before retrying. To pause delivery, set `enabled` to `false` and retain the targets for later use. Supported bindings are `native`, `rabbitmq`, `otel` and `grpc_stream`. Enable each selected transport on the fabric's workers before routing events to it.
+
+For example, enable the RabbitMQ transport in the gateway configuration and register a destination in the existing tenant:
+
+```bash
+printf '%s\n' '{"type":"messaging","transport":"rabbitmq","fabric_group_id":"east"}' | registry target put rabbit-events -
+```
+
+Select `rabbit-events` as a destination when saving a tenant subscription. The RabbitMQ adapter declares a durable all-events queue for the scope and publishes with the event type as its routing key. The sender waits for a broker confirmation. Delivery is at least once. Consumers can deduplicate using the stable delivery ID. A gRPC stream receipt acknowledges the live handoff. Connected gateways use PostgreSQL LISTEN to receive that handoff and verify each subscriber's permissions. Offline subscribers can use available in-memory replay or the durable bus replay mechanisms where authorized.
+
 ## Classify existing sources when upgrading from revisions 106–108
 
 Those revisions recorded the organization, tenant and exact source URI for every event. The recorded ownership does not identify whether the producer used direct HTTP, a signed webhook or a native workflow. Revision 111 marks those reservations `unclassified` and preserves their events, receipts and archive. If an environment already ran the unreleased revision 111 bundle, reapply the corrected revisions 109–111 through the trusted schema installer before starting the updated gateway. This updates grant controls and marks previous default `external` classifications `unclassified`. Explicitly registered workflow and webhook classifications are preserved.

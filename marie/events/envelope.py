@@ -26,6 +26,8 @@ _TIME = re.compile(
     re.ASCII,
 )
 _SPACE = re.compile(r'[ \t\n\r]*')
+_UUID_TEXT = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+_JOB_SOURCE = re.compile(rf'urn:marie:job:{_UUID_TEXT}:{_UUID_TEXT}')
 _REQUIRED = frozenset(('specversion', 'source', 'type', 'id'))
 _CONTEXT = _REQUIRED | {'subject', 'time', 'dataschema', 'datacontenttype'}
 
@@ -56,6 +58,10 @@ def _reject_constant(_: str) -> None:
 _DECODER = json.JSONDecoder(
     parse_float=Decimal, object_pairs_hook=_Object, parse_constant=_reject_constant
 )
+
+
+def is_job_event_source(value: str) -> bool:
+    return _JOB_SOURCE.fullmatch(value) is not None
 
 
 def valid_uri(value: str, *, absolute: bool = False) -> bool:

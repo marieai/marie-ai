@@ -7,8 +7,7 @@ from collections.abc import Awaitable, Callable
 from marie.engine.llm_queue.config import llm_queue_enabled
 
 from marie.logging_core.logger import MarieLogger
-from marie.messaging import mark_as_failed as mark_as_failed_toast
-from marie.messaging import mark_as_scheduled as mark_as_scheduled_toast
+from marie.messaging.publisher import publish_job_event
 from marie.query_planner.base import QueryPlan
 from marie.scheduler.llm_routing import (
     PlannedLlmRoute,
@@ -25,7 +24,6 @@ from marie.scheduler.repository import JobRepository
 from marie.storage.database.postgres_pool import AsyncPostgresConnection
 from marie.storage.submission.types import SubmissionDocument
 from marie.utils.scheduler_trace import scheduler_trace
-from marie.utils.utils import current_milli_time
 
 
 def _default_routing_page_count() -> int:
@@ -81,10 +79,28 @@ class DagSubmissionService:
             result = await self.persist(work_info, overwrite)
         except Exception as error:
             self.logger.error(f'Job submission failed for {work_info.id}: {error}')
-            await self._send_failure_toast(work_info, error)
+            # The EventRouter owns retries and rejection of an unadmitted delivery.
+            if (
+                work_info._job_event_scope is not None
+                and self.repository.event_bus_enabled
+                and work_info._event_delivery is None
+            ):
+                try:
+                    async with self.repository._pool.acquire() as conn:
+                        await publish_job_event(
+                            conn,
+                            work_info._job_event_scope,
+                            work_info.id,
+                            work_info.name,
+                            'failed',
+                            work_info._job_event_depth,
+                        )
+                except Exception:
+                    self.logger.exception(
+                        'Could not publish submission failure for %s', work_info.id
+                    )
             raise
 
-        await self._send_scheduled_toast(work_info)
         self.submission_count += 1
         if self._submission_processed_callback is not None:
             try:
@@ -358,67 +374,3 @@ class DagSubmissionService:
         await self.repository.create_queue(queue_name)
         await self.repository.create_queue(f'${queue_name}_dlq')
         self.known_queues.add(queue_name)
-
-    async def _send_failure_toast(
-        self,
-        work_info: WorkInfo,
-        error: Exception,
-    ) -> None:
-        try:
-            event_name = work_info.data.get('name', work_info.name)
-            api_key = work_info.data.get('api_key')
-            metadata = work_info.data.get('metadata', {})
-            metadata = metadata if isinstance(metadata, dict) else {}
-            ref_type = metadata.get('ref_type')
-            if not api_key or not event_name:
-                self.logger.warning(
-                    f'Cannot send failure toast for {work_info.id}: '
-                    f'missing api_key={api_key} or event_name={event_name}'
-                )
-                return
-
-            await mark_as_failed_toast(
-                api_key=api_key,
-                job_id=work_info.id,
-                event_name=event_name,
-                job_tag=ref_type,
-                status='FAILED',
-                timestamp=current_milli_time(),
-                payload={**metadata, 'error': str(error)},
-            )
-        except Exception as toast_error:
-            self.logger.error(
-                f'Failed to send failure toast for {work_info.id}: {toast_error}'
-            )
-
-    async def _send_scheduled_toast(self, work_info: WorkInfo) -> None:
-        try:
-            event_name = work_info.data.get('name', work_info.name)
-            api_key = work_info.data.get('api_key')
-            metadata = work_info.data.get('metadata', {})
-            metadata = metadata if isinstance(metadata, dict) else {}
-            ref_type = metadata.get('ref_type')
-            if not api_key or not event_name:
-                self.logger.warning(
-                    f'Cannot send scheduled toast for {work_info.id}: '
-                    f'missing api_key={api_key} or event_name={event_name}'
-                )
-                return
-
-            published = await mark_as_scheduled_toast(
-                api_key=api_key,
-                job_id=work_info.id,
-                event_name=event_name,
-                job_tag=ref_type,
-                status='OK',
-                timestamp=current_milli_time(),
-                payload=metadata,
-            )
-            if not published:
-                self.logger.warning(
-                    f'Failed to send scheduled toast for {work_info.id}'
-                )
-        except Exception as toast_error:
-            self.logger.error(
-                f'Failed to send scheduled toast for {work_info.id}: {toast_error}'
-            )

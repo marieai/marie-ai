@@ -21,8 +21,6 @@ from marie.job.common import DuplicateJobSubmissionError, JobInfo, JobStatus
 from marie.job.job_manager import JobManager
 from marie.logging_core.logger import MarieLogger
 from marie.logging_core.predefined import default_logger as logger
-from marie.messaging import mark_as_complete as mark_as_complete_toast
-from marie.messaging import mark_as_failed as mark_as_failed_toast
 from marie.query_planner.base import QueryPlan
 from marie.query_planner.builtin import register_all_known_planners
 from marie.scheduler.dag_topology_cache import DagTopologyCache
@@ -67,7 +65,6 @@ from marie.storage.database.postgres_pool import (
     AsyncPostgresConnectionPool,
 )
 from marie.utils.scheduler_trace import scheduler_trace, scheduler_trace_enabled
-from marie.utils.utils import current_milli_time
 
 INIT_POLL_PERIOD = 0.5  # initial idle wait before the first scheduler wake
 SHORT_POLL_INTERVAL = 0.250  # fallback wait when a wake is missed or no work is visible
@@ -265,7 +262,6 @@ class PostgreSQLJobScheduler(JobScheduler):
             admission_lock=self._dag_admission_lock,
             slot_snapshot_provider=self.get_available_slots,
             job_cache=self._job_cache,
-            terminal_event_callback=self._emit_dag_terminal_event,
             resolution_retry_limit=self._dag_resolution_retry_limit,
             resolution_retry_delay=self._dag_resolution_retry_delay,
             resolution_retry_backoff=self._dag_resolution_retry_backoff,
@@ -441,7 +437,6 @@ class PostgreSQLJobScheduler(JobScheduler):
             run_ttl_seconds=self.run_ttl_seconds,
             gateway_instance_id=self.gateway_instance_id,
             notify_callback=self.notify_event,
-            runtime=self.runtime,
             subscribed_queues=self.subscribed_queues,
         )
 
@@ -1993,7 +1988,6 @@ class PostgreSQLJobScheduler(JobScheduler):
             admission_lock=self._dag_admission_lock,
             slot_snapshot_provider=self.get_available_slots,
             job_cache=self._job_cache,
-            terminal_event_callback=self._emit_dag_terminal_event,
             resolution_retry_limit=self._dag_resolution_retry_limit,
             resolution_retry_delay=self._dag_resolution_retry_delay,
             resolution_retry_backoff=self._dag_resolution_retry_backoff,
@@ -3029,46 +3023,6 @@ class PostgreSQLJobScheduler(JobScheduler):
             return True
         except asyncio.TimeoutError:
             return False
-
-    async def _emit_dag_terminal_event(
-        self, dag_state: str, work_info: WorkInfo
-    ) -> None:
-        event_name = work_info.data.get("name", work_info.name)
-        api_key = work_info.data.get("api_key")
-        metadata = work_info.data.get("metadata", {})
-        if not isinstance(metadata, dict):
-            metadata = {}
-        ref_type = metadata.get("ref_type")
-
-        if not api_key or not event_name:
-            self.logger.warning(
-                f"Skipping DAG terminal event for {work_info.dag_id}: "
-                f"missing api_key={api_key} or event_name={event_name}"
-            )
-            return
-
-        status = "OK" if dag_state == "completed" else "FAILED"
-        notifier = (
-            mark_as_complete_toast if dag_state == "completed" else mark_as_failed_toast
-        )
-
-        try:
-            await notifier(
-                api_key=api_key,
-                job_id=work_info.dag_id,
-                event_name=event_name,
-                job_tag=ref_type,
-                status=status,
-                timestamp=current_milli_time(),
-                payload=metadata,
-            )
-            self.logger.debug(
-                f"DAG notification sent: {work_info.dag_id}, status={status}"
-            )
-        except Exception as toast_error:
-            self.logger.error(
-                f"Failed to send DAG terminal event for {work_info.dag_id}: {toast_error}"
-            )
 
     async def _handle_dispatch_failure(
         self,

@@ -9,6 +9,7 @@ import sys
 from uuid import uuid4
 
 import psycopg
+import pytest
 from psycopg.conninfo import conninfo_to_dict
 
 from tests.events.studio_identity import install_studio_identity, seed_studio_key
@@ -141,3 +142,42 @@ def test_operator_registration_commands(event_database, tmp_path):
             (cipher,) = conn.execute(sql).fetchone()
             assert len(cipher) > len(secret) and secret.encode() not in cipher
     invoke('marie.events.manage_access', ['revoke', '--principal-id', principal])
+
+
+def test_operator_manages_fabric_subscription(event_database, monkeypatch, capsys):
+    from io import StringIO
+
+    from marie.events.platform_subscription import main
+
+    connection = conninfo_to_dict(event_database[0])
+    for field, setting in [
+        ('host', 'PGHOST'),
+        ('port', 'PGPORT'),
+        ('user', 'PGUSER'),
+        ('dbname', 'PGDATABASE'),
+    ]:
+        monkeypatch.setenv(setting, connection[field])
+
+    def invoke(*args, spec=None):
+        monkeypatch.setattr(
+            sys, 'argv', ['platform_subscription', '--fabric', 'cli-east', *args]
+        )
+        if spec is not None:
+            monkeypatch.setattr(sys, 'stdin', StringIO(json.dumps(spec)))
+        main()
+        return json.loads(capsys.readouterr().out)
+
+    policy = {
+        'pattern': {'type': ['alert']},
+        'targets': [{'type': 'messaging', 'id': 'live', 'binding': 'grpc_stream'}],
+    }
+    saved = invoke('put', '-', '--expected-revision', '0', spec=policy)
+    assert saved['revision'] == 1
+    assert saved['pattern'] == {'fabricgroupid': ['cli-east'], 'type': ['alert']}
+    assert invoke('get') == saved
+    with pytest.raises(SystemExit) as stale:
+        invoke(
+            'put', '-', '--expected-revision', '0', spec={**policy, 'enabled': False}
+        )
+    assert stale.value.code == 1
+    assert invoke('get')['enabled'] is True

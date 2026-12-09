@@ -42,15 +42,6 @@ toast:
     tls: false
     virtualhost: /
     enabled: true
-  psql:
-    provider: postgresql
-    hostname: ${{ ENV.POSTGRES_HOSTNAME }}
-    port: 5432
-    username: ${{ ENV.POSTGRES_USER }}
-    password: ${{ ENV.POSTGRES_PASSWORD }}
-    database: postgres
-    default_table: event_tracking
-    enabled: true
 storage:
   s3:
     enabled: true

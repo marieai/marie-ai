@@ -6,6 +6,7 @@ from typing import Any, Dict, Literal, Optional
 from pydantic import BaseModel, Field, PrivateAttr
 from uuid_extensions import uuid7str
 
+from marie.messaging.publisher import JobEventScope
 from marie.scheduler.llm_routing import TrustedRoutingContext, TrustedRoutingOverride
 from marie.scheduler.state import WorkState
 
@@ -13,6 +14,9 @@ from marie.scheduler.state import WorkState
 # https://cs.android.com/androidx/platform/frameworks/support/+/androidx-main:work/work-runtime/src/main/java/androidx/work/WorkInfo.kt
 class WorkInfo(BaseModel):
     # Set only by trusted admission code; excluded from wire requests and stored jobs.
+    _job_event_scope: JobEventScope | None = PrivateAttr(default=None)
+    _job_event_depth: int = PrivateAttr(default=0)
+    _publish_accepted_event: bool = PrivateAttr(default=False)
     _event_plan: Any = PrivateAttr(default=None)
     _event_approval: tuple[str, str, str, str | None, str, str, int] | None = (
         PrivateAttr(default=None)

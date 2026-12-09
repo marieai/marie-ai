@@ -201,6 +201,58 @@ async def test_queued_envelope_is_reauthorized_before_serialization():
     )
     await broker.publish_event_message(event)
     envelope = queue.get_nowait()
-    assert broker.can_deliver_envelope('connection', envelope)
+    assert await broker.authorize_stream_write('connection', envelope)
     APIKeyManager._keys[token]['enabled'] = False
-    assert not broker.can_deliver_envelope('connection', envelope)
+    assert not await broker.authorize_stream_write('connection', envelope)
+
+
+@pytest.mark.asyncio
+async def test_tenant_fanout_and_redelivery_poll_without_grant_queries():
+    from uuid import uuid4
+
+    org, tenant, workspace = (str(uuid4()) for _ in range(3))
+    token = 'mas_' + 'a' * 54
+    topic = f'tenant:{tenant}'
+    grant = dict(principal_id=org, credential_id=org, user_id=org,
+                 organization_id=org, tenant_id=tenant, workspace_id=workspace,
+                 scopes=['events:read'], sources=[], source_subtrees=[])
+
+    class GrantDatabase:
+        calls = 0
+        active = True
+
+        async def fetchval(self, sql, *args):
+            self.calls += 1
+            assert not broker._lock.locked()
+            return grant if self.active else None
+
+    db = GrantDatabase()
+    broker = GrpcEventBroker(ack_timeout_s=10, redelivery_check_interval_s=0.001)
+    broker.scope_database = db
+    queue = await broker.register_connection('connection', api_key=token)
+    await broker.subscribe('connection', 'one', {topic})
+    await broker.subscribe('connection', 'two', {topic})
+    before_fanout = db.calls
+    event = EventMessage(id='one', source='urn:test', api_key=topic, jobid='',
+                         event='test', jobtag='', status='', timestamp=1, payload={},
+                         scope='TENANT', organization_id=org, tenant_id=tenant,
+                         workspace_id=workspace)
+    for _ in range(5):
+        await broker.publish_event_message(event)
+    await broker.publish_event_message(replace(event, workspace_id=str(uuid4())))
+    await broker.start()
+    try:
+        await asyncio.sleep(0.015)
+    finally:
+        await broker.stop()
+    assert queue.qsize() == 10
+    assert db.calls == before_fanout
+
+    replay, head, more = await broker.get_replay_buffer(topic, 0, 2, api_key=token)
+    assert [entry.sequence_num for entry in replay] == [1, 2]
+    assert head == 5 and more
+    assert db.calls == before_fanout + 1
+    assert await broker.subscribe('connection', 'three', {topic}, last_sequence_num=5) == (5, 5)
+    db.active = False
+    assert not await broker.authorize_stream_write('connection', queue.get_nowait())
+    assert await broker.get_replay_buffer(topic, 0, 2, api_key=token) == ([], 0, False)

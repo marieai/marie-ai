@@ -21,7 +21,7 @@ class BlockingPikaClient:
     before failing operations.
     """
 
-    def __init__(self, conf: Dict[str, str]):
+    def __init__(self, conf: Dict[str, str], *, single_attempt: bool = False) -> None:
         # "amazon-rabbitmq"  "rabbitmq"
         self._conf = conf
         self._parameters: Optional[pika.URLParameters] = None
@@ -30,6 +30,11 @@ class BlockingPikaClient:
         self.logger = logger
 
         self._build_parameters()
+        if single_attempt:
+            self._parameters.connection_attempts = 1
+            self._parameters.heartbeat = 15
+            self._parameters.blocked_connection_timeout = 15
+            self._parameters.stack_timeout = 15
         self._connect()
 
     def _build_parameters(self) -> None:
@@ -162,6 +167,8 @@ class BlockingPikaClient:
         message,
         max_retries: int = 3,
         retry_delay: float = 0.5,
+        *,
+        persistent: bool = False,
     ) -> None:
         """
         Publish a message to an exchange with a routing key.
@@ -186,7 +193,11 @@ class BlockingPikaClient:
             app_id="marie-service",
             content_type="application/json",
             headers=hdrs,
-            delivery_mode=pika.DeliveryMode.Transient,
+            delivery_mode=(
+                pika.DeliveryMode.Persistent
+                if persistent
+                else pika.DeliveryMode.Transient
+            ),
             expiration=str(mils),
         )
         body = to_json(message)

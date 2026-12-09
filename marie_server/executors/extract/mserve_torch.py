@@ -40,7 +40,6 @@ def extend_rest_interface_extract(
         :return:
         """
 
-        logger.debug(f"text_extract_post : {token}")
         try:
             global extract_flow_is_ready
             if not extract_flow_is_ready and not await client.is_flow_ready():

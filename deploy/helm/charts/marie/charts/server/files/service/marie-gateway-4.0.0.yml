@@ -114,8 +114,7 @@ with:
       # Explicit planners (mock planners for testing)
       planners: __QUERY_PLANNERS__
 
-  # Toast event tracking system
-  # It can be backed by Message Queue or Database backed
+  # Delivery worker transports and live gRPC stream settings
   toast:
     native:
       enabled: True
@@ -123,42 +122,10 @@ with:
     rabbitmq:
       <<: *rabbitmq_conf_shared
       enabled : True
-    psql:
-      <<: *psql_conf_shared
-      schema: marie_scheduler
-      default_table: event_tracking
-      enabled : True
-
-    # OTEL toast handler for ClickHouse event storage
     otel:
       enabled: True
       endpoint: __OTEL_ENDPOINT__  # or marie-hyperdx:4317 in Docker
       service_name: "marie-ai"
-      queue:
-        maxsize: 4096
-        drop_if_full: false
-      batch:
-        max_export_batch_size: 512
-        schedule_delay_millis: 5000
-
-    # SSE backend for real-time UI via /sse/{api_key}
-    sse:
-      enabled: False
-      broker:
-        replay_size: 200            # per-topic (api_key) replay buffer used for Last-Event-ID
-        subscriber_q_max: 1024      # bound per client; drops oldest on overflow
-        heartbeat_interval_s: 15.0
-      # handler (producer) queue/backoff knobs
-      queue:
-        maxsize: 4096
-        drop_if_full: false
-        enqueue_timeout_s: 0
-      retry:
-        backoff_base_s: 0.1
-        backoff_max_s: 2.0
-        max_attempts: 0            # 0 => infinite
-
-    # Supperceeds the SSE backend for real-time UI
     grpc:
       enabled: true
       broker:

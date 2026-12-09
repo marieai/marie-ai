@@ -6,44 +6,34 @@ description: Real-time event streaming with gRPC bidirectional streaming
 
 # gRPC Event Streaming
 
-Marie-AI provides real-time event streaming via gRPC bidirectional streaming, inspired by Uber's RAMEN architecture. This replaces the previous SSE-based notification system with improved reliability and features.
+Use the bidirectional gRPC stream to receive event-bus deliveries for an authorized tenant, workspace or platform fabric.
 
 ## Features
 
 | Feature | Description |
 |---------|-------------|
-| **At-least-once delivery** | Events are redelivered until acknowledged |
+| **Acknowledgments** | The gateway retries unacknowledged stream messages up to its configured limit |
 | **Server-side filtering** | Filter by topic, event type, source, job ID |
 | **Connection multiplexing** | Multiple subscriptions per connection |
-| **Replay support** | Resume from last sequence number on reconnect |
+| **Replay support** | Read recent events retained in the connected gateway’s in-memory topic buffer |
 | **Backpressure signaling** | Server signals when client should slow down |
 
 ## Architecture
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│ MARIE-AI Gateway                                                │
-│ ├── Toast Registry → dispatches to handlers                     │
-│ ├── GrpcToastHandler → publishes to GrpcEventBroker            │
-│ ├── GrpcEventBroker → manages subscriptions, acks, replay       │
-│ └── EventStreamService → gRPC bidirectional streaming           │
-└──────────────────────┬──────────────────────────────────────────┘
-                       │ gRPC (HTTP/2)
-                       ↓
-┌─────────────────────────────────────────────────────────────────┐
-│ Clients (Node.js API, grpcurl, custom clients)                  │
-└─────────────────────────────────────────────────────────────────┘
-```
+1. The producer records a scoped CloudEvent in the same PostgreSQL transaction as its state change.
+2. A matching event-bus rule creates a durable delivery for the configured `grpc_stream` binding. A worker on the binding's fabric claims it and signals listening gateways through PostgreSQL.
+3. Each gateway loads the stored delivery and checks the binding and subscriber's access before forwarding it. Stream acknowledgments track clients independently of the worker's live handoff receipt.
+
+The replay buffer belongs to one gateway process. A gateway restart clears its buffer. The event bus retains delivery history and supports authorized replay.
 
 ## Configuration
 
-Enable gRPC event streaming in your gateway configuration:
+Enable the event bus and the gRPC destination in the gateway configuration.
 
 ```yaml
+event_bus:
+  enabled: true
 toast:
-  native:
-    enabled: true
-
   grpc:
     enabled: true
     broker:
@@ -67,18 +57,22 @@ toast:
 
       # Max redelivery attempts before dropping event
       max_redelivery_attempts: 5
-
-    # Handler queue settings
-    queue:
-      maxsize: 4096
-      drop_if_full: false
-
-    # Retry settings for publishing
-    retry:
-      backoff_base_s: 0.1
-      backoff_max_s: 2.0
-      max_attempts: 0  # 0 = infinite
 ```
+
+For tenant events, an operator provisions a messaging target in the tenant's registry. For example, the following spec binds an alias to the stream on the `east` fabric.
+
+```json
+{"type": "messaging", "transport": "grpc_stream", "fabric_group_id": "east"}
+```
+
+Select this alias as a rule target, for example `{"id":"live","type":"messaging","binding":"tenant-stream"}` for an alias named `tenant-stream`. The default event payload is the CloudEvent's `data`. A rule input mapping can select a different payload. For platform occurrences, the gateway installs the configured platform subscription for its fabric.
+
+| Topic | Required bearer |
+|-------|-----------------|
+| `tenant:<tenant UUID>` | An active Studio credential with `events:read` for the same organization and tenant. A workspace-scoped grant receives events in that workspace. |
+| `platform:<fabric ID>` | An active deployment credential with `runtime-observability` and that fabric in `allowed_fabrics`. |
+
+The `*` topic covers events the bearer can read. Exact topics and wildcard subscriptions use the same ownership checks.
 
 ## Monitoring
 
@@ -107,7 +101,7 @@ Expected response:
 Access broker stats via the gateway's internal API or logging:
 
 ```python
-from marie.messaging import GrpcEventBroker
+from marie.messaging.grpc_event_broker import GrpcEventBroker
 
 # Get stats programmatically
 stats = broker.stats()
@@ -118,7 +112,7 @@ print(stats)
 #   "topics": 10,
 #   "in_flight_events": 42,
 #   "topic_stats": {
-#     "api_key_123": {"head": 1500, "buffered": 200},
+#     "platform:east": {"head": 1500, "buffered": 200},
 #     ...
 #   }
 # }
@@ -185,13 +179,13 @@ grpcurl -plaintext localhost:51001 describe marieai.events.EventStreamService
 
 ### Subscribe to Events
 
-Since `StreamEvents` is bidirectional streaming, use a script or client. For testing replay:
+Set `TENANT_ID` to the tenant UUID and `EVENT_TOKEN` to its event-read credential. Query the gateway’s topic buffer on a local connection.
 
 ```bash
 # Get replay buffer for a topic
 grpcurl -plaintext \
-  -d '{"topic": "api_key_123", "from_sequence_num": 0, "max_events": 10}' \
-  -H "authorization: Bearer mas_your_api_key_here" \
+  -d "{\"topic\":\"tenant:${TENANT_ID}\",\"from_sequence_num\":0,\"max_events\":10}" \
+  -H "authorization: Bearer ${EVENT_TOKEN}" \
   localhost:51001 marieai.events.EventStreamService/GetReplayBuffer
 ```
 
@@ -199,6 +193,8 @@ grpcurl -plaintext \
 
 ```python
 import asyncio
+import os
+
 import grpc
 from marie.proto import event_stream_pb2 as pb2
 from marie.proto import event_stream_pb2_grpc
@@ -208,7 +204,7 @@ async def test_subscription():
         stub = event_stream_pb2_grpc.EventStreamServiceStub(channel)
 
         # Create metadata with auth
-        metadata = [('authorization', 'Bearer mas_your_api_key')]
+        metadata = [('authorization', f"Bearer {os.environ['EVENT_TOKEN']}")]
 
         # Start bidirectional stream
         stream = stub.StreamEvents(metadata=metadata)
@@ -217,7 +213,7 @@ async def test_subscription():
         await stream.write(pb2.ClientMessage(
             subscribe=pb2.SubscribeRequest(
                 subscription_id='test-sub-1',
-                topics=['*'],  # All topics
+                topics=[f"tenant:{os.environ['TENANT_ID']}"],
             )
         ))
 
@@ -250,28 +246,19 @@ asyncio.run(test_subscription())
 **Checks:**
 1. Verify service is registered: `grpcurl -plaintext localhost:51001 list`
 2. Check health: `grpcurl -plaintext localhost:51001 grpc.health.v1.Health/Check`
-3. Verify `grpc.enabled: true` in toast config
+3. Verify `event_bus.enabled` and `toast.grpc.enabled` in the gateway config
 4. Check gateway logs for registration message
 
 ### Authentication Failures
 
-**Symptom:** `UNAUTHENTICATED` error
+Supply `authorization: Bearer <token>` in gRPC metadata. For a tenant stream, check the current Studio event-read grant and its workspace scope. For a platform stream, check the deployment credential's fabric and runtime observability scope.
 
-**Checks:**
-1. Verify API key format: must be 58 chars, start with `mau_` or `mas_`
-2. Check metadata key is `authorization` (lowercase)
-3. Verify Bearer format: `Bearer <token>` (with space)
-4. Check API key is enabled in APIKeyManager
+### Events missing from a subscription
 
-### Events Not Delivered
-
-**Symptom:** Events published but client doesn't receive them
-
-**Checks:**
-1. Verify subscription topics match event `api_key`
-2. Check event name filters if specified
-3. Look for "Queue full" warnings in logs
-4. Verify client is reading from stream (not blocked)
+1. Confirm the occurrence matched an enabled rule with a `grpc_stream` target in its scope.
+2. Inspect the delivery status and fabric. A successful handoff records the worker's PostgreSQL notification. An active gateway connection is required for a client to receive a live event.
+3. Check the requested topic, event names and filters against the occurrence.
+4. Check the client's acknowledgments, gateway replay window and backpressure signals.
 
 ### High Redelivery Rate
 
@@ -339,15 +326,4 @@ asyncio.run(test_subscription())
 
 ## Migration from SSE
 
-If migrating from the SSE-based system:
-
-1. **Config change:** Replace `sse` section with `grpc` in toast config
-2. **Client update:** Switch from HTTP SSE to gRPC client
-3. **URL change:** Same port, but use gRPC protocol instead of HTTP
-4. **Auth:** Same API keys work, just pass in gRPC metadata
-
-### Breaking Changes
-
-- SSE endpoints `/sse/all` and `/sse/{api_key}` are removed
-- Event format now includes `ack_id` and `sequence_num`
-- Clients must acknowledge events for at-least-once delivery
+Enable the gRPC transport and select a scoped rule binding. Connect a bidirectional gRPC client with an authorized bearer and subscribe to the tenant or platform topic. Acknowledge each live event using its `ack_id` and use `sequence_num` to resume within the gateway’s replay window.

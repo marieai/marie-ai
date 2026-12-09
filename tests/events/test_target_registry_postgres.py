@@ -157,3 +157,105 @@ async def test_tenant_managed_https_key_rotation_is_private_and_live(
             **scope,
         )
     assert send.await_count == 2
+
+
+async def test_messaging_worker_requires_pinned_operator_binding(registry, tmp_path):
+    from marie.messaging.native_handler import NativeToastHandler
+    from marie.messaging.worker_targets import WorkerMessagingTargets
+
+    control, worker, scope = registry
+    path = tmp_path / 'events.jsonl'
+    transport = WorkerMessagingTargets(
+        worker.pool, {'native': NativeToastHandler(str(path))}
+    )
+    worker.fabric = control.fabric = 'east'
+    worker.messaging_targets = control.messaging_targets = transport
+    alias = 'journal-' + uuid4().hex
+    descriptor = await control.provision(
+        alias, {'type': 'messaging', 'transport': 'native'}, **scope
+    )
+    assert descriptor['managed_by'] == 'operator'
+    target = {'id': 'journal', 'type': 'messaging', 'binding': alias}
+    pinned = await control.validate_target(target, **scope)
+    assert pinned['delivery_fabric'] == 'east'
+    delivery = uuid4()
+    event = {'source': '/demo', 'type': 'updated', 'id': 'occurrence'}
+    assert await worker(delivery, pinned, event, [1], **scope) == {
+        'delivery_id': str(delivery),
+        'transport': 'native',
+    }
+    worker.fabric = 'west'
+    with pytest.raises(TargetRejected):
+        await worker(delivery, pinned, event, [1], **scope)
+    worker.fabric = 'east'
+    await control.set_enabled(alias, False, **scope)
+    with pytest.raises(TargetRejected):
+        await worker(delivery, pinned, event, [1], **scope)
+    assert len(path.read_text().splitlines()) == 1
+
+
+async def test_messaging_delivery_claim_respects_target_fabric(registry, tmp_path):
+    from marie.events.publish import emit
+    from marie.events.routing import EventRouter, PlatformSubscriptions
+    from marie.messaging.native_handler import NativeToastHandler
+    from marie.messaging.worker_targets import WorkerMessagingTargets
+
+    east, west, scope = registry
+    path = tmp_path / 'events'
+    east.fabric, west.fabric = 'east', 'west'
+    east.messaging_targets = west.messaging_targets = WorkerMessagingTargets(
+        east.pool, {'native': NativeToastHandler(str(path))}
+    )
+    target = {'id': 'journal', 'type': 'messaging', 'binding': 'native'}
+    rule = {
+        'name': 'platform-audit',
+        'pattern': {'type': ['audit']},
+        'targets': [target],
+    }
+    east_router, west_router = EventRouter(east.pool, east), EventRouter(
+        west.pool, west
+    )
+    await PlatformSubscriptions(east.pool, 'east').put(
+        {'pattern': rule['pattern'], 'targets': [target]}, expected_revision=0
+    )
+    alias = uuid4().hex
+    await east.provision(
+        alias,
+        {'type': 'messaging', 'transport': 'native', 'fabric_group_id': 'east'},
+        **scope,
+    )
+    tenant_target = {**target, 'binding': alias}
+    with pytest.raises(TargetRejected):
+        await west.validate_target(tenant_target, **scope)
+    await east_router.save_rule(
+        scope['organization_id'],
+        scope['tenant_id'],
+        {**rule, 'targets': [tenant_target]},
+    )
+    occurrence = dict(
+        source='/example', type='audit', id='example', data={'status': 'ok'}
+    )
+    async with east.pool.acquire() as conn:
+        await emit(
+            conn, scope='PLATFORM', extensions={'fabricgroupid': 'east'}, **occurrence
+        )
+        await emit(conn, **scope, **occurrence)
+    while await east_router.match_pending():
+        pass
+    assert await west_router.claim() is None
+    received = set()
+    for _ in range(2):
+        row = await east_router.claim()
+        assert row['target']['delivery_fabric'] == 'east'
+        received.add(row['scope'])
+        await east_router.deliver(row)
+        assert (
+            await east.pool.fetchval(
+                'SELECT status FROM marie_scheduler.event_delivery WHERE id=$1',
+                row['id'],
+            )
+            == 'succeeded'
+        )
+    assert (
+        received == {'PLATFORM', 'TENANT'} and len(path.read_text().splitlines()) == 2
+    )

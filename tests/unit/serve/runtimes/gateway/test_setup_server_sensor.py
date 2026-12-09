@@ -17,7 +17,6 @@ from marie.serve.runtimes.servers.marie_gateway import MarieServerGateway
 def _patch_setup_server_collaborators(monkeypatch, sensor_calls):
     """Stub out everything setup_server() touches besides the sensor wiring."""
 
-    monkeypatch.setattr(marie_gateway_module, "setup_toast_events", lambda cfg: None)
     monkeypatch.setattr(marie_gateway_module, "setup_storage", lambda cfg: None)
     monkeypatch.setattr(marie_gateway_module, "setup_auth", lambda cfg: None)
     monkeypatch.setattr(
@@ -47,6 +46,8 @@ def _patch_setup_server_collaborators(monkeypatch, sensor_calls):
 def _gateway_for_setup_server(args):
     gateway = object.__new__(MarieServerGateway)
     gateway.logger = logging.getLogger("test-setup-server")
+    gateway.event_router = None
+    gateway.grpc_broker = None
     gateway.servers = []
     gateway.args = args
     return gateway

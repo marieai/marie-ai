@@ -44,10 +44,6 @@ toast:
   rabbitmq:
     <<: *rabbitmq_conf_shared
     enabled : False
-  psql:
-    <<: *psql_conf_shared
-    default_table: event_tracking
-    enabled : False
 
 
 # Document Storage

@@ -1,8 +1,6 @@
 import asyncio
 import os
-import sys
-import time
-import traceback
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, AsyncIterator, Optional
 
 from docarray import DocList
@@ -10,17 +8,22 @@ from fastapi import HTTPException, Request
 
 from marie._core.utils import run_background_task
 from marie.api import (
-    extract_payload_to_uri,
     parse_payload_to_docs,
     value_from_payload_or_args,
 )
 from marie.api.docs import AssetKeyDoc
+from marie.auth.api_key_manager import APIKeyManager
 from marie.job.job_manager import generate_job_id
 from marie.logging_core.mdc import MDC
 from marie.logging_core.predefined import default_logger as logger
-from marie.messaging import mark_as_complete, mark_as_failed, mark_as_started
-from marie.messaging.publisher import mark_as_scheduled
+from marie.messaging.publisher import (
+    DISABLED_JOB_EVENTS,
+    UNBOUND_JOB_EVENTS,
+    JobEventScope,
+    publish_job_event,
+)
 from marie.runtime import Client, Flow
+from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 from marie.types_core.request.data import DataRequest
 from marie.utils.types import strtobool
 
@@ -68,6 +71,27 @@ def extend_rest_interface(flow: Flow, prefetch: int, app: "FastAPI") -> "FastAPI
     from .executors.extract.mserve_torch import extend_rest_interface_extract
     from .executors.ner.mserve_torch import extend_rest_interface_ner
     from .executors.overlay.mserve_torch import extend_rest_interface_overlay
+
+    scheduler_config = flow._gateway_kwargs.get('job_scheduler_kwargs')
+    app.state.job_events_enabled = (flow._gateway_kwargs.get('event_bus') or {}).get(
+        'enabled', True
+    )
+    if scheduler_config and app.state.job_events_enabled:
+        pool = AsyncPostgresConnectionPool()
+
+        previous_lifespan = app.router.lifespan_context
+
+        @asynccontextmanager
+        async def lifespan(application):
+            async with previous_lifespan(application) as state:
+                await pool.initialize(scheduler_config, autocommit=True)
+                try:
+                    yield state
+                finally:
+                    await pool.close()
+
+        app.router.lifespan_context = lifespan
+        app.state.job_event_pool = pool
 
     client = Client(
         host="0.0.0.0",
@@ -136,13 +160,13 @@ def parse_response_to_payload(
 
 
 async def handle_request(
-    api_key: str,
+    api_key: str | None,
     api_tag: str,
     request: Request,
     client: Client,
     handler: callable,
     endpoint: str,
-    queue: asyncio.Queue,
+    queue: asyncio.Queue | None = None,
     validate_payload_callback: Optional[callable] = None,
 ):
     """
@@ -165,8 +189,6 @@ async def handle_request(
         MDC.put("request_id", job_id)
         payload = await request.json()
 
-        print("Payload:")
-        print(payload)
         if validate_payload_callback:
             status, msg = validate_payload_callback(payload)
             if not status:
@@ -177,8 +199,22 @@ async def handle_request(
 
         use_queue = False
 
+        enabled = getattr(request.app.state, 'job_events_enabled', True)
+        scope = APIKeyManager.job_event_scope(api_key) if enabled else None
+        event_pool = getattr(request.app.state, 'job_event_pool', None)
+        if scope is None:
+            logger.info(
+                "Job %s notifications %s",
+                job_id,
+                UNBOUND_JOB_EVENTS if enabled else DISABLED_JOB_EVENTS,
+            )
+        if scope is not None and event_pool is None:
+            raise HTTPException(
+                503, 'Tenant notifications require a scheduler database'
+            )
         coroutine = process_request(
-            api_key,
+            scope,
+            event_pool,
             api_tag,
             job_id,
             payload,
@@ -217,7 +253,12 @@ async def handle_request(
                 # schedule the job and return immediately
                 pass
 
-        return {"jobid": job_id, "status": "ok"}
+        result = {"jobid": job_id, "status": "ok"}
+        if scope is None:
+            result["event_notifications"] = (
+                UNBOUND_JOB_EVENTS if enabled else DISABLED_JOB_EVENTS
+            )
+        return result
     except Exception as e:
         # print traceback
         logger.error(f"Error: {e}", exc_info=True)
@@ -272,7 +313,8 @@ async def process_document_request(
 
 
 async def process_request(
-    api_key: str,
+    scope: JobEventScope | None,
+    event_pool: AsyncPostgresConnectionPool | None,
     api_tag: str,
     job_id: str,
     payload: Any,
@@ -280,86 +322,30 @@ async def process_request(
     client: Client,
     endpoint: str,
 ):
-    """
-    When request is processed, it will be marked as  `STARTED` and then `COMPLETED` or `FAILED`.
-    If there is an error, it will be marked as `FAILED` with the error message supplied from the caller.
-
-    Job Lifecycle:
-        SCHEDULED -> STARTED -> COMPLETED
-        SCHEDULED -> STARTED -> FAILED
-
-    :param api_key: API Key
-    :param api_tag: API Tag (e.g. extract, ner, overlay)
-    :param job_id:  Job ID
-    :param payload:  Payload
-    :param handler:  Handler function
-    :return:
-    """
-
-    status = "OK"
-    job_tag = ""
+    """Process a direct document request and publish its scoped lifecycle."""
     silence_exceptions = strtobool(os.environ.get("MARIE_SILENCE_EXCEPTIONS", False))
 
     try:
         logger.info(f"Starting request: {job_id}")
         parameters, asset_doc = await parse_payload_to_docs(payload)
-        job_tag = parameters["ref_type"] if "ref_type" in parameters else ""
         parameters["job_id"] = job_id
         # payload data attribute should be stripped at this time
         parameters["payload"] = payload  # THIS IS TEMPORARY HERE
         input_docs = DocList[AssetKeyDoc]([asset_doc])
 
-        # Currently we are scheduling the job before we start processing the request to avoid out of order jobs
-        # When we start processing the request, we will mark the job as `STARTED` in the worker node
-        await mark_as_scheduled(
-            api_key, job_id, api_tag, job_tag, status, int(time.time()), payload
-        )
-
-        await mark_as_started(
-            api_key, job_id, api_tag, job_tag, status, int(time.time()), payload
-        )
-
+        if scope is not None:
+            async with event_pool.acquire() as conn, conn.transaction():
+                await publish_job_event(conn, scope, job_id, api_tag, 'scheduled')
+                await publish_job_event(conn, scope, job_id, api_tag, 'started')
         results = await handler(client, input_docs, parameters, endpoint)
-
-        # client: Client, input_docs, parameters: dict, endpoint: str
-        await mark_as_complete(
-            api_key, job_id, api_tag, job_tag, status, int(time.time()), results
-        )
-
-        return results
-    except BaseException as e:
-        try:
-            logger.error(f"processing error : {e}", exc_info=True)
-            status = "FAILED"
-
-            # get the traceback and clear the frames to avoid memory leak
-            _, val, tb = sys.exc_info()
-            traceback.clear_frames(tb)
-
-            filename = tb.tb_frame.f_code.co_filename
-            name = tb.tb_frame.f_code.co_name
-            line_no = tb.tb_lineno
-
-            # print traceback
-            logger.error(f"Error: {e}", exc_info=True)
-            code = 500
-            detail = "Internal Server Error"
-
-            if not silence_exceptions:
-                detail = e.__str__()
-
-            exc = {
-                "type": type(e).__name__,
-                "message": detail,
-                "filename": filename.split("/")[-1],
-                "name": name,
-                "line_no": line_no,
-            }
-            await mark_as_failed(
-                api_key, job_id, api_tag, job_tag, status, int(time.time()), exc
-            )
-
-            return {"status": "error", "error": {"code": code, "message": detail}}
-        except Exception as e:
-            logger.error(f"Failure handling exception: {e}", exc_info=True)
-            raise e
+    except Exception as error:
+        logger.exception("Document request failed for %s", job_id)
+        if scope is not None:
+            async with event_pool.acquire() as conn:
+                await publish_job_event(conn, scope, job_id, api_tag, 'failed')
+        detail = 'Internal Server Error' if silence_exceptions else str(error)
+        return {"status": "error", "error": {"code": 500, "message": detail}}
+    if scope is not None:
+        async with event_pool.acquire() as conn:
+            await publish_job_event(conn, scope, job_id, api_tag, 'completed')
+    return results

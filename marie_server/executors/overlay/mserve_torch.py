@@ -6,7 +6,6 @@ from marie.logging_core.predefined import default_logger
 from marie.runtime import Client
 from marie_server.rest_extension import (
     handle_request,
-    parse_payload_to_docs,
     parse_response_to_payload,
 )
 
@@ -24,10 +23,10 @@ def extend_rest_interface_overlay(app: FastAPI, client: Client) -> None:
     :return:
     """
 
-    async def __process(client: Client, input_docs, parameters):
+    async def __process(client: Client, input_docs, parameters, endpoint):
         payload = {}
         async for resp in client.post(
-            "/overlay/segment",
+            endpoint,
             input_docs,
             request_size=-1,
             parameters=parameters,
@@ -49,7 +48,9 @@ def extend_rest_interface_overlay(app: FastAPI, client: Client) -> None:
             raise HTTPException(status_code=503, detail="Flow is not yet ready")
         overlay_flow_is_ready = True
 
-        return await handle_request("overlay", request, client, __process)
+        return await handle_request(
+            None, "overlay", request, client, __process, "/overlay/segment"
+        )
 
     @app.get("/api/overlay/status", tags=["overlay", "rest-api"])
     async def overlay_status():

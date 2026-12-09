@@ -152,7 +152,8 @@ def test_llm_dispatch_runtime_event_uses_control_plane_event_shape():
     assert event.event == "engine.event"
     assert event.source == LLM_DISPATCH_RUNTIME_SOURCE
     assert event.source == "gateway://control-plane"
-    assert event.api_key == "system:gateway"
+    assert event.api_key == "platform:default"
+    assert event.scope == "PLATFORM"
     assert event.jobid == "gateway"
     assert event.jobtag == LLM_DISPATCH_RUNTIME_MARKER
     assert event.status == "INFO"
@@ -202,7 +203,6 @@ async def test_llm_dispatch_runtime_event_joins_database_drain_references(
         published.append(args)
 
     monkeypatch.setattr(module, 'read_operator_runtime_snapshot', read_observation)
-    monkeypatch.setattr(module.Toast, 'notify', notify)
     repository = object()
     gateway = SimpleNamespace(
         llm_dispatch_runtime=SimpleNamespace(
@@ -212,6 +212,8 @@ async def test_llm_dispatch_runtime_event_joins_database_drain_references(
             ),
             _scheduler_config_source=SimpleNamespace(repository=repository),
         ),
+        grpc_broker=SimpleNamespace(publish_event_message=notify),
+        _runtime_snapshot_unavailable=False,
         _last_llm_dispatch_event_fingerprint=None,
         _last_llm_dispatch_event_monotonic=0.0,
     )
@@ -226,11 +228,39 @@ async def test_llm_dispatch_runtime_event_joins_database_drain_references(
         }
     ]
     assert len(published) == 1
-    assert published[0][1].payload['result']['pools'][0]['drain_references'] == {
+    assert published[0][0].payload['result']['pools'][0]['drain_references'] == {
         'postgres': 2,
         'valkey': 1,
         'total': 3,
     }
+
+
+@pytest.mark.asyncio
+async def test_runtime_durability_tracks_availability_transitions(monkeypatch):
+    from marie.serve.runtimes.servers import marie_gateway as module
+
+    read = mock.AsyncMock(
+        side_effect=[module.SnapshotUnavailable(), module.SnapshotUnavailable(), {}, {}]
+    )
+    monkeypatch.setattr(module, 'read_operator_runtime_snapshot', read)
+    publisher = mock.AsyncMock(return_value=True)
+    gateway = SimpleNamespace(
+        llm_dispatch_runtime=SimpleNamespace(
+            config=SimpleNamespace(fabric_group_id='east')
+        ),
+        grpc_broker=None,
+        _runtime_snapshot_unavailable=False,
+        _publish_platform_event=publisher,
+    )
+    for _ in range(2):
+        with pytest.raises(module.SnapshotUnavailable):
+            await MarieServerGateway._publish_llm_dispatch_runtime_event(gateway)
+    for _ in range(2):
+        await MarieServerGateway._publish_llm_dispatch_runtime_event(gateway)
+    assert [call.args[0] for call in publisher.await_args_list] == [
+        'llm.dispatch.runtime.snapshot.unavailable',
+        'llm.dispatch.runtime.snapshot.restored',
+    ]
 
 
 def test_llm_dispatch_runtime_event_publish_policy_repeats_idle_snapshots():
@@ -448,6 +478,7 @@ async def test_gateway_run_server_tracks_control_plane_tasks():
 
     gateway = object.__new__(MarieServerGateway)
     gateway.servers = [_Server()]
+    gateway.event_router = None
     gateway.grpc_broker = None
     gateway._background_services_shutdown = False
     gateway._control_plane_tasks = set()

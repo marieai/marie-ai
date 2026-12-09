@@ -154,6 +154,30 @@ async def test_invoke_redacts_submitted_credentials_without_mutating_request(
 
 
 @pytest.mark.asyncio
+async def test_http_job_uses_authenticated_bearer_for_admission(invoke_app) -> None:
+    app, gateway, _ = invoke_app
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url='http://test'
+    ) as client:
+        response = await client.post(
+            '/api/v1/invoke',
+            json={
+                'parameters': {
+                    'invoke_action': {
+                        'command': 'job',
+                        'action': 'submit',
+                        'api_key': 'caller-key',
+                    }
+                }
+            },
+            headers={'Authorization': 'Bearer test-auth'},
+        )
+    assert response.status_code == 200
+    action = gateway.decode_request.await_args.args[0].parameters['invoke_action']
+    assert action['api_key'] == 'test-auth'
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ('body', 'token', 'status'),
     [(b'not-json', 'test-auth', 400), (b'{"parameters": {}}', 'invalid', 401)],

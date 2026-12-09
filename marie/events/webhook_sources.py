@@ -12,7 +12,13 @@ from uuid import UUID, uuid4
 from psycopg.errors import InsufficientPrivilege
 from psycopg.types.json import Jsonb
 
-from marie.events.envelope import Entry, InvalidEvent, decode_entries, valid_uri
+from marie.events.envelope import (
+    Entry,
+    InvalidEvent,
+    decode_entries,
+    is_job_event_source,
+    valid_uri,
+)
 from marie.events.json_codec import dumps, loads
 from marie.events.pattern import transform_input, validate_mapping
 from marie.events.signing_keys import seal, unseal
@@ -49,9 +55,11 @@ class WebhookSource:
         )
         if not all(k.int for k in owner) or (workspace and not workspace.int):
             raise ValueError('A webhook source requires a non-nil owner')
-        if not valid_uri(
-            source.source, absolute=True
-        ) or source.source.lower().startswith('urn:marie:review:'):
+        if (
+            not valid_uri(source.source, absolute=True)
+            or source.source.lower().startswith('urn:marie:review:')
+            or is_job_event_source(source.source)
+        ):
             raise ValueError('Expected a registered webhook source URI')
         if not isinstance(source.signature_header, str) or not re.fullmatch(
             r'[a-zA-Z0-9-]{1,128}', source.signature_header
@@ -166,7 +174,9 @@ async def provision_source(
         source = config.pop('source', None)
         if not isinstance(source, str) or not valid_uri(source):
             raise ValueError('Expected a source URI-reference')
-        if source.lower().startswith(('urn:marie:review:', 'urn:marie:webhook:')):
+        if source.lower().startswith(
+            ('urn:marie:review:', 'urn:marie:webhook:')
+        ) or is_job_event_source(source):
             raise PermissionError('Event source namespace is reserved')
     if not isinstance(config.get('type'), str) or not config['type']:
         raise ValueError('Event source requires a CloudEvent type')

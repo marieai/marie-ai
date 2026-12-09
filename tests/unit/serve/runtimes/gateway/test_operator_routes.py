@@ -944,6 +944,7 @@ async def test_mounted_gateway_operator_auth_envelope_and_challenge(monkeypatch)
     )
     gateway = SimpleNamespace(
         args={},
+        event_router=None,
         llm_dispatch_runtime=SimpleNamespace(
             config=SimpleNamespace(fabric_group_id='a')
         ),

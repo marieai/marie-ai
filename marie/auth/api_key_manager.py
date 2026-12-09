@@ -1,9 +1,15 @@
+from __future__ import annotations
+
 import re
 import secrets
-from typing import Any, Dict, Optional
-from uuid import UUID
+from dataclasses import asdict
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from marie.logging_core.predefined import default_logger as logger
+
+if TYPE_CHECKING:
+    from marie.messaging.publisher import JobEventScope
+
 
 EVENT_MANAGEMENT_SCOPE = 'event-management'
 
@@ -122,20 +128,18 @@ class APIKeyManager:
             )
         ):
             raise ValueError('Event management requires a deployment service key')
-        review_scope = None
+        from marie.messaging.publisher import JobEventScope
+
+        job_scope = None
         if key_conf.get('organization_id') and key_conf.get('tenant_id'):
-            review_scope = {
-                field: str(UUID(str(key_conf[field])))
-                for field in ('organization_id', 'tenant_id', 'workspace_id')
-                if key_conf.get(field)
-            }
+            job_scope = JobEventScope.from_binding(key_conf)
         cls._keys[key_conf["api_key"]] = {
+            "job_event_scope": job_scope,
             "name": key_conf["name"],
             "api_key": key_conf["api_key"],
             "enabled": enabled,
             "scopes": tuple(scopes),
             "allowed_fabrics": tuple(fabrics),
-            "hitl_scope": review_scope,
         }
 
     @classmethod
@@ -168,10 +172,18 @@ class APIKeyManager:
         )
 
     @classmethod
-    def hitl_scope(cls, key: str) -> dict[str, str] | None:
-        if cls.is_valid(key):
-            return cls._keys[key].get('hitl_scope')
+    def job_event_scope(cls, key: str | None) -> JobEventScope | None:
+        """Return lifecycle ownership from the deployment's active key binding."""
+        if key and cls.is_valid(key):
+            return cls._keys.get(key, {}).get('job_event_scope')
         return None
+
+    @classmethod
+    def hitl_scope(cls, key: str) -> dict[str, str] | None:
+        scope = cls.job_event_scope(key)
+        if scope is None:
+            return None
+        return {k: str(v) for k, v in asdict(scope).items() if v is not None}
 
     @classmethod
     def key_name(cls, key: str) -> str | None:

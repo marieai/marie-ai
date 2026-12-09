@@ -128,6 +128,7 @@ class GrpcEventBroker:
         self._backpressure_threshold_pct = backpressure_threshold_pct
         self._max_redelivery_attempts = max_redelivery_attempts
 
+        self.scope_database = None
         self._topics: Dict[str, TopicState] = defaultdict(
             lambda: TopicState(events=deque(maxlen=self._replay_size))
         )
@@ -195,6 +196,11 @@ class GrpcEventBroker:
             if not conn:
                 raise ValueError(f"Unknown connection: {connection_id}")
 
+            if subscription_id in self._subscription_to_connection:
+                raise ValueError("Subscription ID is already in use")
+            for topic in topics or {"*"}:
+                if not await self._topic_allowed(conn.api_key, topic):
+                    raise ValueError("Subscription scope is unavailable")
             sub = SubscriptionState(
                 subscription_id=subscription_id,
                 connection_id=connection_id,
@@ -254,7 +260,7 @@ class GrpcEventBroker:
             if (
                 stored.sequence_num > from_seq
                 and count < max_events
-                and self._can_deliver(conn, sub, stored.event)
+                and await self._can_deliver(conn, sub, stored.event)
             ):
                 envelope = self._create_envelope(sub, topic, stored)
                 try:
@@ -270,10 +276,17 @@ class GrpcEventBroker:
             f"Replayed {count} events to {sub.subscription_id} for selected topic"
         )
 
-    async def unsubscribe(self, subscription_id: str) -> None:
+    async def unsubscribe(
+        self, subscription_id: str, *, connection_id: str | None = None
+    ) -> None:
         """Remove subscription."""
         async with self._lock:
-            await self._unsubscribe_internal(subscription_id)
+            if (
+                connection_id is None
+                or self._subscription_to_connection.get(subscription_id)
+                == connection_id
+            ):
+                await self._unsubscribe_internal(subscription_id)
 
     async def _unsubscribe_internal(self, subscription_id: str) -> None:
         """Internal unsubscribe (assumes lock held)."""
@@ -314,8 +327,60 @@ class GrpcEventBroker:
         )
         return await self.publish_event_message(msg)
 
+    async def receive_delivery(self, notification: dict) -> None:
+        """Forward a committed stream delivery to authorized connections on this gateway."""
+        from marie.events.json_codec import loads
+
+        delivery_id = uuid.UUID(notification['delivery_id'])
+        row = await self.scope_database.fetchval(
+            """SELECT jsonb_build_object('event',d.event,'input',d.input,
+                       'org',d.organization_id,'tenant',d.tenant_id,'workspace',d.workspace_id,
+                       'time',extract(epoch from d.created_at)::bigint)::text
+                 FROM marie_scheduler.event_delivery d
+                WHERE d.id=$1 AND d.target->>'type'='messaging'
+                  AND ((d.organization_id IS NULL AND d.tenant_id IS NULL
+                        AND d.scope='PLATFORM' AND d.target->>'binding'='grpc_stream')
+                       OR (d.scope='TENANT' AND EXISTS (SELECT FROM marie_runtime.event_target_registration t
+                          WHERE (t.organization_id,t.tenant_id)=(d.organization_id,d.tenant_id)
+                            AND (t.workspace_id IS NULL OR t.workspace_id=d.workspace_id)
+                            AND t.id::text=d.target->>'binding_id' AND t.alias=d.target->>'binding'
+                            AND t.binding_digest=d.target->>'binding_digest' AND t.enabled
+                            AND t.managed_by='operator' AND t.spec->>'type'='messaging'
+                            AND t.spec->>'transport'='grpc_stream')))""",
+            delivery_id,
+        )
+        if row is None:
+            return
+        record = loads(row)
+        event = record['event']
+        scope = 'PLATFORM' if record['org'] is None else 'TENANT'
+        topic = (
+            f"platform:{event.get('fabricgroupid', '')}"
+            if scope == 'PLATFORM'
+            else f"tenant:{record['tenant']}"
+        )
+        msg = EventMessage(
+            id=event['id'],
+            source=event['source'],
+            api_key=topic,
+            event=event['type'],
+            jobid=event.get('subject', ''),
+            jobtag=event['type'],
+            status='INFO',
+            timestamp=int(record['time']),
+            payload=record['input'],
+            scope=scope,
+            organization_id=record['org'],
+            tenant_id=record['tenant'],
+            workspace_id=record['workspace'],
+            fabric_group_id=event.get('fabricgroupid'),
+        )
+        await self.publish_event_message(msg)
+
     async def publish_event_message(self, msg: EventMessage) -> str:
         """Publish EventMessage to all matching subscriptions."""
+        if self.scope_database is not None and msg.scope not in {"PLATFORM", "TENANT"}:
+            raise ValueError("Live events require explicit ownership")
         async with self._lock:
             topic = msg.api_key
             ts = self._topics[topic]
@@ -354,19 +419,62 @@ class GrpcEventBroker:
             api_key, payload.get('fabric_group_id'), payload.get('tenant_id')
         )
 
-    def _can_deliver(
+    async def _topic_allowed(self, token: str | None, topic: str) -> bool:
+        if topic.startswith("platform:"):
+            return APIKeyManager.can_observe_runtime(
+                token, topic.removeprefix("platform:")
+            )
+        if self.scope_database is None:
+            return not topic.startswith("tenant:")
+        if topic == "*":
+            policy = APIKeyManager.get_keys().get(token, {})
+            if any(
+                APIKeyManager.can_observe_runtime(token, f)
+                for f in policy.get("allowed_fabrics", ())
+            ):
+                return True
+        elif not topic.startswith("tenant:"):
+            return False
+        from marie.events.access import resolve_event_grant
+
+        grant = await resolve_event_grant(self.scope_database, token, 'events:read')
+        return bool(grant and (topic == "*" or topic == f"tenant:{grant.tenant_id}"))
+
+    async def _scope_allowed(self, token: str | None, msg: EventMessage) -> bool:
+        if msg.scope == 'PLATFORM':
+            return APIKeyManager.can_observe_runtime(token, msg.fabric_group_id)
+        if msg.scope == 'TENANT':
+            if self.scope_database is None:
+                return False
+            from marie.events.access import resolve_event_grant
+
+            grant = await resolve_event_grant(self.scope_database, token, 'events:read')
+            return bool(
+                grant
+                and str(grant.organization_id) == msg.organization_id
+                and str(grant.tenant_id) == msg.tenant_id
+                and (
+                    grant.workspace_id is None
+                    or str(grant.workspace_id) == msg.workspace_id
+                )
+            )
+        return msg.scope is None and self._runtime_allowed(token, msg)
+
+    async def _can_deliver(
         self, conn: ConnectionState, sub: SubscriptionState, msg: EventMessage
     ) -> bool:
         return (
-            self._runtime_allowed(conn.api_key, msg)
-            and (not sub.events or msg.event in sub.events)
+            (not sub.events or msg.event in sub.events)
             and self._matches_filter(msg, sub.filter_config)
+            and await self._scope_allowed(conn.api_key, msg)
         )
 
-    def can_deliver_envelope(self, connection_id: str, envelope: EventEnvelope) -> bool:
+    async def authorize_stream_write(
+        self, connection_id: str, envelope: EventEnvelope
+    ) -> bool:
         conn = self._connections.get(connection_id)
         sub = conn.subscriptions.get(envelope.subscription_id) if conn else None
-        return bool(conn and sub and self._can_deliver(conn, sub, envelope.event))
+        return bool(conn and sub and await self._can_deliver(conn, sub, envelope.event))
 
     async def _dispatch_event(self, topic: str, seq: int, msg: EventMessage) -> None:
         """Dispatch event to all matching subscriptions."""
@@ -394,7 +502,7 @@ class GrpcEventBroker:
                 logger.debug(f"Subscription {sub_id} not in connection {conn_id}")
                 continue
 
-            if not self._can_deliver(conn, sub, msg):
+            if not await self._can_deliver(conn, sub, msg):
                 continue
 
             # Check event name filter
@@ -502,10 +610,14 @@ class GrpcEventBroker:
     # Acknowledgments
     # ================
 
-    async def acknowledge_individual(self, subscription_id: str, ack_ids: list) -> None:
+    async def acknowledge_individual(
+        self, subscription_id: str, ack_ids: list, *, connection_id: str | None = None
+    ) -> None:
         """Acknowledge specific events by ack_id."""
         async with self._lock:
             conn_id = self._subscription_to_connection.get(subscription_id)
+            if connection_id is not None and conn_id != connection_id:
+                return
             if not conn_id:
                 return
 
@@ -522,11 +634,18 @@ class GrpcEventBroker:
                     sub.pending_ack.pop(ack_id)
 
     async def acknowledge_cumulative(
-        self, subscription_id: str, topic: str, up_to_seq: int
+        self,
+        subscription_id: str,
+        topic: str,
+        up_to_seq: int,
+        *,
+        connection_id: str | None = None,
     ) -> None:
         """Acknowledge all events up to sequence number for topic."""
         async with self._lock:
             conn_id = self._subscription_to_connection.get(subscription_id)
+            if connection_id is not None and conn_id != connection_id:
+                return
             if not conn_id:
                 return
 
@@ -564,6 +683,8 @@ class GrpcEventBroker:
     ) -> tuple:
         """Get events from replay buffer. Returns (events, head, has_more)."""
         async with self._lock:
+            if not await self._topic_allowed(api_key, topic):
+                return [], 0, False
             ts = self._topics.get(topic)
             if not ts:
                 return [], 0, False
@@ -573,7 +694,7 @@ class GrpcEventBroker:
                 if (
                     stored.sequence_num > from_seq
                     and len(events) < max_events
-                    and self._runtime_allowed(api_key, stored.event)
+                    and await self._scope_allowed(api_key, stored.event)
                 ):
                     events.append(stored)
 
@@ -612,7 +733,7 @@ class GrpcEventBroker:
 
                     for sub in conn.subscriptions.values():
                         for ack_id, in_flight in list(sub.pending_ack.items()):
-                            if not self._can_deliver(conn, sub, in_flight.event):
+                            if not await self._can_deliver(conn, sub, in_flight.event):
                                 sub.pending_ack.pop(ack_id)
                                 continue
                             age = now - in_flight.sent_at

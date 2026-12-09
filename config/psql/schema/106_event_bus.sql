@@ -243,6 +243,11 @@ BEGIN
     END IF;
 END $$;
 
+-- Reapplying the bundle must preserve the later scope-aware archive writer.
+DO $install_archive$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid='{schema}.event_log_archive'::regclass
+                   AND attname='scope' AND NOT attisdropped) THEN
 CREATE OR REPLACE FUNCTION {schema}.event_bus_archive(
     cutoff timestamptz DEFAULT now()-interval '7 days', batch_size integer DEFAULT 200
 ) RETURNS integer LANGUAGE plpgsql AS $$
@@ -275,6 +280,8 @@ BEGIN
     GET DIAGNOSTICS moved = ROW_COUNT;
     RETURN moved;
 END $$;
+    END IF;
+END $install_archive$;
 
 CREATE OR REPLACE FUNCTION {schema}.cleanup_old_events(retention_days integer DEFAULT 14)
 RETURNS integer LANGUAGE plpgsql AS $$

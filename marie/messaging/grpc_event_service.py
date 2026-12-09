@@ -115,7 +115,9 @@ class EventStreamServicer(event_stream_pb2_grpc.EventStreamServiceServicer):
                         elif msg_type == "error":
                             yield data
                     elif isinstance(item, EventEnvelope):
-                        if self.broker.can_deliver_envelope(connection_id, item):
+                        if await self.broker.authorize_stream_write(
+                            connection_id, item
+                        ):
                             yield self._build_event_message(item)
 
                 except asyncio.TimeoutError:
@@ -155,9 +157,11 @@ class EventStreamServicer(event_stream_pb2_grpc.EventStreamServiceServicer):
                         connection_id, client_msg.subscribe, event_queue
                     )
                 elif msg_type == "unsubscribe":
-                    await self._handle_unsubscribe(client_msg.unsubscribe, event_queue)
+                    await self._handle_unsubscribe(
+                        connection_id, client_msg.unsubscribe, event_queue
+                    )
                 elif msg_type == "ack":
-                    await self._handle_ack(client_msg.ack)
+                    await self._handle_ack(connection_id, client_msg.ack)
                 elif msg_type == "heartbeat":
                     await self.broker.update_heartbeat(connection_id)
                 elif msg_type == "filter_update":
@@ -239,11 +243,12 @@ class EventStreamServicer(event_stream_pb2_grpc.EventStreamServiceServicer):
 
     async def _handle_unsubscribe(
         self,
+        connection_id: str,
         req: pb2.UnsubscribeRequest,
         event_queue: asyncio.Queue,
     ) -> None:
         """Process unsubscribe request."""
-        await self.broker.unsubscribe(req.subscription_id)
+        await self.broker.unsubscribe(req.subscription_id, connection_id=connection_id)
 
         # Send confirmation
         confirm = pb2.ServerMessage(
@@ -258,7 +263,7 @@ class EventStreamServicer(event_stream_pb2_grpc.EventStreamServiceServicer):
 
         logger.info(f"Subscription removed: {req.subscription_id}")
 
-    async def _handle_ack(self, req: pb2.AckMessage) -> None:
+    async def _handle_ack(self, connection_id: str, req: pb2.AckMessage) -> None:
         """Process acknowledgment."""
         ack_type = req.WhichOneof("ack_mode")
 
@@ -266,12 +271,14 @@ class EventStreamServicer(event_stream_pb2_grpc.EventStreamServiceServicer):
             await self.broker.acknowledge_individual(
                 req.subscription_id,
                 list(req.individual.ack_ids),
+                connection_id=connection_id,
             )
         elif ack_type == "cumulative":
             await self.broker.acknowledge_cumulative(
                 req.subscription_id,
                 req.cumulative.topic,
                 req.cumulative.up_to_sequence_num,
+                connection_id=connection_id,
             )
 
     async def _handle_filter_update(self, req: pb2.FilterUpdate) -> None:
@@ -306,7 +313,6 @@ class EventStreamServicer(event_stream_pb2_grpc.EventStreamServiceServicer):
 
     def _build_event_message(self, envelope: EventEnvelope) -> pb2.ServerMessage:
         """Convert internal envelope to protobuf message."""
-        import json
 
         def make_json_safe(obj):
             """Recursively convert objects to JSON-safe types."""
@@ -321,32 +327,11 @@ class EventStreamServicer(event_stream_pb2_grpc.EventStreamServiceServicer):
             # For any other type, convert to string
             return str(obj)
 
-        # Convert payload to Struct
         payload_struct = struct_pb2.Struct()
-        if envelope.event.payload:
-            try:
-                if isinstance(envelope.event.payload, dict):
-                    # Convert to JSON-safe format first
-                    safe_payload = make_json_safe(envelope.event.payload)
-                    payload_struct.update(safe_payload)
-                elif isinstance(envelope.event.payload, str):
-                    # Try to parse as JSON if it's a string
-                    try:
-                        data = json.loads(envelope.event.payload)
-                        if isinstance(data, dict):
-                            safe_data = make_json_safe(data)
-                            payload_struct.update(safe_data)
-                    except (json.JSONDecodeError, TypeError):
-                        # Store as a single "value" field
-                        payload_struct.update({"value": envelope.event.payload})
-                else:
-                    # For other types, try to convert to dict
-                    payload_struct.update({"value": str(envelope.event.payload)})
-            except Exception as e:
-                logger.warning(
-                    f"Failed to convert payload to Struct: {e}, using string fallback"
-                )
-                payload_struct.update({"raw": str(envelope.event.payload)})
+        payload = make_json_safe(envelope.event.payload)
+        payload_struct.update(
+            payload if isinstance(payload, dict) else {"value": payload}
+        )
 
         # Build timestamp
         ts = Timestamp()
@@ -360,7 +345,9 @@ class EventStreamServicer(event_stream_pb2_grpc.EventStreamServiceServicer):
                 event=pb2.EventData(
                     id=envelope.event.id,
                     source=envelope.event.source,
-                    api_key="",
+                    api_key=envelope.topic
+                    if envelope.event.scope in {"PLATFORM", "TENANT"}
+                    else "",
                     jobid=envelope.event.jobid,
                     event=envelope.event.event,
                     jobtag=envelope.event.jobtag,
