@@ -220,7 +220,6 @@ async def test_organization_fanout_and_redelivery_poll_without_grant_queries():
         organization_id=org,
         scopes=['events:read'],
         sources=[],
-        source_subtrees=[],
     )
 
     class GrantDatabase:

@@ -6,7 +6,6 @@ import psycopg
 import pytest
 
 from marie.events.access import (
-    grant_parameters,
     resolve_event_actor,
     resolve_event_grant,
 )
@@ -105,7 +104,7 @@ async def test_active_key_user_and_organization_membership(access_db):
     assert await resolve_event_grant(pool, token) is None
 
 
-async def test_concurrent_grants_and_subtree_delegation_are_organization_local(
+async def test_concurrent_exact_grants_are_organization_local(
     access_db,
 ):
     pool, dsn, org = access_db
@@ -120,18 +119,12 @@ async def test_concurrent_grants_and_subtree_delegation_are_organization_local(
         other_token, other_key, _ = seed_runtime_key(c, other_org)
 
     exact = key_source + '/exact'
-    subtree = key_source + '/native'
+    other_exact = exact + '/other'
     with psycopg.connect(dsn) as first, psycopg.connect(dsn) as second:
-        # Keep the first policy uncommitted while the other account writes its own.
+        # Keep the first policy uncommitted while the other organization writes its own.
         with first.transaction():
             set_grant(
-                first,
-                uuid4(),
-                key,
-                org,
-                scopes=['events:publish'],
-                sources=[exact],
-                source_subtrees=[subtree],
+                first, uuid4(), key, org, scopes=['events:publish'], sources=[exact]
             )
             second.execute("SET LOCAL lock_timeout='2s'")
             set_grant(
@@ -140,8 +133,7 @@ async def test_concurrent_grants_and_subtree_delegation_are_organization_local(
                 other_key,
                 other_org,
                 scopes=['events:publish'],
-                sources=[exact, subtree + '/other'],
-                source_subtrees=[subtree + '/nested'],
+                sources=[exact, other_exact],
             )
             second.commit()
         assert set(
@@ -153,38 +145,12 @@ async def test_concurrent_grants_and_subtree_delegation_are_organization_local(
 
     grant = await resolve_event_grant(pool, token, 'events:publish')
     other = await resolve_event_grant(pool, other_token, 'events:publish')
-    assert grant.allows(subtree + '/sub') and grant.allows(exact)
-    assert not grant.allows(subtree + '-sibling/sub')
-    assert not grant.allows(exact + '/sub')
-    assert not grant.allows(subtree + '/%2e%2e/admin')
-    assert other.allows(exact) and other.allows(subtree + '/nested/sub')
-    assert not other.allows(subtree + '/sub')
-
-    with psycopg.connect(dsn) as c:
-        _, app_key, _ = seed_runtime_key(c, other_org)
-        put = 'SELECT marie_runtime.put_event_access_grant(%s,%s,%s,%s,%s)'
-        for uri in (subtree + '/sub', subtree + '/nested-sibling/sub'):
-            with (
-                pytest.raises(psycopg.Error, match='requires platform authorization'),
-                c.transaction(),
-            ):
-                c.execute(
-                    put,
-                    grant_parameters(
-                        other_org, app_key, None, ['events:publish'], [uri], []
-                    ),
-                )
-        c.execute(
-            put,
-            grant_parameters(
-                other_org,
-                app_key,
-                None,
-                ['events:publish'],
-                [subtree + '/nested/sub'],
-                [],
-            ),
-        )
+    assert grant.sources == {exact} and other.sources == {exact, other_exact}
+    assert grant.allows(exact) and other.allows(other_exact)
+    assert not grant.allows(other_exact)
+    for value in (exact + '/new', exact.upper(), exact + '/', exact + '-sibling'):
+        assert not grant.allows(value)
+        assert not other.allows(value)
 
 
 async def test_studio_roles_do_not_self_delegate_and_key_owner_is_enforced(
@@ -226,7 +192,7 @@ async def test_resolver_works_with_read_only_credentials(access_db):
             'SELECT(id,is_active) ON marie_runtime."user"',
             'SELECT(id,key_hash,enabled,key_type,user_id,organization_id) ON marie_runtime.api_key',
             'SELECT(user_id,organization_id,status) ON marie_runtime.organization_membership',
-            'SELECT ON marie_runtime.event_access_grant,marie_runtime.event_access_source,marie_runtime.event_credential_binding',
+            'SELECT ON marie_runtime.event_access_grant,marie_runtime.event_credential_binding',
         ):
             c.execute(sql.SQL('GRANT ' + privileges + ' TO {}').format(role))
         c.execute(sql.SQL('SET LOCAL ROLE {}').format(role))
@@ -238,8 +204,6 @@ async def test_resolver_works_with_read_only_credentials(access_db):
 
 
 async def test_database_grant_refuses_scheduler_org_source(access_db):
-    from psycopg.types.json import Jsonb
-
     _, dsn, org = access_db
     with psycopg.connect(dsn) as c:
         _, key, _ = seed_runtime_key(c, org)
@@ -250,14 +214,6 @@ async def test_database_grant_refuses_scheduler_org_source(access_db):
                     org,
                     key,
                     uuid4(),
-                    Jsonb(
-                        [
-                            dict(
-                                source=f'urn:marie:job:{org}',
-                                subtree=False,
-                                origin=None,
-                            )
-                        ]
-                    ),
+                    [f'urn:marie:job:{org}'],
                 ),
             )

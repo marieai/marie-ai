@@ -64,7 +64,7 @@ async def test_publish_route_archive_replay_and_organization_isolation(
         password='',
     )
     monkeypatch.setattr(APIKeyManager, '_keys', {})
-    source = 'https://claims.example/acme'
+    source = 'https://claims.example/acme/dag'
     with psycopg.connect(dsn) as conn:
         key, key_id, actor = seed_runtime_key(conn, org)
         set_grant(
@@ -78,7 +78,7 @@ async def test_publish_route_archive_replay_and_organization_isolation(
                 'events:rules:write',
                 'events:deliveries:write',
             ],
-            source_subtrees=[source],
+            sources=[source],
         )
     pool = AsyncPostgresConnectionPool()
     async with AsyncExitStack() as ends:
@@ -110,7 +110,7 @@ async def test_publish_route_archive_replay_and_organization_isolation(
         rid = rule.json()['id']
         event = dict(
             specversion='1.0',
-            source=source + '/dag',
+            source=source,
             type='ai.marie.ready.v1',
             id='doc.7',
             data={'revision': 7},
@@ -131,6 +131,8 @@ async def test_publish_route_archive_replay_and_organization_isolation(
         assert (
             await pool.fetchval('SELECT count(*) FROM marie_scheduler.event_log') == 0
         )
+        descendant = source + '/new-scanner'
+        assert (await put(dict(event, source=descendant))).status_code == 403
         long_source = source + '/' + 'a' * 2048
         long_id = 'é' * 256 + 'a'
         for oversized in (dict(event, source=long_source), dict(event, id=long_id)):
@@ -141,7 +143,7 @@ async def test_publish_route_archive_replay_and_organization_isolation(
                 event,
                 dict(event, data={'revision': 8}),
                 dict(event, source=long_source),
-                dict(event, source=source + '/invalid-only', id=long_id),
+                dict(event, id=long_id),
                 dict(event, id=None),
             ],
             True,
@@ -158,7 +160,7 @@ async def test_publish_route_archive_replay_and_organization_isolation(
         ]
         assert not await pool.fetchval(
             'SELECT EXISTS (SELECT FROM marie_scheduler.event_bus_source WHERE source=$1)',
-            source + '/invalid-only',
+            descendant,
         )
         assert receipts[0]['event_id'] == receipts[1]['event_id']
         assert (await put(dict(event, data={'revision': 9}))).status_code == 409
@@ -268,7 +270,7 @@ async def test_publish_route_archive_replay_and_organization_isolation(
                         'events:rules:write',
                         'events:deliveries:write',
                     ],
-                    source_subtrees=[source],
+                    sources=[source],
                 )
             await dispatch.provision('audit', {'type': 'log'}, organization_id=other)
             other_rule = await client.post('/api/events/rules', json=rule_body)

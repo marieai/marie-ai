@@ -941,7 +941,7 @@ def test_runtime_wait_sources_cannot_be_granted_or_configured_as_webhooks(prefix
 
     source = prefix + str(uuid4())
     with pytest.raises(ValueError):
-        validate_event_policy({'events:publish'}, {source}, set())
+        validate_event_policy({'events:publish'}, {source})
     grant = EventGrant(
         uuid4(),
         uuid4(),
@@ -949,7 +949,6 @@ def test_runtime_wait_sources_cannot_be_granted_or_configured_as_webhooks(prefix
         uuid4(),
         frozenset({'events:publish'}),
         frozenset({source}),
-        frozenset(),
     )
     assert not grant.allows(source)
     with pytest.raises(ValueError):

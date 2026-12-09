@@ -12,10 +12,7 @@ from marie.events.access import grant_parameters
 _GRANTS = """
     SELECT jsonb_build_object(
         'id',g.id,'scopes',g.scopes,'enabled',g.enabled,'operator_disabled',g.operator_disabled,
-        'sources',COALESCE((SELECT jsonb_agg(s.source ORDER BY s.source)
-            FROM marie_runtime.event_access_source s WHERE s.grant_id=g.id AND NOT s.subtree),'[]'::jsonb),
-        'source_subtrees',COALESCE((SELECT jsonb_agg(s.source ORDER BY s.source)
-            FROM marie_runtime.event_access_source s WHERE s.grant_id=g.id AND s.subtree),'[]'::jsonb),
+        'sources',g.sources,
         'key_ids',COALESCE((SELECT jsonb_agg(k.id ORDER BY k.id)
             FROM marie_runtime.event_credential_binding b JOIN marie_runtime.api_key k ON k.id=b.api_key_id
             WHERE b.grant_id=g.id AND k.organization_id=g.organization_id AND k.user_id=g.user_id),'[]'::jsonb)
@@ -58,7 +55,7 @@ def register_access_routes(routes: APIRouter, delegated_management) -> None:
         org = access.organization_id
         body = await _object(request)
         if (
-            set(body) - {'scopes', 'sources', 'source_subtrees'}
+            set(body) - {'scopes', 'sources'}
             or 'scopes' not in body
             or any(
                 not isinstance(value, list)
@@ -68,7 +65,7 @@ def register_access_routes(routes: APIRouter, delegated_management) -> None:
         ):
             raise HTTPException(
                 400,
-                'Expected scopes and optional sources and source_subtrees as string lists',
+                'Expected scopes and optional sources as string lists',
             )
         parameters = grant_parameters(
             org,
@@ -76,7 +73,6 @@ def register_access_routes(routes: APIRouter, delegated_management) -> None:
             None,
             body['scopes'],
             body.get('sources', []),
-            body.get('source_subtrees', []),
         )
         try:
             async with access.router.pool.acquire() as conn, conn.transaction():

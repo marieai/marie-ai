@@ -46,7 +46,6 @@ def set_grant(
     *,
     scopes: Iterable[str],
     sources: Iterable[str] = (),
-    source_subtrees: Iterable[str] = (),
 ) -> None:
     """Replace an event policy and bind its initial API key in one transaction."""
     parameters = grant_parameters(
@@ -55,7 +54,6 @@ def set_grant(
         principal_id,
         scopes,
         sources,
-        source_subtrees,
     )
     try:
         with conn.transaction():
@@ -100,10 +98,11 @@ def main() -> None:
                 '--scope', dest='scopes', action='append', required=True
             )
             command.add_argument(
-                '--source', dest='sources', action='append', default=[]
-            )
-            command.add_argument(
-                '--source-subtree', dest='source_subtrees', action='append', default=[]
+                '--source',
+                dest='sources',
+                action='append',
+                default=[],
+                help='Exact source URI. Repeat this option for each permitted source.',
             )
     options = vars(parser.parse_args())
     action = options.pop('action')

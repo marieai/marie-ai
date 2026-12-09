@@ -31,6 +31,13 @@ def publish(conn: Connection, event: dict, org: UUID | None = ORG) -> tuple:
     ).fetchone()
 
 
+def reserve_external_sources(conn: Connection, *sources: str) -> None:
+    for source in sources:
+        conn.execute(
+            "SELECT marie_runtime.reserve_event_source(%s,%s,'external')", (ORG, source)
+        )
+
+
 def test_receipt_compares_whole_envelope_and_preserves_accepted_form(
     database: str,
 ) -> None:
@@ -85,6 +92,9 @@ def test_scope_and_rollback(database: str) -> None:
 def test_concurrent_repeats_and_reverse_batches(database: str) -> None:
     left = {**EVENT, 'id': 'concurrent-a', 'source': '/concurrent/a'}
     right = {**EVENT, 'id': 'concurrent-b', 'source': '/concurrent/b'}
+
+    with psycopg.connect(database) as conn:
+        reserve_external_sources(conn, left['source'], right['source'])
 
     def batch(entries: list[dict]) -> dict[str, tuple]:
         with psycopg.connect(database) as conn:
@@ -329,7 +339,7 @@ def test_receipt_identity_byte_limits(database: str) -> None:
                 platform(oversized)
 
 
-def test_external_batch_rejects_disabled_retry_and_rolls_back_new_sources(
+def test_external_batch_rejects_unregistered_sources_and_disabled_retries(
     database: str,
 ) -> None:
     with psycopg.connect(database) as conn:
@@ -346,7 +356,11 @@ def test_external_batch_rejects_disabled_retry_and_rolls_back_new_sources(
             'UPDATE marie_runtime.event_source_registration SET enabled=false WHERE organization_id=%s AND source=%s',
             (ORG, uri),
         )
-        other = {**entry, 'source': '/batch/rollback'}
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+            conn.execute(batch, (ORG, Jsonb([entry])))
+        other = {**entry, 'source': uri + '/unregistered'}
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+            conn.execute(batch, (ORG, Jsonb([other])))
         with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
             conn.execute(batch, (ORG, Jsonb([other, entry])))
         assert conn.execute(
@@ -366,6 +380,7 @@ def test_external_batch_takes_one_admission_and_charges_only_new_receipts(
     first = {**EVENT, 'source': '/batch/admission'}
     second = {**first, 'source': '/batch/second-source'}
     with psycopg.connect(database) as conn, conn.transaction(force_rollback=True):
+        reserve_external_sources(conn, first['source'], second['source'])
         conn.execute("SET LOCAL track_functions='pl'")
         conn.execute(
             """INSERT INTO marie_scheduler.event_bus_quota(organization_id,tokens,refilled_at)
@@ -388,13 +403,10 @@ def test_external_batch_takes_one_admission_and_charges_only_new_receipts(
         ]
         assert rows[0][1:] == rows[1][1:] == rows[2][1:]
         assert conn.execute(quota_updates).fetchone()[0] == before_updates + 1
-        assert (
-            conn.execute(
-                """SELECT calls FROM pg_stat_xact_user_functions
+        assert conn.execute(
+            """SELECT calls FROM pg_stat_xact_user_functions
                WHERE schemaname='marie_scheduler' AND funcname='event_bus_lock_sources'"""
-            ).fetchone()
-            == (1,)
-        )
+        ).fetchone() == (1,)
         assert conn.execute(
             'SELECT tokens FROM marie_scheduler.event_bus_quota WHERE organization_id=%s',
             (ORG,),
@@ -433,6 +445,8 @@ async def test_external_batch_preserves_wire_numbers_and_member_positions(
     from marie.events.publish import publish_external_entries
     from marie.storage.database.postgres_pool import AsyncPostgresConnection
 
+    with psycopg.connect(database) as setup:
+        reserve_external_sources(setup, '/batch/precision')
     raw = b'{"specversion":"1.0","id":"1","type":"test","source":"/batch/precision","data":{"amount":1.0000000000000000001}}'
     entries = decode_entries(
         b'[null,' + raw + b',' + raw.replace(b'001}', b'002}') + b']', batch=True
@@ -474,11 +488,13 @@ def test_external_database_role_can_only_publish_admitted_external_events(
             "SELECT marie_runtime.reserve_event_source(%s,%s,'workflow')",
             (ORG, native['source']),
         )
-        conn.execute(sql.SQL('SET LOCAL ROLE {}').format(role))
         entry = {**EVENT, 'source': '/role/external'}
+        reserve_external_sources(conn, entry['source'])
+        conn.execute(sql.SQL('SET LOCAL ROLE {}').format(role))
         assert conn.execute(batch, (ORG, Jsonb([entry]))).fetchone()[0] == 'accepted'
         for query, parameters in (
             (batch, (None, Jsonb([entry]))),
+            (batch, (ORG, Jsonb([{**entry, 'source': '/role/external/new'}]))),
             (batch, (ORG, Jsonb([native]))),
             (batch, (ORG, Jsonb([{**entry, 'source': f'urn:marie:review:{ORG}'}]))),
             (

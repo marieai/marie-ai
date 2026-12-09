@@ -258,6 +258,9 @@ def test_event_schema_exposes_only_organization_ownership(
             ).fetchall()
             == []
         )
+        assert conn.execute(
+            "SELECT to_regclass('marie_runtime.event_access_source')"
+        ).fetchone() == (None,)
         signatures = conn.execute(
             """SELECT p.proname,oidvectortypes(p.proargtypes)
             FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
@@ -278,6 +281,6 @@ def test_event_schema_exposes_only_organization_ownership(
             ('event_bus_lookup', 'uuid, uuid'),
             ('event_bus_publish', 'uuid, jsonb'),
             ('event_bus_publish_external_batch', 'uuid, jsonb'),
-            ('put_event_access_grant', 'uuid, uuid, uuid, text[], jsonb'),
+            ('put_event_access_grant', 'uuid, uuid, uuid, text[], text[]'),
             ('reserve_event_source', 'uuid, text, text'),
         ]

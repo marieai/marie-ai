@@ -18,8 +18,7 @@ BEGIN
     END IF;
 END $$;
 
--- Native appends and HTTP requests acquire the same organization and per-source
--- locks. Only an authorized HTTP request can mark a previously unused URI external.
+-- External producers must already be registered in the publishing organization.
 CREATE OR REPLACE FUNCTION {schema}.event_bus_lock_sources(p_org uuid, sources text[], external_publish boolean)
 RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
@@ -41,23 +40,25 @@ BEGIN
     END IF;
     INSERT INTO {schema}.event_bus_quota(organization_id) VALUES (p_org) ON CONFLICT DO NOTHING;
     PERFORM 1 FROM {schema}.event_bus_quota WHERE organization_id=p_org FOR UPDATE;
-    INSERT INTO {schema}.event_bus_source(source,organization_id,producer_kind)
-        SELECT DISTINCT uri COLLATE "C", p_org,
-               CASE WHEN external_publish THEN 'external' ELSE 'unclassified' END
-          FROM unnest(sources) uri ORDER BY 1 ON CONFLICT DO NOTHING;
-    IF external_publish THEN
-        IF EXISTS (SELECT FROM {schema}.event_bus_source s WHERE s.organization_id=p_org
-                   AND s.source=ANY(sources) AND s.producer_kind<>'external') THEN
-            RAISE EXCEPTION 'CloudEvent source is reserved for another producer' USING ERRCODE='42501';
-        END IF;
-        -- Disablement and admission serialize on the registration row, including
-        -- grants minted before the source was disabled.
-        PERFORM 1 FROM marie_runtime.event_source_registration r WHERE
-            r.organization_id=p_org AND r.kind='external' AND r.source=ANY(sources) ORDER BY r.id FOR SHARE;
-        IF EXISTS (SELECT FROM marie_runtime.event_source_registration r WHERE r.organization_id=p_org
-            AND r.kind='external' AND r.source=ANY(sources) AND NOT r.enabled) THEN
-            RAISE EXCEPTION 'Event source registration is disabled' USING ERRCODE='42501';
-        END IF;
+    IF NOT external_publish THEN
+        INSERT INTO {schema}.event_bus_source(source,organization_id,producer_kind)
+            SELECT DISTINCT uri COLLATE "C",p_org,'unclassified' FROM unnest(sources) uri
+            ORDER BY 1 ON CONFLICT DO NOTHING;
+        RETURN;
+    END IF;
+    IF EXISTS (SELECT FROM unnest(sources) uri WHERE NOT EXISTS (
+        SELECT FROM {schema}.event_bus_source s
+        WHERE s.organization_id=p_org AND s.source=uri AND s.producer_kind='external'
+    )) THEN
+        RAISE EXCEPTION 'CloudEvent source is not registered for external publication in this organization'
+            USING ERRCODE='42501';
+    END IF;
+    -- Serialize admission with disabling a named source.
+    PERFORM 1 FROM marie_runtime.event_source_registration r WHERE
+        r.organization_id=p_org AND r.kind='external' AND r.source=ANY(sources) ORDER BY r.id FOR SHARE;
+    IF EXISTS (SELECT FROM marie_runtime.event_source_registration r WHERE r.organization_id=p_org
+        AND r.kind='external' AND r.source=ANY(sources) AND NOT r.enabled) THEN
+        RAISE EXCEPTION 'Event source registration is disabled' USING ERRCODE='42501';
     END IF;
 END $$;
 

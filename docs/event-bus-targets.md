@@ -27,7 +27,7 @@ registry source list --kind webhook
 
 ### Register a shared HTTP publisher
 
-Register the exact CloudEvents source URI before granting it to applications in the organization.
+An operator can give a shared external HTTP source a named registration and enable or disable it by ID. Register its exact CloudEvents source URI under an alias, then grant applications access to that URI.
 
 ```bash
 SOURCE="https://events.example/organizations/$ORG/claims"

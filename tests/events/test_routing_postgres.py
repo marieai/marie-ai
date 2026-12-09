@@ -54,15 +54,16 @@ async def bus(request):
     try:
         await pool.initialize(config, autocommit=True, row_factory=tuple_row)
         schema = Path(__file__).resolve().parents[2] / 'config/psql/schema'
-        await pool.execute(
-            "CREATE SCHEMA marie_scheduler; CREATE SCHEMA marie_runtime; CREATE TYPE marie_runtime.connection_visibility AS ENUM ('system','organization')"
-        )
+        await pool.execute("CREATE SCHEMA marie_scheduler; CREATE SCHEMA marie_runtime")
         for migration in [
+            '046_hitl_tables.sql',
             '051_sensor_enums.sql',
             '052_sensor_tables.sql',
             '053_event_log.sql',
             '054_notify_sensor_event.sql',
+            '093_runtime_registry.sql',
             '102_shared_platform_registry.sql',
+            '102_shared_runtime_identity.sql',
             '106_event_bus.sql',
             '107_event_routing.sql',
             '109_event_access.sql',

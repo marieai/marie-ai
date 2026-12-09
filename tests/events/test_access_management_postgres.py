@@ -14,7 +14,7 @@ from marie.auth.api_key_manager import APIKeyManager, KeyGenerator
 from marie.events.access import resolve_event_grant
 from marie.events.gateway import register_event_routes
 from marie.events.manage_access import bind_key, revoke_grant, set_grant
-from marie.events.webhook_sources import provision_source
+from marie.events.webhook_sources import provision_source, set_source_enabled
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 from tests.events.runtime_identity import seed_runtime_key
 
@@ -91,11 +91,25 @@ async def test_studio_manages_organization_grants(event_database, monkeypatch):
                     f'access/keys/{key_id}', json=policy, headers=headers
                 )
 
+            async def publish(source: str, occurrence: str) -> httpx.Response:
+                return await client.post(
+                    'put',
+                    headers={
+                        'Authorization': 'Bearer ' + token,
+                        'Content-Type': 'application/cloudevents+json',
+                    },
+                    json={
+                        'specversion': '1.0',
+                        'source': source,
+                        'id': occurrence,
+                        'type': 'sample.completed',
+                    },
+                )
+
             source = f'urn:marie:organization:{org}:extraction'
             policy = {
                 'scopes': ['events:publish'],
                 'sources': [source],
-                'source_subtrees': [],
             }
             writes = await asyncio.gather(*(put(key, policy) for _ in range(5)))
             assert all(r.status_code == 200 for r in writes), [r.text for r in writes]
@@ -111,6 +125,11 @@ async def test_studio_manages_organization_grants(event_database, monkeypatch):
             )
             assert (await resolve_event_grant(pool, token, 'events:publish')).allows(
                 source
+            )
+            first_event = await publish(source, 'initial')
+            assert (
+                first_event.status_code == 200
+                and first_event.json()['status'] == 'accepted'
             )
             assert (
                 await client.get('access', headers={'Authorization': 'Bearer ' + token})
@@ -129,12 +148,10 @@ async def test_studio_manages_organization_grants(event_database, monkeypatch):
                 )
             ).status_code == 403
 
+            assert (await put(key, dict(policy, source_subtrees=[]))).status_code == 400
             for forbidden in (
                 dict(policy, sources=[f'urn:marie:organization:{org_b}:private']),
                 dict(policy, sources=['https://unverified.example/scanner']),
-                dict(
-                    policy, sources=[], source_subtrees=['https://unverified.example']
-                ),
                 dict(
                     scopes=['events:read'],
                     sources=['https://unverified.example/scanner'],
@@ -185,82 +202,93 @@ async def test_studio_manages_organization_grants(event_database, monkeypatch):
             with psycopg.connect(dsn) as conn:
                 set_grant(conn, principal, key, org, **mixed)
             for occurrence, expected_status in ((source, 200), (native_source, 403)):
-                published = await client.post(
-                    'put',
-                    headers={
-                        'Authorization': 'Bearer ' + token,
-                        'Content-Type': 'application/cloudevents+json',
-                    },
-                    json={
-                        'specversion': '1.0',
-                        'source': occurrence,
-                        'id': 'once',
-                        'type': 'sample.completed',
-                    },
-                )
+                published = await publish(occurrence, 'once')
                 assert published.status_code == expected_status, published.text
             assert (await resolve_event_grant(pool, token, 'events:emit')).allows(
                 native_source
             )
 
-            submitted = await client.post(
-                f'workflows/{workflow_id}/submit',
-                headers={'Authorization': 'Bearer ' + token},
-                json={'ref_id': 'doc-7', 'ref_type': 'invoice'},
-            )
+            async def submit_workflow() -> httpx.Response:
+                return await client.post(
+                    f'workflows/{workflow_id}/submit',
+                    headers={'Authorization': 'Bearer ' + token},
+                    json={'ref_id': 'doc-7', 'ref_type': 'invoice'},
+                )
+
+            assert (
+                await client.post(f'access/{principal}/revoke', headers=headers)
+            ).status_code == 200
+            async with pool.acquire() as conn:
+                assert await set_source_enabled(
+                    conn, workflow_id, False, organization_id=org
+                )
+            assert (await put(replacement, native_policy)).status_code == 403
+            assert (await put(key, mixed)).status_code == 200
+            assert (await submit_workflow()).status_code == 404
+            async with pool.acquire() as conn:
+                assert await set_source_enabled(
+                    conn, workflow_id, True, organization_id=org
+                )
+            submitted = await submit_workflow()
             assert submitted.status_code == 200, submitted.text
             assert submitted.json()['registration']['credential_id'] == str(key)
             assert submitted.json()['registration']['registration_id'] == str(
                 workflow_id
             )
 
+            exact = 'https://example.test/verified/scanner'
+            delegated = {'scopes': ['events:publish'], 'sources': [exact, source]}
+            async with pool.acquire() as conn:
+                await provision_source(
+                    conn,
+                    'scanner',
+                    'external',
+                    {'source': exact},
+                    organization_id=org_b,
+                )
+            assert (await put(key, delegated)).status_code == 403
+            async with pool.acquire() as conn:
+                registration_id = await provision_source(
+                    conn, 'scanner', 'external', {'source': exact}, organization_id=org
+                )
             with psycopg.connect(dsn) as conn:
                 bind_key(conn, principal, replacement)
-                _, supervisor, _ = seed_runtime_key(conn, org)
-                set_grant(
-                    conn,
-                    uuid4(),
-                    supervisor,
-                    org,
-                    scopes=['events:publish'],
-                    source_subtrees=['https://EXAMPLE.test/verified'],
-                )
-            delegated = {
-                'scopes': ['events:publish'],
-                'source_subtrees': ['https://example.test/verified/scanner'],
-            }
             edited = (await put(replacement, delegated)).json()
             assert edited['id'] == str(principal)
             assert set(edited['key_ids']) == {str(key), str(replacement)}
             assert (
-                await put(
-                    key,
-                    dict(
-                        delegated,
-                        source_subtrees=['https://example.test/verified-typo'],
-                    ),
-                )
+                await put(key, dict(delegated, sources=[exact + '/one']))
             ).status_code == 403
             for bearer in (token, replacement_token):
-                assert (await resolve_event_grant(pool, bearer)).allows(
-                    'https://example.test/verified/scanner/one'
-                )
+                grant = await resolve_event_grant(pool, bearer, 'events:publish')
+                assert grant.principal_id == principal and grant.allows(exact)
+                assert not grant.allows(exact + '/one')
             assert (
                 await client.post(f'access/{principal}/revoke', headers=headers)
             ).json() == {'id': str(principal), 'enabled': False}
             assert await resolve_event_grant(pool, token) is None
             assert await resolve_event_grant(pool, replacement_token) is None
 
+            async with pool.acquire() as conn:
+                assert await set_source_enabled(
+                    conn, registration_id, False, organization_id=org
+                )
             # An organization loses the policy only through an explicit edit after restoration.
             assert (
                 await put(replacement, {'scopes': ['events:read']})
             ).status_code == 409
             assert (await put(replacement, delegated)).status_code == 200
-            supervised = {
-                'scopes': ['events:publish'],
-                'sources': [],
-                'source_subtrees': ['https://EXAMPLE.test/verified'],
-            }
+            assert (await publish(exact, 'restored')).status_code == 403
+            assert (await publish(source, 'still-enabled')).status_code == 200
+            async with pool.acquire() as conn:
+                assert await set_source_enabled(
+                    conn, registration_id, True, organization_id=org
+                )
+            assert (await publish(exact, 'restored')).status_code == 200
+
+            with psycopg.connect(dsn) as conn:
+                _, supervisor, _ = seed_runtime_key(conn, org)
+                set_grant(conn, uuid4(), supervisor, org, **delegated)
             grant_list = (await client.get('access', headers=headers)).json()['grants']
             supervisor_grant = next(
                 g for g in grant_list if str(supervisor) in g['key_ids']
@@ -269,16 +297,12 @@ async def test_studio_manages_organization_grants(event_database, monkeypatch):
             assert (
                 await client.post(f'access/{supervisor_id}/revoke', headers=headers)
             ).status_code == 200
-            restored = await put(supervisor, supervised)
+            restored = await put(supervisor, delegated)
             assert restored.status_code == 200, restored.text
             assert restored.json() == supervisor_grant
             with psycopg.connect(dsn) as conn:
-                assert conn.execute(
-                    "SELECT operator_authorized FROM marie_runtime.event_access_source WHERE grant_id=%s",
-                    (supervisor_id,),
-                ).fetchone() == (True,)
                 revoke_grant(conn, UUID(supervisor_id))
-            assert (await put(supervisor, supervised)).status_code == 403
+            assert (await put(supervisor, delegated)).status_code == 403
             # Organization revocation cannot downgrade an operator lock.
             assert (
                 await client.post(f'access/{supervisor_id}/revoke', headers=headers)
@@ -294,7 +318,7 @@ async def test_studio_manages_organization_grants(event_database, monkeypatch):
                 is True
             )
             with psycopg.connect(dsn) as conn:
-                set_grant(conn, UUID(supervisor_id), supervisor, org, **supervised)
-            assert (await put(supervisor, supervised)).status_code == 200
+                set_grant(conn, UUID(supervisor_id), supervisor, org, **delegated)
+            assert (await put(supervisor, delegated)).status_code == 200
     finally:
         await pool.close()

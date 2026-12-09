@@ -83,7 +83,41 @@ def test_publish_policy_requires_registered_sources():
     from marie.events.access import validate_event_policy
 
     with pytest.raises(ValueError, match='registered source'):
-        validate_event_policy({'events:publish'}, set(), set())
+        validate_event_policy({'events:publish'}, set())
+
+
+def test_grant_cli_rejects_removed_subtree_option(monkeypatch, capsys):
+    import sys
+    from uuid import uuid4
+
+    from marie.events.manage_access import main
+
+    monkeypatch.setattr(
+        'marie.events.manage_access.psycopg.connect',
+        lambda *_: pytest.fail('Invalid CLI arguments reached the database'),
+    )
+    monkeypatch.setattr(
+        sys,
+        'argv',
+        [
+            'manage_access',
+            'grant',
+            '--principal-id',
+            str(uuid4()),
+            '--key-id',
+            str(uuid4()),
+            '--organization-id',
+            str(uuid4()),
+            '--scope',
+            'events:publish',
+            '--source-subtree',
+            'https://issuer.test/group',
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    assert 'unrecognized arguments: --source-subtree' in capsys.readouterr().err
 
 
 def test_identity_limits_use_utf8_bytes():

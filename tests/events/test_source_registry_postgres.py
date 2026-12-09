@@ -166,7 +166,7 @@ async def test_organization_provider_rotation_revocation_and_ownership(source_db
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('native_first', [True, False])
-async def test_every_source_reservation_serializes_against_external_publish(
+async def test_native_registration_serializes_against_external_registration_and_publish(
     source_db, event_database, native_first
 ):
     conn = source_db
@@ -191,7 +191,18 @@ async def test_every_source_reservation_serializes_against_external_publish(
         )
 
     async def external(c: AsyncPostgresConnection):
+        await provision_source(
+            c,
+            'external-' + str(uuid4()),
+            'external',
+            {'source': uri},
+            organization_id=ORG,
+        )
         await publish_external_entries(c, ORG, external_event(uri))
+
+    with pytest.raises(PermissionError):
+        async with conn.transaction():
+            await publish_external_entries(conn, ORG, external_event(uri))
 
     first, second = (native, external) if native_first else (external, native)
     async with await psycopg.AsyncConnection.connect(
@@ -219,7 +230,7 @@ async def test_every_source_reservation_serializes_against_external_publish(
         assert await set_source_enabled(conn, registration, False, organization_id=ORG)
         with pytest.raises(PermissionError):
             async with conn.transaction():
-                await external(conn)
+                await publish_external_entries(conn, ORG, external_event(uri))
     for reserved in ('urn:marie:review:any', 'urn:marie:webhook:any'):
         with pytest.raises(PermissionError):
             await publish_external_entries(conn, ORG, external_event(reserved))

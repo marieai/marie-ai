@@ -7,43 +7,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any, Protocol
-from urllib.parse import urlsplit
 from uuid import UUID
 
-from psycopg.types.json import Jsonb
-
 from marie.events.envelope import is_runtime_event_source, valid_source_uri
-
-
-def _subtree(uri: str) -> tuple[str, str, tuple[str, ...]] | None:
-    try:
-        parts = urlsplit(uri)
-    except ValueError:
-        return None
-    path = parts.path.removesuffix('/')
-    segments = tuple(path.split('/')[1:])
-    if (
-        parts.scheme not in {'https', 'http'}
-        or not parts.hostname
-        or parts.username is not None
-        or parts.query
-        or parts.fragment
-        or '%' in path
-        or any(s in ('', '.', '..') for s in segments)
-    ):
-        return None
-    return parts.scheme, parts.netloc.lower(), segments
-
-
-def _contains(parent: str, uri: str) -> bool:
-    first, second = _subtree(parent), _subtree(uri)
-    return bool(
-        first
-        and second
-        and first[:2] == second[:2]
-        and second[2][: len(first[2])] == first[2]
-    )
-
 
 EVENT_SCOPES = frozenset(
     {
@@ -72,30 +38,21 @@ class EventGrant:
     organization_id: UUID
     scopes: frozenset[str]
     sources: frozenset[str]
-    source_subtrees: frozenset[str]
 
     def allows(self, source: str) -> bool:
-        if is_runtime_event_source(source):
-            return False
-        return source in self.sources or any(
-            _contains(root, source) for root in self.source_subtrees
-        )
+        return source in self.sources and not is_runtime_event_source(source)
 
 
-def validate_event_policy(
-    scopes: set[str], sources: set[str], subtrees: set[str]
-) -> None:
+def validate_event_policy(scopes: set[str], sources: set[str]) -> None:
     if not scopes or not scopes <= EVENT_SCOPES:
         raise ValueError('Unknown or empty event grant scopes')
-    if not all(valid_source_uri(v) for v in sources | subtrees):
+    if not all(valid_source_uri(v) for v in sources):
         raise ValueError('Invalid event source URI')
     if any(is_runtime_event_source(v) for v in sources):
         raise ValueError(
             'Event sources reserved for trusted runtime producers cannot be granted to publishers'
         )
-    if any(_subtree(v) is None for v in subtrees):
-        raise ValueError('Event source subtree must be an absolute HTTP(S) path')
-    if scopes & _PUBLISH_SCOPES and not (sources or subtrees):
+    if scopes & _PUBLISH_SCOPES and not sources:
         raise ValueError('Publish credentials require a registered source')
 
 
@@ -105,23 +62,11 @@ def grant_parameters(
     principal: UUID | None,
     scopes: Iterable[str],
     sources: Iterable[str],
-    source_subtrees: Iterable[str],
 ) -> tuple:
     """Validate a replacement policy and build the parameters for its atomic SQL write."""
-    scopes, sources, subtrees = set(scopes), set(sources), set(source_subtrees)
-    validate_event_policy(scopes, sources, subtrees)
-    records = []
-    for subtree, values in ((False, sources), (True, subtrees)):
-        for source in sorted(values):
-            origin = _subtree(source)
-            records.append(
-                dict(
-                    source=source,
-                    subtree=subtree,
-                    origin=f'{origin[0]}://{origin[1]}' if origin else None,
-                )
-            )
-    return org, key, principal, sorted(scopes), Jsonb(records)
+    scopes, sources = set(scopes), set(sources)
+    validate_event_policy(scopes, sources)
+    return org, key, principal, sorted(scopes), sorted(sources)
 
 
 def _grant(row: dict[str, Any] | None) -> EventGrant | None:
@@ -134,7 +79,6 @@ def _grant(row: dict[str, Any] | None) -> EventGrant | None:
         organization_id=UUID(row['organization_id']),
         scopes=frozenset(row['scopes']),
         sources=frozenset(row['sources']),
-        source_subtrees=frozenset(row['source_subtrees']),
     )
 
 

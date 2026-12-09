@@ -72,7 +72,7 @@ GRANT SELECT (id, key_hash, enabled, key_type, user_id, organization_id)
 GRANT SELECT (organization_id, user_id, status)
     ON marie_runtime.organization_membership TO event_reader;
 GRANT SELECT ON marie_runtime.event_access_grant,
-    marie_runtime.event_access_source, marie_runtime.event_credential_binding TO event_reader;
+    marie_runtime.event_credential_binding TO event_reader;
 ```
 
 ## Existing platform installations
