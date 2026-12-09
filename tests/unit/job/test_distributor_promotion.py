@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import AsyncMock
+
+import pytest
 
 from marie.executor.kb.vector_store_executor import (
     DEFAULT_CHUNK_OVERLAP,
@@ -83,8 +86,11 @@ async def test_run_params_promoted_to_parameters() -> None:
     assert parameters["payload"]["run_params"]["chunk_size"] == 256
 
 
-async def test_kb_indexing_job_chunk_params_reach_embed_and_store_parameters() -> None:
+async def test_kb_indexing_job_chunk_params_reach_embed_and_store_parameters(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Carry a registered item's chunk settings from sensor admission to embedding."""
+    monkeypatch.chdir(tmp_path)
     QueryPlanRegistry.register(KB_INDEXING_PLAN_ID, query_planner_kb_indexing)
 
     sensor = KbDocumentSensor({"id": "sid", "name": "kb-document-sensor"})
