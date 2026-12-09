@@ -97,3 +97,21 @@ The gateway binds an organization at admission. Each poll checks the active sche
 A CloudEvents `human_review` target uses the same runtime review queue. It accepts an authorized event for a completed producing job and returns a review receipt asynchronously. A typed workflow gate stays active until its own review has a valid outcome.
 
 For signed waitpoint links, configure `HITL_WAITPOINT_SECRET` or `JWT_ACCESS_SECRET` on Studio. The signed-in panel and waitpoint both submit through the same completion service. Configure `organization_id` on the gateway credential for ordinary scheduled reviews. [Gateway authentication](../../gateway-authentication.md)
+
+## Observe reviews
+
+With OpenTelemetry enabled, `marie_process_request_seconds` measures executor calls by `executor_endpoint`, including `/hitl/approval` and `/hitl/correction`. For CloudEvents review targets, `event_bus_delivery_attempts` with `target_type=human_review` includes retries. Studio's organization-scoped daily report computes review counts and response-time percentiles from the review records.
+
+To send final decisions from a CloudEvents `human_review` target to OTLP logs, register an organization messaging destination with transport `otel` on a fabric with that transport enabled. Subscribe to type `ai.marie.review.completed.v1` and source `urn:marie:review:<organization UUID>`. Use this input mapping on the subscription target to export the decision:
+
+```json
+{
+  "id": "decision",
+  "type": "messaging",
+  "binding": "review-otel",
+  "input_paths": {"decision": "$.data.decision"},
+  "input_template": {"decision": "<decision>"}
+}
+```
+
+Set `binding` to the registered destination's alias. The resulting log has `event.type=ai.marie.review.completed.v1` and `payload.decision=approve` or `reject`. [Messaging destination setup](../../event-bus-targets.md#messaging-destinations)

@@ -8,7 +8,7 @@ DO $$
 DECLARE
     shared_tables constant text[] := ARRAY[
         'role', 'scope', 'role_scope', 'user', 'organization_membership', 'api_key', 'external_identity_link',
-        'hitl_request', 'hitl_response', 'hitl_notification', 'hitl_metrics'
+        'hitl_request', 'hitl_response', 'hitl_notification'
     ];
     shared_enums constant text[] := ARRAY[
         'organization_membership_role', 'organization_membership_status',
@@ -19,7 +19,7 @@ DECLARE
     private_dependency text;
 BEGIN
     -- The old scheduler bootstrap created a second, incompatible set of HITL tables.
-    FOREACH name IN ARRAY ARRAY['hitl_request', 'hitl_response', 'hitl_notification', 'hitl_metrics'] LOOP
+    FOREACH name IN ARRAY ARRAY['hitl_request', 'hitl_response', 'hitl_notification'] LOOP
         IF to_regclass(format('marie_scheduler.%I', name)) IS NOT NULL THEN
             EXECUTE format('LOCK TABLE marie_scheduler.%I IN ACCESS EXCLUSIVE MODE', name);
             EXECUTE format('SELECT EXISTS (SELECT FROM marie_scheduler.%I)', name) INTO has_rows;
@@ -29,7 +29,7 @@ BEGIN
         END IF;
     END LOOP;
     DROP TABLE IF EXISTS marie_scheduler.hitl_response, marie_scheduler.hitl_notification,
-                         marie_scheduler.hitl_metrics, marie_scheduler.hitl_request;
+                         marie_scheduler.hitl_request;
     DROP FUNCTION IF EXISTS marie_scheduler.update_hitl_request_updated_at();
     DROP FUNCTION IF EXISTS marie_scheduler.install_event_review_completion();
     DROP TYPE IF EXISTS marie_scheduler.hitl_request_type, marie_scheduler.hitl_request_status, marie_scheduler.hitl_priority;

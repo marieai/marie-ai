@@ -27,6 +27,10 @@ def test_existing_review_votes_keys_and_incoming_references_move_in_place(databa
         CREATE SCHEMA marie_studio;
         CREATE SCHEMA marie_scheduler;
         CREATE TABLE marie_scheduler.hitl_request(id uuid PRIMARY KEY);
+        CREATE TABLE marie_scheduler.hitl_metrics(total_requests integer);
+        INSERT INTO marie_scheduler.hitl_metrics VALUES (3);
+        CREATE TABLE marie_studio.hitl_metrics(total_requests integer);
+        INSERT INTO marie_studio.hitl_metrics VALUES (7);
         CREATE TYPE marie_studio.hitl_request_status AS ENUM ('pending','completed');
         CREATE TABLE marie_studio."user"(id uuid PRIMARY KEY);
         CREATE TABLE marie_studio.session(id uuid PRIMARY KEY, owner uuid REFERENCES marie_studio."user");
@@ -80,6 +84,11 @@ def test_existing_review_votes_keys_and_incoming_references_move_in_place(databa
     assert database.execute(
         "SELECT to_regclass('marie_scheduler.hitl_request')"
     ).fetchone() == (None,)
+    assert database.execute(
+        """SELECT to_regclass('marie_runtime.hitl_metrics'),
+                  (SELECT total_requests FROM marie_scheduler.hitl_metrics),
+                  (SELECT total_requests FROM marie_studio.hitl_metrics)"""
+    ).fetchone() == (None, 3, 7)
     with pytest.raises(psycopg.errors.ForeignKeyViolation):
         database.execute('DELETE FROM marie_runtime."user" WHERE id=%s', (user,))
 

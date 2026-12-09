@@ -115,12 +115,11 @@ def test_review_records_replay_and_request_deletion(
            VALUES (%s,'email','sent','reminder') RETURNING id""",
         (request,),
     ).fetchone()[0]
-    metrics = database.execute(
-        """INSERT INTO marie_runtime.hitl_metrics(date) VALUES (CURRENT_DATE)
-           RETURNING id,total_requests,timed_out_requests"""
-    ).fetchone()
-    assert (response, notification, metrics) == (1, 1, (1, 0, 0))
+    assert (response, notification) == (1, 1)
     install(database)
+    assert database.execute(
+        "SELECT to_regclass('marie_runtime.hitl_metrics')"
+    ).fetchone() == (None,)
     assert database.execute(
         'SELECT request_id FROM marie_runtime.hitl_response'
     ).fetchone() == (request,)
@@ -131,10 +130,6 @@ def test_review_records_replay_and_request_deletion(
     assert database.execute(
         'SELECT count(*) FROM marie_runtime.hitl_notification'
     ).fetchone() == (0,)
-    with pytest.raises(psycopg.errors.UniqueViolation):
-        database.execute(
-            'INSERT INTO marie_runtime.hitl_metrics(date) VALUES (CURRENT_DATE)'
-        )
 
 
 def test_preexisting_scheduler_hitl_requires_the_explicit_transfer(

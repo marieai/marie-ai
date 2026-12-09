@@ -8,7 +8,7 @@ Marie-AI and Studio share the following records in PostgreSQL.
 
 | Schema | Records |
 | --- | --- |
-| `marie_runtime` | Users, roles, scopes, memberships, API keys, federated identity links, HITL requests, responses, notifications and metrics, organization, tenant hierarchy, registered Git repositories, Git provider connections, complete discovery snapshots, fabric/gateway definitions and storage connections. |
+| `marie_runtime` | Users, roles, scopes, memberships, API keys, federated identity links, HITL requests, responses and notifications, organization, tenant hierarchy, registered Git repositories, Git provider connections, complete discovery snapshots, fabric/gateway definitions and storage connections. |
 | `marie_scheduler` | Jobs, DAGs, execution leases, KB catalog and current indexed output. |
 | `marie_studio` | Studio application records, browser sessions, workspace bindings and UI state. |
 

@@ -3,8 +3,7 @@ DO $$
 BEGIN
     IF to_regclass('marie_scheduler.hitl_request') IS NOT NULL
        OR to_regclass('marie_scheduler.hitl_response') IS NOT NULL
-       OR to_regclass('marie_scheduler.hitl_notification') IS NOT NULL
-       OR to_regclass('marie_scheduler.hitl_metrics') IS NOT NULL THEN
+       OR to_regclass('marie_scheduler.hitl_notification') IS NOT NULL THEN
         RAISE EXCEPTION 'Legacy scheduler review tables require the explicit shared identity and HITL handoff before bootstrap';
     END IF;
 END $$;
@@ -103,23 +102,6 @@ CREATE TABLE IF NOT EXISTS marie_runtime.hitl_notification (
 CREATE INDEX IF NOT EXISTS hitl_notification_request_id_idx ON marie_runtime.hitl_notification(request_id);
 CREATE INDEX IF NOT EXISTS hitl_notification_recipient_user_id_idx ON marie_runtime.hitl_notification(recipient_user_id);
 CREATE INDEX IF NOT EXISTS hitl_notification_status_idx ON marie_runtime.hitl_notification(status);
-
-CREATE TABLE IF NOT EXISTS marie_runtime.hitl_metrics (
-    id BIGSERIAL PRIMARY KEY,
-    date DATE NOT NULL UNIQUE,
-    total_requests INTEGER NOT NULL DEFAULT 0,
-    completed_requests INTEGER NOT NULL DEFAULT 0,
-    auto_approved_requests INTEGER NOT NULL DEFAULT 0,
-    timed_out_requests INTEGER NOT NULL DEFAULT 0,
-    escalated_requests INTEGER NOT NULL DEFAULT 0,
-    avg_response_time_seconds DOUBLE PRECISION,
-    median_response_time_seconds DOUBLE PRECISION,
-    p95_response_time_seconds DOUBLE PRECISION,
-    critical_requests INTEGER NOT NULL DEFAULT 0,
-    high_requests INTEGER NOT NULL DEFAULT 0,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-CREATE INDEX IF NOT EXISTS hitl_metrics_date_idx ON marie_runtime.hitl_metrics(date);
 
 CREATE OR REPLACE FUNCTION marie_runtime.set_updated_at()
 RETURNS TRIGGER LANGUAGE plpgsql AS $$
