@@ -29,7 +29,6 @@ def suspension_database(event_database):
             '065_job_attempt.sql',
             '108_event_review_completion.sql',
             '116_native_review_completion.sql',
-            '118_suspended_job_state.sql',
             '119_job_suspension.sql',
         ):
             conn.execute(

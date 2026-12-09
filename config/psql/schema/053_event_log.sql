@@ -37,8 +37,8 @@ CREATE TABLE IF NOT EXISTS {schema}.event_log (
 -- Primary cursor-based polling (most important)
 CREATE INDEX IF NOT EXISTS idx_event_log_id ON {schema}.event_log(event_log_id);
 
--- Filter by source
-CREATE INDEX IF NOT EXISTS idx_event_log_source ON {schema}.event_log(source);
+-- Addressed sensor sources can exceed the bus URI limit and are looked up by equality.
+CREATE INDEX IF NOT EXISTS idx_event_log_source ON {schema}.event_log USING hash(source);
 
 -- Filter by target sensor (for sensor-specific event queries)
 CREATE INDEX IF NOT EXISTS idx_event_log_sensor_ext

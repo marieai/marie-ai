@@ -77,7 +77,7 @@ jq . <<<"$receipt"
 
 The receipt includes the producer's `source` and `id`, Marie's `event_id` UUID, the integer `event_log_id` and a status. Repeat the request to get `duplicate` with the same identifiers. Reusing the occurrence with changed content returns HTTP 409. In Studio, inspect the subscription's deliveries. API consumers can inspect `GET /api/events/events/{event_id}` or `GET /api/events/rules/{rule_id}/deliveries` with a principal granted `events:read`.
 
-The gateway accepts structured UTF-8 CloudEvents 1.0 JSON with object-valued or absent `data`, up to 256 KiB per event. Send an array of up to 100 events with `application/cloudevents-batch+json`. Inspect each member's status and index. Invalid members and identity conflicts can coexist with accepted members. Unauthorized sources cause HTTP 403 and roll back the entire request. On HTTP 429 honor `Retry-After` and retry with the original IDs. The initial organization quota is 100 new events per second with a burst of 500.
+The gateway accepts structured UTF-8 CloudEvents 1.0 JSON with object-valued or absent `data`, up to 256 KiB per event. The source URI can use up to 2,048 bytes and the event ID up to 512 UTF-8 bytes. The bus rejects longer values. Use a stable producer URI and an occurrence ID such as a UUID. Send an array of up to 100 events with `application/cloudevents-batch+json`. Inspect each member's status and index. Invalid members and identity conflicts can coexist with accepted members. Unauthorized sources cause HTTP 403 and roll back the entire request. On HTTP 429 honor `Retry-After` and retry with the original IDs. The initial organization quota is 100 new events per second with a burst of 500.
 
 ## Subscribe to job lifecycle events
 
@@ -126,8 +126,6 @@ SELECT marie_scheduler.event_bus_archive(now() - interval '7 days', 10000);
 ```
 
 The scheduler reserves the exact source `urn:marie:job:<organization UUID>` for job lifecycle events.
-
-On an existing large installation, schema 106 replaces the source B-tree with a hash index and the scheduler installer takes table locks. Rehearse the upgrade against a representative copy and measure the lock window. The migration includes the name of the hash index that can be built concurrently before upgrading.
 
 Set `archive.enabled: false` or explicitly set `event_bus.enabled: false` and restart the gateway to remove this schedule. This release retains the archive and delivery history indefinitely. Provision space for both. Existing addressed sensor events keep their independent cleanup policy.
 

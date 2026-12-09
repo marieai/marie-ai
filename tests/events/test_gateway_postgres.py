@@ -134,8 +134,19 @@ async def test_publish_route_archive_replay_and_organization_isolation(
         assert (
             await pool.fetchval('SELECT count(*) FROM marie_scheduler.event_log') == 0
         )
+        long_source = source + '/' + 'a' * 2048
+        long_id = 'é' * 256 + 'a'
+        for oversized in (dict(event, source=long_source), dict(event, id=long_id)):
+            assert (await put(oversized)).status_code == 400
         reply = await put(
-            [event, event, dict(event, data={'revision': 8}), dict(event, id=None)],
+            [
+                event,
+                event,
+                dict(event, data={'revision': 8}),
+                dict(event, source=long_source),
+                dict(event, source=source + '/invalid-only', id=long_id),
+                dict(event, id=None),
+            ],
             True,
         )
         assert reply.status_code == 200, reply.text
@@ -145,7 +156,13 @@ async def test_publish_route_archive_replay_and_organization_isolation(
             'duplicate',
             'conflict',
             'invalid',
+            'invalid',
+            'invalid',
         ]
+        assert not await pool.fetchval(
+            'SELECT EXISTS (SELECT FROM marie_scheduler.event_bus_source WHERE source=$1)',
+            source + '/invalid-only',
+        )
         assert receipts[0]['event_id'] == receipts[1]['event_id']
         assert (await put(dict(event, data={'revision': 9}))).status_code == 409
         eid, pos = receipts[0]['event_id'], receipts[0]['event_log_id']

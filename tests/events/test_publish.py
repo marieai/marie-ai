@@ -84,3 +84,11 @@ def test_publish_policy_requires_registered_sources():
 
     with pytest.raises(ValueError, match='registered source'):
         validate_event_policy({'events:publish'}, set(), set())
+
+
+def test_identity_limits_use_utf8_bytes():
+    source = '/' + 'a' * 2047
+    event = dict(EVENT, source=source, id='é' * 256)
+    assert entries(event)[0].error is None
+    assert '2048' in entries(dict(event, source=source + 'a'))[0].error
+    assert '512' in entries(dict(event, id=event['id'] + 'a'))[0].error

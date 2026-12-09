@@ -17,7 +17,7 @@ from marie.events.envelope import (
     InvalidEvent,
     decode_entries,
     is_runtime_event_source,
-    valid_uri,
+    valid_source_uri,
 )
 from marie.events.json_codec import dumps, loads
 from marie.events.pattern import transform_input, validate_mapping
@@ -49,9 +49,9 @@ class WebhookSource:
         )
         if not org.int:
             raise ValueError('A webhook source requires a non-nil owner')
-        if not valid_uri(source.source, absolute=True) or is_runtime_event_source(
-            source.source
-        ):
+        if not valid_source_uri(
+            source.source, absolute=True
+        ) or is_runtime_event_source(source.source):
             raise ValueError('Expected a registered webhook source URI')
         if not isinstance(source.signature_header, str) or not re.fullmatch(
             r'[a-zA-Z0-9-]{1,128}', source.signature_header
@@ -154,7 +154,7 @@ async def provision_source(
         source = f'urn:marie:webhook:{organization_id}:{alias}'
     else:
         source = config.pop('source', None)
-        if not isinstance(source, str) or not valid_uri(source):
+        if not valid_source_uri(source):
             raise ValueError('Expected a source URI-reference')
         if source.lower().startswith('urn:marie:webhook:') or is_runtime_event_source(
             source

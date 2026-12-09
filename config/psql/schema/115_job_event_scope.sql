@@ -11,7 +11,6 @@ DECLARE
     job record;
     uri text;
     envelope jsonb;
-    digest bytea;
     original jsonb;
     stored record;
 BEGIN
@@ -34,28 +33,26 @@ BEGIN
     envelope := jsonb_build_object('specversion','1.0','source',uri,'type',job.queue || '.' || phase,
         'id',p_dag::text || '/' || phase,'subject',p_dag::text,'correlationid',p_dag::text,
         'datacontenttype','application/json','mariedepth',job.depth,'data',jsonb_build_object('job_id',p_dag::text,'status',phase));
-    digest := sha256(convert_to(uri,'UTF8') || decode('00','hex') || convert_to(envelope->>'id','UTF8'));
     SELECT e.payload INTO original FROM {schema}.event_bus_receipt r
         JOIN {schema}.event_bus_readable e USING(event_log_id)
-        WHERE r.bus='default' AND r.organization_id=job.org AND r.identity_digest=digest;
+        WHERE r.organization_id=job.org AND r.source=uri AND r.ce_id=envelope->>'id';
     IF FOUND THEN
         IF original<>envelope THEN
             RAISE EXCEPTION 'Conflicting scheduler lifecycle occurrence' USING ERRCODE='23505';
         END IF;
         RETURN;
     END IF;
-    INSERT INTO {schema}.event_bus_source(source_digest,source,organization_id)
-        VALUES (sha256(convert_to(uri,'UTF8')),uri,job.org) ON CONFLICT DO NOTHING;
-    IF NOT EXISTS (SELECT FROM {schema}.event_bus_source s WHERE s.source_digest=sha256(convert_to(uri,'UTF8'))
-        AND s.source=uri AND s.organization_id=job.org
+    INSERT INTO {schema}.event_bus_source(source,organization_id)
+        VALUES (uri,job.org) ON CONFLICT DO NOTHING;
+    IF NOT EXISTS (SELECT FROM {schema}.event_bus_source s WHERE s.source=uri AND s.organization_id=job.org
         AND s.producer_kind='unclassified') THEN
         RAISE EXCEPTION 'Lifecycle source is bound to another producer' USING ERRCODE='42501';
     END IF;
     INSERT INTO {schema}.event_log(scope,bus,organization_id,source,payload,received_at)
         VALUES ('ORGANIZATION','default',job.org,uri,envelope,clock_timestamp())
         RETURNING event_id,event_log_id INTO stored;
-    INSERT INTO {schema}.event_bus_receipt(bus,organization_id,source,ce_id,identity_digest,event_id,event_log_id)
-        VALUES ('default',job.org,uri,envelope->>'id',digest,stored.event_id,stored.event_log_id);
+    INSERT INTO {schema}.event_bus_receipt(bus,organization_id,source,ce_id,event_id,event_log_id)
+        VALUES ('default',job.org,uri,envelope->>'id',stored.event_id,stored.event_log_id);
     INSERT INTO {schema}.event_bus_pending(event_log_id) VALUES (stored.event_log_id);
     PERFORM pg_notify('event_bus','{}');
 END $$;

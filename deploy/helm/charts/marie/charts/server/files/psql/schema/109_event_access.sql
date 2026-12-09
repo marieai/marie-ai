@@ -24,16 +24,15 @@ CREATE INDEX IF NOT EXISTS event_credential_grant ON marie_runtime.event_credent
 
 CREATE TABLE IF NOT EXISTS marie_runtime.event_access_source (
     grant_id uuid NOT NULL REFERENCES marie_runtime.event_access_grant(id) ON DELETE CASCADE,
-    source text COLLATE "C" NOT NULL,
-    source_digest bytea NOT NULL CHECK (source_digest=sha256(convert_to(source,'UTF8'))),
+    source text COLLATE "C" NOT NULL CHECK (octet_length(source) BETWEEN 1 AND 2048),
     subtree boolean NOT NULL,
-    origin_digest bytea,
+    origin text COLLATE "C" CHECK (octet_length(origin) <= 2048),
     operator_authorized boolean NOT NULL,
-    PRIMARY KEY(grant_id,source_digest,subtree)
+    PRIMARY KEY (grant_id, source, subtree)
 );
-CREATE INDEX IF NOT EXISTS event_access_source_origin ON marie_runtime.event_access_source(origin_digest)
-    WHERE origin_digest IS NOT NULL;
-CREATE INDEX IF NOT EXISTS event_access_source_digest ON marie_runtime.event_access_source(source_digest);
+CREATE INDEX IF NOT EXISTS event_access_source_origin ON marie_runtime.event_access_source(origin)
+    WHERE origin IS NOT NULL;
+CREATE INDEX IF NOT EXISTS event_access_source_uri ON marie_runtime.event_access_source(source);
 
 -- The shared scheduler can boot before Studio is installed. Fail closed until
 -- the current credential, user and organization membership are readable.
@@ -153,11 +152,11 @@ BEGIN
             ('events:publish'=ANY(p_scopes) AND (
                 (NOT n.subtree AND (starts_with(n.source,'urn:marie:organization:'||p_org::text||':') OR EXISTS (
                     SELECT FROM {schema}.event_bus_source b
-                    WHERE b.source_digest=sha256(convert_to(n.source,'UTF8')) AND b.source=n.source
+                    WHERE b.source=n.source
                       AND b.organization_id=p_org AND b.producer_kind='external'
                 ))) OR EXISTS (
                     SELECT FROM marie_runtime.event_access_source s JOIN marie_runtime.event_access_grant g ON g.id=s.grant_id
-                    WHERE s.operator_authorized AND s.subtree AND s.origin_digest=decode(n.origin,'hex')
+                    WHERE s.operator_authorized AND s.subtree AND s.origin=n.origin
                       AND g.organization_id=p_org AND (g.enabled OR (g.id=principal AND NOT g.operator_disabled))
                       AND 'events:publish'=ANY(g.scopes)
                       AND starts_with(rtrim(regexp_replace(n.source,'^[^:]+://[^/]*',''),'/')||'/',
@@ -177,19 +176,19 @@ BEGIN
         RAISE EXCEPTION 'Existing grant belongs to a different user or organization' USING ERRCODE='P0409';
     END IF;
 
-    -- Python computes the origin hash with the same URI parser as authorization.
+    -- Python computes the HTTP origin with the same URI parser as authorization.
     -- Within a common origin, compare the case-sensitive path on segment boundaries.
     IF EXISTS (
         SELECT FROM jsonb_to_recordset(p_sources) n(source text, subtree boolean, origin text)
         JOIN marie_runtime.event_access_source s ON
-            s.source_digest=sha256(convert_to(n.source,'UTF8')) OR s.origin_digest=decode(n.origin,'hex')
+            s.source=n.source OR s.origin=n.origin
         JOIN marie_runtime.event_access_grant g ON g.id=s.grant_id
         CROSS JOIN LATERAL (SELECT
             rtrim(regexp_replace(n.source,'^[^:]+://[^/]*',''),'/')||'/' AS new_path,
             rtrim(regexp_replace(s.source,'^[^:]+://[^/]*',''),'/')||'/' AS old_path
         ) paths
         WHERE g.organization_id<>p_org AND g.enabled AND (
-            s.source=n.source OR (s.origin_digest=decode(n.origin,'hex') AND (
+            s.source=n.source OR (s.origin=n.origin AND (
                 (n.subtree AND starts_with(paths.old_path,paths.new_path)) OR
                 (s.subtree AND starts_with(paths.new_path,paths.old_path))
             ))
@@ -201,13 +200,14 @@ BEGIN
     DELETE FROM marie_runtime.event_access_source s WHERE s.grant_id=principal AND NOT EXISTS (
         SELECT FROM jsonb_to_recordset(p_sources) n(source text,subtree boolean)
         WHERE n.source=s.source AND n.subtree=s.subtree);
-    INSERT INTO marie_runtime.event_access_source AS s(grant_id,source,source_digest,subtree,origin_digest,operator_authorized)
-        SELECT principal,n.source,sha256(convert_to(n.source,'UTF8')),n.subtree,decode(n.origin,'hex'),p_principal IS NOT NULL
+    INSERT INTO marie_runtime.event_access_source AS s(grant_id,source,subtree,origin,operator_authorized)
+        SELECT principal,n.source,n.subtree,n.origin,p_principal IS NOT NULL
         FROM jsonb_to_recordset(p_sources) n(source text, subtree boolean, origin text)
-        ON CONFLICT(grant_id,source_digest,subtree) DO UPDATE SET operator_authorized=s.operator_authorized OR excluded.operator_authorized;
+        ON CONFLICT(grant_id,source,subtree) DO UPDATE
+            SET operator_authorized=s.operator_authorized OR excluded.operator_authorized;
     IF 'events:publish'=ANY(p_scopes) THEN
         FOR exact_source IN SELECT s.source FROM marie_runtime.event_access_source s
-            WHERE s.grant_id=principal AND NOT s.subtree AND NOT (s.source=ANY(native_sources)) ORDER BY s.source_digest
+            WHERE s.grant_id=principal AND NOT s.subtree AND NOT (s.source=ANY(native_sources)) ORDER BY s.source
         LOOP
             PERFORM marie_runtime.reserve_event_source(p_org,exact_source,'external');
         END LOOP;

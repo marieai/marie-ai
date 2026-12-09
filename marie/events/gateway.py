@@ -26,7 +26,7 @@ from marie.events.envelope import (
     SINGLE_TYPE,
     InvalidEvent,
     decode_entries,
-    valid_uri,
+    valid_source_uri,
 )
 from marie.events.json_codec import dumps, loads
 from marie.events.pattern import compile_pattern
@@ -240,8 +240,7 @@ def register_event_routes(
         sources = {
             entry.envelope['source']
             for entry in entries
-            if isinstance(entry.envelope.get('source'), str)
-            and valid_uri(entry.envelope['source'])
+            if valid_source_uri(entry.envelope.get('source'))
         }
         if not batch and entries[0].error:
             raise InvalidEvent(entries[0].error)
@@ -260,8 +259,11 @@ def register_event_routes(
                     raise HTTPException(
                         403, 'Source is outside the active publish grant'
                     )
+                publishable_sources = {
+                    entry.envelope['source'] for entry in entries if entry.error is None
+                }
                 await authorize_external_sources(
-                    conn, access.organization_id, sorted(sources)
+                    conn, access.organization_id, sorted(publishable_sources)
                 )
                 results = await publish_entries(conn, access.organization_id, entries)
             span.set_attribute('messaging.batch.message_count', len(entries))

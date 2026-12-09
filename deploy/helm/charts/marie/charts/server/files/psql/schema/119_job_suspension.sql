@@ -26,7 +26,12 @@ CREATE TABLE IF NOT EXISTS {schema}.job_suspension (
     expires_at timestamptz NOT NULL,
     cleanup_confirmed_at timestamptz,
     cleanup_checked_at timestamptz,
-    resume_event jsonb,
+    resume_event jsonb CHECK (resume_event IS NULL OR (
+        jsonb_typeof(resume_event->'source') = 'string' AND
+        jsonb_typeof(resume_event->'id') = 'string' AND
+        octet_length(resume_event->>'source') BETWEEN 1 AND 2048 AND
+        octet_length(resume_event->>'id') BETWEEN 1 AND 512
+    ) IS TRUE),
     resumed_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     closed_at timestamptz,

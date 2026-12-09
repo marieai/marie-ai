@@ -12,10 +12,9 @@ DO $$ BEGIN
         'skipped',
         'expired',
         'cancelled',
-        'failed'
+        'failed',
+        'suspended'
     );
 EXCEPTION
     WHEN duplicate_object THEN NULL;
 END $$;
-
-ALTER TYPE {schema}.job_state ADD VALUE IF NOT EXISTS 'suspended';

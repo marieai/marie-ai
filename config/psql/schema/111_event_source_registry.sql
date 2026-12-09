@@ -8,11 +8,11 @@ BEGIN
        OR p_kind IS NULL OR p_kind NOT IN ('external','workflow','webhook') THEN
         RAISE EXCEPTION 'Reserved or invalid event source' USING ERRCODE='42501';
     END IF;
-    INSERT INTO {schema}.event_bus_source(source_digest,source,organization_id,producer_kind)
-        VALUES (sha256(convert_to(p_source,'UTF8')),p_source,p_org,p_kind)
-        ON CONFLICT (source_digest) DO NOTHING;
+    INSERT INTO {schema}.event_bus_source(source,organization_id,producer_kind)
+        VALUES (p_source,p_org,p_kind)
+        ON CONFLICT DO NOTHING;
     IF NOT EXISTS (SELECT FROM {schema}.event_bus_source
-                    WHERE source_digest=sha256(convert_to(p_source,'UTF8')) AND source=p_source
+                    WHERE source=p_source
                       AND organization_id=p_org AND producer_kind=p_kind) THEN
         RAISE EXCEPTION 'Event source is already reserved' USING ERRCODE='42501';
     END IF;
@@ -41,13 +41,13 @@ BEGIN
     END IF;
     INSERT INTO {schema}.event_bus_quota(organization_id) VALUES (p_org) ON CONFLICT DO NOTHING;
     PERFORM 1 FROM {schema}.event_bus_quota WHERE organization_id=p_org FOR UPDATE;
-    INSERT INTO {schema}.event_bus_source(source_digest,source,organization_id,producer_kind)
-        SELECT DISTINCT sha256(convert_to(uri,'UTF8')), uri COLLATE "C", p_org,
+    INSERT INTO {schema}.event_bus_source(source,organization_id,producer_kind)
+        SELECT DISTINCT uri COLLATE "C", p_org,
                CASE WHEN external_publish THEN 'external' ELSE 'unclassified' END
-          FROM unnest(sources) uri ORDER BY 1 ON CONFLICT (source_digest) DO NOTHING;
+          FROM unnest(sources) uri ORDER BY 1 ON CONFLICT DO NOTHING;
     IF EXISTS (
-        SELECT FROM unnest(sources) uri JOIN {schema}.event_bus_source s ON s.source_digest=sha256(convert_to(uri,'UTF8'))
-        WHERE s.source<>(uri COLLATE "C") OR s.organization_id<>p_org
+        SELECT FROM unnest(sources) uri JOIN {schema}.event_bus_source s ON s.source=uri
+        WHERE s.organization_id<>p_org
            OR (external_publish AND s.producer_kind<>'external')
     ) THEN
         RAISE EXCEPTION 'CloudEvent source is reserved for another owner or producer' USING ERRCODE='42501';
@@ -82,7 +82,7 @@ CREATE TABLE IF NOT EXISTS marie_runtime.event_source_registration (
     organization_id uuid NOT NULL REFERENCES marie_runtime.organization(id) ON DELETE CASCADE,
     alias text NOT NULL CHECK (alias ~ '^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$'),
     kind text NOT NULL CHECK (kind IN ('external','workflow','webhook')),
-    source text COLLATE "C" NOT NULL CHECK (source <> ''),
+    source text COLLATE "C" NOT NULL CHECK (octet_length(source) BETWEEN 1 AND 2048),
     spec jsonb NOT NULL CHECK (jsonb_typeof(spec)='object'),
     signing_ciphertext bytea,
     enabled boolean NOT NULL DEFAULT true,
@@ -93,8 +93,8 @@ CREATE TABLE IF NOT EXISTS marie_runtime.event_source_registration (
     CHECK (NOT self_service OR (kind='webhook' AND source='urn:marie:webhook:' || organization_id::text || ':' || alias))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS event_source_org_alias ON marie_runtime.event_source_registration(organization_id, alias);
-CREATE UNIQUE INDEX IF NOT EXISTS event_external_source_uri ON marie_runtime.event_source_registration
-    (organization_id, md5(source)) WHERE kind='external';
+CREATE UNIQUE INDEX IF NOT EXISTS event_external_source_uri ON marie_runtime.event_source_registration(source)
+    WHERE kind='external';
 CREATE INDEX IF NOT EXISTS event_source_workflow_node_idx ON marie_runtime.event_source_registration
     (organization_id, (spec->>'queue'), (spec->>'planner'), (spec->>'node'))
     WHERE enabled AND kind='workflow';

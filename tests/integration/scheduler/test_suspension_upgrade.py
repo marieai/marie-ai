@@ -13,18 +13,13 @@ from tests.integration.scheduler.test_durable_suspension import (
 )
 
 
-async def test_upgrade_existing_jobs_without_table_rewrite_and_repeat_bundle() -> None:
+async def test_install_suspension_for_existing_jobs_without_table_rewrite() -> None:
     schema = Path(__file__).resolve().parents[3] / 'config/psql/schema'
     async with owned_database(install_schema=False) as (repo, conn, _):
         for path in sorted(schema.glob('[0-9][0-9][0-9]_*.sql')):
-            if int(path.name[:3]) > 117:
+            if path.name == '119_job_suspension.sql':
                 break
             text = path.read_text().replace('{schema}', 'marie_scheduler')
-            if path.name == '002_enums.sql':
-                text = text.replace(
-                    "ALTER TYPE marie_scheduler.job_state ADD VALUE IF NOT EXISTS 'suspended';",
-                    '',
-                )
             async with conn.transaction():
                 await conn.execute(text)
         _, [job] = await seed_dag(repo, conn, 'upgrade')

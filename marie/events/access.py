@@ -12,7 +12,7 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
-from marie.events.envelope import is_runtime_event_source, valid_uri
+from marie.events.envelope import is_runtime_event_source, valid_source_uri
 
 
 def _subtree(uri: str) -> tuple[str, str, tuple[str, ...]] | None:
@@ -87,7 +87,7 @@ def validate_event_policy(
 ) -> None:
     if not scopes or not scopes <= EVENT_SCOPES:
         raise ValueError('Unknown or empty event grant scopes')
-    if not all(isinstance(v, str) and valid_uri(v) for v in sources | subtrees):
+    if not all(valid_source_uri(v) for v in sources | subtrees):
         raise ValueError('Invalid event source URI')
     if any(is_runtime_event_source(v) for v in sources):
         raise ValueError(
@@ -114,12 +114,13 @@ def grant_parameters(
     for subtree, values in ((False, sources), (True, subtrees)):
         for source in sorted(values):
             origin = _subtree(source)
-            digest = (
-                sha256((origin[0] + '://' + origin[1]).encode()).hexdigest()
-                if origin
-                else None
+            records.append(
+                dict(
+                    source=source,
+                    subtree=subtree,
+                    origin=f'{origin[0]}://{origin[1]}' if origin else None,
+                )
             )
-            records.append(dict(source=source, subtree=subtree, origin=digest))
     return org, key, principal, sorted(scopes), Jsonb(records)
 
 

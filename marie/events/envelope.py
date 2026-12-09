@@ -11,6 +11,8 @@ from typing import Any
 
 from rfc3986_validator import validate_rfc3986
 
+MAX_SOURCE_BYTES = 2048
+MAX_ID_BYTES = 512
 MAX_EVENT_BYTES = 256 * 1024
 MAX_BATCH = 100
 MAX_REQUEST_BYTES = MAX_BATCH * (MAX_EVENT_BYTES + 1) + 2
@@ -77,6 +79,26 @@ def valid_uri(value: str, *, absolute: bool = False) -> bool:
     )
 
 
+def valid_source_uri(value: object, *, absolute: bool = False) -> bool:
+    # RFC 3986 URIs are ASCII, including percent-encoded octets.
+    return (
+        isinstance(value, str)
+        and value.isascii()
+        and len(value) <= MAX_SOURCE_BYTES
+        and valid_uri(value, absolute=absolute)
+    )
+
+
+def validate_event_identity(source: str, occurrence_id: str) -> None:
+    """Check the natural key used by publish receipts and suspension wakes."""
+    if not valid_source_uri(source):
+        raise InvalidEvent(
+            f'source must be a URI-reference of at most {MAX_SOURCE_BYTES} bytes'
+        )
+    if not occurrence_id or len(occurrence_id.encode('utf-8')) > MAX_ID_BYTES:
+        raise InvalidEvent(f'id must contain 1 to {MAX_ID_BYTES} UTF-8 bytes')
+
+
 def _check_value(value: Any) -> None:
     if isinstance(value, _Object) and value.duplicate:
         raise InvalidEvent('Duplicate JSON member')
@@ -118,8 +140,7 @@ def _validate(event: Any) -> None:
         raise InvalidEvent('Expected specversion 1.0')
     if not all(isinstance(event.get(k), str) and event[k] for k in _REQUIRED):
         raise InvalidEvent('source, type and id must be nonempty strings')
-    if not valid_uri(event['source']):
-        raise InvalidEvent('source must be a URI-reference')
+    validate_event_identity(event['source'], event['id'])
     if 'data_base64' in event or (
         'data' in event and not isinstance(event['data'], dict)
     ):

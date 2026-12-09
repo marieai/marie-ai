@@ -275,18 +275,58 @@ async def test_existing_sensor_storage_writer_and_reader(database: str) -> None:
         await pool.close()
 
 
-def test_long_source_and_id_do_not_exceed_index_entry_size(database: str) -> None:
+def test_addressed_sensor_sources_keep_their_existing_size_contract(
+    database: str,
+) -> None:
+    source = random.Random(19).randbytes(3000).hex()
+    with psycopg.connect(database) as conn:
+        conn.execute(
+            "INSERT INTO marie_scheduler.event_log(source,sensor_external_id,payload) VALUES (%s,%s,'{}')",
+            (source, uuid4()),
+        )
+        assert conn.execute(
+            'SELECT bus FROM marie_scheduler.event_log WHERE source=%s', (source,)
+        ).fetchone() == (None,)
+
+
+def test_receipt_identity_byte_limits(database: str) -> None:
     generator = random.Random(42)
-    source = 'https://events.example/' + generator.randbytes(6000).hex()
-    event = {**EVENT, 'source': source, 'id': generator.randbytes(6000).hex()}
+    alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+    source = '/' + ''.join(generator.choices(alphabet, k=2047))
+    event = {
+        **EVENT,
+        'source': source,
+        'id': ''.join(generator.choices(alphabet, k=512)),
+    }
     with psycopg.connect(database) as conn:
         accepted = publish(conn, event)
         assert accepted[0] == 'accepted'
         assert publish(conn, event) == ('duplicate', *accepted[1:])
-        assert conn.execute(
-            'SELECT source FROM marie_scheduler.event_bus_lookup(%s,%s)',
-            (ORG, accepted[1]),
-        ).fetchone() == (source,)
+        assert publish(conn, {**event, 'data': {'changed': True}})[0] == 'conflict'
+
+        def platform(envelope: dict) -> tuple:
+            return conn.execute(
+                'SELECT * FROM marie_scheduler.event_bus_publish_platform(%s)',
+                (Jsonb(envelope),),
+            ).fetchone()
+
+        platform_receipt = platform(event)
+        assert platform_receipt[0] == 'accepted' and platform_receipt[1] != accepted[1]
+        assert platform(event) == ('duplicate', *platform_receipt[1:])
+        for oversized in (
+            dict(event, source=source + 'a'),
+            dict(event, id='é' * 256 + 'a'),
+        ):
+            with (
+                pytest.raises(psycopg.errors.InvalidParameterValue),
+                conn.transaction(),
+            ):
+                publish(conn, oversized)
+            with (
+                pytest.raises(psycopg.errors.InvalidParameterValue),
+                conn.transaction(),
+            ):
+                platform(oversized)
 
 
 def test_native_source_reused_within_organization_and_foreign_batch_rolled_back(

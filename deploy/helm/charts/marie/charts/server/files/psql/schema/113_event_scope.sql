@@ -1,5 +1,3 @@
-CREATE UNIQUE INDEX IF NOT EXISTS event_platform_receipt_identity ON {schema}.event_bus_receipt(identity_digest)
-    WHERE scope='PLATFORM';
 CREATE UNIQUE INDEX IF NOT EXISTS event_platform_rule_name ON {schema}.event_rule(name) WHERE scope='PLATFORM';
 
 CREATE INDEX IF NOT EXISTS event_platform_log_time ON {schema}.event_log(received_at DESC,event_log_id DESC)
@@ -15,7 +13,6 @@ RETURNS TABLE(status text,event_id uuid,event_log_id bigint) LANGUAGE plpgsql AS
 DECLARE
     accepted jsonb;
     original jsonb;
-    digest bytea;
     receipt {schema}.event_bus_receipt%ROWTYPE;
 BEGIN
     IF jsonb_typeof(envelope) IS DISTINCT FROM 'object'
@@ -26,15 +23,15 @@ BEGIN
        OR envelope ? 'data_base64' THEN
         RAISE EXCEPTION 'Invalid structured CloudEvent' USING ERRCODE='22023';
     END IF;
+    IF octet_length(envelope->>'source') > 2048 OR octet_length(envelope->>'id') > 512 THEN
+        RAISE EXCEPTION 'CloudEvent source exceeds 2048 bytes or id exceeds 512 bytes' USING ERRCODE='22023';
+    END IF;
     SELECT jsonb_object_agg(key,value) INTO accepted FROM jsonb_each(envelope) WHERE value <> 'null'::jsonb;
     -- Serialize cluster publications and rule updates before allocating a position.
     PERFORM pg_advisory_xact_lock(hashtextextended('event-rule:platform',0));
-    digest := sha256(convert_to(accepted->>'source','UTF8') || decode('00','hex') || convert_to(accepted->>'id','UTF8'));
-    SELECT r.* INTO receipt FROM {schema}.event_bus_receipt r WHERE r.scope='PLATFORM' AND r.identity_digest=digest;
+    SELECT r.* INTO receipt FROM {schema}.event_bus_receipt r
+        WHERE r.organization_id IS NULL AND r.source=accepted->>'source' AND r.ce_id=accepted->>'id';
     IF FOUND THEN
-        IF receipt.source <> ((accepted->>'source') COLLATE "C") OR receipt.ce_id <> ((accepted->>'id') COLLATE "C") THEN
-            RAISE EXCEPTION 'Event identity digest collision' USING ERRCODE='XX000';
-        END IF;
         SELECT e.payload INTO STRICT original FROM {schema}.event_bus_readable e WHERE e.event_log_id=receipt.event_log_id;
         RETURN QUERY SELECT CASE WHEN ('{"datacontenttype":"application/json"}'::jsonb || original)
             = ('{"datacontenttype":"application/json"}'::jsonb || accepted) THEN 'duplicate' ELSE 'conflict' END,
@@ -44,8 +41,8 @@ BEGIN
     INSERT INTO {schema}.event_log AS l(scope,bus,source,payload)
         VALUES ('PLATFORM','default',accepted->>'source',accepted)
         RETURNING l.event_id,l.event_log_id INTO receipt.event_id,receipt.event_log_id;
-    INSERT INTO {schema}.event_bus_receipt(scope,bus,source,ce_id,identity_digest,event_id,event_log_id)
-        VALUES ('PLATFORM','default',accepted->>'source',accepted->>'id',digest,receipt.event_id,receipt.event_log_id);
+    INSERT INTO {schema}.event_bus_receipt(scope,bus,source,ce_id,event_id,event_log_id)
+        VALUES ('PLATFORM','default',accepted->>'source',accepted->>'id',receipt.event_id,receipt.event_log_id);
     INSERT INTO {schema}.event_bus_pending(event_log_id) VALUES (receipt.event_log_id);
     PERFORM pg_notify('event_bus','{}');
     RETURN QUERY SELECT 'accepted'::text,receipt.event_id,receipt.event_log_id;

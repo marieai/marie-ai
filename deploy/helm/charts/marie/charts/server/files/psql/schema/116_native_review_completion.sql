@@ -8,7 +8,6 @@ DECLARE
     depth integer;
     org uuid;
     uri text;
-    digest bytea;
     receipt {schema}.event_bus_receipt%ROWTYPE;
     original jsonb;
 BEGIN
@@ -39,21 +38,18 @@ BEGIN
     IF NOT FOUND THEN
         RAISE EXCEPTION 'Review organization unavailable' USING ERRCODE='42501';
     END IF;
-    INSERT INTO {schema}.event_bus_source(source_digest,source,organization_id)
-        VALUES (sha256(convert_to(uri,'UTF8')),uri,org) ON CONFLICT (source_digest) DO NOTHING;
-    IF NOT EXISTS (SELECT FROM {schema}.event_bus_source s WHERE s.source_digest=sha256(convert_to(uri,'UTF8'))
-        AND s.source=(uri COLLATE "C") AND s.organization_id=org
+    INSERT INTO {schema}.event_bus_source(source,organization_id)
+        VALUES (uri,org) ON CONFLICT DO NOTHING;
+    IF NOT EXISTS (SELECT FROM {schema}.event_bus_source s WHERE s.source=uri AND s.organization_id=org
         AND s.producer_kind='unclassified') THEN
         RAISE EXCEPTION 'Review source is bound to another owner or producer' USING ERRCODE='42501';
     END IF;
-    digest := sha256(convert_to(uri,'UTF8') || decode('00','hex') || convert_to(NEW.id::text,'UTF8'));
     SELECT r.* INTO receipt FROM {schema}.event_bus_receipt r
-        WHERE r.bus='default' AND r.organization_id=org AND r.identity_digest=digest;
+        WHERE r.organization_id=org AND r.source=uri AND r.ce_id=NEW.id::text;
     IF FOUND THEN
         SELECT e.payload INTO STRICT original FROM {schema}.event_bus_lookup(org,receipt.event_id) e;
         original := '{"datacontenttype":"application/json"}'::jsonb || original;
-        IF receipt.source <> (uri COLLATE "C") OR receipt.ce_id <> (NEW.id::text COLLATE "C")
-            OR original <> event THEN
+        IF original <> event THEN
             RAISE EXCEPTION 'Conflicting review completion occurrence' USING ERRCODE='23505';
         END IF;
         RETURN NEW;
@@ -61,8 +57,8 @@ BEGIN
     INSERT INTO {schema}.event_log(scope,bus,organization_id,source,payload,received_at)
         VALUES ('ORGANIZATION','default',org,uri,event,clock_timestamp())
         RETURNING event_id,event_log_id INTO receipt.event_id,receipt.event_log_id;
-    INSERT INTO {schema}.event_bus_receipt(bus,organization_id,source,ce_id,identity_digest,event_id,event_log_id)
-        VALUES ('default',org,uri,NEW.id::text,digest,receipt.event_id,receipt.event_log_id);
+    INSERT INTO {schema}.event_bus_receipt(bus,organization_id,source,ce_id,event_id,event_log_id)
+        VALUES ('default',org,uri,NEW.id::text,receipt.event_id,receipt.event_log_id);
     INSERT INTO {schema}.event_bus_pending(event_log_id) VALUES (receipt.event_log_id);
     PERFORM pg_notify('event_bus','{}');
     RETURN NEW;

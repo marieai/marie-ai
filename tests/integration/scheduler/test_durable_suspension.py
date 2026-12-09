@@ -5,6 +5,7 @@ from decimal import Decimal
 from uuid import UUID, uuid4
 
 import pytest
+from psycopg.errors import CheckViolation
 from psycopg.types.json import Jsonb
 
 from marie.scheduler.state import WorkState
@@ -490,6 +491,29 @@ async def test_timer_publishes_once_and_wakes_through_cloud_event_after_restart(
             )
             == 'created'
         )
+
+
+async def test_resume_requires_a_bounded_source_and_occurrence_id() -> None:
+    from marie.scheduler.suspension import SuspensionStore
+
+    async with owned_database() as (repo, conn, _):
+        job, _, _, attempt, owner = await seed_active(repo, conn)
+        store = SuspensionStore(repo._pool)
+        wait = await store.suspend(**request(job, attempt))
+        event = wake()
+        oversized = (dict(event, source='/' + 'a' * 2048), dict(event, id='é' * 257))
+        for invalid in oversized:
+            with pytest.raises(ValueError, match='bytes'):
+                await store.resume(wait['id'], event=invalid, **owner)
+        for invalid in (*oversized, {}, dict(event, id=None), dict(event, source=3)):
+            with pytest.raises(CheckViolation):
+                async with conn.transaction():
+                    await conn.execute(
+                        'UPDATE marie_scheduler.job_suspension SET resume_event=%s, resumed_at=now() WHERE id=%s',
+                        Jsonb(invalid),
+                        wait['id'],
+                    )
+        assert await store.resume(wait['id'], event=event, **owner)
 
 
 async def test_next_attempt_replaces_wait_and_reset_allows_bulk_pause() -> None:

@@ -12,6 +12,7 @@ from uuid import UUID, uuid4, uuid5
 from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
+from marie.events.envelope import validate_event_identity
 from marie.events.json_codec import dumps, loads
 from marie.events.pattern import compile_pattern
 from marie.events.publish import publish_organization
@@ -382,6 +383,7 @@ class SuspensionStore:
             or len(_json(event)) > 64 * 1024
         ):
             raise ValueError('Expected a bounded CloudEvent')
+        validate_event_identity(event['source'], event['id'])
         try:
             async with self._transaction(connection) as conn:
                 record, job, dag_state, now = await self._wait(conn, suspension_id)
