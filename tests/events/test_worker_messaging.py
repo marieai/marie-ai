@@ -22,6 +22,7 @@ EVENT = {
     'source': '/scheduler',
     'type': 'checks.completed',
     'subject': 'job-1',
+    'fabricgroupid': 'east',
     'time': '2026-01-01T00:00:00Z',
     'data': {'job_id': 'job-1', 'status': 'completed', 'api_key': 'impersonated'},
 }
@@ -47,10 +48,12 @@ async def test_platform_journal_rejects_partial_scope_and_unpinned_tenant(tmp_pa
     logged = json.loads(json.loads(journal.read_text())['event'])
     assert (logged['payload'], logged['api_key'], logged['jobid'], logged['scope']) == (
         {'amount': 2},
-        'platform',
+        'platform.east',
         'job-1',
         'PLATFORM',
     )
+    with pytest.raises(TargetRejected, match='another fabric'):
+        await dispatch(delivery, pinned, {**EVENT, 'fabricgroupid': 'west'}, {}, **PLATFORM)
     for target, scope in (
         (TARGET, PLATFORM),
         ({**pinned, 'delivery_fabric': 'west'}, PLATFORM),
