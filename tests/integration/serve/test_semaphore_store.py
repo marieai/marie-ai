@@ -289,8 +289,8 @@ def test_available_count_and_read_count(sema: SemaphoreStore):
     assert sema.read_count(slot) == 0
     assert sema.available_slot_count(slot) == 2
 
-    ok1 = sema.reserve(slot, _ticket(),  node="n1")
-    ok2 = sema.reserve(slot, _ticket(),  node="n2")
+    ok1 = sema.reserve(slot, _ticket(), node="n1")
+    ok2 = sema.reserve(slot, _ticket(), node="n2")
 
     assert ok1 is True and ok2 is True
     assert sema.read_count(slot) == 2
@@ -306,7 +306,7 @@ def test_reserve_success_and_release(sema: SemaphoreStore):
     sema.set_capacity(slot, 1)
 
     ticket = _ticket()
-    ok_r = sema.reserve(slot, ticket,  node="node")
+    ok_r = sema.reserve(slot, ticket, node="node")
     assert ok_r is True
     assert sema.read_count(slot) == 1
 
@@ -344,7 +344,9 @@ def test_owned_release_rejects_invalid_holder_before_counter_repair(
     assert sema.etcd.get(count_key) == "invalid"
 
 
-def test_release_repairs_missing_counter_for_legacy_holder(sema: SemaphoreStore) -> None:
+def test_release_repairs_missing_counter_for_legacy_holder(
+    sema: SemaphoreStore,
+) -> None:
     slot, ticket = _slot(), _ticket()
     key = f"semaphores/{slot}/holders/{ticket}"
     sema.etcd.put(key, json.dumps({"job_id": ticket, "node": "worker"}))
@@ -557,7 +559,9 @@ def test_reconcile_all_preserves_replacement_holder(
     slot, ticket = _slot(), _ticket()
     key = f"semaphores/{slot}/holders/{ticket}"
     prefix = sema.etcd._mangle_key(f"semaphores/{slot}/holders/")
-    original = json.dumps({"ticket_id": ticket, "owner": "worker", "run_attempt_id": "A"})
+    original = json.dumps(
+        {"ticket_id": ticket, "owner": "worker", "run_attempt_id": "A"}
+    )
     sema.set_capacity(slot, 1)
     sema.etcd.put(key, original)
     sema.etcd.put(f"semaphores/{slot}/count", "1")
@@ -573,7 +577,12 @@ def test_reconcile_all_preserves_replacement_holder(
                 assert sema.release(slot, ticket, owner="worker", run_attempt_id="A")
                 if change == "replace":
                     assert sema.reserve(
-                        slot, ticket, node="n", owner="worker", run_attempt_id="B", ttl=30
+                        slot,
+                        ticket,
+                        node="n",
+                        owner="worker",
+                        run_attempt_id="B",
+                        ttl=30,
                     )
         return rows
 
@@ -586,7 +595,10 @@ def test_reconcile_all_preserves_replacement_holder(
         assert sema.read_count(slot) == 0
     else:
         assert sema.validate_holder(
-            slot, ticket, owner="worker", run_attempt_id="B" if change == "replace" else "A"
+            slot,
+            ticket,
+            owner="worker",
+            run_attempt_id="B" if change == "replace" else "A",
         )
         assert sema.read_count(slot) == 1
 
@@ -685,8 +697,8 @@ def test_list_holders(sema: SemaphoreStore):
     sema.set_capacity(slot, 3)
 
     t1, t2 = _ticket(), _ticket()
-    assert sema.reserve(slot, t1,  node="n1") is True
-    assert sema.reserve(slot, t2,  node="n2") is True
+    assert sema.reserve(slot, t1, node="n1") is True
+    assert sema.reserve(slot, t2, node="n2") is True
 
     holders = sema.list_holders(slot)
     assert isinstance(holders, dict)
@@ -721,7 +733,10 @@ def test_reconcile_updates_counter(sema: SemaphoreStore):
     assert sema.release(slot, tickets[0], owner=f"n0:{tickets[0]}") is True
     # Intentionally skew count up
     sema.etcd.put(cnt_key, "10")
-    assert sema.reconcile(slot) in (2, 10)  # if CAS lost due to concurrent ops it's okay
+    assert sema.reconcile(slot) in (
+        2,
+        10,
+    )  # if CAS lost due to concurrent ops it's okay
     # ensure final count is at least consistent after a deterministic reconcile
     fixed = sema.reconcile(slot)
     assert fixed == 2
@@ -805,7 +820,7 @@ def test_read_count_all_and_holder_counts_and_list_holders_all(sema: SemaphoreSt
     assert t2a in all_holders[s2]
 
 
-def test_available_count_all(sema: SemaphoreStore):
+def test_available_count_all(sema: SemaphoreStore, mocker):
     s1, s2 = _slot(), _slot()
     sema.set_capacity(s1, 2)
     sema.set_capacity(s2, 1)
@@ -813,11 +828,52 @@ def test_available_count_all(sema: SemaphoreStore):
     t1 = _ticket()
     assert sema.reserve(s1, t1, node="n1") is True
 
+    stub = sema.etcd.client.kvstub
+    ranges = mocker.spy(stub, "Range")
+    transaction = mocker.spy(stub, "Txn")
     avail = sema.available_count_all()
     # s1: cap 2, used 1
     assert avail.get(s1) == 1
     # s2: cap 1, used 0
     assert avail.get(s2) == 1
+    transaction.assert_called_once()
+    ranges.assert_not_called()
+    request = transaction.call_args.args[0]
+    assert not request.compare and not request.failure
+    assert [op.WhichOneof("request") for op in request.success] == [
+        "request_range",
+        "request_range",
+    ]
+    assert all(not op.request_range.serializable for op in request.success)
+    assert [op.request_range.key for op in request.success] == [
+        sema.etcd._mangle_key("capacity/"),
+        sema.etcd._mangle_key("semaphores/"),
+    ]
+
+
+def test_oversized_availability_snapshot_pins_the_second_range(
+    sema: SemaphoreStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each prefix fits the client's 1 MiB response limit independently.
+    padding = "x" * (600 * 1024)
+    sema.etcd.put("capacity/slot", json.dumps({"limit": 4, "padding": padding}))
+    sema.etcd.put("semaphores/slot/holders/ticket", padding)
+    sema.etcd.put("semaphores/slot/count", "1")
+    client = sema.etcd.client
+    get_range = client.get_prefix_response
+
+    def read_then_change(prefix, **kwargs):
+        response = get_range(prefix, **kwargs)
+        if prefix == sema.etcd._mangle_key("capacity/"):
+            txn = sema.etcd.txn()
+            txn.put("capacity/slot", '{"limit":7}')
+            txn.put("semaphores/slot/count", "3")
+            assert txn.commit()[0]
+        return response
+
+    monkeypatch.setattr(client, "get_prefix_response", read_then_change)
+    assert sema.available_count_all() == {"slot": 3}
+    assert sema.available_count_all() == {"slot": 4}
 
 
 def test_snapshot_all_basic_and_with_holders(sema: SemaphoreStore):
@@ -862,6 +918,7 @@ def test_snapshot_all_basic_and_with_holders(sema: SemaphoreStore):
     # s3 should include empty holders map
     assert isinstance(snap_h[s3]["holders"], dict) and len(snap_h[s3]["holders"]) == 0
 
+
 @pytest.mark.parametrize("counter_value", [None, "invalid"])
 @pytest.mark.parametrize("max_retries", [1, 5])
 def test_release_repairs_counter_without_losing_other_holders(
@@ -880,7 +937,9 @@ def test_release_repairs_counter_without_losing_other_holders(
 
     if max_retries == 1:
         # Repair uses the first iteration. A fresh call can then release safely.
-        result = sema.release_owned_result(slot, tickets[0], owner="worker", max_retries=1)
+        result = sema.release_owned_result(
+            slot, tickets[0], owner="worker", max_retries=1
+        )
         assert not result and result.retryable
         assert sema.read_count(slot) == 3
         assert set(sema.list_holders(slot)) == set(tickets)
@@ -938,7 +997,9 @@ def test_release_leaves_holder_intact_when_counter_repair_fails(
         sema.etcd.delete(count_key)
     else:
         sema.etcd.put(count_key, counter_value)
-    monkeypatch.setattr(sema, "_reconcile_count", lambda *_args, **_kwargs: (1, False, 5))
+    monkeypatch.setattr(
+        sema, "_reconcile_count", lambda *_args, **_kwargs: (1, False, 5)
+    )
 
     result = sema.release_owned_result(slot, ticket, owner="worker")
     assert not result.success and result.reason == "reconcile_contention"
@@ -1063,7 +1124,9 @@ def test_set_capacity_safe_never_below_concurrent_usage(sema):
     def racing_get_raw(key):
         val = real_get_raw(key)
         if key.endswith("/count") and not injected["done"]:
-            injected["done"] = True  # guard BEFORE reserving (reserve re-enters _get_raw)
+            injected["done"] = (
+                True  # guard BEFORE reserving (reserve re-enters _get_raw)
+            )
             assert sema.reserve(slot, "t2", node="n2")  # commits after the count read
         return val
 
@@ -1101,8 +1164,8 @@ def test_set_capacity_safe_create_path_guards_count(sema, etcd_client):
     finally:
         sema._get_raw = real_get_raw
 
-    assert result >= 8            # recomputed from the fresh count
-    assert sema.get_capacity(slot) >= 8   # old create path writes 5 < used 8
+    assert result >= 8  # recomputed from the fresh count
+    assert sema.get_capacity(slot) >= 8  # old create path writes 5 < used 8
 
 
 def test_set_capacity_safe_refuses_malformed_count(sema, etcd_client):
@@ -1146,8 +1209,8 @@ def test_malformed_count_reserve_and_release_self_repair(sema, etcd_client):
     sema.set_capacity(slot, 2)
     etcd_client.put(f"semaphores/{slot}/count", "not-an-int")
 
-    assert sema.read_count(slot) == 0          # already tolerant today
-    assert sema.reserve(slot, "t1", node="n1") is True   # ValueError today
+    assert sema.read_count(slot) == 0  # already tolerant today
+    assert sema.reserve(slot, "t1", node="n1") is True  # ValueError today
     assert sema.read_count(slot) == 1
     assert sema.release(slot, "t1", owner="n1:t1") is True
     assert sema.read_count(slot) == 0
@@ -1159,7 +1222,7 @@ def test_reconcile_repairs_malformed_count(sema, etcd_client):
     assert sema.reserve(slot, "t1", node="n1")
     etcd_client.put(f"semaphores/{slot}/count", "not-an-int")
 
-    assert sema.reconcile(slot) == 1           # ValueError today
+    assert sema.reconcile(slot) == 1  # ValueError today
     assert sema.read_count(slot) == 1
 
 
@@ -1196,8 +1259,6 @@ def test_scan_raises_typed_error_when_channel_closed(sema):
     sema.etcd.client.get_prefix = _boom
     try:
         with pytest.raises(EtcdStoreUnavailable):
-            sema.available_count_all()
-        with pytest.raises(EtcdStoreUnavailable):
             sema.list_slot_types()
         with pytest.raises(EtcdStoreUnavailable):
             sema.capacities_all()
@@ -1210,38 +1271,38 @@ def test_scan_raises_typed_error_when_channel_closed(sema):
 def test_scan_raises_typed_error_on_connection_failed(sema):
     """etcd3's own _manage_grpc_errors translates a real outage (server down)
     into etcd3.exceptions.ConnectionFailedError before it ever reaches
-    _scan_prefix as a grpc.RpcError — the helper must still classify it."""
+    _scan_prefixes as a grpc.RpcError — the helper must still classify it."""
     import etcd3.exceptions
 
     from marie.state.semaphore_store import EtcdStoreUnavailable
 
-    def _boom(_prefix):
+    def _boom(**kwargs):
         raise etcd3.exceptions.ConnectionFailedError()
 
-    sema.etcd.client.get_prefix = _boom
+    sema.etcd.client.transaction = _boom
     try:
         with pytest.raises(EtcdStoreUnavailable):
             sema.available_count_all()
     finally:
-        del sema.etcd.client.get_prefix
+        del sema.etcd.client.transaction
 
 
 def test_scan_raises_typed_error_on_connection_timeout(sema):
     """Same as above for the paused-etcd/DEADLINE_EXCEEDED case, which etcd3
-    translates into ConnectionTimeoutError before _scan_prefix sees it."""
+    translates into ConnectionTimeoutError before _scan_prefixes sees it."""
     import etcd3.exceptions
 
     from marie.state.semaphore_store import EtcdStoreUnavailable
 
-    def _boom(_prefix):
+    def _boom(**kwargs):
         raise etcd3.exceptions.ConnectionTimeoutError()
 
-    sema.etcd.client.get_prefix = _boom
+    sema.etcd.client.transaction = _boom
     try:
         with pytest.raises(EtcdStoreUnavailable):
             sema.available_count_all()
     finally:
-        del sema.etcd.client.get_prefix
+        del sema.etcd.client.transaction
 
 
 def test_scan_typed_error_covers_both_closed_channel_phrasings(sema, monkeypatch):
@@ -1251,11 +1312,12 @@ def test_scan_typed_error_covers_both_closed_channel_phrasings(sema, monkeypatch
         "Cannot invoke RPC on closed channel!",
         "Cannot invoke RPC: Channel closed!",
     ):
-        def _boom(_prefix, _msg=msg):
+
+        def _boom(_msg=msg, **kwargs):
             raise ValueError(_msg)
 
-        monkeypatch.setattr(sema.etcd.client, "get_prefix", _boom, raising=False)
+        monkeypatch.setattr(sema.etcd.client, "transaction", _boom, raising=False)
         with pytest.raises(EtcdStoreUnavailable):
             sema.available_count_all()
         monkeypatch.undo()
-        del sema.etcd.client.get_prefix
+        del sema.etcd.client.transaction

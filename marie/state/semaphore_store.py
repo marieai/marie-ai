@@ -5,10 +5,13 @@ import random
 import time
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
+from itertools import chain
 from typing import Dict, Optional, Set
 
 import etcd3
 import grpc
+from etcd3.client import KVMetadata
+from etcd3.utils import prefix_range_end
 
 from .base import BaseStore, _now_iso
 
@@ -181,11 +184,39 @@ class SemaphoreStore(BaseStore):
         super().__init__(etcd_client)
         self.default_lease_ttl = max(1, int(default_lease_ttl))
 
-    def _scan_prefix(self, mangled_prefix):
-        """All prefix scans go through here so an etcd outage surfaces as one
-        typed error instead of raw grpc/channel exceptions in callers."""
+    def _scan_prefixes(
+        self, mangled_prefix: bytes, *additional_prefixes: bytes
+    ) -> Iterator[tuple[bytes, KVMetadata]]:
+        """Read the requested prefixes at one revision, in argument order."""
         try:
-            return self.etcd.client.get_prefix(mangled_prefix)
+            client = self.etcd.client
+            if not additional_prefixes:
+                return client.get_prefix(mangled_prefix)
+
+            ranges = [
+                client.transactions.get(prefix, range_end=prefix_range_end(prefix))
+                for prefix in (mangled_prefix, *additional_prefixes)
+            ]
+            try:
+                _, results = client.transaction(compare=[], success=ranges, failure=[])
+            except grpc.RpcError as exc:
+                if (
+                    not isinstance(exc, grpc.Call)
+                    or exc.code() != grpc.StatusCode.RESOURCE_EXHAUSTED
+                    or "received message larger than max"
+                    not in (exc.details() or "").lower()
+                ):
+                    raise
+                # Each range can fit the receive limit even when their combined reply exceeds it.
+                first = client.get_prefix_response(mangled_prefix)
+                results = [
+                    [(kv.value, KVMetadata(kv, first.header)) for kv in first.kvs]
+                ]
+                results.extend(
+                    client.get_prefix(prefix, revision=first.header.revision)
+                    for prefix in additional_prefixes
+                )
+            return chain.from_iterable(results)
         except (grpc.RpcError, etcd3.exceptions.Etcd3Exception) as e:
             raise EtcdStoreUnavailable(f"etcd scan failed: {e}") from e
         except ValueError as e:
@@ -310,7 +341,7 @@ class SemaphoreStore(BaseStore):
 
     def list_holders(self, slot_type: str) -> Dict[str, SemaphoreHolder]:
         prefix = _holders_prefix(slot_type)
-        results = self._scan_prefix(self.etcd._mangle_key(prefix))
+        results = self._scan_prefixes(self.etcd._mangle_key(prefix))
         holders: Dict[str, SemaphoreHolder] = {}
         for value_bytes, meta in results:
             key = self.etcd._demangle_key(meta.key)
@@ -735,13 +766,13 @@ class SemaphoreStore(BaseStore):
     # ---------- Multi-slot helpers (for summaries & audits) ----------
 
     def _capacity_items(self) -> Iterator[tuple[str, bytes]]:
-        for raw, meta in self._scan_prefix(self.etcd._mangle_key("capacity/")):
+        for raw, meta in self._scan_prefixes(self.etcd._mangle_key("capacity/")):
             parts = self.etcd._demangle_key(meta.key).split("/")
             if len(parts) == 2 and parts[0] == "capacity":
                 yield parts[1], raw
 
     def _semaphore_items(self) -> Iterator[tuple[list[str], bytes]]:
-        for raw, meta in self._scan_prefix(self.etcd._mangle_key("semaphores/")):
+        for raw, meta in self._scan_prefixes(self.etcd._mangle_key("semaphores/")):
             parts = self.etcd._demangle_key(meta.key).split("/")
             if len(parts) >= 3 and parts[0] == "semaphores":
                 yield parts, raw
@@ -771,12 +802,16 @@ class SemaphoreStore(BaseStore):
         return counts
 
     def available_count_all(self) -> Dict[str, int]:
-        available = {
-            slot: max(0, doc.admission_limit)
-            for slot, doc in self._capacity_docs_all().items()
-        }
-        for parts, raw in self._semaphore_items():
-            if len(parts) == 3 and parts[2] == "count":
+        available: Dict[str, int] = {}
+        rows = self._scan_prefixes(
+            self.etcd._mangle_key("capacity/"), self.etcd._mangle_key("semaphores/")
+        )
+        for raw, meta in rows:
+            parts = self.etcd._demangle_key(meta.key).split("/")
+            if len(parts) == 2 and parts[0] == "capacity":
+                doc = _decode_capacity(raw)
+                available[parts[1]] = max(0, doc.admission_limit) if doc else 0
+            elif len(parts) == 3 and parts[0] == "semaphores" and parts[2] == "count":
                 slot = parts[1]
                 used = max(0, _reported_count(raw))
                 available[slot] = max(0, available.get(slot, 0) - used)
@@ -872,7 +907,7 @@ class SemaphoreStore(BaseStore):
             attempts = attempt + 1
             cnt_raw = self._get_raw(cnt_k)
             current = _decode_count(cnt_raw)
-            results = self._scan_prefix(
+            results = self._scan_prefixes(
                 self.etcd._mangle_key(_holders_prefix(slot_type))
             )
             live = sum(1 for _value, _metadata in results)
@@ -940,7 +975,7 @@ class SemaphoreStore(BaseStore):
             orphans: list[tuple[str, int]] = []
             malformed = 0
 
-            scan_iter = self._scan_prefix(mangled_prefix)
+            scan_iter = self._scan_prefixes(mangled_prefix)
             for val_bytes, meta in scan_iter:
                 key = self.etcd._demangle_key(meta.key)
                 # Try to parse holder for sanity; count malformed but don't delete by default
@@ -981,7 +1016,7 @@ class SemaphoreStore(BaseStore):
                 )
             else:
                 live_count = sum(
-                    1 for _value, _metadata in self._scan_prefix(mangled_prefix)
+                    1 for _value, _metadata in self._scan_prefixes(mangled_prefix)
                 )
                 counter_reconciled = before_count == live_count
                 reconcile_attempts = 0

@@ -2,6 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
+from etcd3.transactions import Get
 
 from marie.state.semaphore_store import CapacityDoc, SemaphoreHolder, SemaphoreStore
 from marie.state.slot_capacity_manager import SlotCapacityManager
@@ -10,7 +11,8 @@ from marie.state.slot_capacity_manager import SlotCapacityManager
 def reporting_store(values: dict[str, bytes]) -> SemaphoreStore:
     # A read-only backend. Any unexpected write during reporting fails the test.
     etcd = Mock(spec_set=["client", "get", "_mangle_key", "_demangle_key"])
-    etcd.client = Mock(spec_set=["get_prefix"])
+    etcd.client = Mock(spec_set=["get_prefix", "transaction", "transactions"])
+    etcd.client.transactions.get = Get
     etcd._mangle_key.side_effect = str.encode
     etcd._demangle_key.side_effect = bytes.decode
     etcd.get.side_effect = lambda key, **kwargs: (values.get(key), None)
@@ -19,6 +21,19 @@ def reporting_store(values: dict[str, bytes]) -> SemaphoreStore:
         for key, raw in values.items()
         if key.startswith(prefix.decode())
     ]
+
+    def read_transaction(compare, success, failure):
+        assert not compare and not failure
+        return True, [
+            [
+                (value, SimpleNamespace(key=key.encode()))
+                for key, value in values.items()
+                if op.key <= key.encode() < op.range_end
+            ]
+            for op in success
+        ]
+
+    etcd.client.transaction.side_effect = read_transaction
     return SemaphoreStore(etcd)
 
 
@@ -76,7 +91,8 @@ def test_snapshot_keeps_unknown_keys_and_malformed_records() -> None:
 
     store.etcd.reset_mock()
     assert store.available_count_all() == {"llm": 0}
-    assert store.etcd.client.get_prefix.call_count == 2
+    store.etcd.client.transaction.assert_called_once()
+    store.etcd.client.get_prefix.assert_not_called()
 
 
 def test_public_formatter_reads_current_inventory() -> None:
@@ -165,10 +181,8 @@ def test_capacity_and_availability_scan_only_the_needed_prefixes(
     assert store.etcd.client.get_prefix.call_args_list == [call(b"capacity/")]
     store.etcd.reset_mock()
     assert store.available_count_all() == {"llm": 2}
-    assert store.etcd.client.get_prefix.call_args_list == [
-        call(b"capacity/"),
-        call(b"semaphores/"),
-    ]
+    store.etcd.client.transaction.assert_called_once()
+    store.etcd.client.get_prefix.assert_not_called()
     decode_holder.assert_not_called()
 
 
