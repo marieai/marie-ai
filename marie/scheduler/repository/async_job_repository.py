@@ -1835,6 +1835,47 @@ class AsyncJobRepository:
             rows = await conn.fetch(query, job_ids)
         return {str(row[0]): int(row[1]) for row in rows}
 
+    async def _admission_rows(
+        self,
+        *,
+        subscribed_queues: frozenset[str] | None,
+        limit: int,
+        sla_interval_seconds: int,
+        excluded_dag_ids: Sequence[str],
+        hydrate: bool,
+    ) -> list[tuple]:
+        validate_queue_scope(subscribed_queues)
+        if limit <= 0:
+            return []
+        candidates = f"""
+            SELECT candidate.dag_id, candidate.serialized_dag, candidate.admission_rank
+            FROM {DEFAULT_SCHEMA}.admission_candidate_dags(
+                %s::text[], %s, %s, %s::uuid[]
+            ) WITH ORDINALITY AS candidate(dag_id, serialized_dag, admission_rank)
+        """
+        query = candidates + " ORDER BY candidate.admission_rank"
+        if hydrate:
+            # Both functions see the ranked IDs and queue guards in the same snapshot.
+            # Keep plans and jobs in separate rows so a large DAG stays streamable.
+            query = f"""
+                WITH candidates AS MATERIALIZED ({candidates})
+                SELECT dag_id, serialized_dag, admission_rank, NULL::json FROM candidates
+                UNION ALL
+                SELECT jobs.dag_id, NULL::jsonb, NULL::bigint, jobs.job
+                FROM {DEFAULT_SCHEMA}.hydrate_frontier_jobs(
+                    ARRAY(SELECT dag_id FROM candidates)
+                ) AS jobs
+                WHERE EXISTS (SELECT FROM candidates)
+            """
+        async with self._pool.acquire() as conn:
+            return await conn.fetch(
+                query,
+                None if subscribed_queues is None else sorted(subscribed_queues),
+                limit,
+                max(1, int(sla_interval_seconds)),
+                list(excluded_dag_ids),
+            )
+
     async def discover_admission_candidates(
         self,
         *,
@@ -1844,31 +1885,43 @@ class AsyncJobRepository:
         excluded_dag_ids: Sequence[str] = (),
     ) -> List[Tuple[str, Dict]]:
         """Return eligible DAGs in durable admission order."""
-        validate_queue_scope(subscribed_queues)
-        if limit <= 0:
-            return []
-        async with self._pool.acquire() as conn:
-            rows = await conn.fetch(
-                f"""
-                SELECT candidate.dag_id, candidate.serialized_dag
-                FROM {DEFAULT_SCHEMA}.admission_candidate_dags(
-                    %s::text[],
-                    %s,
-                    %s,
-                    %s::uuid[]
-                ) WITH ORDINALITY AS candidate(
-                    dag_id,
-                    serialized_dag,
-                    admission_rank
-                )
-                ORDER BY candidate.admission_rank
-                """,
-                None if subscribed_queues is None else sorted(subscribed_queues),
-                limit,
-                max(1, int(sla_interval_seconds)),
-                list(excluded_dag_ids),
-            )
+        rows = await self._admission_rows(
+            subscribed_queues=subscribed_queues,
+            limit=limit,
+            sla_interval_seconds=sla_interval_seconds,
+            excluded_dag_ids=excluded_dag_ids,
+            hydrate=False,
+        )
         return [(str(row[0]), row[1]) for row in rows]
+
+    async def load_admission_batch(
+        self,
+        *,
+        subscribed_queues: frozenset[str] | None,
+        limit: int,
+        sla_interval_seconds: int,
+        excluded_dag_ids: Sequence[str] = (),
+    ) -> list[tuple[str, dict, list[dict]]]:
+        """Read the ranked plans and their frontier jobs in one SQL snapshot."""
+        rows = await self._admission_rows(
+            subscribed_queues=subscribed_queues,
+            limit=limit,
+            sla_interval_seconds=sla_interval_seconds,
+            excluded_dag_ids=excluded_dag_ids,
+            hydrate=True,
+        )
+        ranked = []
+        jobs_by_dag: dict[str, list[dict]] = {}
+        for dag_id, plan, rank, job in rows:
+            dag_id = str(dag_id)
+            if rank is None:
+                jobs_by_dag.setdefault(dag_id, []).append(job)
+            else:
+                ranked.append((rank, dag_id, plan))
+        return [
+            (dag_id, plan, jobs_by_dag.get(dag_id, []))
+            for _, dag_id, plan in sorted(ranked)
+        ]
 
     async def load_hydratable_jobs(
         self, dag_ids: List[str], *, subscribed_queues: frozenset[str] | None

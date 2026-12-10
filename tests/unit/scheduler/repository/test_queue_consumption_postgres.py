@@ -285,6 +285,36 @@ async def test_admission_rejects_foreign_or_invalid_identity(
     assert await conn.fetchval("SELECT count(*) FROM marie_scheduler.job_attempt") == 0
 
 
+async def test_hydrated_admission_batch_applies_scope_order_and_exclusions(
+    database,
+) -> None:
+    repo, conn, _ = database
+    await seed_dag(repo, conn, "foreign", priority=20)
+    _, mixed_jobs = await seed_dag(repo, conn, "extract", children=2, priority=10)
+    await conn.execute(
+        "UPDATE marie_scheduler.job SET name='foreign', state='completed' WHERE id=%s",
+        mixed_jobs[1],
+    )
+    high, high_jobs = await seed_dag(repo, conn, "extract", children=2, priority=5)
+    low, low_jobs = await seed_dag(repo, conn, "extract", priority=2)
+    kwargs = dict(
+        subscribed_queues=frozenset({"extract"}), limit=2, sla_interval_seconds=900
+    )
+
+    batch = await repo.load_admission_batch(**kwargs)
+    assert [dag_id for dag_id, _, _ in batch] == [high, low]
+    assert [{node['id'] for node in jobs} for _, _, jobs in batch] == [
+        set(high_jobs),
+        set(low_jobs),
+    ]
+    assert all(plan['nodes'] for _, plan, _ in batch)
+    assert [
+        row[0]
+        for row in await repo.load_admission_batch(**kwargs, excluded_dag_ids=[high])
+    ] == [low]
+    assert await repo.load_admission_batch(**kwargs, excluded_dag_ids=[high, low]) == []
+
+
 async def test_foreign_backlog_filtered_before_limit(database) -> None:
     repo, conn, _ = database
     for _ in range(5):

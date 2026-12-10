@@ -48,7 +48,7 @@ class FakeRepository:
                 return serialized_dag, rows
         return None, []
 
-    async def discover_admission_candidates(
+    async def load_admission_batch(
         self,
         *,
         limit,
@@ -62,14 +62,12 @@ class FakeRepository:
         rows = [
             row for row in self._hydratable_dags if str(row[0]) not in excluded_dag_ids
         ]
-        return rows[:limit]
-
-    async def load_hydratable_jobs(self, dag_ids, *, subscribed_queues):
-        self.hydratable_job_calls.append(tuple(map(str, dag_ids)))
-        rows = []
-        for dag_id in map(str, dag_ids):
-            rows.extend((dag_id, job) for job in self._hydratable_jobs.get(dag_id, []))
-        return rows
+        candidates = rows[:limit]
+        self.hydratable_job_calls.append(tuple(dag_id for dag_id, _ in candidates))
+        return [
+            (dag_id, plan, self._hydratable_jobs.get(dag_id, []))
+            for dag_id, plan in candidates
+        ]
 
     async def get_active_dag_ids(self, dag_ids):
         return set(map(str, dag_ids))
@@ -595,11 +593,15 @@ async def test_durable_admission_hydrates_only_the_overscan_window():
     )
     service, _, _ = make_service({"mock_executor_a": 1}, max_active_dags=1, repo=repo)
 
+    parse_job = MagicMock(wraps=service._work_info_from_hydrated_job)
+    service._work_info_from_hydrated_job = parse_job
+
     result = await service.admit_durable_candidates(source="test")
 
     assert result == {"candidates": 4, "admitted": 1, "deferred": 0, "skipped": 0}
     assert repo.admission_candidate_calls == [(4, 900, ())]
     assert repo.hydratable_job_calls == [tuple(dag_ids[:4])]
+    assert [call.args[0] for call in parse_job.call_args_list] == dag_ids[:1]
 
 
 @pytest.mark.asyncio

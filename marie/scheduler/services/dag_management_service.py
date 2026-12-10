@@ -316,7 +316,7 @@ class DAGManagementService:
             self._admission_batch_size,
             max(target, target * ADMISSION_OVERSCAN),
         )
-        candidate_rows = await self.repository.discover_admission_candidates(
+        candidate_rows = await self.repository.load_admission_batch(
             limit=candidate_limit,
             sla_interval_seconds=self._sla_priority_interval_seconds,
             excluded_dag_ids=(
@@ -328,31 +328,22 @@ class DAGManagementService:
         if not candidate_rows:
             return {"candidates": 0, "admitted": 0, "deferred": 0, "skipped": 0}
 
-        candidate_ids = [str(dag_id) for dag_id, _ in candidate_rows]
-        job_rows = await self.repository.load_hydratable_jobs(
-            candidate_ids, subscribed_queues=self.subscribed_queues
-        )
-        jobs_by_dag: dict[str, list[WorkInfo]] = defaultdict(list)
         skipped = 0
-        for dag_id, job_dict in job_rows:
-            try:
-                jobs_by_dag[str(dag_id)].append(
-                    self._work_info_from_hydrated_job(str(dag_id), job_dict)
-                )
-            except Exception as error:
-                skipped += 1
-                self.logger.error(
-                    f"Failed to parse admission job for DAG {dag_id}: {error}"
-                )
-
         admitted = 0
         deferred = 0
         advisory_capacity = _AdmissionCapacity()
-        for dag_id, serialized_dag in candidate_rows:
-            dag_id = str(dag_id)
+        for dag_id, serialized_dag, jobs in candidate_rows:
             if dag_id in self.active_dags:
                 continue
-            nodes = jobs_by_dag.get(dag_id, [])
+            nodes = []
+            for job in jobs:
+                try:
+                    nodes.append(self._work_info_from_hydrated_job(dag_id, job))
+                except Exception as error:
+                    skipped += 1
+                    self.logger.error(
+                        f"Failed to parse admission job for DAG {dag_id}: {error}"
+                    )
             if not nodes or not serialized_dag:
                 skipped += 1
                 continue

@@ -1007,6 +1007,33 @@ async def test_load_hydratable_jobs_uses_database_function_contract() -> None:
 
 
 @pytest.mark.asyncio
+async def test_load_admission_batch_uses_one_database_read() -> None:
+    connection = FakeConnection(
+        fetch=[
+            [
+                ("second", {"nodes": []}, 2, None),
+                ("first", None, None, {"id": "job"}),
+                ("first", {"nodes": []}, 1, None),
+            ]
+        ]
+    )
+    repository = build_repository(connection)
+    batch = await repository.load_admission_batch(
+        subscribed_queues=frozenset({"extract"}),
+        limit=4,
+        sla_interval_seconds=900,
+        excluded_dag_ids=["excluded"],
+    )
+    assert batch == [
+        ("first", {"nodes": []}, [{"id": "job"}]),
+        ("second", {"nodes": []}, []),
+    ]
+    [(_, query, params)] = connection.calls
+    assert "admission_candidate_dags(" in query and "hydrate_frontier_jobs(" in query
+    assert params == (["extract"], 4, 900, ["excluded"])
+
+
+@pytest.mark.asyncio
 async def test_discover_admission_candidates_uses_database_function_contract() -> None:
     excluded = "00000000-0000-0000-0000-000000000001"
     connection = FakeConnection(fetch=[[]])
