@@ -238,14 +238,18 @@ async def test_fresh_database_installs_current_activation_signatures() -> None:
         await repo.validate_durable_scheduler_schema()
 
 
-async def test_fresh_install_is_recognized_by_revision_123_gateway(
+async def test_fresh_install_supports_mixed_gateway_revisions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async with owned_database() as (repo, _, _):
+    async with owned_database() as (repo, conn, _):
+        index = await conn.fetchrow(
+            "SELECT to_regclass('marie_scheduler.job_u_routing_pending_idx') IS NOT NULL"
+        )
+        assert index[0]
         assert await repo.is_installed()
-        # The 123 gateway checks for its exact marker before deciding to replay its SQL.
-        monkeypatch.setattr(async_job_repository, "SCHEDULER_SCHEMA_VERSION", 123)
-        assert await repo.is_installed()
+        for revision in (123, 124):
+            monkeypatch.setattr(async_job_repository, "SCHEDULER_SCHEMA_VERSION", revision)
+            assert await repo.is_installed()
 
 
 async def test_failed_fresh_install_leaves_no_version_markers(
