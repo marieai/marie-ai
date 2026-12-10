@@ -1222,6 +1222,43 @@ async def test_poll_logs_cycle_percentiles_on_elapsed_cadence(monkeypatch) -> No
     )
 
 
+async def test_release_db_leases_once_per_rejected_reservation_batch() -> None:
+    scheduler = build_scheduler()
+    outcomes = {
+        'one': SemaphoreReservationStatus.CONTENTION,
+        'two': SemaphoreReservationStatus.CAPACITY_FULL,
+        'held': SemaphoreReservationStatus.TICKET_EXISTS,
+    }
+    jobs = [
+        SimpleNamespace(
+            id=key,
+            dag_id='dag',
+            name='queue',
+            data={'metadata': {'on': 'executor://work'}},
+            state=WorkState.CREATED,
+        )
+        for key in outcomes
+    ]
+    slots = {'executor': len(jobs)}
+    scheduler.active_dags['dag'] = object()
+    scheduler._semaphore_store.available_count_all.return_value = slots
+    scheduler.scheduling_engine.select_ready.return_value = selection_result(
+        jobs, slots=slots
+    )
+    scheduler._lease_jobs_db.return_value = set(outcomes)
+    scheduler._reserve_semaphore_slots.return_value = outcomes
+    scheduler.repository.defer_leased_job.return_value = True
+
+    await scheduler.run_dispatch_cycle(1)
+
+    scheduler._release_lease_db.assert_awaited_once_with(['one', 'two'])
+    scheduler.repository.defer_leased_job.assert_awaited_once()
+    assert {
+        c.args[0] for c in scheduler.frontier.release_lease_local.await_args_list
+    } == set(outcomes)
+    scheduler._activate_from_lease_db.assert_not_awaited()
+
+
 @pytest.mark.parametrize("fault", [RuntimeError, asyncio.CancelledError])
 async def test_activated_attempt_is_registered_before_next_group_cleanup(fault) -> None:
     scheduler = build_scheduler()

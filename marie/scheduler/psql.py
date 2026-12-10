@@ -1542,6 +1542,19 @@ class PostgreSQLJobScheduler(JobScheduler):
                     reservation_results = await self._reserve_semaphore_slots(
                         slot_type, jobs, run_attempt_ids
                     )
+                    rejected_ids = [
+                        wi.id
+                        for wi in jobs
+                        if reservation_results.get(wi.id)
+                        not in (
+                            SemaphoreReservationStatus.RESERVED,
+                            SemaphoreReservationStatus.TICKET_EXISTS,
+                        )
+                    ]
+                    if rejected_ids:
+                        await self._release_lease_db(rejected_ids)
+                        for job_id in rejected_ids:
+                            await self.frontier.release_lease_local(job_id)
                     reserved_jobs: list[WorkInfo] = []
                     for wi in jobs:
                         owner = wi.id
@@ -1602,9 +1615,7 @@ class PostgreSQLJobScheduler(JobScheduler):
                                     )
                                 else:
                                     await self._release_lease_db([wi.id])
-                            else:
-                                await self._release_lease_db([wi.id])
-                            await self.frontier.release_lease_local(wi.id)
+                                await self.frontier.release_lease_local(wi.id)
                             continue
 
                         scheduler_trace(
