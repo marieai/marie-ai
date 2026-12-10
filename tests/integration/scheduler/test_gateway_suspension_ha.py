@@ -1,6 +1,6 @@
-"""Opt-in two-process HTTP/PG/etcd HA qualification with SIGKILL and restart.
+"""Opt-in multi-process HTTP/PG/etcd HA qualification with SIGKILL and restart.
 
-Real: production invoke and event HTTP handlers, authentication, two independent
+Real: production invoke and event HTTP handlers, authentication, independent
 gateway/scheduler/EventRouter processes, PostgreSQL leases/attempts/notifications,
 CloudEvent delivery, etcd CAS capacity and the production periodic semaphore
 reconciliation loop (empty deployment discovery). Fixtures: deployment construction,
@@ -17,6 +17,7 @@ import os
 import socket
 import statistics
 import time
+from contextlib import AsyncExitStack
 from pathlib import Path
 from uuid import uuid4
 
@@ -80,7 +81,8 @@ async def start_gateway(settings, client):
 
 
 async def install_ha_tables(conn):
-    await conn.execute('''
+    await conn.execute(
+        '''
         CREATE TABLE public.ha_runtime(id uuid PRIMARY KEY,status text,entrypoint text,run_owner text,run_attempt_id uuid,end_time bigint,runtime_env jsonb);
         CREATE TABLE public.ha_dispatch(job_id uuid,dag_id uuid,attempt_id uuid PRIMARY KEY,gateway text,pid int,suspension_id uuid,endpoint text,at timestamptz DEFAULT clock_timestamp());
         CREATE TABLE public.ha_control(released boolean NOT NULL);
@@ -91,7 +93,8 @@ async def install_ha_tables(conn):
         CREATE TABLE public.ha_routed(delivery_id uuid,gateway text,pid int,at timestamptz DEFAULT clock_timestamp());
         CREATE TABLE public.ha_capacity(gateway text,pid int,holders int,available int,eligible int,frontier_ready int,zero_capacity_reads int,
             reservation_requests int,reservation_denials int,reservation_statuses jsonb,at timestamptz DEFAULT clock_timestamp());
-    ''')
+    '''
+    )
 
 
 def seed_credentials(config):
@@ -122,7 +125,9 @@ def seed_credentials(config):
     return scopes, tokens
 
 
-@pytest.mark.timeout(480)
+@pytest.mark.timeout(
+    480 + 6 * max(0, int(os.getenv('MARIE_SUSPENSION_HA_DAGS', '10')) - 10)
+)
 async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path):
     port = os.environ.get('MARIE_SUSPENSION_HA_ETCD_PORT')
     pg_port = os.environ.get('MARIE_SCHEDULER_SQL_TEST_POSTGRES_PORT')
@@ -133,13 +138,19 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
     assert int(port) not in (2379, 2380), 'Never use the live/default etcd service'
     assert int(pg_port) != 5432, 'Never use the live/default PostgreSQL service'
     count = int(os.environ.get('MARIE_SUSPENSION_HA_DAGS', '10'))
-    assert 10 <= count <= 300 and count % 2 == 0
+    gateway_count = int(os.environ.get('MARIE_SUSPENSION_HA_GATEWAYS', '2'))
+    capacity = int(os.environ.get('MARIE_SUSPENSION_HA_CAPACITY', '4'))
+    assert gateway_count >= 2 and capacity >= 1
+    assert count >= max(10, gateway_count + 1, capacity + 2)
+    window = max(4 * capacity, gateway_count)
+    initial_count = max(gateway_count, capacity + 1, min(count // 2, window))
     namespace = 'ha-qualification-' + uuid4().hex
+    run_id = os.environ.get('MARIE_SUSPENSION_HA_RUN_ID', namespace)
     etcd = EtcdClient(
         '127.0.0.1', int(port), namespace=namespace, timeout=3, retry_times=2
     )
     tickets = SemaphoreStore(etcd)
-    tickets.set_capacity('ha', 4)
+    tickets.set_capacity('ha', capacity)
     processes, topology, timeline, submissions, wake_results = [], [], [], [], []
     identity_snapshot = {}
     high_water = 0
@@ -162,7 +173,6 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                 etcd_port=int(port),
                 namespace=namespace,
                 name=f'gateway-{i}',
-                port=free_port(),
                 artifacts=str(tmp_path / f'gateway-{i}'),
                 log=str(tmp_path / f'gateway-{i}.log'),
                 scopes=scopes,
@@ -171,11 +181,20 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                 max_active_dags=8,
                 observe_capacity=True,
             )
-            for i in range(2)
+            for i in range(gateway_count)
         ]
-        async with httpx.AsyncClient(
-            timeout=20, limits=httpx.Limits(max_connections=32)
-        ) as client:
+        async with (
+            httpx.AsyncClient(
+                timeout=20, limits=httpx.Limits(max_connections=32)
+            ) as client,
+            AsyncExitStack() as stack,
+        ):
+            stress_submit = None
+            if os.environ.get('MARIE_SUSPENSION_HA_STRESS_CLIENT') == '1':
+                from scheduler_scale_submit import stress_submitter
+
+                stress_submit = await stack.enter_async_context(stress_submitter())
+            check_scope_override = gateway_count == 2 and stress_submit is None
 
             async def sample_tickets():
                 while not sampling_stop.is_set():
@@ -192,7 +211,7 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                 holders = await asyncio.to_thread(tickets.list_holders_all)
                 n = len(holders.get('ha', {}))
                 high_water = max(high_water, n)
-                assert n <= 4
+                assert n <= capacity
                 timeline.append(
                     {
                         'phase': label,
@@ -206,46 +225,66 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                         ),
                     }
                 )
+                print(
+                    f'HA phase {label}, submitted={len(submissions)}, tickets={n}, elapsed={time.monotonic() - started:.1f}s',
+                    flush=True,
+                )
 
             semaphore = asyncio.Semaphore(20)
 
             async def submit(index, target):
                 async with semaphore:
                     before = time.monotonic()
-                    response = await client.post(
-                        f"http://127.0.0.1:{settings[target]['port']}/api/v1/invoke",
-                        headers={'Authorization': 'Bearer ' + tokens[index % 2]},
-                        json={
-                            'parameters': {
-                                'invoke_action': {
-                                    'command': 'job',
-                                    'action': 'submit',
-                                    'action_type': 'invoke',
-                                    'name': 'ha',
-                                    'hitl_scope': scopes[(index + 1) % 2],
-                                    'metadata': {
-                                        'project_id': 'ha',
-                                        'ref_type': 'fixture',
-                                        'ref_id': str(index),
-                                        'planner': 'ha-suspension',
-                                    },
-                                }
-                            }
-                        },
-                    )
-                    assert response.status_code == 200, response.text
-                    payload = response.json()['parameters']
-                    assert payload['status'] == 'ok', payload
+                    if stress_submit is not None:
+                        dag_id = await stress_submit(
+                            settings[target]['port'],
+                            tokens[index % 2],
+                            index,
+                            run_id,
+                        )
+                    else:
+                        dag_id = await submit_http(index, target)
                     submissions.append(
                         {
                             'index': index,
-                            'dag': payload['job_id'],
+                            'dag': dag_id,
                             'gateway': settings[target]['name'],
                             'seconds': time.monotonic() - before,
                             'submitted_at': time.monotonic() - started,
                         }
                     )
-                    return payload['job_id']
+                    return dag_id
+
+            async def submit_http(index: int, target: int) -> str:
+                scope_index = index % 2
+                requested_scope = scopes[
+                    1 - scope_index if check_scope_override else scope_index
+                ]
+                response = await client.post(
+                    f"http://127.0.0.1:{settings[target]['port']}/api/v1/invoke",
+                    headers={'Authorization': 'Bearer ' + tokens[scope_index]},
+                    json={
+                        'parameters': {
+                            'invoke_action': {
+                                'command': 'job',
+                                'action': 'submit',
+                                'action_type': 'invoke',
+                                'name': 'ha',
+                                'hitl_scope': requested_scope,
+                                'metadata': {
+                                    'project_id': 'ha',
+                                    'ref_type': 'fixture',
+                                    'ref_id': str(index),
+                                    'planner': 'ha-suspension',
+                                },
+                            }
+                        }
+                    },
+                )
+                assert response.status_code == 200, response.text
+                payload = response.json()['parameters']
+                assert payload['status'] == 'ok', payload
+                return payload['job_id']
 
             async def wake(wait, target, *, wrong_organization=False):
                 scope_index = next(
@@ -255,25 +294,30 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                 )
                 event = {
                     'specversion': '1.0',
-                    'id': 'wake-' + wait['id'],
+                    'id': (
+                        f"wake-{run_id}-{wait['id']}"
+                        if not check_scope_override
+                        else 'wake-' + wait['id']
+                    ),
                     'source': 'urn:ha:wake:' + wait['organization_id'],
                     'type': 'test.ha.resume',
                     'data': {
                         'suspension_id': wait['id'],
                     },
                 }
-                before = time.monotonic()
-                reply = await client.post(
-                    f"http://127.0.0.1:{settings[target]['port']}/api/events/put",
-                    json=event,
-                    headers={
-                        'Content-Type': 'application/cloudevents+json',
-                        'Authorization': 'Bearer '
-                        + tokens[
-                            1 - scope_index if wrong_organization else scope_index
-                        ],
-                    },
-                )
+                async with semaphore:
+                    before = time.monotonic()
+                    reply = await client.post(
+                        f"http://127.0.0.1:{settings[target]['port']}/api/events/put",
+                        json=event,
+                        headers={
+                            'Content-Type': 'application/cloudevents+json',
+                            'Authorization': 'Bearer '
+                            + tokens[
+                                1 - scope_index if wrong_organization else scope_index
+                            ],
+                        },
+                    )
                 if wrong_organization:
                     assert reply.status_code == 403, reply.text
                     return
@@ -301,13 +345,47 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                 errors = await pool.fetch('SELECT * FROM public.ha_errors')
                 assert not errors, errors
 
+            async def capture_waits(dags: list[str]) -> list[dict]:
+                waits = await until(lambda: waits_for(dags), timeout=180)
+                sessions = await pool.fetch(
+                    'SELECT id::text,session_id::text FROM marie_scheduler.job WHERE dag_id=ANY(%s::uuid[])',
+                    dags,
+                )
+                assert len(sessions) == 3 * len(dags)
+                identity_snapshot.update(sessions)
+                return waits
+
+            async def wake_pairs(waits: list[dict], offset: int) -> None:
+                await asyncio.gather(
+                    *(
+                        wake(wait, (offset + index + duplicate) % gateway_count)
+                        for index, wait in enumerate(waits)
+                        for duplicate in (0, 1)
+                    )
+                )
+
+            async def completed(dags: list[str]) -> bool:
+                await no_errors()
+                return await pool.fetchval(
+                    "SELECT count(*)=%s FROM marie_scheduler.dag WHERE id=ANY(%s::uuid[]) AND state='completed'",
+                    len(dags),
+                    dags,
+                )
+
             try:
                 for setting in settings:
+                    # Pick the port immediately before binding so prior gateways already own theirs.
+                    setting['port'] = free_port()
                     process, identity = await start_gateway(setting, client)
                     processes.append(process)
                     topology.append({**identity, 'port': setting['port']})
+                assert len({p.pid for p in processes}) == gateway_count
+                assert len({item['owner'] for item in topology}) == gateway_count
+                assert all(p.is_alive() for p in processes)
+                await checkpoint('initial_gateways_healthy')
+                workload_started = time.monotonic()
                 initial = await asyncio.gather(
-                    *(submit(i, i % 2) for i in range(count // 2))
+                    *(submit(i, i % gateway_count) for i in range(initial_count))
                 )
 
                 async def plans_persisted():
@@ -317,25 +395,28 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
 
                 await until(plans_persisted)
 
-                async def both_capacity_blocked():
-                    return await pool.fetchval('''SELECT count(DISTINCT gateway)=2 FROM public.ha_capacity
-                        WHERE holders=4 AND available=0 AND eligible>0 AND zero_capacity_reads>0''')
-
-                await until(both_capacity_blocked)
-                await checkpoint(
-                    'both_gateways_deferred_eligible_work_at_shared_capacity'
-                )
-
-                async def active_owner():
+                async def capacity_blocked() -> bool:
                     return await pool.fetchval(
-                        'SELECT gateway FROM public.ha_dispatch ORDER BY at LIMIT 1'
+                        """SELECT count(DISTINCT gateway)>=2 FROM public.ha_capacity
+                        WHERE holders=%s AND available=0 AND eligible>0 AND zero_capacity_reads>0""",
+                        capacity,
+                    )
+
+                await until(capacity_blocked)
+                await checkpoint('gateways_deferred_eligible_work_at_shared_capacity')
+
+                async def active_owner() -> str | None:
+                    return await pool.fetchval(
+                        """SELECT d.gateway FROM public.ha_dispatch d
+                        JOIN marie_scheduler.job j ON j.id=d.job_id AND j.run_attempt_id=d.attempt_id
+                        WHERE j.state='active' ORDER BY d.at LIMIT 1"""
                     )
 
                 victim_name = await until(active_owner)
-                if settings[0]['name'] != victim_name:
-                    settings.reverse()
-                    processes.reverse()
-                    topology.reverse()
+                victim_index = next(
+                    i for i, s in enumerate(settings) if s['name'] == victim_name
+                )
+                survivors = [i for i in range(gateway_count) if i != victim_index]
                 await checkpoint('active_owner_selected')
                 holders = await asyncio.to_thread(tickets.list_holders_all)
                 stale_job, holder = next(iter(holders['ha'].items()))
@@ -350,10 +431,10 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                 assert (await asyncio.to_thread(tickets.list_holders_all))['ha'][
                     stale_job
                 ].run_attempt_id == holder.run_attempt_id
-                victim = processes[0]
+                victim = processes[victim_index]
                 killed_attempts = await pool.fetch(
                     'SELECT id::text,run_attempt_id::text FROM marie_scheduler.job WHERE state=\'active\' AND run_owner=%s',
-                    topology[0]['owner'],
+                    topology[victim_index]['owner'],
                 )
                 assert killed_attempts
                 killed_wall_time = time.time()
@@ -362,49 +443,52 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                 assert victim.exitcode == -9
                 await checkpoint('active_gateway_sigkill')
                 await pool.execute('UPDATE public.ha_control SET released=true')
-                initial_waits = await until(lambda: waits_for(initial), timeout=150)
-                identity_snapshot.update(
-                    await pool.fetch(
-                        'SELECT id::text,session_id::text FROM marie_scheduler.job WHERE dag_id=ANY(%s::uuid[])',
-                        initial,
-                    )
-                )
+                initial_waits = await capture_waits(initial)
                 await no_errors()
-                await wake(initial_waits[0], 1, wrong_organization=True)
+                rejected_cross_org_wakes = 0
+                if check_scope_override:
+                    await wake(initial_waits[0], survivors[0], wrong_organization=True)
+                    rejected_cross_org_wakes = 1
                 await asyncio.gather(
-                    wake(initial_waits[0], 1), wake(initial_waits[0], 1)
+                    wake(initial_waits[0], survivors[0]),
+                    wake(initial_waits[0], survivors[-1]),
                 )
-
-                async def first_completed():
-                    return await pool.fetchval(
-                        "SELECT state::text='completed' FROM marie_scheduler.dag WHERE id=%s",
-                        initial_waits[0]['dag_id'],
-                    )
-
-                await until(first_completed)
+                await until(lambda: completed([initial_waits[0]['dag_id']]))
                 await checkpoint('survivor_completed_wake_while_peer_down')
                 assert not victim.is_alive()
                 await pool.execute('UPDATE public.ha_control SET released=false')
-                # Admission fairness is not an HA contract. Pause the idle survivor
-                # until the restarted process dispatches one probe, then compete normally.
-                pause = await client.post(
-                    f"http://127.0.0.1:{settings[1]['port']}/api/scheduler/pause"
-                )
-                assert pause.status_code == 200 and pause.json()['status'] == 'OK', (
-                    pause.text
-                )
-                await checkpoint('idle_survivor_paused_for_restart_probe')
-                settings[0] = {
-                    **settings[0],
-                    'name': victim_name + '-restarted',
+
+                # Let the replacement dispatch an exclusive probe before shared admission resumes.
+                async def set_survivor_scheduling(action: str) -> None:
+                    replies = await asyncio.gather(
+                        *(
+                            client.post(
+                                f"http://127.0.0.1:{settings[i]['port']}/api/scheduler/{action}"
+                            )
+                            for i in survivors
+                        )
+                    )
+                    for reply in replies:
+                        assert (
+                            reply.status_code == 200 and reply.json()['status'] == 'OK'
+                        ), reply.text
+
+                await set_survivor_scheduling('pause')
+                await checkpoint('idle_survivors_paused_for_restart_probe')
+                replacement_name = victim_name + '-restarted'
+                settings[victim_index] = {
+                    **settings[victim_index],
+                    'name': replacement_name,
                     'configure_rules': False,
-                    'log': str(tmp_path / 'gateway-0-restarted.log'),
+                    'log': str(tmp_path / f'{replacement_name}.log'),
                 }
-                restarted, identity = await start_gateway(settings[0], client)
+                restarted, identity = await start_gateway(
+                    settings[victim_index], client
+                )
                 processes.append(restarted)
-                topology.append({**identity, 'port': settings[0]['port']})
+                topology.append({**identity, 'port': settings[victim_index]['port']})
                 assert restarted.pid != victim.pid
-                remaining = [await submit(count // 2, 0)]
+                probe = await submit(initial_count, victim_index)
 
                 async def restarted_dispatched():
                     return await pool.fetchval(
@@ -414,56 +498,38 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
 
                 await until(restarted_dispatched)
                 await checkpoint('restarted_process_dispatched')
-                unpause = await client.post(
-                    f"http://127.0.0.1:{settings[1]['port']}/api/scheduler/unpause"
-                )
-                assert (
-                    unpause.status_code == 200 and unpause.json()['status'] == 'OK'
-                ), unpause.text
-                await checkpoint('survivor_unpaused')
-                remaining.extend(
-                    await asyncio.gather(
-                        *(submit(i, i % 2) for i in range(count // 2 + 1, count))
-                    )
-                )
+                await set_survivor_scheduling('unpause')
+                await checkpoint('survivors_unpaused')
                 await pool.execute('UPDATE public.ha_control SET released=true')
-                await asyncio.gather(
-                    *(
-                        wake(wait, target)
-                        for wait in initial_waits[1:]
-                        for target in (0, 1)
-                    )
-                )
-                remaining_waits = await until(lambda: waits_for(remaining), timeout=150)
-                identity_snapshot.update(
-                    await pool.fetch(
-                        'SELECT id::text,session_id::text FROM marie_scheduler.job WHERE dag_id=ANY(%s::uuid[])',
-                        remaining,
-                    )
-                )
-                await asyncio.gather(
-                    *(
-                        wake(wait, target)
-                        for wait in remaining_waits
-                        for target in (0, 1)
-                    )
-                )
+                await wake_pairs(initial_waits[1:], 1)
+                await until(lambda: completed(initial), timeout=180)
 
-                async def drained():
-                    await no_errors()
-                    return await pool.fetchval(
-                        "SELECT count(*)=%s AND bool_and(state='completed') FROM marie_scheduler.dag",
-                        count,
+                for start in range(initial_count, count, window):
+                    end = min(start + window, count)
+                    batch = [probe] if start == initial_count else []
+                    batch.extend(
+                        await asyncio.gather(
+                            *(
+                                submit(i, i % gateway_count)
+                                for i in range(start + len(batch), end)
+                            )
+                        )
                     )
+                    await wake_pairs(await capture_waits(batch), start)
+                    await until(lambda: completed(batch), timeout=180)
+                    await checkpoint(f'completed_{end}_workflows')
 
-                await until(drained, timeout=150)
+                assert await pool.fetchval(
+                    "SELECT count(*)=%s AND bool_and(state='completed') FROM marie_scheduler.dag",
+                    count,
+                )
 
                 async def resources_drained():
                     holders = await asyncio.to_thread(tickets.list_holders_all)
                     available = await asyncio.to_thread(tickets.available_count_all)
                     return (
                         not holders.get('ha')
-                        and available.get('ha') == 4
+                        and available.get('ha') == capacity
                         and not await pool.fetchval(
                             "SELECT count(*) FROM marie_scheduler.job WHERE state IN ('active','suspended') OR run_owner IS NOT NULL OR lease_owner IS NOT NULL"
                         )
@@ -487,17 +553,22 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                     )
 
                 await until(admissions_drained)
+                workload_seconds = time.monotonic() - workload_started
                 sampling_stop.set()
                 await sampling_task
-                assert ticket_samples and max(n for _, n in ticket_samples) == 4
-                assert all(0 <= n <= 4 for _, n in ticket_samples)
+                assert ticket_samples and max(n for _, n in ticket_samples) == capacity
+                assert all(0 <= n <= capacity for _, n in ticket_samples)
                 await checkpoint('final_drain')
                 rows = await pool.fetch(
                     "SELECT dag_id::text,id::text,state::text,retry_count,session_id::text,data->'hitl_scope'->>'organization_id' FROM marie_scheduler.job"
                 )
                 assert len(rows) == 3 * count and len({r[1] for r in rows}) == 3 * count
                 assert {row[1]: row[4] for row in rows} == identity_snapshot
-                assert len(set(initial + remaining)) == count
+                assert len({s['dag'] for s in submissions}) == count
+                assert all(row[2] == 'completed' for row in rows)
+                assert {s['gateway'] for s in submissions} == {
+                    g['gateway'] for g in topology
+                }
                 expected_scopes = {
                     s['dag']: scopes[s['index'] % 2]['organization_id']
                     for s in submissions
@@ -568,7 +639,7 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                         await pool.fetchval(
                             'SELECT count(DISTINCT gateway) FROM public.ha_routed'
                         )
-                        == 2
+                        >= 2
                     )
                 latencies = sorted(s['seconds'] for s in submissions)
                 continuation_latencies = sorted(
@@ -583,14 +654,22 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                     and min(continuation_latencies) >= 0
                 )
                 report = {
+                    'run_id': run_id,
+                    'gateways': gateway_count,
                     'dags': count,
                     'jobs': len(rows),
                     'topology': topology,
                     'fault_timeline': timeline,
                     'elapsed_seconds': time.monotonic() - started,
+                    'initial_boot_seconds': workload_started - started,
+                    'workload_seconds': workload_seconds,
+                    'workflows_per_second': count / workload_seconds,
                     'dags_per_second': count / (time.monotonic() - started),
+                    'nodes_per_second': len(rows) / workload_seconds,
+                    'window_dags': window,
                     'submission_latency_seconds': {
                         'median': statistics.median(latencies),
+                        'p50': statistics.median(latencies),
                         'p95': latencies[int(0.95 * (len(latencies) - 1))],
                         'max': max(latencies),
                     },
@@ -608,6 +687,7 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                     ),
                     'continuation_latency_seconds': {
                         'median': statistics.median(continuation_latencies),
+                        'p50': statistics.median(continuation_latencies),
                         'p95': continuation_latencies[
                             int(0.95 * (len(continuation_latencies) - 1))
                         ],
@@ -626,22 +706,31 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                     'durable_event_deliveries': count,
                     'shared_rules': 2,
                     'max_sampled_tickets': high_water,
-                    'capacity_limit': 4,
+                    'capacity_limit': capacity,
                     'max_active_dags_per_gateway': 8,
                     'capacity_samples': len(ticket_samples),
                     'capacity_sample_interval_requested_ms': 20,
                     'peak_observed_tickets': max(n for _, n in ticket_samples),
-                    'oversubscription_samples': sum(n > 4 for _, n in ticket_samples),
-                    'samples_at_capacity': sum(n == 4 for _, n in ticket_samples),
+                    'oversubscription_samples': sum(
+                        n > capacity for _, n in ticket_samples
+                    ),
+                    'samples_at_capacity': sum(
+                        n == capacity for _, n in ticket_samples
+                    ),
                     'eligible_work_source': 'Shared subscribed ha queue: due, unleased or expired lease, dependencies complete; local frontier need not be populated while capacity is full.',
-                    'capacity_deferral_observations': await pool.fetch('''SELECT gateway,pid,count(*),max(eligible),max(zero_capacity_reads)
-                        FROM public.ha_capacity WHERE holders=4 AND available=0 AND eligible>0 AND zero_capacity_reads>0 GROUP BY 1,2'''),
-                    'reservation_observations': await pool.fetch('''SELECT DISTINCT ON(gateway,pid) gateway,pid,reservation_requests,reservation_denials,reservation_statuses
-                        FROM public.ha_capacity ORDER BY gateway,pid,at DESC'''),
+                    'capacity_deferral_observations': await pool.fetch(
+                        '''SELECT gateway,pid,count(*),max(eligible),max(zero_capacity_reads)
+                        FROM public.ha_capacity WHERE holders=%s AND available=0 AND eligible>0 AND zero_capacity_reads>0 GROUP BY 1,2''',
+                        capacity,
+                    ),
+                    'reservation_observations': await pool.fetch(
+                        '''SELECT DISTINCT ON(gateway,pid) gateway,pid,reservation_requests,reservation_denials,reservation_statuses
+                        FROM public.ha_capacity ORDER BY gateway,pid,at DESC'''
+                    ),
                     'stale_attempt_ticket_releases_rejected': 1,
-                    'cross_organization_http_wakes_rejected': 1,
+                    'cross_organization_http_wakes_rejected': rejected_cross_org_wakes,
                     'final_tickets': 0,
-                    'final_available_capacity': 4,
+                    'final_available_capacity': capacity,
                     'final_active_dags_per_gateway': 0,
                     'final_run_or_queue_leases': 0,
                     'etcd_port': int(port),

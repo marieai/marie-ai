@@ -3,6 +3,20 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
+if [[ "${1:-}" == scheduler-scale ]]; then
+  shift
+  if [[ "${1:-}" == --compare || "${1:-}" == --help ]]; then
+    exec "${MARIE_STRESS_PYTHON:-python3}" tools/stress/scheduler_scale.py "$@"
+  fi
+  if [[ -n "${MARIE_STRESS_PYTHON:-}" ]]; then
+    scale_python=("${MARIE_STRESS_PYTHON}")
+  else
+    scale_python=(uv run --no-sync --with 'rfc3986-validator>=0.1.1,<1' --with 'simplejson>=3.20,<5' python)
+  fi
+  exec tools/stress/with_scheduler_test_services.sh "${scale_python[@]}" \
+    tools/stress/scheduler_scale.py --output-dir output/scheduler-scale "$@"
+fi
+
 if [[ -z "${MARIE_STRESS_PYTHON:-}" ]]; then
   if [[ -x .venv/bin/python ]]; then
     MARIE_STRESS_PYTHON=.venv/bin/python
@@ -41,7 +55,7 @@ case "${1:-}" in
       --report "${MARIE_STRESS_FINAL_REPORT:-${HOME}/tmp/gateway-e2e-final.html}"
     ;;
   *)
-    printf 'Usage: %s {reproduce-dispatch-race|llm-aimock-e2e|gateway-e2e}\n' "$0" >&2
+    printf 'Usage: %s {scheduler-scale|reproduce-dispatch-race|llm-aimock-e2e|gateway-e2e}\n' "$0" >&2
     exit 2
     ;;
 esac

@@ -6,6 +6,9 @@ For the complete Docker-backed PostgreSQL, database-correctness, and live
 gateway qualification workflow, see
 [Scheduler Correctness and Gateway Qualification Runbook](scheduler-correctness-and-gateway-runbook.md).
 
+To compare scheduler revisions with ten HTTP gateways, a forced restart and
+1,000 submissions, run the [scheduler scale recipe](scheduler-scale.md).
+
 For the production-rate mock qualification that submits 25,000 DAGs in 30
 minutes while preserving the 64-active-DAG production limit, see
 [50K DAGs/Hour Mock Gateway Qualification](gateway-50kph-mock-qualification.md).

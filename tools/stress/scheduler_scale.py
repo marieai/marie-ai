@@ -1,0 +1,395 @@
+"""Compare scheduler revisions using the same multi-process HTTP failover workload."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import runpy
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import ExitStack
+from datetime import datetime, timezone
+from pathlib import Path
+from time import monotonic
+from uuid import uuid4
+
+TOOL_DIR = Path(__file__).resolve().parent
+REPO = TOOL_DIR.parents[1]
+SCENARIO = Path("tests/integration/scheduler/test_gateway_suspension_ha.py")
+WORKER_FIXTURE = SCENARIO.with_name("_gateway_suspension_ha_worker.py")
+
+
+def git(root: Path, *args: str) -> str:
+    return subprocess.check_output(["git", "-C", root, *args], text=True).strip()
+
+
+def run_gateway(settings: dict) -> None:
+    """Load the assigned revision before the spawned process imports the gateway."""
+    slot = int(settings["name"].split("-")[1])
+    root = Path(json.loads(os.environ["MARIE_SCALE_CHECKOUTS"])[slot])
+    sys.path.insert(0, str(root))
+    os.chdir(root)
+    os.environ["MARIE_PSQL_DIR"] = str(root / "config/psql")
+    os.environ["MARIE_SCHEMA_DIR"] = str(root / "config/psql/schema")
+
+    from marie.scheduler import psql
+
+    source = Path(psql.__file__).resolve()
+    if source != root / "marie/scheduler/psql.py":
+        raise RuntimeError("Gateway imported the wrong scheduler checkout")
+    Path(settings["log"]).with_suffix(".source.json").write_text(
+        json.dumps(
+            {
+                "gateway": settings["name"],
+                "pid": os.getpid(),
+                "revision": git(root, "rev-parse", "HEAD"),
+                "scheduler_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            }
+        )
+    )
+    # Both scheduler revisions run the same executor and HTTP gateway fixture.
+    runpy.run_path(str(REPO / WORKER_FIXTURE))["run_gateway"](settings)
+
+
+def pytest_collection_modifyitems(items: list) -> None:
+    """Select the child entry point in the isolated copy of the HA scenario."""
+    for item in items:
+        if item.module.__name__ == "test_gateway_scale":
+            item.module.run_gateway = run_gateway
+
+
+def stop_process_group(process: subprocess.Popen) -> None:
+    """Reap the run's gateways even if pytest was interrupted during startup."""
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        process.wait()
+        return
+    deadline = monotonic() + 8
+    while monotonic() < deadline:
+        process.poll()
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    process.wait()
+
+
+def failure_details(log_file: Path) -> dict:
+    details = {}
+    with log_file.open(errors="replace") as log:
+        for line in log:
+            if line.startswith("HA phase "):
+                details["last_checkpoint"] = line.split(",", 1)[0].removeprefix(
+                    "HA phase "
+                )
+            if line.startswith("HA FAILURE "):
+                counts = json.loads(line.removeprefix("HA FAILURE "))
+                details["job_states"] = dict(counts["jobs"])
+                details["dispatches"] = dict(counts["dispatch"])
+                details["worker_errors"] = len(counts["errors"])
+    return details
+
+
+def run_case(
+    case_dir: Path,
+    scenario: Path,
+    roots: list[Path],
+    submissions: int,
+    capacity: int,
+    case_id: str,
+) -> dict:
+    case_dir.mkdir()
+    report = case_dir / "ha-report.json"
+    parent = roots[0]
+    env = dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join(
+            filter(None, (str(TOOL_DIR), str(parent), os.getenv("PYTHONPATH")))
+        ),
+        OPENBLAS_NUM_THREADS="1",
+        OMP_NUM_THREADS="1",
+        MKL_NUM_THREADS="1",
+        MARIE_SCALE_CHECKOUTS=json.dumps([str(root) for root in roots]),
+        MARIE_PSQL_DIR=str(parent / "config/psql"),
+        MARIE_SCHEMA_DIR=str(parent / "config/psql/schema"),
+        MARIE_SUSPENSION_HA_GATEWAYS=str(len(roots)),
+        MARIE_SUSPENSION_HA_DAGS=str(submissions),
+        MARIE_SUSPENSION_HA_CAPACITY=str(capacity),
+        MARIE_SUSPENSION_HA_STRESS_CLIENT="1",
+        MARIE_SUSPENSION_HA_REPORT=str(report),
+        MARIE_SUSPENSION_HA_RUN_ID=case_id,
+    )
+    command = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-q",
+        "-s",
+        "--disable-warnings",
+        "--tb=short",
+        "-p",
+        "scheduler_scale",
+        "-c",
+        str(parent / "pytest.ini"),
+        f"--basetemp={case_dir / 'pytest'}",
+        str(scenario),
+    ]
+    with (case_dir / "pytest.log").open("w") as log:
+        process = subprocess.Popen(
+            command,
+            cwd=parent,
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            code = process.wait()
+        finally:
+            stop_process_group(process)
+    result = {"exit_code": code, "passed": False}
+    if code or not report.is_file():
+        return {**result, **failure_details(case_dir / "pytest.log")}
+    data = json.loads(report.read_text())
+    receipts = [
+        json.loads(path.read_text()) for path in case_dir.rglob("*.source.json")
+    ]
+    topology = {(g["gateway"], g["pid"]) for g in data["topology"]}
+    if (
+        topology != {(g["gateway"], g["pid"]) for g in receipts}
+        or len(topology) != len(roots) + 1
+    ):
+        raise RuntimeError("Gateway provenance disagrees with the live topology")
+    for receipt in receipts:
+        slot = int(receipt["gateway"].split("-")[1])
+        if receipt["revision"] != git(roots[slot], "rev-parse", "HEAD"):
+            raise RuntimeError("Gateway is running an unexpected revision")
+    if (
+        data["dags"] != submissions
+        or data["jobs"] != submissions * 3
+        or data["capacity_limit"] != capacity
+    ):
+        raise RuntimeError("Verified workload differs from the requested dimensions")
+    return {
+        **result,
+        "passed": True,
+        "gateways": sorted(receipts, key=lambda r: r["gateway"]),
+        "workload": data,
+    }
+
+
+def comparison_table(suites: list[dict]) -> str:
+    lines = [
+        f"{suite['run_id']} · {suite['baseline'][:8]} → {suite['candidate'][:8]}"
+        + (" · incomplete" if suite.get("status") == "running" else "")
+        for suite in suites
+    ] + [
+        "",
+        "| Run | Layout | HTTP jobs | Gateways | Slots | Result | HTTP jobs/s | Submit p50/p95 (ms) | Resume p50/p95 (ms) | Killed/recovered |",
+        "| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |",
+    ]
+    for suite in suites:
+        for case in suite["cases"]:
+            row = [
+                suite["run_id"],
+                case["layout"],
+                case["submissions"],
+                suite["gateway_count"],
+                suite["capacity"],
+            ]
+            if case["passed"]:
+                w = case["workload"]
+                row.extend(["pass", f"{w['workflows_per_second']:.2f}"])
+                for key in (
+                    "submission_latency_seconds",
+                    "continuation_latency_seconds",
+                ):
+                    row.append(
+                        f"{1000 * w[key]['p50']:.1f} / {1000 * w[key]['p95']:.1f}"
+                    )
+                row.append(
+                    f"{len(w['killed_attempts'])} / {len(w['recovered_attempts'])}"
+                )
+            else:
+                row.extend(["failed", "—", "—", "—", "—"])
+            lines.append("| " + " | ".join(map(str, row)) + " |")
+    return "\n".join(lines)
+
+
+def save_report(output: Path, suite: dict) -> None:
+    pending = output / "comparison.tmp"
+    pending.write_text(json.dumps(suite, indent=2) + "\n")
+    pending.replace(output / "comparison.json")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", default="dcfc8a48", help="Baseline Git revision")
+    parser.add_argument("--candidate", default="HEAD", help="Candidate Git revision")
+    parser.add_argument("--gateways", type=int, default=10)
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        nargs="+",
+        default=[30, 1000],
+        help="HTTP submissions per stage",
+    )
+    parser.add_argument("--capacity", type=int, default=8, help="Shared executor slots")
+    parser.add_argument(
+        "--layouts",
+        nargs="+",
+        choices=("baseline", "candidate", "mixed"),
+        default=["baseline", "candidate", "mixed"],
+    )
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--output-dir", type=Path, help="Parent of the new run directory")
+    mode.add_argument(
+        "--compare",
+        type=Path,
+        nargs="+",
+        metavar="REPORT",
+        help="Display saved comparison JSON files",
+    )
+    args = parser.parse_args()
+    if args.compare:
+        print(comparison_table([json.loads(p.read_text()) for p in args.compare]))
+        return 0
+    if len(set(args.layouts)) != len(args.layouts):
+        parser.error("provide each layout once")
+    if (
+        args.gateways < 2
+        or args.capacity < 1
+        or min(args.jobs) < max(10, args.gateways + 1, args.capacity + 2)
+    ):
+        parser.error(
+            "use at least two gateways and enough submissions to reach every gateway and saturate capacity"
+        )
+    for var, standard in (
+        ("MARIE_SCHEDULER_SQL_TEST_POSTGRES_PORT", 5432),
+        ("MARIE_SUSPENSION_HA_ETCD_PORT", 2379),
+    ):
+        port = os.environ.get(var, "")
+        if (
+            not port.isdigit()
+            or not 1 <= int(port) <= 65535
+            or int(port) in (standard, 2380)
+        ):
+            parser.error(
+                "use with_scheduler_test_services.sh to supply disposable loopback service ports"
+            )
+    run_id = (
+        datetime.now(timezone.utc).strftime("scale-%Y%m%dT%H%M%SZ-") + uuid4().hex[:8]
+    )
+    output = args.output_dir.resolve() / run_id
+    revisions = [
+        git(REPO, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
+        for ref in (args.baseline, args.candidate)
+    ]
+    output.mkdir(parents=True, mode=0o700)
+    suite = {
+        "run_id": run_id,
+        "baseline": revisions[0],
+        "candidate": revisions[1],
+        "harness_revision": git(REPO, "rev-parse", "HEAD"),
+        "harness_sha256": {
+            p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in (
+                REPO / SCENARIO,
+                REPO / WORKER_FIXTURE,
+                TOOL_DIR / "with_scheduler_test_services.sh",
+                Path(__file__),
+                TOOL_DIR / "scheduler_scale_submit.py",
+                TOOL_DIR / "gateway_e2e_stresser.py",
+            )
+        },
+        "python": platform.python_version(),
+        "host_cpu_count": os.cpu_count(),
+        "available_cpus": len(os.sched_getaffinity(0))
+        if hasattr(os, "sched_getaffinity")
+        else os.cpu_count(),
+        "gateway_count": args.gateways,
+        "capacity": args.capacity,
+        "stages": args.jobs,
+        "layouts": args.layouts,
+        "status": "running",
+        "cases": [],
+    }
+    save_report(output, suite)
+    print(f"Results: {output / 'comparison.json'}", flush=True)
+    with (
+        tempfile.TemporaryDirectory(prefix=run_id + "-") as tmp,
+        ExitStack() as cleanup,
+    ):
+        private = Path(tmp)
+        scenario = private / "test_gateway_scale.py"
+        shutil.copyfile(REPO / SCENARIO, scenario)
+        trees = {}
+        for rev in dict.fromkeys(revisions):
+            tree = private / rev
+            git(REPO, "worktree", "add", "--quiet", "--detach", str(tree), rev)
+            cleanup.callback(git, REPO, "worktree", "remove", str(tree))
+            trees[rev] = tree
+        for stage, count in enumerate(args.jobs):
+            for layout in args.layouts:
+                tag = f"{stage + 1}-{count}-{layout}"
+                baseline, candidate = (trees[r] for r in revisions)
+                pair = {
+                    "baseline": (baseline, baseline),
+                    "candidate": (candidate, candidate),
+                    "mixed": (baseline, candidate),
+                }[layout]
+                roots = [pair[i % 2] for i in range(args.gateways)]
+                print(f"{tag}: starting {len(roots)} gateways", flush=True)
+                started = monotonic()
+                directory = private / tag
+                try:
+                    case = run_case(
+                        directory,
+                        scenario,
+                        roots,
+                        count,
+                        args.capacity,
+                        run_id + "-" + tag,
+                    )
+                except RuntimeError as error:
+                    case = {"passed": False, "verification_error": str(error)}
+                case.update(
+                    layout=layout,
+                    submissions=count,
+                    duration_seconds=monotonic() - started,
+                )
+                suite["cases"].append(case)
+                save_report(output, suite)
+                print(
+                    f"{tag}: {'passed' if case['passed'] else 'failed'} ({case['duration_seconds']:.1f}s)",
+                    flush=True,
+                )
+    passed = all(case["passed"] for case in suite["cases"])
+    suite["status"] = "passed" if passed else "failed"
+    save_report(output, suite)
+    print(comparison_table([suite]))
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+
+    def interrupted(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGHUP, interrupted)
+    raise SystemExit(main())
