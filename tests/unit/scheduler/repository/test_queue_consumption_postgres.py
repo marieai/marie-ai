@@ -123,6 +123,59 @@ async def test_legacy_active_dag_repairs_timestamp_and_publishes_missing_started
         await repo.mark_dag_as_active(dag_id, subscribed_queues=scope)
 
 
+@pytest.mark.parametrize("final_state", ["completed", "failed"])
+async def test_terminal_dag_resolution_is_atomic_with_lifecycle_event(
+    database, final_state: str
+) -> None:
+    repo, conn, _ = database
+    dag_id, _ = await seed_dag(repo, conn, "extract")
+    org = uuid4()
+    await conn.execute(
+        "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES(%s,'Lifecycle',%s,%s)",
+        org,
+        str(org),
+        uuid4(),
+    )
+    await conn.execute(
+        "UPDATE marie_scheduler.dag SET event_organization_id=%s WHERE id=%s",
+        org,
+        dag_id,
+    )
+    repo.event_bus_enabled = True
+    assert await repo.resolve_dag_state(str(uuid4())) is None
+    assert await repo.resolve_dag_state(dag_id) == "active"
+    assert not await conn.fetchval(
+        "SELECT count(*) FROM marie_scheduler.event_bus_receipt WHERE organization_id=%s",
+        org,
+    )
+
+    await conn.execute(
+        "UPDATE marie_scheduler.job SET state=%s WHERE dag_id=%s", final_state, dag_id
+    )
+    for _ in range(2):
+        assert await repo.resolve_dag_state(dag_id) == final_state
+    assert (
+        await conn.fetchval(
+            "SELECT count(*) FROM marie_scheduler.event_bus_receipt WHERE organization_id=%s AND ce_id=%s",
+            org,
+            f"{dag_id}/{final_state}",
+        )
+        == 1
+    )
+
+    await conn.execute(
+        "UPDATE marie_scheduler.dag SET state='active', completed_on=NULL, event_depth=1 WHERE id=%s",
+        dag_id,
+    )
+    with pytest.raises(
+        psycopg.errors.UniqueViolation, match="Conflicting scheduler lifecycle"
+    ):
+        await repo.resolve_dag_state(dag_id)
+    assert await conn.fetchrow(
+        "SELECT state, completed_on FROM marie_scheduler.dag WHERE id=%s", dag_id
+    ) == ("active", None)
+
+
 async def test_unowned_activations_skip_lifecycle_publication(
     database, monkeypatch
 ) -> None:

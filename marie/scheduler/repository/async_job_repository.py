@@ -3044,12 +3044,21 @@ class AsyncJobRepository:
         async with self._pool.acquire() as conn:
             acquired_at = time.perf_counter()
             sql_started = time.perf_counter()
-            async with conn.transaction():
+            if self.event_bus_enabled:
+                value = await conn.fetchval(
+                    f"""
+                    SELECT state, CASE WHEN state IN ('completed', 'failed')
+                        THEN {DEFAULT_SCHEMA}.event_bus_publish_dag_phase(%s::uuid, state)
+                        END
+                    FROM {DEFAULT_SCHEMA}.resolve_dag_state(%s::uuid) AS resolved(state)
+                    """,
+                    dag_id,
+                    dag_id,
+                )
+            else:
                 value = await conn.fetchval(
                     f"SELECT {DEFAULT_SCHEMA}.resolve_dag_state(%s::uuid)", dag_id
                 )
-                if self.event_bus_enabled and value in ('completed', 'failed'):
-                    await self._publish_dag_event(conn, dag_id, value)
             sql_ms = (time.perf_counter() - sql_started) * 1000.0
         scheduler_trace(
             "terminal_db_operation_completed",
@@ -3058,7 +3067,7 @@ class AsyncJobRepository:
             pool_wait_ms=(acquired_at - pool_wait_started) * 1000.0,
             sql_ms=sql_ms,
             commit_ms=None,
-            autocommit=False,
+            autocommit=True,
             total_ms=(time.perf_counter() - operation_started) * 1000.0,
         )
         return str(value) if value is not None else None

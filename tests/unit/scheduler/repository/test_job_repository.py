@@ -816,6 +816,24 @@ async def test_create_dag_with_jobs_rolls_back_batch_failure() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("events_enabled", [False, True])
+async def test_dag_resolution_uses_one_autocommit_statement(
+    events_enabled: bool,
+) -> None:
+    dag_id = "00000000-0000-0000-0000-000000000001"
+    connection = FakeConnection(fetchval=["completed"])
+    repository = build_repository(connection)
+    repository.event_bus_enabled = events_enabled
+
+    assert await repository.resolve_dag_state(dag_id) == "completed"
+    assert not connection.transactions
+    [(_, statement, args)] = connection.calls
+    assert statement.count(".resolve_dag_state(") == 1
+    assert ("event_bus_publish_dag_phase" in statement) == events_enabled
+    assert set(args) == {dag_id}
+
+
+@pytest.mark.asyncio
 async def test_resolve_dag_state_raises_on_db_error() -> None:
     repository = build_repository(FakeConnection(error=RuntimeError("db busy")))
 
