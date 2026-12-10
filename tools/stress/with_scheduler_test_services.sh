@@ -13,6 +13,9 @@ network="marie-scheduler-$run_id"
 postgres="$network-postgres"
 etcd="$network-etcd"
 command_pid=
+if [[ -n ${MARIE_SCHEDULER_SCALE_SERVICE_RECEIPT:-} ]]; then
+    printf '%s\n' "$run_id" > "$MARIE_SCHEDULER_SCALE_SERVICE_RECEIPT"
+fi
 
 cleanup() {
     local status=$? containers networks
@@ -20,6 +23,11 @@ cleanup() {
     trap '' INT TERM HUP
     if [[ -n $command_pid ]]; then
         kill -TERM -- "-$command_pid" 2>/dev/null || true
+        local deadline=$((SECONDS + 8))
+        while kill -0 -- "-$command_pid" 2>/dev/null && (( SECONDS < deadline )); do
+            sleep 0.1
+        done
+        kill -KILL -- "-$command_pid" 2>/dev/null || true
     fi
     containers=$(docker ps -aq --filter "label=$label")
     if [[ -n $containers ]]; then
@@ -38,15 +46,20 @@ trap 'exit 143' TERM
 
 docker network create --label "$label" "$network" >/dev/null
 common=(--detach --network "$network" --label "$label")
+pg_preload=pg_cron
+pg_options=()
+if [[ ${MARIE_SCHEDULER_SCALE_PROFILE_SQL:-} == 1 ]]; then
+    pg_preload+=,pg_stat_statements
+    pg_options=(-c pg_stat_statements.track=all)
+fi
 docker run "${common[@]}" --name "$postgres" --publish 127.0.0.1::5432 \
     --shm-size 512m --tmpfs /data:size=1m --user postgres --entrypoint sh \
     marieai/postgres-documentdb:17-1.2.0 -ec '
         initdb --no-sync --encoding=UTF8 --locale=C --auth=trust -D /tmp/pgdata
         echo "host all postgres samenet trust" >> /tmp/pgdata/pg_hba.conf
         exec postgres -D /tmp/pgdata -k /tmp -h "*" \
-            -c shared_preload_libraries=pg_cron -c cron.database_name=postgres \
-            -c max_connections=400
-    ' >/dev/null
+            -c cron.database_name=postgres -c max_connections=400 "$@"
+    ' sh -c "shared_preload_libraries=$pg_preload" "${pg_options[@]}" >/dev/null
 
 # etcd advertises its published port so membership discovery also reaches this run.
 etcd_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
@@ -83,5 +96,4 @@ set -m
 command_pid=$!
 status=0
 wait "$command_pid" || status=$?
-command_pid=
 exit "$status"

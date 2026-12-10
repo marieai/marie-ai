@@ -18,7 +18,7 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 TOOL_DIR = Path(__file__).resolve().parent
 REPO = TOOL_DIR.parents[1]
@@ -72,7 +72,8 @@ def stop_process_group(process: subprocess.Popen) -> None:
     except ProcessLookupError:
         process.wait()
         return
-    deadline = monotonic() + 8
+    # The service wrapper reaps its pytest group and removes both containers.
+    deadline = monotonic() + 60
     while monotonic() < deadline:
         process.poll()
         try:
@@ -114,6 +115,7 @@ def run_case(
 ) -> dict:
     case_dir.mkdir()
     report = case_dir / "ha-report.json"
+    service_receipt = case_dir / "service-id"
     parent = roots[0]
     env = dict(
         os.environ,
@@ -123,6 +125,7 @@ def run_case(
         OPENBLAS_NUM_THREADS="1",
         OMP_NUM_THREADS="1",
         MKL_NUM_THREADS="1",
+        MARIE_SCHEDULER_SCALE_SERVICE_RECEIPT=str(service_receipt),
         MARIE_SCALE_CHECKOUTS=json.dumps([str(root) for root in roots]),
         MARIE_PSQL_DIR=str(parent / "config/psql"),
         MARIE_SCHEMA_DIR=str(parent / "config/psql/schema"),
@@ -134,6 +137,7 @@ def run_case(
         MARIE_SUSPENSION_HA_RUN_ID=case_id,
     )
     command = [
+        str(TOOL_DIR / "with_scheduler_test_services.sh"),
         sys.executable,
         "-m",
         "pytest",
@@ -162,8 +166,12 @@ def run_case(
         finally:
             stop_process_group(process)
     result = {"exit_code": code, "passed": False}
+    if service_receipt.is_file():
+        result["service_instance_id"] = UUID(service_receipt.read_text().strip()).hex
     if code or not report.is_file():
         return {**result, **failure_details(case_dir / "pytest.log")}
+    if "service_instance_id" not in result:
+        raise RuntimeError("Missing disposable service identity")
     data = json.loads(report.read_text())
     receipts = [
         json.loads(path.read_text()) for path in case_dir.rglob("*.source.json")
@@ -278,19 +286,6 @@ def main() -> int:
         parser.error(
             "use at least two gateways and enough submissions to reach every gateway and saturate capacity"
         )
-    for var, standard in (
-        ("MARIE_SCHEDULER_SQL_TEST_POSTGRES_PORT", 5432),
-        ("MARIE_SUSPENSION_HA_ETCD_PORT", 2379),
-    ):
-        port = os.environ.get(var, "")
-        if (
-            not port.isdigit()
-            or not 1 <= int(port) <= 65535
-            or int(port) in (standard, 2380)
-        ):
-            parser.error(
-                "use with_scheduler_test_services.sh to supply disposable loopback service ports"
-            )
     run_id = (
         datetime.now(timezone.utc).strftime("scale-%Y%m%dT%H%M%SZ-") + uuid4().hex[:8]
     )
@@ -318,11 +313,15 @@ def main() -> int:
         },
         "python": platform.python_version(),
         "host_cpu_count": os.cpu_count(),
-        "available_cpus": len(os.sched_getaffinity(0))
-        if hasattr(os, "sched_getaffinity")
-        else os.cpu_count(),
+        "available_cpus": (
+            len(os.sched_getaffinity(0))
+            if hasattr(os, "sched_getaffinity")
+            else os.cpu_count()
+        ),
         "gateway_count": args.gateways,
         "capacity": args.capacity,
+        "service_isolation": "fresh_postgres_and_etcd_per_case",
+        "sql_profiling": os.environ.get("MARIE_SCHEDULER_SCALE_PROFILE_SQL") == "1",
         "stages": args.jobs,
         "layouts": args.layouts,
         "status": "running",

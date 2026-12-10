@@ -13,7 +13,7 @@ if [[ "${1:-}" == scheduler-scale ]]; then
   else
     scale_python=(uv run --no-sync --with 'rfc3986-validator>=0.1.1,<1' --with 'simplejson>=3.20,<5' python)
   fi
-  exec tools/stress/with_scheduler_test_services.sh "${scale_python[@]}" \
+  exec "${scale_python[@]}" \
     tools/stress/scheduler_scale.py --output-dir output/scheduler-scale "$@"
 fi
 

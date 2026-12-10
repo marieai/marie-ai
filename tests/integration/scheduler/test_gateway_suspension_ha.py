@@ -80,6 +80,31 @@ async def start_gateway(settings, client):
     return process, identity
 
 
+async def sql_profile(conn) -> list[dict]:
+    """Summarize cumulative database work without exporting SQL text or parameters."""
+    return await conn.fetchval(
+        r"""
+        SELECT coalesce(jsonb_agg(to_jsonb(q) ORDER BY q.total_ms DESC), '[]'::jsonb)
+        FROM (
+            SELECT s.queryid::text AS query_id, s.toplevel AS top_level,
+                substring(lower(ltrim(s.query)) FROM '^(select|insert|with|update|delete|commit)\y') AS command,
+                ARRAY(SELECT DISTINCT m[1] FROM regexp_matches(s.query,
+                    '(?:marie_scheduler|marie_runtime|public)\.([a-z_][a-z_0-9]*)', 'gi') AS m
+                    ORDER BY m[1]) AS relations_and_functions,
+                s.calls, round(s.total_exec_time::numeric, 1) AS total_ms,
+                round(s.mean_exec_time::numeric, 2) AS mean_ms,
+                round(s.max_exec_time::numeric, 1) AS max_ms, s.shared_blks_hit,
+                s.shared_blks_read, s.wal_bytes
+            FROM pg_stat_statements AS s
+            WHERE s.dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+                AND s.query ~* '^\s*(select|insert|with|update|delete|commit)\y'
+                AND s.query !~* 'pg_stat_statements'
+            ORDER BY s.total_exec_time DESC LIMIT 25
+        ) q
+        """
+    )
+
+
 async def install_ha_tables(conn):
     await conn.execute(
         '''
@@ -159,6 +184,9 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
     started = time.monotonic()
     wall_started = time.time()
     async with owned_database() as (_, conn, config):
+        profile_sql = os.environ.get('MARIE_SCHEDULER_SCALE_PROFILE_SQL') == '1'
+        if profile_sql:
+            await conn.execute('CREATE EXTENSION pg_stat_statements')
         await install_ha_tables(conn)
         scopes, tokens = seed_credentials(config)
         pool = AsyncPostgresConnectionPool()
@@ -504,7 +532,10 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                 await wake_pairs(initial_waits[1:], 1)
                 await until(lambda: completed(initial), timeout=180)
 
+                steady_started = time.monotonic()
+                windows = []
                 for start in range(initial_count, count, window):
+                    batch_started = time.monotonic()
                     end = min(start + window, count)
                     batch = [probe] if start == initial_count else []
                     batch.extend(
@@ -515,9 +546,24 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                             )
                         )
                     )
-                    await wake_pairs(await capture_waits(batch), start)
+                    submitted_at = time.monotonic()
+                    waits = await capture_waits(batch)
+                    suspended_at = time.monotonic()
+                    await wake_pairs(waits, start)
+                    wakes_sent_at = time.monotonic()
                     await until(lambda: completed(batch), timeout=180)
+                    windows.append(
+                        {
+                            'workflows': len(batch),
+                            'submit_seconds': submitted_at - batch_started,
+                            'await_suspension_seconds': suspended_at - submitted_at,
+                            'wake_http_seconds': wakes_sent_at - suspended_at,
+                            'await_completion_seconds': time.monotonic()
+                            - wakes_sent_at,
+                        }
+                    )
                     await checkpoint(f'completed_{end}_workflows')
+                steady_seconds = time.monotonic() - steady_started
 
                 assert await pool.fetchval(
                     "SELECT count(*)=%s AND bool_and(state='completed') FROM marie_scheduler.dag",
@@ -667,6 +713,9 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                     'dags_per_second': count / (time.monotonic() - started),
                     'nodes_per_second': len(rows) / workload_seconds,
                     'window_dags': window,
+                    'post_failover_windows': windows,
+                    'post_failover_workflows_per_second': (count - initial_count)
+                    / steady_seconds,
                     'submission_latency_seconds': {
                         'median': statistics.median(latencies),
                         'p50': statistics.median(latencies),
@@ -739,6 +788,8 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                     'boundaries': __doc__,
                     'wall_started': wall_started,
                 }
+                if profile_sql:
+                    report['sql_profile'] = await sql_profile(conn)
                 destination = Path(
                     os.environ.get(
                         'MARIE_SUSPENSION_HA_REPORT', str(tmp_path / 'ha-report.json')
