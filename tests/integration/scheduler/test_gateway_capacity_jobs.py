@@ -121,6 +121,9 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
     # The scale plugin chooses the revision-aware subprocess entry point.
     monkeypatch.setattr(ha, 'run_gateway', run_gateway)
     async with owned_database() as (_, conn, config), AsyncExitStack() as stack:
+        profile_sql = os.getenv('MARIE_SCHEDULER_SCALE_PROFILE_SQL') == '1'
+        if profile_sql:
+            await conn.execute('CREATE EXTENSION pg_stat_statements')
         await ha.install_ha_tables(conn)
         scopes, tokens = ha.seed_credentials(config)
         client = await stack.enter_async_context(httpx.AsyncClient(timeout=10))
@@ -287,6 +290,8 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
             'oversubscription_samples': sum(x > capacity for x in samples),
             'boundaries': __doc__,
         }
+        if profile_sql:
+            report['sql_profile'] = await ha.sql_profile(conn)
         destination = Path(
             os.getenv('MARIE_SUSPENSION_HA_REPORT', str(tmp_path / 'ha-report.json'))
         )
