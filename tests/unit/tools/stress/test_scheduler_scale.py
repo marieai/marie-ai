@@ -1,6 +1,9 @@
 import asyncio
+import hashlib
 import json
 import os
+import runpy
+import shutil
 import subprocess
 import sys
 import time
@@ -12,6 +15,76 @@ from uuid import UUID
 import pytest
 
 from tools.stress import scheduler_scale
+
+
+def test_suite_uses_one_harness_snapshot_after_sources_change(tmp_path, monkeypatch):
+    source, frozen = tmp_path / "source", tmp_path / "frozen"
+    files = (*scheduler_scale.HARNESS_FILES, scheduler_scale.SINGLE_SCENARIO)
+    for relative in files:
+        target = source / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(scheduler_scale.REPO / relative, target)
+    (source / "unrelated.txt").write_text("outside the allowlist")
+    scheduler_scale.git(source, "init", "--quiet")
+    scheduler_scale.git(source, "add", "--", ".")
+    tree = scheduler_scale.git(source, "write-tree")
+    clean = scheduler_scale.snapshot_harness(source, tmp_path / "clean", tree, "suspension")
+    assert clean["harness_matches_revision"] and not clean["harness_revision_mismatches"]
+    assert str(scheduler_scale.SINGLE_SCENARIO) not in clean["harness_sha256"]
+    helper = Path("tests/events/runtime_identity.py")
+    with (source / helper).open("a") as current:
+        current.write("\n# local harness change\n")
+    receipt = scheduler_scale.snapshot_harness(source, frozen, tree, "single")
+    assert receipt["harness_matches_revision"] is False
+    assert receipt["harness_revision_mismatches"] == [str(helper)]
+    assert set(receipt["harness_sha256"]) == {str(f) for f in files}
+    assert not (frozen / "unrelated.txt").exists()
+
+    # Simulate a checkout change between arms, including the plugin and its worker.
+    for relative in files:
+        (source / relative).write_text("changed after capture")
+        digest = hashlib.sha256((frozen / relative).read_bytes()).hexdigest()
+        assert digest == receipt["harness_sha256"][str(relative)]
+
+    driver = runpy.run_path(str(frozen / "tools/stress/scheduler_scale.py"))
+    proc = Mock()
+    proc.wait.return_value = 1
+    spawn = Mock(return_value=proc)
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "Popen", spawn)
+        patch.setitem(driver["run_case"].__globals__, "stop_process_group", Mock())
+        driver["run_case"](
+            tmp_path / "case", frozen / scheduler_scale.SINGLE_SCENARIO, [source],
+            4, 2, "snapshot", job_shape="single",
+        )
+    command = spawn.call_args.args[0]
+    env = spawn.call_args.kwargs["env"]
+    assert command[0] == str(frozen / "tools/stress/with_scheduler_test_services.sh")
+    assert command[command.index("-c") + 1] == str(frozen / "pytest.ini")
+    assert command[-1] == str(frozen / scheduler_scale.SINGLE_SCENARIO)
+    assert env["MARIE_PSQL_DIR"] == str(source / "config/psql")
+
+    modules = {
+        "scheduler_scale": "tools/stress/scheduler_scale.py",
+        "scheduler_scale_submit": "tools/stress/scheduler_scale_submit.py",
+        "gateway_e2e_stresser": "tools/stress/gateway_e2e_stresser.py",
+        "tools.stress.gateway_e2e_reporting": "tools/stress/gateway_e2e_reporting.py",
+        "tests.events.runtime_identity": str(helper),
+        "tests.integration.scheduler._queue_consumer_harness": str(
+            scheduler_scale.SCENARIO.with_name("_queue_consumer_harness.py")
+        ),
+        "tests.integration.scheduler.test_gateway_suspension_ha": str(scheduler_scale.SCENARIO),
+        "tests.integration.scheduler._gateway_suspension_ha_worker": str(scheduler_scale.WORKER_FIXTURE),
+    }
+    # Probe Python's actual module search order with the corrupted source as cwd.
+    probe = (
+        "import importlib.util, json, sys; "
+        "print(json.dumps({m: importlib.util.find_spec(m).origin for m in sys.argv[1:]}))"
+    )
+    origins = subprocess.check_output(
+        [command[1], command[2], "-c", probe, *modules], cwd=source, env=env, text=True
+    )
+    assert json.loads(origins) == {m: str(frozen / p) for m, p in modules.items()}
 
 
 def test_failure_receipt_keeps_only_submission_index_type_and_progress(tmp_path):

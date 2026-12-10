@@ -28,9 +28,61 @@ SCENARIO = Path("tests/integration/scheduler/test_gateway_suspension_ha.py")
 SINGLE_SCENARIO = SCENARIO.with_name("test_gateway_capacity_jobs.py")
 WORKER_FIXTURE = SCENARIO.with_name("_gateway_suspension_ha_worker.py")
 
+HARNESS_FILES = (
+    Path("pytest.ini"),
+    Path("tests/__init__.py"),
+    Path("tests/events/runtime_identity.py"),
+    Path("tests/integration/__init__.py"),
+    SCENARIO.with_name("__init__.py"),
+    SCENARIO.with_name("_queue_consumer_harness.py"),
+    SCENARIO,
+    WORKER_FIXTURE,
+    Path("tools/__init__.py"),
+    Path("tools/stress/__init__.py"),
+    Path("tools/stress/gateway_e2e_reporting.py"),
+    Path("tools/stress/gateway_e2e_stresser.py"),
+    Path("tools/stress/scheduler_scale_submit.py"),
+    Path("tools/stress/scheduler_scale.py"),
+    Path("tools/stress/with_scheduler_test_services.sh"),
+)
+
 
 def git(root: Path, *args: str) -> str:
     return subprocess.check_output(["git", "-C", root, *args], text=True).strip()
+
+
+def snapshot_harness(
+    source: Path, destination: Path, revision: str, shape: str
+) -> dict:
+    """Capture the controller and its fixture imports before starting any case."""
+    files = (*HARNESS_FILES, SINGLE_SCENARIO) if shape == "single" else HARNESS_FILES
+    hashes = {}
+    for path in files:
+        target = destination / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(source / path, target)
+        hashes[str(path)] = hashlib.sha256(target.read_bytes()).hexdigest()
+
+    committed = {}
+    entries = git(source, "ls-tree", "-r", revision, "--", *map(str, files))
+    for entry in entries.splitlines():
+        metadata, name = entry.split("\t", 1)
+        mode, _, blob = metadata.split()
+        committed[name] = (mode, blob)
+    blobs = git(
+        source, "hash-object", "--no-filters", *(str(destination / p) for p in files)
+    ).splitlines()
+    mismatches = []
+    for path, blob in zip(files, blobs, strict=True):
+        mode = "100755" if (destination / path).stat().st_mode & 0o100 else "100644"
+        if committed.get(str(path)) != (mode, blob):
+            mismatches.append(str(path))
+    return {
+        "harness_revision": revision,
+        "harness_sha256": hashes,
+        "harness_matches_revision": not mismatches,
+        "harness_revision_mismatches": sorted(mismatches),
+    }
 
 
 def run_gateway(settings: dict) -> None:
@@ -69,7 +121,7 @@ def run_gateway(settings: dict) -> None:
 def pytest_collection_modifyitems(items: list) -> None:
     """Select the child entry point in the isolated copy of the HA scenario."""
     for item in items:
-        if item.module.__name__ == "test_gateway_scale":
+        if Path(item.module.__file__) in (REPO / SCENARIO, REPO / SINGLE_SCENARIO):
             item.module.run_gateway = run_gateway
 
 
@@ -262,7 +314,9 @@ def run_case(
     env = dict(
         os.environ,
         PYTHONPATH=os.pathsep.join(
-            filter(None, (str(TOOL_DIR), str(parent), os.getenv("PYTHONPATH")))
+            filter(
+                None, (str(TOOL_DIR), str(REPO), str(parent), os.getenv("PYTHONPATH"))
+            )
         ),
         OPENBLAS_NUM_THREADS="1",
         OMP_NUM_THREADS="1",
@@ -296,8 +350,10 @@ def run_case(
     command = [
         str(TOOL_DIR / "with_scheduler_test_services.sh"),
         sys.executable,
+        "-P",
         "-m",
         "pytest",
+        "--noconftest",
         "-q",
         "-s",
         "--disable-warnings",
@@ -305,7 +361,7 @@ def run_case(
         "-p",
         "scheduler_scale",
         "-c",
-        str(parent / "pytest.ini"),
+        str(REPO / "pytest.ini"),
         f"--basetemp={case_dir / 'pytest'}",
         str(scenario),
     ]
@@ -559,7 +615,6 @@ def main() -> int:
         parser.error(
             "--lifecycle-events requires --workload capacity --job-shape single"
         )
-    lifecycle_events = args.lifecycle_events == "on"
     if len(set(args.layouts)) != len(args.layouts):
         parser.error("provide each layout once")
     if args.gateways < 2 or args.capacity < 1:
@@ -607,7 +662,6 @@ def main() -> int:
             )
         args.traffic = args.traffic or "windowed"
         args.in_flight = max(args.gateways, 4 * args.capacity)
-    scenario_source = SINGLE_SCENARIO if args.job_shape == "single" else SCENARIO
     run_id = (
         datetime.now(timezone.utc).strftime("scale-%Y%m%dT%H%M%SZ-") + uuid4().hex[:8]
     )
@@ -617,22 +671,37 @@ def main() -> int:
         for ref in (args.baseline, args.candidate)
     ]
     output.mkdir(parents=True, mode=0o700)
+    with tempfile.TemporaryDirectory(prefix=run_id + "-") as tmp:
+        private = Path(tmp)
+        harness = private / "harness"
+        revision = git(REPO, "rev-parse", "HEAD")
+        manifest = snapshot_harness(REPO, harness, revision, args.job_shape)
+        if not manifest["harness_matches_revision"]:
+            print(
+                "The committed harness revision cannot reconstruct these snapshot files: "
+                + ", ".join(manifest["harness_revision_mismatches"]),
+                flush=True,
+            )
+        runner = runpy.run_path(str(harness / "tools/stress/scheduler_scale.py"))
+        return runner["run_suite"](args, REPO, revisions, output, private, manifest)
+
+
+def run_suite(
+    args: argparse.Namespace,
+    source_repo: Path,
+    revisions: list[str],
+    output: Path,
+    private: Path,
+    manifest: dict,
+) -> int:
+    """Run every arm using this private copy of the harness."""
+    run_id = output.name
+    lifecycle_events = args.lifecycle_events == "on"
     suite = {
         "run_id": run_id,
         "baseline": revisions[0],
         "candidate": revisions[1],
-        "harness_revision": git(REPO, "rev-parse", "HEAD"),
-        "harness_sha256": {
-            p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in (
-                REPO / scenario_source,
-                REPO / WORKER_FIXTURE,
-                TOOL_DIR / "with_scheduler_test_services.sh",
-                Path(__file__),
-                TOOL_DIR / "scheduler_scale_submit.py",
-                TOOL_DIR / "gateway_e2e_stresser.py",
-            )
-        },
+        **manifest,
         "python": platform.python_version(),
         "host_cpu_count": os.cpu_count(),
         "available_cpus": (
@@ -660,18 +729,13 @@ def main() -> int:
     }
     save_report(output, suite)
     print(f"Results: {output / 'comparison.json'}", flush=True)
-    with (
-        tempfile.TemporaryDirectory(prefix=run_id + "-") as tmp,
-        ExitStack() as cleanup,
-    ):
-        private = Path(tmp)
-        scenario = private / "test_gateway_scale.py"
-        shutil.copyfile(REPO / scenario_source, scenario)
+    with ExitStack() as cleanup:
+        scenario = REPO / (SINGLE_SCENARIO if args.job_shape == "single" else SCENARIO)
         trees = {}
         for rev in dict.fromkeys(revisions):
             tree = private / rev
-            git(REPO, "worktree", "add", "--quiet", "--detach", str(tree), rev)
-            cleanup.callback(git, REPO, "worktree", "remove", str(tree))
+            git(source_repo, "worktree", "add", "--quiet", "--detach", str(tree), rev)
+            cleanup.callback(git, source_repo, "worktree", "remove", str(tree))
             trees[rev] = tree
         for stage, count in enumerate(args.jobs):
             for layout in args.layouts:

@@ -65,6 +65,10 @@ The comparison table includes the queue count. The case report lists each gatewa
 
 ## Compare results
 
+Each comparison snapshots the controller, pytest configuration, service wrapper, gateway fixture and their repository-local test and HTTP-client helpers before starting the first arm. All arms use that private copy. Each gateway loads production code and SQL from its assigned revision, and the controller uses the first gateway’s production revision for its database setup. The snapshot is deleted at exit. The JSON records the repository-relative paths and SHA-256 digests in `harness_sha256`. When `harness_matches_revision` is false, reproducing the inputs requires the local changes listed in `harness_revision_mismatches`.
+
+Older reports recorded startup hashes for a subset of files and reloaded the worker, pytest plugin, service wrapper and HTTP client between arms. They also loaded controller helpers and pytest settings from the first gateway’s checkout. Their reported hashes cannot establish that every arm used the same harness.
+
 The runner prints the path to `comparison.json` and updates it after each case. To view one or more saved runs side by side, use the report command. It runs without starting services.
 
 ```bash
