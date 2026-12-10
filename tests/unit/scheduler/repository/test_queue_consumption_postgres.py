@@ -335,6 +335,28 @@ async def test_hydrated_admission_batch_applies_scope_order_and_exclusions(
     assert await repo.load_admission_batch(**kwargs, excluded_dag_ids=[high, low]) == []
 
 
+async def test_hydrated_admission_prefers_claimable_jobs_within_ranked_batch(database) -> None:
+    repo, conn, _ = database
+    high, high_jobs = await seed_dag(repo, conn, "extract", priority=20, children=2)
+    middle, middle_jobs = await seed_dag(repo, conn, "extract", priority=10)
+    low, _ = await seed_dag(repo, conn, "extract", priority=1)
+    options = dict(subscribed_queues=frozenset({"extract"}), limit=2, sla_interval_seconds=900)
+
+    async def ranked() -> list[str]:
+        return [row[0] for row in await repo.load_admission_batch(**options)]
+
+    assert await repo.lease_jobs(high_jobs, "peer", 30, "extract") == set(high_jobs)
+    assert await ranked() == [middle, high]
+    assert await repo.lease_jobs(middle_jobs, "peer", 30, "extract") == set(middle_jobs)
+    assert await ranked() == [high, middle]
+    await conn.execute(
+        "UPDATE marie_scheduler.job SET lease_expires_at=now()-interval '1 second' WHERE id=%s",
+        high_jobs[0],
+    )
+    assert await ranked() == [high, middle]
+    assert [row[0] for row in await repo.load_admission_batch(**options, excluded_dag_ids=[high])] == [low, middle]
+
+
 async def test_foreign_backlog_filtered_before_limit(database) -> None:
     repo, conn, _ = database
     for _ in range(5):

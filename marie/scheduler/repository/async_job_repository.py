@@ -1860,7 +1860,15 @@ class AsyncJobRepository:
             # Keep plans and jobs in separate rows so a large DAG stays streamable.
             query = f"""
                 WITH candidates AS MATERIALIZED ({candidates})
-                SELECT dag_id, serialized_dag, admission_rank, NULL::json FROM candidates
+                SELECT c.dag_id, c.serialized_dag, row_number() OVER (
+                    ORDER BY EXISTS (
+                        SELECT FROM {DEFAULT_SCHEMA}.job j
+                        WHERE j.dag_id = c.dag_id AND j.state IN ('created', 'retry')
+                          AND j.start_after <= CURRENT_TIMESTAMP
+                          AND (j.lease_expires_at IS NULL OR j.lease_expires_at <= CURRENT_TIMESTAMP)
+                    ) DESC, c.admission_rank
+                ), NULL::json
+                FROM candidates c
                 UNION ALL
                 SELECT jobs.dag_id, NULL::jsonb, NULL::bigint, jobs.job
                 FROM {DEFAULT_SCHEMA}.hydrate_frontier_jobs(
