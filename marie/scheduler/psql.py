@@ -1,6 +1,6 @@
 import asyncio
+import os
 import random
-import socket
 import time
 import traceback
 import uuid as _uuid
@@ -17,6 +17,7 @@ import psycopg
 
 from marie.constants import JOB_STATUS_NOTIFICATION_CHANNEL
 from marie.excepts import BadConfigSource, RuntimeFailToStart
+from marie.helper import get_internal_ip
 from marie.job.common import DuplicateJobSubmissionError, JobInfo, JobStatus
 from marie.job.dispatch_confirmation import (
     DispatchConfirmation,
@@ -237,10 +238,17 @@ class PostgreSQLJobScheduler(JobScheduler):
             scheduler_config.dispatch_confirmation_max_in_flight
         )
         self._pending_dispatches: dict[str, asyncio.Task[None]] = {}
+        # Keep the process identifiable even when an address and PID are reused.
+        self.lease_owner = f"{get_internal_ip()}:{os.getpid()}:{_uuid.uuid4()}"
+        self.gateway_instance_id = (
+            scheduler_config.gateway_instance_id or self.lease_owner
+        )
         self._db_pool = AsyncPostgresConnectionPool()
         self.repository = JobRepository(
             config,
             pool=self._db_pool,
+            dag_owner=self.lease_owner,
+            dag_ttl_seconds=self.scheduler_config.run_ttl_seconds,
         )
         self.notification_service = NotificationService(config)
 
@@ -270,6 +278,7 @@ class PostgreSQLJobScheduler(JobScheduler):
             repository=self.repository,
             frontier=self.frontier,
             active_dags=self.active_dags,
+            owned_admission=True,
             notify_callback=self.notify_event,
             max_active_dags=self.max_concurrent_dags,
             admission_lock=self._dag_admission_lock,
@@ -347,11 +356,6 @@ class PostgreSQLJobScheduler(JobScheduler):
         self.run_ttl_seconds = scheduler_config.run_ttl_seconds
         self.run_lease_renewal_interval_seconds = (
             scheduler_config.run_lease_renewal_interval_seconds
-        )
-        # unique, stable lease owner for this scheduler instance
-        self.lease_owner: str = f"{socket.gethostname()}:{_uuid.uuid4()}"
-        self.gateway_instance_id = (
-            scheduler_config.gateway_instance_id or self.lease_owner
         )
         self.control_flow_service = self._build_control_flow_service()
         self.attempt_lifecycle_service = self._build_attempt_lifecycle_service()
@@ -2065,6 +2069,8 @@ class PostgreSQLJobScheduler(JobScheduler):
         self.repository = JobRepository(
             self.config,
             pool=self._db_pool,
+            dag_owner=self.lease_owner,
+            dag_ttl_seconds=self.scheduler_config.run_ttl_seconds,
         )
         await self.repository.initialize()
         self.notification_service = NotificationService(self.config)
@@ -2072,6 +2078,7 @@ class PostgreSQLJobScheduler(JobScheduler):
             repository=self.repository,
             frontier=self.frontier,
             active_dags=self.active_dags,
+            owned_admission=True,
             notify_callback=self.notify_event,
             max_active_dags=self.max_concurrent_dags,
             admission_lock=self._dag_admission_lock,
@@ -2238,6 +2245,14 @@ class PostgreSQLJobScheduler(JobScheduler):
                 async def submit(
                     retry: bool, predecessor: tuple[str, str] | None = None
                 ) -> None:
+                    if (
+                        run_owner
+                        and run_attempt_id
+                        and not await self.repository.dispatch_attempt_is_current(
+                            submission_id, run_owner, run_attempt_id
+                        )
+                    ):
+                        raise DispatchUnresolved("dag_or_attempt_lease_lost")
                     conditional = (
                         {"expected_previous_attempt": predecessor}
                         if predecessor is not None
@@ -3011,6 +3026,7 @@ class PostgreSQLJobScheduler(JobScheduler):
         while self.running:
             started = time.monotonic()
             try:
+                await self.dag_service.renew_ownership()
                 await self._renew_active_run_leases()
             except Exception as error:
                 self.logger.error(

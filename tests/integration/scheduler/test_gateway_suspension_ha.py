@@ -246,7 +246,11 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
     else:
         assert count >= max(10, gateway_count + 1, capacity + 2)
         window = max(4 * capacity, gateway_count)
-        initial_count = max(gateway_count, capacity + 1, min(count // 2, window))
+        # Leave runnable DAGs for both owners to observe while slots are full,
+        # and reserve one submission for the restarted gateway's probe.
+        initial_count = min(
+            count - 1, max(gateway_count, 2 * capacity, min(count // 2, window))
+        )
     namespace = 'ha-qualification-' + uuid4().hex
     run_id = os.environ.get('MARIE_SUSPENSION_HA_RUN_ID', namespace)
     etcd = EtcdClient(

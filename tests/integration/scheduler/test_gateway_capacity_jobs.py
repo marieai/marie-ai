@@ -1,4 +1,4 @@
-"""Healthy active-active HTTP capacity case with one executor job per submitted DAG.
+"""Healthy active-active HTTP capacity case with single-node or fork-and-join executor DAGs.
 
 The controller refills each outstanding HTTP submission after PostgreSQL delivers
 the committed DAG completion notification. Executor work is one fenced SQL effect.
@@ -53,7 +53,7 @@ def _executor_layout(
 
 
 async def _verify_lifecycle_events(
-    conn, count: int, *, enabled: bool, accepted: bool
+    conn, count: int, *, enabled: bool, accepted: bool, nodes_per_dag: int = 1
 ) -> dict:
     rows = await conn.fetch(
         """SELECT e.payload->'data'->>'status' AS phase, count(*), count(DISTINCT j.dag_id),
@@ -81,9 +81,37 @@ async def _verify_lifecycle_events(
     assert {phase for phase, *_ in rows} == phases, 'Unexpected lifecycle phases'
     for phase, events, dags, owned in rows:
         assert (
-            owned and events == dags == count
+            owned and events == count * nodes_per_dag and dags == count
         ), f'Invalid {phase} lifecycle occurrences'
-    return {phase: events for phase, events, _, _ in rows}
+    return {phase: dags for phase, _, dags, _ in rows}
+
+
+async def _audit_diamond(conn, count: int) -> dict:
+    """Verify all four edges per DAG and parent completion before child activation."""
+    rows = await conn.fetch(
+        """WITH edges AS (
+            SELECT c.dag_id, split_part(p.data #>> '{metadata,on}', '://', 2) AS parent,
+                   split_part(c.data #>> '{metadata,on}', '://', 2) AS child,
+                   (p.dag_id=c.dag_id AND pa.terminal_at <= ca.activated_at) AS in_order
+            FROM marie_scheduler.job_dependencies d
+            JOIN marie_scheduler.job p ON p.id=d.depends_on_id
+            JOIN marie_scheduler.job c ON c.id=d.job_id
+            JOIN marie_scheduler.job_attempt pa ON pa.job_id=p.id AND pa.terminal_accepted
+            JOIN marie_scheduler.job_attempt ca ON ca.job_id=c.id AND ca.terminal_accepted
+        ) SELECT parent, child, count(*), count(DISTINCT dag_id),
+                 count(*) FILTER (WHERE in_order IS NOT TRUE)
+          FROM edges GROUP BY parent, child"""
+    )
+    expected = {('root', 'left'), ('root', 'right'), ('left', 'join'), ('right', 'join')}
+    assert {(p, c) for p, c, *_ in rows} == expected, rows
+    assert all(
+        total == dags == count and invalid == 0 for _, _, total, dags, invalid in rows
+    ), rows
+    return {
+        'verified_dependency_edges': sum(row[2] for row in rows),
+        'verified_joins': count,
+        'dependency_order_violations': sum(row[4] for row in rows),
+    }
 
 
 def _latency(samples: list[float]) -> dict[str, float]:
@@ -311,14 +339,15 @@ async def _run_jobs(
 async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
     pg_port = os.getenv('MARIE_SCHEDULER_SQL_TEST_POSTGRES_PORT')
     etcd_port = os.getenv('MARIE_SUSPENSION_HA_ETCD_PORT')
-    if not (
-        pg_port and etcd_port and os.getenv('MARIE_SUSPENSION_HA_JOB_SHAPE') == 'single'
-    ):
-        pytest.skip('Enable single-job capacity with owned PostgreSQL and etcd ports')
+    shape = os.getenv('MARIE_SUSPENSION_HA_JOB_SHAPE')
+    if not (pg_port and etcd_port and shape in ('single', 'diamond')):
+        pytest.skip('Enable the executor capacity workload with owned PostgreSQL and etcd ports')
     assert int(etcd_port) not in (2379, 2380) and int(pg_port) != 5432
     from scheduler_scale_submit import stress_submitter
 
     count = int(os.getenv('MARIE_SUSPENSION_HA_DAGS', '30'))
+    nodes_per_dag = 4 if shape == 'diamond' else 1
+    node_count = count * nodes_per_dag
     gateways = int(os.getenv('MARIE_SUSPENSION_HA_GATEWAYS', '2'))
     shards = int(os.getenv('MARIE_SUSPENSION_HA_QUEUE_SHARDS', '1'))
     queues = _gateway_queues(gateways, shards)
@@ -388,7 +417,7 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
                 namespace=namespace,
                 scopes=scopes,
                 tokens=tokens,
-                job_shape='single',
+                job_shape=shape,
                 lifecycle_events=lifecycle_events,
                 queue_name=queues[slot],
                 executor_name=routing[queues[slot]],
@@ -413,7 +442,7 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
 
         async def grant_preloaded(dag_ids):
             async def persisted():
-                return count == await conn.fetchval(
+                return node_count == await conn.fetchval(
                     """SELECT count(*) FROM marie_scheduler.job
                        WHERE state='created' AND dag_id=ANY(%s::uuid[])""",
                     list(dag_ids),
@@ -431,6 +460,15 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
                 )
                 == (0, 0, 0)
             )
+            assert count == await conn.fetchval("SELECT count(*) FROM marie_scheduler.dag")
+            if shape == 'diamond':
+                edges = await conn.fetchval("SELECT count(*) FROM marie_scheduler.job_dependencies")
+                assert edges == 4 * count
+                print(
+                    f'Verified preload: {count} DAGs, {node_count} created jobs, {edges} edges, '
+                    '0 attempts, 0 dispatches, 0 effects',
+                    flush=True,
+                )
             grant_started = asyncio.get_running_loop().time()
             await asyncio.to_thread(set_capacities, True)
             replies = await asyncio.gather(
@@ -465,7 +503,8 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
                 AND d.attempt_id=a.run_attempt_id AND e.attempt_id=a.run_attempt_id
                 AND e.session_id IS NOT DISTINCT FROM j.session_id
                 AND d.endpoint=j.data #>> '{metadata,on}'
-                AND d.endpoint=a.executor || '://single') AS accepted_effect,
+                AND d.endpoint=a.executor || '://' || split_part(d.endpoint, '://', 2)
+                AND split_part(d.endpoint, '://', 2)=ANY(%s::text[])) AS accepted_effect,
                d.gateway, d.pid, extract(epoch FROM (d.at-j.created_on))::float,
                j.name, j.data->'hitl_scope'->>'organization_id',
                (sub.gateway IS NOT NULL AND a.job_name=j.name
@@ -480,11 +519,12 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
                LEFT JOIN public.ha_effect e ON e.job_id=j.id
                LEFT JOIN unnest(%s::text[], %s::text[], %s::text[]) AS sub(gateway, queue, owner)
                    ON sub.gateway=a.gateway_instance_id AND sub.queue=j.name""",
+            ['root', 'left', 'right', 'join'] if shape == 'diamond' else ['single'],
             [gateway['gateway'] for gateway in topology],
             [gateway['subscribed_queues'][0] for gateway in topology],
             [gateway['owner'] for gateway in topology],
         )
-        assert len(rows) == len({r[1] for r in rows}) == count
+        assert len(rows) == len({r[1] for r in rows}) == node_count
         assert {r[0] for r in rows} == set(submitted)
         assert all(
             row[2] for row in rows
@@ -511,7 +551,8 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
                       (SELECT count(*) FROM public.ha_effect),
                       (SELECT count(*) FROM public.ha_errors)"""
         )
-        assert tuple(counts) == (count, count, count, count, 0)
+        assert tuple(counts) == (count, node_count, node_count, node_count, 0)
+        graph = await _audit_diamond(conn, count) if shape == 'diamond' else {}
         assert all(
             sample.keys() == limits.keys()
             and all(0 <= used <= limits[name] for name, used in sample.items())
@@ -551,7 +592,7 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
         assert final_holders == dict.fromkeys(limits, 0)
         assert final_available == limits
         phase_counts = await _verify_lifecycle_events(
-            conn, count, enabled=lifecycle_events, accepted=accepted_events
+            conn, count, enabled=lifecycle_events, accepted=accepted_events, nodes_per_dag=nodes_per_dag
         )
         ordered = sorted(submitted.values())
         starts = [s[2] for s in ordered]
@@ -569,15 +610,18 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
             drain_seconds = done_times[-1] - grant_at
             assert last_accepted <= grant_at <= done_times[0] and drain_seconds > 0
             preload_metrics.update(
-                preloaded_jobs=count,
+                preloaded_jobs=node_count,
+                preloaded_dags=count,
+                pregrant_dependency_edges=4 * count if shape == 'diamond' else 0,
                 pregrant_dispatches=0,
                 pregrant_attempts=0,
                 pregrant_effects=0,
                 preload_http_seconds=last_accepted - begin,
                 preload_seconds=grant_at - begin,
-                preload_jobs_per_second=count / (grant_at - begin),
+                preload_jobs_per_second=node_count / (grant_at - begin),
                 drain_seconds=drain_seconds,
-                drain_jobs_per_second=count / drain_seconds,
+                drain_jobs_per_second=node_count / drain_seconds,
+                drain_dags_per_second=count / drain_seconds,
                 grant_to_completion_latency_seconds=_latency(
                     [t - grant_at for t in done_times]
                 ),
@@ -585,13 +629,14 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
         report = {
             **preload_metrics,
             'workload_type': 'capacity',
-            'job_shape': 'single',
+            'job_shape': shape,
+            **graph,
             'traffic': traffic,
             'run_id': run_id,
             'gateways': gateways,
             'topology': topology,
             'dags': count,
-            'jobs': count,
+            'jobs': node_count,
             'capacity_limit': capacity,
             'lifecycle_events': lifecycle_events,
             'publish_accepted_event': accepted_events,
@@ -620,7 +665,7 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
             'workload_seconds': workload_seconds,
             'elapsed_seconds': time.monotonic() - boot_start,
             'workflows_per_second': count / workload_seconds,
-            'nodes_per_second': count / workload_seconds,
+            'nodes_per_second': node_count / workload_seconds,
             'acceptance_per_second': count / (last_accepted - begin),
             'steady_workflows_per_second': (
                 (len(steady) - 1) / (steady[-1] - steady[0])
@@ -638,10 +683,12 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
             ),
             'submissions_by_gateway': dict(Counter(f'gateway-{s[1]}' for s in ordered)),
             'dispatches_by_gateway': dict(Counter(r[3] for r in rows)),
-            'accepted_jobs': count,
-            'completed_jobs': len(completed),
+            'accepted_dags': count,
+            'completed_dags': len(completed),
+            'accepted_jobs': node_count,
+            'completed_jobs': len(rows),
             'effects': counts[3],
-            'accepted_terminal_attempts': count,
+            'accepted_terminal_attempts': counts[1],
             'killed_attempts': [],
             'recovered_attempts': [],
             'retry_count': 0,

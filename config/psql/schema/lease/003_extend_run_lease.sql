@@ -11,6 +11,9 @@ $$
     FROM {schema}.job j
     JOIN unnest(_ids) u(id) ON u.id = j.id
     WHERE j.state = 'active'
+      AND (j.dag_id IS NULL OR EXISTS (SELECT FROM {schema}.dag d WHERE d.id=j.dag_id
+           AND (d.run_owner IS NULL OR (d.run_owner=_run_owner AND d.owner_epoch=j.dag_owner_epoch
+                AND d.run_lease_expires_at > clock_timestamp()))))
       AND j.run_owner = _run_owner
       AND j.run_attempt_id = _run_attempt_id
       AND (j.run_lease_expires_at IS NULL OR j.run_lease_expires_at > now() - interval '1 minute')

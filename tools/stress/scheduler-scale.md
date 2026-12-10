@@ -38,6 +38,29 @@ The comparison table shows both combined workflows/s and preloaded drain jobs/s.
 
 Single-job capacity gateways inherit the scheduler timing defaults from their assigned revision. Each case records the resolved acquisition lease TTL, run lease TTL, run lease renewal interval and maintenance interval in seconds under `workload.topology[].scheduler_timings`. The comparison table lists these four values in that order. Earlier single-job runs used the suspension fixture’s 2/6/1/1-second settings and appear as `unrecorded` because their per-gateway receipts contain no timing measurement.
 
+### Drain a branching DAG backlog
+
+Use `--job-shape diamond` to submit a four-step executor DAG. The root releases
+the left and right steps. The join depends on both. Each step commits one fenced
+effect. The final audit verifies all four dependency edges of every DAG and
+compares each parent's accepted terminal timestamp with its child's activation.
+
+```bash
+PYTEST_ADDOPTS='-o faulthandler_timeout=0' ./stress-test.sh scheduler-scale \
+  --workload capacity --job-shape diamond --traffic preloaded \
+  --jobs 100000 --gateways 10 --capacity 32 --in-flight 32 --lifecycle-events off \
+  --candidate HEAD --layouts candidate
+```
+
+This command preloads 100,000 distinct DAGs, 400,000 steps and 400,000 dependency
+edges on fresh PostgreSQL before granting any executor slots. The JSON records
+`drain_dags_per_second`, `drain_jobs_per_second` (completed steps), and
+`grant_to_completion_latency_seconds` (per DAG). Set
+`MARIE_SCHEDULER_SCALE_PROFILE_SQL=1` to include statement statistics and
+identify the profiled run when comparing timings. The pytest override disables
+the global 180-second diagnostic thread dump for this long-running case. The
+per-workload timeout still applies.
+
 ### Measure lifecycle publication
 
 For `--workload capacity --job-shape single`, `--lifecycle-events on` enables the production gateway event router, the PostgreSQL notification channels, and scheduler lifecycle publication. The router permits ten concurrent deliveries and uses a one-second fallback poll. A passing case verifies one authenticated `scheduled`, `started`, and `completed` occurrence for every submitted DAG, including the queue, organization and CloudEvent identity. Setting `MARIE_GATEWAY_PUBLISH_ACCEPTED_EVENT=1` adds the optional `accepted` occurrence. The report records the phase counts.

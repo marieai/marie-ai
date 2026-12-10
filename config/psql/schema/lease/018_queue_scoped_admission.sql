@@ -5,7 +5,8 @@ CREATE OR REPLACE FUNCTION {schema}.admission_candidate_dags(
     p_queue_names text[],
     p_limit integer,
     p_sla_interval_seconds integer,
-    p_excluded_dag_ids uuid[]
+    p_excluded_dag_ids uuid[],
+    p_owner text
 )
 RETURNS TABLE
         (
@@ -26,6 +27,7 @@ BEGIN
         d.serialized_dag
     FROM {schema}.dag d
     WHERE d.state IN ('created', 'active')
+      AND (p_owner IS NULL OR d.run_owner IS NULL OR d.run_owner = p_owner OR d.run_lease_expires_at <= statement_timestamp())
       AND NOT EXISTS (
           SELECT 1
           FROM unnest(
@@ -73,6 +75,7 @@ BEGIN
         d.serialized_dag
     FROM {schema}.dag d
     WHERE d.state IN ('created', 'active')
+      AND (p_owner IS NULL OR d.run_owner IS NULL OR d.run_owner = p_owner OR d.run_lease_expires_at <= statement_timestamp())
       AND NOT EXISTS (
           SELECT 1
           FROM unnest(
@@ -113,4 +116,10 @@ BEGIN
         d.id
     LIMIT GREATEST(0, p_limit);
 END;
+$$;
+
+CREATE OR REPLACE FUNCTION {schema}.admission_candidate_dags(
+    p_queue_names text[], p_limit integer, p_sla_interval_seconds integer, p_excluded_dag_ids uuid[]
+) RETURNS TABLE (dag_id uuid, serialized_dag jsonb) LANGUAGE sql STABLE AS $$
+    SELECT * FROM {schema}.admission_candidate_dags(p_queue_names, p_limit, p_sla_interval_seconds, p_excluded_dag_ids, NULL);
 $$;

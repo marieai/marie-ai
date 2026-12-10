@@ -55,6 +55,7 @@ class DAGManagementService:
         sla_priority_interval_seconds: int = 15 * 60,
         *,
         subscribed_queues: frozenset[str] | None,
+        owned_admission: bool = False,
     ):
         """
         Initialize the DAG management service.
@@ -69,6 +70,7 @@ class DAGManagementService:
         validate_queue_scope(subscribed_queues)
         self.subscribed_queues = subscribed_queues
         self.frontier = frontier
+        self.owned_admission = owned_admission
         self.active_dags = active_dags
         self._admitted_dags: dict[str, QueryPlan] = {}
         self._notify_callback = notify_callback
@@ -467,6 +469,8 @@ class DAGManagementService:
             if not await self.repository.mark_dag_as_active(
                 dag_id, subscribed_queues=self.subscribed_queues
             ):
+                if self.owned_admission:
+                    return False, "dag_claim_unavailable"
                 reason = await self.consumption_rejection_reason(dag_id)
                 if reason:
                     await self.evict_dag(dag_id, reason=reason)
@@ -512,6 +516,14 @@ class DAGManagementService:
                 )
                 return False, "db_activation_failed"
 
+            if self.owned_admission and self.repository.dag_epochs[dag_id] > 1:
+                # The previous owner may have completed a parent between discovery and takeover.
+                rows = await self.repository.load_hydratable_jobs(
+                    [dag_id], subscribed_queues=self.subscribed_queues
+                )
+                nodes = [
+                    self._work_info_from_hydrated_job(dag_id, job) for _, job in rows
+                ]
             if nodes is not None:
                 await self.frontier.add_dag(dag, nodes)
             self.active_dags[dag_id] = dag
@@ -640,6 +652,8 @@ class DAGManagementService:
         for dag_job in dag_jobs:
             self._job_cache.pop(dag_job.id, None)
 
+        if self.owned_admission:
+            self.repository.dag_epochs.pop(dag_id, None)
         removed = self.active_dags.pop(dag_id, None) is not None
         self._admitted_dags.pop(dag_id, None)
         self._capacity_deferred_dag_ids.pop(dag_id, None)
@@ -914,7 +928,24 @@ class DAGManagementService:
         if refreshed and self._notify_callback:
             await self._notify_callback()
 
+    async def renew_ownership(self) -> None:
+        claims = {
+            dag_id: self.repository.dag_epochs[dag_id]
+            for dag_id in self.active_dags
+            if dag_id in self.repository.dag_epochs
+        }
+        renewed = await self.repository.renew_dag_claims(claims, self.subscribed_queues)
+        lost = claims.keys() - renewed
+        for dag_id in lost:
+            async with self._admission_lock:
+                if self.repository.dag_epochs.get(dag_id) == claims[dag_id]:
+                    await self.evict_dag(dag_id, "DAG lease lost")
+        if lost:
+            await self.request_admission("dag_lease_lost")
+
     async def sync_once(self) -> None:
+        if self.owned_admission:
+            await self.repository.resolve_abandoned_dags(self.subscribed_queues)
         if not self.active_dags:
             await self.request_admission("dag_sync_deficit")
             scheduler_trace("scheduler_dag_sync_cycle_skipped", reason="no_active_dags")
@@ -945,6 +976,21 @@ class DAGManagementService:
                 )
 
         valid_db_dags = await self.repository.get_active_dag_ids(memory_dag_ids)
+        if self.owned_admission and valid_db_dags:
+            # A peer can persist a terminal notification before this gateway sees it.
+            # Reconcile missing parent completions from the durable dependency edges.
+            rows = await self.repository.load_hydratable_jobs(
+                list(valid_db_dags), subscribed_queues=self.subscribed_queues
+            )
+            by_dag: dict[str, list[WorkInfo]] = {}
+            for dag_id, job in rows:
+                by_dag.setdefault(dag_id, []).append(
+                    self._work_info_from_hydrated_job(dag_id, job)
+                )
+            async with self._admission_lock:
+                for dag_id, nodes in by_dag.items():
+                    if self.is_admitted(dag_id):
+                        await self.frontier.add_dag(self.active_dags[dag_id], nodes)
         invalid_dags = (set(memory_dag_ids) - valid_db_dags).union(terminal_dags)
 
         if invalid_dags:

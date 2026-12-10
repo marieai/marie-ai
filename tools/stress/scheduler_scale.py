@@ -25,6 +25,7 @@ from uuid import UUID, uuid4
 TOOL_DIR = Path(__file__).resolve().parent
 REPO = TOOL_DIR.parents[1]
 SCENARIO = Path("tests/integration/scheduler/test_gateway_suspension_ha.py")
+CAPACITY_SHAPES = {"single": 1, "diamond": 4}
 SINGLE_SCENARIO = SCENARIO.with_name("test_gateway_capacity_jobs.py")
 WORKER_FIXTURE = SCENARIO.with_name("_gateway_suspension_ha_worker.py")
 
@@ -55,7 +56,9 @@ def snapshot_harness(
     source: Path, destination: Path, revision: str, shape: str
 ) -> dict:
     """Capture the controller and its fixture imports before starting any case."""
-    files = (*HARNESS_FILES, SINGLE_SCENARIO) if shape == "single" else HARNESS_FILES
+    files = (
+        (*HARNESS_FILES, SINGLE_SCENARIO) if shape in CAPACITY_SHAPES else HARNESS_FILES
+    )
     hashes = {}
     for path in files:
         target = destination / path
@@ -108,7 +111,7 @@ def run_gateway(settings: dict) -> None:
                 "scheduler_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
                 **(
                     {"lifecycle_events": settings.get("lifecycle_events", False)}
-                    if settings.get("job_shape") == "single"
+                    if settings.get("job_shape") in CAPACITY_SHAPES
                     else {}
                 ),
             }
@@ -443,7 +446,7 @@ def run_case(
     for receipt in receipts:
         slot = int(receipt["gateway"].split("-")[1])
         if (
-            job_shape == "single"
+            job_shape in CAPACITY_SHAPES
             and receipt["lifecycle_events"] is not lifecycle_events
         ):
             raise RuntimeError(
@@ -453,18 +456,18 @@ def run_case(
             raise RuntimeError("Gateway is running an unexpected revision")
     if (
         data["dags"] != submissions
-        or data["jobs"] != submissions * (1 if job_shape == "single" else 3)
+        or data["jobs"] != submissions * CAPACITY_SHAPES.get(job_shape, 3)
         or data["capacity_limit"] != capacity
         or data["traffic"] != traffic
         or data["workload_type"] != workload_type
         or data["job_shape"] != job_shape
         or (
-            job_shape == "single"
+            job_shape in CAPACITY_SHAPES
             and (
                 data["lifecycle_events"] is not lifecycle_events
                 or data["queue_shards"] != queue_shards
                 or data["executor_pool_mode"] != executor_pools
-                or data["subscription_verified_jobs"] != submissions
+                or data["subscription_verified_jobs"] != data["jobs"]
             )
         )
         or (in_flight is not None and data["offered_in_flight"] != in_flight)
@@ -508,7 +511,7 @@ def comparison_table(suites: list[dict]) -> str:
         for case in suite["cases"]:
             shape = suite.get("job_shape", "suspension")
             event_mode = "—"
-            if shape == "single":
+            if shape in CAPACITY_SHAPES:
                 event_mode = {True: "on", False: "off", None: "unrecorded"}[
                     suite.get("lifecycle_events")
                 ]
@@ -524,7 +527,7 @@ def comparison_table(suites: list[dict]) -> str:
                     scheduler_timing_summary(
                         case.get("workload", {}).get("topology", [])
                     )
-                    if shape == "single"
+                    if shape in CAPACITY_SHAPES
                     else "—"
                 ),
                 suite.get("traffic", "windowed"),
@@ -559,14 +562,14 @@ def comparison_table(suites: list[dict]) -> str:
                     "submission_latency_seconds",
                     (
                         "enqueue_to_dispatch_latency_seconds"
-                        if shape == "single"
+                        if shape in CAPACITY_SHAPES
                         else "continuation_latency_seconds"
                     ),
                 ):
                     row.append(
                         f"{1000 * w[key]['p50']:.1f} / {1000 * w[key]['p95']:.1f}"
                         + (
-                            (" dispatch" if shape == "single" else " resume")
+                            (" dispatch" if shape in CAPACITY_SHAPES else " resume")
                             if key != "submission_latency_seconds"
                             else ""
                         )
@@ -627,7 +630,7 @@ def main() -> int:
         "--workload", choices=("failover", "capacity"), default="failover"
     )
     parser.add_argument(
-        "--job-shape", choices=("suspension", "single"), default="suspension"
+        "--job-shape", choices=("suspension", *CAPACITY_SHAPES), default="suspension"
     )
     parser.add_argument(
         "--in-flight",
@@ -653,12 +656,12 @@ def main() -> int:
     if args.compare:
         print(comparison_table([json.loads(p.read_text()) for p in args.compare]))
         return 0
-    if args.lifecycle_events is not None and (args.workload, args.job_shape) != (
-        "capacity",
-        "single",
-    ):
+    executor_capacity = (
+        args.workload == "capacity" and args.job_shape in CAPACITY_SHAPES
+    )
+    if args.lifecycle_events is not None and not executor_capacity:
         parser.error(
-            "--lifecycle-events requires --workload capacity --job-shape single"
+            "--lifecycle-events requires --workload capacity --job-shape single or --job-shape diamond"
         )
     if len(set(args.layouts)) != len(args.layouts):
         parser.error("provide each layout once")
@@ -672,12 +675,9 @@ def main() -> int:
         parser.error(
             "queue shards must divide the gateway count with at least two gateways per queue"
         )
-    if args.queue_shards > 1 and (args.workload, args.job_shape) != (
-        "capacity",
-        "single",
-    ):
+    if args.queue_shards > 1 and not executor_capacity:
         parser.error(
-            "multiple queue shards require --workload capacity --job-shape single"
+            "multiple queue shards require --workload capacity --job-shape single or --job-shape diamond"
         )
     if args.executor_pools == "per-queue" and (
         args.queue_shards < 2 or args.capacity < args.queue_shards
@@ -685,12 +685,9 @@ def main() -> int:
         parser.error(
             "per-queue executor pools require multiple queue shards and at least one slot per pool"
         )
-    if args.traffic == "preloaded" and (args.workload, args.job_shape) != (
-        "capacity",
-        "single",
-    ):
+    if args.traffic == "preloaded" and not executor_capacity:
         parser.error(
-            "--traffic preloaded requires --workload capacity --job-shape single"
+            "--traffic preloaded requires --workload capacity --job-shape single or --job-shape diamond"
         )
     if args.workload == "capacity":
         if args.traffic == "windowed" or min(args.jobs) < args.gateways:
@@ -703,9 +700,9 @@ def main() -> int:
         if args.in_flight < 1:
             parser.error("--in-flight must be positive")
     else:
-        if args.job_shape == "single" or args.in_flight is not None:
+        if args.job_shape in CAPACITY_SHAPES or args.in_flight is not None:
             parser.error(
-                "--job-shape single and --in-flight require --workload capacity"
+                "single or diamond jobs and --in-flight require --workload capacity"
             )
         if min(args.jobs) < max(10, args.gateways + 1, args.capacity + 2):
             parser.error(
@@ -767,7 +764,7 @@ def run_suite(
                 "lifecycle_events": lifecycle_events,
                 "executor_pool_mode": args.executor_pools,
             }
-            if args.job_shape == "single"
+            if args.job_shape in CAPACITY_SHAPES
             else {}
         ),
         "capacity": args.capacity,
@@ -786,7 +783,9 @@ def run_suite(
     save_report(output, suite)
     print(f"Results: {output / 'comparison.json'}", flush=True)
     with ExitStack() as cleanup:
-        scenario = REPO / (SINGLE_SCENARIO if args.job_shape == "single" else SCENARIO)
+        scenario = REPO / (
+            SINGLE_SCENARIO if args.job_shape in CAPACITY_SHAPES else SCENARIO
+        )
         trees = {}
         for rev in dict.fromkeys(revisions):
             tree = private / rev

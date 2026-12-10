@@ -60,7 +60,7 @@ from marie.utils.scheduler_trace import scheduler_trace
 
 DEFAULT_SCHEMA = "marie_scheduler"
 # A 123 gateway checks its exact marker before deciding to reinstall its lease SQL.
-_SCHEMA_VERSION_MARKERS = (123, 124, 125, 126)
+_SCHEMA_VERSION_MARKERS = (123, 124, 125, 126, 127)
 SCHEDULER_SCHEMA_VERSION = _SCHEMA_VERSION_MARKERS[-1]
 
 _WORK_INFO_COLUMNS = (
@@ -190,9 +190,15 @@ class AsyncJobRepository:
         self,
         config: Dict[str, Any],
         pool: AsyncPostgresConnectionPool | None = None,
+        *,
+        dag_owner: str | None = None,
+        dag_ttl_seconds: int = 60,
     ) -> None:
         self.logger = MarieLogger(AsyncJobRepository.__name__)
         self._config = config
+        self.dag_owner = dag_owner
+        self.dag_ttl_seconds = dag_ttl_seconds
+        self.dag_epochs: dict[str, int] = {}
         self._pool = pool or AsyncPostgresConnectionPool()
         self._owns_pool = pool is None
         self.event_bus_enabled = config.get('event_bus_enabled', False)
@@ -1821,8 +1827,17 @@ class AsyncJobRepository:
             SELECT id FROM {DEFAULT_SCHEMA}.dag
             WHERE id = ANY(%s::uuid[]) AND state = 'active'
         """
+        params = (dag_ids,)
+        if self.dag_owner is not None:
+            query += """ AND run_owner = %s AND run_lease_expires_at > statement_timestamp()
+                AND (id, owner_epoch) IN (SELECT * FROM unnest(%s::uuid[], %s::bigint[]))"""
+            params += (
+                self.dag_owner,
+                dag_ids,
+                [self.dag_epochs.get(i) for i in dag_ids],
+            )
         async with self._pool.acquire() as conn:
-            rows = await conn.fetch(query, dag_ids)
+            rows = await conn.fetch(query, *params)
         return {str(row[0]) for row in rows}
 
     async def get_job_priorities(self, job_ids: List[str]) -> Dict[str, int]:
@@ -1848,10 +1863,11 @@ class AsyncJobRepository:
         validate_queue_scope(subscribed_queues)
         if limit <= 0:
             return []
+        owner_arg = ", %s::text" if self.dag_owner is not None else ""
         candidates = f"""
             SELECT candidate.dag_id, candidate.serialized_dag, candidate.admission_rank
             FROM {DEFAULT_SCHEMA}.admission_candidate_dags(
-                %s::text[], %s, %s, %s::uuid[]
+                %s::text[], %s, %s, %s::uuid[]{owner_arg}
             ) WITH ORDINALITY AS candidate(dag_id, serialized_dag, admission_rank)
         """
         query = candidates + " ORDER BY candidate.admission_rank"
@@ -1883,6 +1899,7 @@ class AsyncJobRepository:
                 limit,
                 max(1, int(sla_interval_seconds)),
                 list(excluded_dag_ids),
+                *((self.dag_owner,) if self.dag_owner is not None else ()),
             )
 
     async def discover_admission_candidates(
@@ -2158,6 +2175,23 @@ class AsyncJobRepository:
         self, dag_id: str, *, subscribed_queues: frozenset[str] | None
     ) -> bool:
         validate_queue_scope(subscribed_queues)
+        if self.dag_owner is not None:
+            async with self._pool.acquire() as conn:
+                epoch = await conn.fetchval(
+                    f"SELECT {DEFAULT_SCHEMA}.claim_dag(%s, %s, %s, make_interval(secs => %s), %s)",
+                    dag_id,
+                    (
+                        sorted(subscribed_queues)
+                        if subscribed_queues is not None
+                        else None
+                    ),
+                    self.dag_owner,
+                    self.dag_ttl_seconds,
+                    self.event_bus_enabled,
+                )
+            if epoch is not None:
+                self.dag_epochs[dag_id] = epoch
+            return epoch is not None
         args = (
             (dag_id,)
             if subscribed_queues is None
@@ -2187,14 +2221,110 @@ class AsyncJobRepository:
                     return admission is not None
         return False
 
+    async def renew_dag_claims(
+        self, claims: dict[str, int], queues: frozenset[str] | None
+    ) -> set[str]:
+        """Renew resident generations and retain ownership of suspended continuations."""
+        scope = sorted(queues) if queues is not None else None
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"""WITH claims AS MATERIALIZED (
+                    SELECT * FROM unnest(%s::uuid[], %s::bigint[]) AS claim(id, epoch)
+                ), renewed AS (
+                    UPDATE {DEFAULT_SCHEMA}.dag d
+                    SET run_lease_expires_at=clock_timestamp()+make_interval(secs => %s)
+                    WHERE d.run_owner=%s AND d.run_lease_expires_at > clock_timestamp()
+                      AND d.state IN ('created','active','suspended')
+                      AND (%s::text[] IS NULL OR d.submission_name=ANY(%s::text[]))
+                      AND (d.state IN ('created','suspended') OR EXISTS
+                          (SELECT FROM claims c WHERE c.id=d.id AND c.epoch=d.owner_epoch))
+                    RETURNING d.id, d.owner_epoch, d.state
+                ) SELECT r.id FROM renewed r JOIN claims c ON c.id=r.id AND c.epoch=r.owner_epoch
+                  WHERE r.state='active'""",
+                list(claims),
+                list(claims.values()),
+                self.dag_ttl_seconds,
+                self.dag_owner,
+                scope,
+                scope,
+            )
+        return {str(row[0]) for row in rows}
+
+    async def resolve_abandoned_dags(self, queues: frozenset[str] | None) -> None:
+        """Finish DAGs whose owner disappeared after their last job transition."""
+        validate_queue_scope(queues)
+        scope = sorted(queues) if queues is not None else None
+        async with self._pool.acquire() as conn, conn.transaction():
+            rows = await conn.fetch(
+                f"""SELECT d.id FROM {DEFAULT_SCHEMA}.dag d WHERE d.state='active'
+                AND (d.run_owner IS NULL OR d.run_lease_expires_at <= clock_timestamp())
+                AND (%s::text[] IS NULL OR d.submission_name=ANY(%s::text[]))
+                AND NOT EXISTS (SELECT FROM {DEFAULT_SCHEMA}.job j WHERE j.dag_id=d.id AND j.state='active')
+                AND (EXISTS (SELECT FROM {DEFAULT_SCHEMA}.job j WHERE j.dag_id=d.id
+                            AND j.state IN ('failed','expired','cancelled'))
+                    OR NOT EXISTS (SELECT FROM {DEFAULT_SCHEMA}.job j WHERE j.dag_id=d.id
+                        AND j.state IN ('created','retry') AND NOT EXISTS (
+                            SELECT FROM {DEFAULT_SCHEMA}.job_dependencies dep
+                            JOIN {DEFAULT_SCHEMA}.job p ON p.id=dep.depends_on_id AND p.name=dep.depends_on_name
+                            WHERE dep.job_id=j.id AND dep.job_name=j.name AND p.state NOT IN ('completed','skipped'))))
+                ORDER BY d.run_lease_expires_at NULLS FIRST, d.id LIMIT 32 FOR NO KEY UPDATE OF d SKIP LOCKED""",
+                scope,
+                scope,
+            )
+            for (dag_id,) in rows:
+                epoch = await conn.fetchval(
+                    f"SELECT {DEFAULT_SCHEMA}.claim_dag(%s,%s,%s,make_interval(secs => %s),%s)",
+                    dag_id,
+                    scope,
+                    self.dag_owner,
+                    self.dag_ttl_seconds,
+                    self.event_bus_enabled,
+                )
+                if epoch is not None:
+                    state = await conn.fetchval(
+                        f"SELECT {DEFAULT_SCHEMA}.resolve_owned_dag(%s,%s,%s,%s)",
+                        dag_id,
+                        self.dag_owner,
+                        epoch,
+                        self.event_bus_enabled,
+                    )
+                    if state == "failed":
+                        await conn.fetchval(
+                            cancel_pending_jobs_for_dag(
+                                DEFAULT_SCHEMA,
+                                str(dag_id),
+                                {
+                                    "on_complete": "failed",
+                                    "cancel_reason": "dag_failed",
+                                    "terminal_dag_state": state,
+                                },
+                            )
+                        )
+
+    async def dispatch_attempt_is_current(
+        self, job_id: str, owner: str, attempt_id: str
+    ) -> bool:
+        async with self._pool.acquire() as conn:
+            return await conn.fetchval(
+                f"""SELECT EXISTS (SELECT FROM {DEFAULT_SCHEMA}.job j JOIN {DEFAULT_SCHEMA}.dag d ON d.id=j.dag_id
+                WHERE j.id=%s AND j.run_owner=%s AND j.run_attempt_id=%s AND j.state='active'
+                  AND j.run_lease_expires_at > clock_timestamp() AND d.state='active'
+                  AND d.run_owner=j.run_owner AND d.owner_epoch=j.dag_owner_epoch
+                  AND d.run_lease_expires_at > clock_timestamp())""",
+                job_id,
+                owner,
+                attempt_id,
+            )
+
     async def lease_jobs(
         self, job_ids: List[str], owner: str, ttl_seconds: int, job_name: str
     ) -> set[str]:
         if not job_ids:
             return set()
+        owner_guard = ", true" if self.dag_owner is not None else ""
         query = f"""
             SELECT unnest({DEFAULT_SCHEMA}.lease_jobs_by_id(
-                %s::uuid[], %s::interval, %s, %s
+                %s::uuid[], %s::interval, %s, %s{owner_guard}
             ))
         """
         params = (
@@ -3121,7 +3251,15 @@ class AsyncJobRepository:
         async with self._pool.acquire() as conn:
             acquired_at = time.perf_counter()
             sql_started = time.perf_counter()
-            if self.event_bus_enabled:
+            if self.dag_owner is not None:
+                value = await conn.fetchval(
+                    f"SELECT {DEFAULT_SCHEMA}.resolve_owned_dag(%s,%s,%s,%s)",
+                    dag_id,
+                    self.dag_owner,
+                    self.dag_epochs.get(dag_id),
+                    self.event_bus_enabled,
+                )
+            elif self.event_bus_enabled:
                 value = await conn.fetchval(
                     f"""
                     SELECT state, CASE WHEN state IN ('completed', 'failed')
@@ -4380,6 +4518,24 @@ class AsyncJobRepository:
                 raise RuntimeFailToStart(
                     f"{schema}.activate_from_lease is not attempt-audited"
                 )
+            if self.dag_owner is not None:
+                for signature in (
+                    "claim_dag(uuid,text[],text,interval,boolean)",
+                    "admission_candidate_dags(text[],integer,integer,uuid[],text)",
+                    "lease_jobs_by_id(uuid[],interval,text,text,boolean)",
+                    "resolve_owned_dag(uuid,text,bigint,boolean)",
+                ):
+                    if not await conn.fetchval(
+                        "SELECT to_regprocedure(%s) IS NOT NULL",
+                        f"{schema}.{signature}",
+                    ):
+                        raise RuntimeFailToStart(
+                            f"Scheduler ownership function is missing: {signature}"
+                        )
+                if "dag_owner_epoch" not in activation:
+                    raise RuntimeFailToStart(
+                        f"{schema}.activate_from_lease is missing the DAG ownership check"
+                    )
             if (
                 "FOR NO KEY UPDATE OF j" not in activation
                 or "clock_timestamp()" not in activation

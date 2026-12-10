@@ -69,6 +69,7 @@ def build_scheduler_for_enqueue(job_manager: Any) -> PostgreSQLJobScheduler:
     scheduler.subscribed_queues = None
     scheduler.logger = MagicMock()
     scheduler.job_manager = job_manager
+    scheduler.repository = SimpleNamespace(dispatch_attempt_is_current=AsyncMock(return_value=True))
     scheduler.run_ttl_seconds = 5
     scheduler.lease_owner = 'reset-replay-scheduler'
     scheduler.gateway_instance_id = 'reset-replay-gateway'

@@ -95,8 +95,8 @@ async def _serve(settings: dict) -> None:
         plan, str(artifacts / 'plan.yaml')
     )
     os.environ['MARIE_ALLOW_PLANNER_REREGISTRATION'] = '1'
-    single_job = settings.get('job_shape') == 'single'
-    lifecycle_events = single_job and settings.get('lifecycle_events', False)
+    executor_capacity = settings.get('job_shape') in ('single', 'diamond')
+    lifecycle_events = executor_capacity and settings.get('lifecycle_events', False)
     if not lifecycle_events:
         os.environ.pop('MARIE_GATEWAY_PUBLISH_ACCEPTED_EVENT', None)
     APIKeyManager._keys = {}
@@ -106,19 +106,24 @@ async def _serve(settings: dict) -> None:
     def plan(_info):
         if 'plan_factory' in settings:
             return settings['plan_factory'](_info, settings)
-        roles = ('single',) if single_job else ('prepare', 'wait', 'child')
-        ids = [str(uuid4()) for _ in roles]
+        if settings.get('job_shape') == 'diamond':
+            parents = {'root': (), 'left': ('root',), 'right': ('root',), 'join': ('left', 'right')}
+        elif executor_capacity:
+            parents = {'single': ()}
+        else:
+            parents = {'prepare': (), 'wait': ('prepare',), 'child': ('wait',)}
+        ids = {role: str(uuid4()) for role in parents}
         return QueryPlan(
             nodes=[
                 Query(
-                    task_id=job,
+                    task_id=ids[role],
                     query_str=role,
-                    dependencies=[] if index == 0 else [ids[index - 1]],
+                    dependencies=[ids[parent] for parent in dependencies],
                     definition=ExecutorEndpointQueryDefinition(
                         endpoint=f'{executor_name}://{role}', params={}
                     ),
                 )
-                for index, (job, role) in enumerate(zip(ids, roles))
+                for role, dependencies in parents.items()
             ]
         )
 
@@ -147,7 +152,7 @@ async def _serve(settings: dict) -> None:
             self._etcd_client = etcd
             self.event_publisher = (
                 EventPublisher(publish_blocking=True, subscriber_timeout_s=0)
-                if single_job
+                if executor_capacity
                 else EventPublisher(worker_count=2, publish_blocking=True)
             )
             self.tasks = set()
@@ -198,7 +203,7 @@ async def _serve(settings: dict) -> None:
                     jobinfo_replace_kwargs={'runtime_env': runtime_env},
                 ),
             )
-            if not single_job:
+            if not executor_capacity:
                 await self.event_publisher.join()
 
         async def submit_job(
@@ -265,12 +270,12 @@ async def _serve(settings: dict) -> None:
                 info.entrypoint,
             )
             await self.publish(job, info, JobStatus.RUNNING)
-            if not single_job:
+            if not executor_capacity:
                 while not await pool.fetchval('SELECT released FROM public.ha_control'):
                     await asyncio.sleep(0.025)
                 await asyncio.sleep(0.01)
-            if single_job or info.entrypoint == 'ha://wait':
-                if not single_job and row['current_suspension_id'] is None:
+            if executor_capacity or info.entrypoint == 'ha://wait':
+                if not executor_capacity and row['current_suspension_id'] is None:
                     wait = await SuspensionStore(pool).suspend(
                         job_id=job,
                         run_owner=info.run_owner,
@@ -338,7 +343,7 @@ async def _serve(settings: dict) -> None:
             settings['database'],
             gateway_instance_id=name,
             **_scheduler_mode_options(
-                single_job=single_job, lifecycle_events=lifecycle_events
+                single_job=executor_capacity, lifecycle_events=lifecycle_events
             ),
             queue_names=[queue_name],
             min_pool_size=2,
@@ -410,7 +415,7 @@ async def _serve(settings: dict) -> None:
                 await asyncio.sleep(0.05)
 
         capacity_task = asyncio.create_task(observe_capacity())
-    router = _capacity_router(scheduler, lifecycle_events) if single_job else None
+    router = _capacity_router(scheduler, lifecycle_events) if executor_capacity else None
     await scheduler.start()
 
     class ObservedDispatcher(SchedulerTargetDispatcher):
@@ -424,7 +429,7 @@ async def _serve(settings: dict) -> None:
             )
             return receipt
 
-    if not single_job:
+    if not executor_capacity:
         dispatch = ObservedDispatcher(scheduler, pool, fabric_group_id='ha')
         router = EventRouter(pool, dispatch, concurrency=4, poll_seconds=0.02)
         for scope in settings['scopes'] if settings.get('configure_rules', True) else []:
@@ -480,7 +485,7 @@ async def _serve(settings: dict) -> None:
         setattr(marie_gateway, symbol, lambda *args: None)
     app = FunctionType(code, vars(marie_gateway), closure=(cell,))(FastAPI())
 
-    if single_job:
+    if executor_capacity:
         @app.post('/_qualification/capacity-changed')
         async def notify_capacity_change():
             from marie.serve.runtimes.servers.cluster_state import ClusterState
@@ -509,7 +514,7 @@ async def _serve(settings: dict) -> None:
                     'event_router_running': router_task is not None
                     and not router_task.done(),
                 }
-                if single_job
+                if executor_capacity
                 else {}
             ),
         }
