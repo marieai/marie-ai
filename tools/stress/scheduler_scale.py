@@ -68,6 +68,32 @@ def pytest_collection_modifyitems(items: list) -> None:
             item.module.run_gateway = run_gateway
 
 
+def pytest_exception_interact(node, call, report) -> None:
+    """Keep source locations for failed cases without printing request data."""
+    if not report.failed or call.excinfo is None:
+        return
+    errors = [call.excinfo.value]
+    locations = []
+    while errors and len(locations) < 8:
+        error = errors.pop()
+        if isinstance(error, BaseExceptionGroup):
+            errors.extend(reversed(error.exceptions))
+            continue
+        trace = error.__traceback__
+        if trace is None:
+            continue
+        while trace.tb_next is not None:
+            trace = trace.tb_next
+        locations.append(
+            {
+                "error": type(error).__name__,
+                "file": Path(trace.tb_frame.f_code.co_filename).name,
+                "line": trace.tb_lineno,
+            }
+        )
+    print("Capacity failure locations " + json.dumps(locations), flush=True)
+
+
 def etcd_counters(port: int) -> dict[str, float]:
     names = {
         "etcd_server_range_duration_seconds_count": "range_count",
@@ -163,6 +189,10 @@ def failure_details(log_file: Path) -> dict:
     details = {}
     with log_file.open(errors="replace") as log:
         for line in log:
+            if line.startswith("Capacity failure locations "):
+                details["failure_locations"] = json.loads(
+                    line.removeprefix("Capacity failure locations ")
+                )
             rejection = re.search(
                 r"Fixture submission (\d+) failed \(([A-Z_a-z0-9]+)\)", line
             )
