@@ -321,7 +321,13 @@ def test_single_node_capacity_case_requires_healthy_gateway_receipts(
 ) -> None:
     case = tmp_path / "case"
     receipts = [
-        {"gateway": f"gateway-{i}", "pid": 10 + i, "revision": "abc"} for i in range(2)
+        {
+            "gateway": f"gateway-{i}",
+            "pid": 10 + i,
+            "revision": "abc",
+            "lifecycle_events": False,
+        }
+        for i in range(2)
     ]
     data = {
         "topology": receipts,
@@ -330,6 +336,7 @@ def test_single_node_capacity_case_requires_healthy_gateway_receipts(
         "capacity_limit": 8,
         "offered_in_flight": 3,
         "queue_shards": 1,
+        "lifecycle_events": False,
         "subscription_verified_jobs": 10,
         "traffic": "rolling",
         "workload_type": "capacity",
@@ -343,6 +350,7 @@ def test_single_node_capacity_case_requires_healthy_gateway_receipts(
         env = kwargs["env"]
         assert env["MARIE_SUSPENSION_HA_IN_FLIGHT"] == "3"
         assert env["MARIE_SUSPENSION_HA_QUEUE_SHARDS"] == "1"
+        assert env["MARIE_SUSPENSION_HA_LIFECYCLE_EVENTS"] == "0"
         assert env["MARIE_SUSPENSION_HA_WORKLOAD"] == "capacity"
         assert env["MARIE_SUSPENSION_HA_JOB_SHAPE"] == "single"
         Path(env["MARIE_SCHEDULER_SCALE_SERVICE_RECEIPT"]).write_text("1" * 32)
@@ -612,3 +620,102 @@ async def test_preloaded_jobs_are_all_accepted_before_capacity_grant() -> None:
         timeout=3,
     )
     assert max(s[3] for s in results.values()) <= grant_at <= min(done.values())
+
+
+def test_capacity_lifecycle_router_uses_scheduler_pool_and_notifications():
+    from tests.integration.scheduler._gateway_suspension_ha_worker import (
+        _capacity_router,
+    )
+
+    scheduler = Mock()
+    assert _capacity_router(scheduler, False) is None
+    scheduler.notification_service.register_handler.assert_not_called()
+    router = _capacity_router(scheduler, True)
+    assert router.pool is scheduler.repository._pool
+    assert router.concurrency == 10 and router.poll_seconds == 1
+    assert [
+        call.args
+        for call in scheduler.notification_service.register_handler.call_args_list
+    ] == [('event_bus', router.wake), ('event_delivery', router.wake)]
+
+
+@pytest.mark.parametrize('bad', ['duplicate', 'scope', 'off', 'unexpected', None])
+async def test_capacity_lifecycle_receipts_require_one_owned_occurrence_per_phase(bad):
+    from unittest.mock import AsyncMock
+
+    from tests.integration.scheduler.test_gateway_capacity_jobs import (
+        _verify_lifecycle_events,
+    )
+
+    phases = ['scheduled', 'started', 'completed']
+    rows = [(phase, 3, 3, True) for phase in phases]
+    if bad == 'duplicate':
+        rows[0] = ('scheduled', 3, 2, True)
+    elif bad == 'scope':
+        rows[0] = ('scheduled', 3, 3, False)
+    elif bad == 'unexpected':
+        rows.append(('accepted', 3, 3, True))
+    conn = AsyncMock()
+    conn.fetch.return_value = rows
+    if bad:
+        with pytest.raises(AssertionError):
+            await _verify_lifecycle_events(
+                conn, 3, enabled=bad != 'off', accepted=False
+            )
+    else:
+        assert await _verify_lifecycle_events(
+            conn, 3, enabled=True, accepted=False
+        ) == dict.fromkeys(phases, 3)
+        conn.fetch.return_value = rows + [('accepted', 3, 3, True)]
+        assert (await _verify_lifecycle_events(conn, 3, enabled=True, accepted=True))[
+            'accepted'
+        ] == 3
+        conn.fetch.return_value = []
+        assert (
+            await _verify_lifecycle_events(conn, 3, enabled=False, accepted=False) == {}
+        )
+
+
+def test_lifecycle_comparison_labels_historical_reports_and_optional_acceptance():
+    rows = []
+    for mode in (None, False, True):
+        report = dict(
+            run_id='sample',
+            baseline='base',
+            candidate='candidate',
+            job_shape='single',
+            gateway_count=2,
+            capacity=2,
+            cases=[
+                dict(
+                    layout='candidate',
+                    submissions=10,
+                    passed=False,
+                    workload={'publish_accepted_event': mode is True},
+                )
+            ],
+        )
+        if mode is not None:
+            report['lifecycle_events'] = mode
+        rows.append(scheduler_scale.comparison_table([report]).splitlines()[-1])
+    assert '| single | unrecorded |' in rows[0]
+    assert '| single | off |' in rows[1]
+    assert '| single | on (+accepted) |' in rows[2]
+
+
+@pytest.mark.parametrize('mode', ['on', 'off'])
+def test_lifecycle_cli_rejects_suspension_before_provisioning(
+    tmp_path, monkeypatch, capsys, mode
+):
+    monkeypatch.setattr(
+        sys,
+        'argv',
+        ['scheduler_scale', '--lifecycle-events', mode, '--output-dir', str(tmp_path)],
+    )
+    with pytest.raises(SystemExit) as error:
+        scheduler_scale.main()
+    assert (
+        error.value.code == 2
+        and 'requires --workload capacity --job-shape single' in capsys.readouterr().err
+    )
+    assert not list(tmp_path.iterdir())

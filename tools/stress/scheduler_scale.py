@@ -54,6 +54,11 @@ def run_gateway(settings: dict) -> None:
                 "pid": os.getpid(),
                 "revision": git(root, "rev-parse", "HEAD"),
                 "scheduler_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                **(
+                    {"lifecycle_events": settings.get("lifecycle_events", False)}
+                    if settings.get("job_shape") == "single"
+                    else {}
+                ),
             }
         )
     )
@@ -238,6 +243,7 @@ def run_case(
     job_shape: str = "suspension",
     in_flight: int | None = None,
     queue_shards: int = 1,
+    lifecycle_events: bool = False,
 ) -> dict:
     case_dir.mkdir()
     report = case_dir / "ha-report.json"
@@ -261,6 +267,7 @@ def run_case(
         MARIE_SUSPENSION_HA_DAGS=str(submissions),
         MARIE_SUSPENSION_HA_CAPACITY=str(capacity),
         MARIE_SUSPENSION_HA_QUEUE_SHARDS=str(queue_shards),
+        MARIE_SUSPENSION_HA_LIFECYCLE_EVENTS=str(int(lifecycle_events)),
         MARIE_SUSPENSION_HA_TRAFFIC=traffic,
         MARIE_SUSPENSION_HA_WORKLOAD=workload_type,
         MARIE_SUSPENSION_HA_JOB_SHAPE=job_shape,
@@ -333,6 +340,13 @@ def run_case(
             raise RuntimeError("Healthy capacity case lost a gateway or an attempt")
     for receipt in receipts:
         slot = int(receipt["gateway"].split("-")[1])
+        if (
+            job_shape == "single"
+            and receipt["lifecycle_events"] is not lifecycle_events
+        ):
+            raise RuntimeError(
+                "Gateway lifecycle publication mode differs from the workload"
+            )
         if receipt["revision"] != git(roots[slot], "rev-parse", "HEAD"):
             raise RuntimeError("Gateway is running an unexpected revision")
     if (
@@ -345,7 +359,8 @@ def run_case(
         or (
             job_shape == "single"
             and (
-                data["queue_shards"] != queue_shards
+                data["lifecycle_events"] is not lifecycle_events
+                or data["queue_shards"] != queue_shards
                 or data["subscription_verified_jobs"] != submissions
             )
         )
@@ -367,17 +382,25 @@ def comparison_table(suites: list[dict]) -> str:
         for suite in suites
     ] + [
         "",
-        "| Run | Layout | Workload | Job shape | Traffic | In flight | HTTP jobs | Gateways | Queue shards | Slots | Result | Workflows/s | Nodes/s | Preloaded drain jobs/s | Submit p50/p95 (ms) | Resume or dispatch p50/p95 (ms) | Killed/recovered |",
-        "| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Run | Layout | Workload | Job shape | Lifecycle events | Traffic | In flight | HTTP jobs | Gateways | Queue shards | Slots | Result | Workflows/s | Nodes/s | Preloaded drain jobs/s | Submit p50/p95 (ms) | Resume or dispatch p50/p95 (ms) | Killed/recovered |",
+        "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for suite in suites:
         for case in suite["cases"]:
             shape = suite.get("job_shape", "suspension")
+            event_mode = "—"
+            if shape == "single":
+                event_mode = {True: "on", False: "off", None: "unrecorded"}[
+                    suite.get("lifecycle_events")
+                ]
+                if case.get("workload", {}).get("publish_accepted_event"):
+                    event_mode += " (+accepted)"
             row = [
                 suite["run_id"],
                 case["layout"],
                 suite.get("workload_type", "failover"),
                 shape,
+                event_mode,
                 suite.get("traffic", "windowed"),
                 suite.get(
                     "in_flight", max(suite["gateway_count"], 4 * suite["capacity"])
@@ -438,6 +461,13 @@ def main() -> int:
     parser.add_argument("--candidate", default="HEAD", help="Candidate Git revision")
     parser.add_argument("--gateways", type=int, default=10)
     parser.add_argument(
+        "--lifecycle-events",
+        nargs="?",
+        choices=("on", "off"),
+        const="on",
+        help="Publish authenticated lifecycle events in single-job capacity runs (default: off)",
+    )
+    parser.add_argument(
         "--queue-shards",
         type=int,
         default=1,
@@ -486,6 +516,14 @@ def main() -> int:
     if args.compare:
         print(comparison_table([json.loads(p.read_text()) for p in args.compare]))
         return 0
+    if args.lifecycle_events is not None and (args.workload, args.job_shape) != (
+        "capacity",
+        "single",
+    ):
+        parser.error(
+            "--lifecycle-events requires --workload capacity --job-shape single"
+        )
+    lifecycle_events = args.lifecycle_events == "on"
     if len(set(args.layouts)) != len(args.layouts):
         parser.error("provide each layout once")
     if args.gateways < 2 or args.capacity < 1:
@@ -568,6 +606,9 @@ def main() -> int:
         ),
         "gateway_count": args.gateways,
         "queue_shards": args.queue_shards,
+        **(
+            {"lifecycle_events": lifecycle_events} if args.job_shape == "single" else {}
+        ),
         "capacity": args.capacity,
         "traffic": args.traffic,
         "workload_type": args.workload,
@@ -622,6 +663,7 @@ def main() -> int:
                         args.job_shape,
                         args.in_flight,
                         args.queue_shards,
+                        lifecycle_events,
                     )
                 except RuntimeError as error:
                     case = {"passed": False, "verification_error": str(error)}

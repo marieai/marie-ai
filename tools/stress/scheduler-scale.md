@@ -36,6 +36,17 @@ To measure draining an existing backlog, pass `--workload capacity --job-shape s
 
 The comparison table shows both combined workflows/s and preloaded drain jobs/s. The combined clock starts with the first HTTP request. The drain clock starts immediately before the shared capacity grant and includes the normal scheduler wakes. Both end at the controller’s observation of the last committed PostgreSQL completion. The JSON includes preload and drain durations and grant-to-completion latency percentiles.
 
+### Measure lifecycle publication
+
+For `--workload capacity --job-shape single`, `--lifecycle-events on` enables the production gateway event router, the PostgreSQL notification channels, and scheduler lifecycle publication. The router permits ten concurrent deliveries and uses a one-second fallback poll. A passing case verifies one authenticated `scheduled`, `started`, and `completed` occurrence for every submitted DAG, including the queue, organization and CloudEvent identity. Setting `MARIE_GATEWAY_PUBLISH_ACCEPTED_EVENT=1` adds the optional `accepted` occurrence. The report records the phase counts.
+
+```bash
+./stress-test.sh scheduler-scale --workload capacity --job-shape single --lifecycle-events on \
+  --traffic preloaded --jobs 1000 --gateways 10 --capacity 32 --in-flight 128 --layouts candidate
+```
+
+The default `off` disables lifecycle publication and the router for single-job cases and verifies there are zero job-lifecycle receipts. The comparison table shows earlier single-job reports as `unrecorded`. Those harnesses had no explicit mode and ran an idle router with a 20 ms poll while scheduler lifecycle publication was disabled. Use the same recorded mode and accepted-event setting when comparing throughput.
+
 ### Compare queue subscriptions
 
 Healthy single-job runs accept `--queue-shards` with rolling or preloaded traffic. The default of one puts every gateway on `ha`. With ten gateways and five shards, gateways 0 and 5 subscribe to `ha-0`, 1 and 6 to `ha-1`, and so on. Every job still competes for the same `ha://single` executor and the same `--capacity` slots. Each HTTP request goes to the next gateway in rotation and uses its subscribed queue. The queue count must divide the gateway count with at least two gateways per queue.

@@ -19,6 +19,20 @@ from types import CodeType, FunctionType, SimpleNamespace
 from uuid import uuid4
 
 
+def _capacity_router(scheduler, enabled: bool):
+    if not enabled:
+        return None
+    from marie.events.routing import EventRouter
+    from marie.events.targets import SchedulerTargetDispatcher
+
+    pool = scheduler.repository._pool
+    dispatch = SchedulerTargetDispatcher(scheduler, pool, fabric_group_id='ha')
+    router = EventRouter(pool, dispatch)
+    for channel in ('event_bus', 'event_delivery'):
+        scheduler.notification_service.register_handler(channel, router.wake)
+    return router
+
+
 def run_gateway(settings: dict) -> None:
     with open(settings['log'], 'a', buffering=1) as log:
         os.dup2(log.fileno(), 1)
@@ -69,12 +83,13 @@ async def _serve(settings: dict) -> None:
         plan, str(artifacts / 'plan.yaml')
     )
     os.environ['MARIE_ALLOW_PLANNER_REREGISTRATION'] = '1'
-    os.environ.pop('MARIE_GATEWAY_PUBLISH_ACCEPTED_EVENT', None)
+    single_job = settings.get('job_shape') == 'single'
+    lifecycle_events = single_job and settings.get('lifecycle_events', False)
+    if not lifecycle_events:
+        os.environ.pop('MARIE_GATEWAY_PUBLISH_ACCEPTED_EVENT', None)
     APIKeyManager._keys = {}
     for scope, token in zip(settings['scopes'], settings['tokens']):
         APIKeyManager.add_key(dict(name='ha-test', api_key=token, **scope))
-
-    single_job = settings.get('job_shape') == 'single'
 
     def plan(_info):
         if 'plan_factory' in settings:
@@ -310,6 +325,7 @@ async def _serve(settings: dict) -> None:
         dict(
             settings['database'],
             gateway_instance_id=name,
+            **({'event_bus_enabled': lifecycle_events} if single_job else {}),
             queue_names=[queue_name],
             maintenance_interval=1,
             lease_ttl_seconds=2,
@@ -384,6 +400,7 @@ async def _serve(settings: dict) -> None:
                 await asyncio.sleep(0.05)
 
         capacity_task = asyncio.create_task(observe_capacity())
+    router = _capacity_router(scheduler, lifecycle_events) if single_job else None
     await scheduler.start()
 
     class ObservedDispatcher(SchedulerTargetDispatcher):
@@ -397,30 +414,31 @@ async def _serve(settings: dict) -> None:
             )
             return receipt
 
-    dispatch = ObservedDispatcher(scheduler, pool, fabric_group_id='ha')
-    router = EventRouter(pool, dispatch, concurrency=4, poll_seconds=0.02)
-    for scope in settings['scopes'] if settings.get('configure_rules', True) else []:
-        await dispatch.provision(
-            'resume',
-            {'type': 'resume', 'queue': 'ha', 'fabric_group_id': 'ha'},
-            **scope,
-        )
-        await router.save_rule(
-            scope['organization_id'],
-            {
-                'name': 'ha-resume',
-                'pattern': {'type': ['test.ha.resume']},
-                'targets': [
-                    {
-                        'id': 'resume',
-                        'type': 'resume',
-                        'binding': 'resume',
-                        'input_path': '$.data',
-                    }
-                ],
-            },
-        )
-    router_task = asyncio.create_task(router.run())
+    if not single_job:
+        dispatch = ObservedDispatcher(scheduler, pool, fabric_group_id='ha')
+        router = EventRouter(pool, dispatch, concurrency=4, poll_seconds=0.02)
+        for scope in settings['scopes'] if settings.get('configure_rules', True) else []:
+            await dispatch.provision(
+                'resume',
+                {'type': 'resume', 'queue': 'ha', 'fabric_group_id': 'ha'},
+                **scope,
+            )
+            await router.save_rule(
+                scope['organization_id'],
+                {
+                    'name': 'ha-resume',
+                    'pattern': {'type': ['test.ha.resume']},
+                    'targets': [
+                        {
+                            'id': 'resume',
+                            'type': 'resume',
+                            'binding': 'resume',
+                            'input_path': '$.data',
+                        }
+                    ],
+                },
+            )
+    router_task = asyncio.create_task(router.run()) if router is not None else None
 
     gateway = object.__new__(marie_gateway.MarieServerGateway)
     gateway.args = {}
@@ -468,6 +486,15 @@ async def _serve(settings: dict) -> None:
             'owner': scheduler.lease_owner,
             'subscribed_queues': sorted(scheduler.subscribed_queues or ()),
             'active_dags': len(scheduler.dag_service.active_dags),
+            **(
+                {
+                    'lifecycle_events': scheduler.repository.event_bus_enabled,
+                    'event_router_running': router_task is not None
+                    and not router_task.done(),
+                }
+                if single_job
+                else {}
+            ),
         }
 
     async def record_requests(request, call_next):
@@ -499,8 +526,9 @@ async def _serve(settings: dict) -> None:
         capacity_stop.set()
         if capacity_task is not None:
             await capacity_task
-        router.stop()
-        await router_task
+        if router_task is not None:
+            router.stop()
+            await router_task
         for task in list(worker.tasks):
             task.cancel()
         await asyncio.gather(*worker.tasks, return_exceptions=True)

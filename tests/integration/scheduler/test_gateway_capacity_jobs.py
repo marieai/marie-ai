@@ -22,6 +22,7 @@ import pytest
 
 from marie.serve.discovery.etcd_client import EtcdClient
 from marie.state.semaphore_store import SemaphoreStore
+from marie.utils.types import strtobool
 from tests.integration.scheduler import test_gateway_suspension_ha as ha
 from tests.integration.scheduler._gateway_suspension_ha_worker import run_gateway
 from tests.integration.scheduler._queue_consumer_harness import owned_database
@@ -33,6 +34,40 @@ def _gateway_queues(gateways: int, shards: int) -> list[str]:
     if shards == 1:
         return ['ha'] * gateways
     return [f'ha-{slot % shards}' for slot in range(gateways)]
+
+
+async def _verify_lifecycle_events(
+    conn, count: int, *, enabled: bool, accepted: bool
+) -> dict:
+    rows = await conn.fetch(
+        """SELECT e.payload->'data'->>'status' AS phase, count(*), count(DISTINCT j.dag_id),
+                  bool_and((
+                      r.organization_id = g.event_organization_id
+                      AND r.organization_id::text = j.data->'hitl_scope'->>'organization_id'
+                      AND r.source = 'urn:marie:job:' || r.organization_id::text
+                      AND r.source = e.source AND r.source = e.payload->>'source'
+                      AND e.organization_id = r.organization_id AND e.event_id = r.event_id
+                      AND r.ce_id = e.payload->>'id'
+                      AND r.ce_id = j.dag_id::text || '/' || (e.payload->'data'->>'status')
+                      AND e.payload->'data'->>'job_id' = j.dag_id::text
+                      AND e.payload->>'type' = j.name || '.' || (e.payload->'data'->>'status')
+                  ) IS TRUE)
+           FROM marie_scheduler.event_bus_receipt r
+           LEFT JOIN marie_scheduler.event_bus_readable e ON e.event_log_id=r.event_log_id
+           LEFT JOIN marie_scheduler.dag g ON g.id::text=e.payload->>'subject'
+           LEFT JOIN marie_scheduler.job j ON j.dag_id=g.id
+           WHERE r.source LIKE 'urn:marie:job:%'
+           GROUP BY phase"""
+    )
+    phases = {'scheduled', 'started', 'completed'} if enabled else set()
+    if enabled and accepted:
+        phases.add('accepted')
+    assert {phase for phase, *_ in rows} == phases, 'Unexpected lifecycle phases'
+    for phase, events, dags, owned in rows:
+        assert (
+            owned and events == dags == count
+        ), f'Invalid {phase} lifecycle occurrences'
+    return {phase: events for phase, events, _, _ in rows}
 
 
 def _latency(samples: list[float]) -> dict[str, float]:
@@ -145,6 +180,10 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
     traffic = os.getenv('MARIE_SUSPENSION_HA_TRAFFIC', 'rolling')
     assert traffic in ('rolling', 'preloaded')
     preloaded = traffic == 'preloaded'
+    lifecycle_events = os.environ.get('MARIE_SUSPENSION_HA_LIFECYCLE_EVENTS') == '1'
+    accepted_events = lifecycle_events and strtobool(
+        os.getenv('MARIE_GATEWAY_PUBLISH_ACCEPTED_EVENT', False)
+    )
     assert count >= gateways >= 2 and min(capacity, offered) >= 1
     namespace = 'capacity-' + uuid4().hex
     run_id = os.getenv('MARIE_SUSPENSION_HA_RUN_ID', namespace)
@@ -187,6 +226,7 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
                 scopes=scopes,
                 tokens=tokens,
                 job_shape='single',
+                lifecycle_events=lifecycle_events,
                 queue_name=queues[slot],
                 configure_rules=False,
                 max_active_dags=capacity if preloaded else min(capacity, offered),
@@ -195,6 +235,8 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
             )
             proc, identity = await ha.start_gateway(settings, client)
             processes.append(proc)
+            assert identity['lifecycle_events'] is lifecycle_events
+            assert identity['event_router_running'] is lifecycle_events
             assert identity['subscribed_queues'] == [queues[slot]]
             ports.append(port)
             topology.append(dict(identity, port=port))
@@ -312,6 +354,7 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
             )
             for i, reply in enumerate(health):
                 reply.raise_for_status()
+                assert reply.json()['event_router_running'] is lifecycle_events
                 assert (
                     processes[i].is_alive() and reply.json()['pid'] == processes[i].pid
                 )
@@ -327,6 +370,9 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
             )
 
         await ha.until(drained, timeout=40)
+        phase_counts = await _verify_lifecycle_events(
+            conn, count, enabled=lifecycle_events, accepted=accepted_events
+        )
         ordered = sorted(submitted.values())
         starts = [s[2] for s in ordered]
         acks = [s[3] for s in ordered]
@@ -367,6 +413,9 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
             'dags': count,
             'jobs': count,
             'capacity_limit': capacity,
+            'lifecycle_events': lifecycle_events,
+            'publish_accepted_event': accepted_events,
+            'lifecycle_occurrences_by_phase': phase_counts,
             'queue_shards': shards,
             'dispatches_by_queue': dict(Counter(row[6] for row in rows)),
             'subscription_verified_jobs': sum(row[8] for row in rows),
