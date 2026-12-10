@@ -201,7 +201,7 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
         assert len({g['owner'] for g in topology}) == gateways
         boot_seconds = time.monotonic() - boot_start
         submit = await stack.enter_async_context(
-            stress_submitter(dict(zip(ports, queues)))
+            stress_submitter(dict(zip(ports, queues)), in_flight=min(count, offered))
         )
 
         async def grant_preloaded(dag_ids):
@@ -282,7 +282,9 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
         assert {(row[3], row[4]) for row in rows} <= {
             (g['gateway'], g['pid']) for g in topology
         }
-        for dag_id, _, _, _, _, _, queue, org, subscribed in rows:
+        for row in rows:
+            dag_id = row[0]
+            queue, org, subscribed = row[6:9]
             index, slot, _, _ = submitted[dag_id]
             assert (
                 subscribed

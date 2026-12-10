@@ -27,6 +27,67 @@ def test_failure_receipt_keeps_only_submission_index_type_and_progress(tmp_path)
     }
 
 
+async def test_submit_timeout_distinguishes_pool_wait_from_awaiting_response(
+    monkeypatch, tmp_path
+):
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    monkeypatch.syspath_prepend(str(scheduler_scale.TOOL_DIR))
+    import scheduler_scale_submit as sender
+
+    accepted = []
+    first_seen = asyncio.Event()
+    release = {0: asyncio.Event(), 2: asyncio.Event()}
+
+    async def accept(request):
+        body = await request.json()
+        action = body["parameters"]["invoke_action"]
+        index = int(action["metadata"]["ref_id"])
+        accepted.append(index)
+        first_seen.set()
+        if index in release:
+            await release[index].wait()
+        return web.json_response({"parameters": {"status": "ok", "job_id": str(index)}})
+
+    app = web.Application()
+    app.router.add_post("/api/v1/invoke", accept)
+    async with (
+        TestServer(app, host="127.0.0.1") as server,
+        sender.stress_submitter(in_flight=1) as submit,
+    ):
+        monkeypatch.setattr(sender, "_SUBMIT_TIMEOUT_SECONDS", 3)
+        blocker = asyncio.create_task(submit(server.port, "fixture-0", 0, "run"))
+        try:
+            await asyncio.wait_for(first_seen.wait(), timeout=2)
+            monkeypatch.setattr(sender, "_SUBMIT_TIMEOUT_SECONDS", 0.12)
+            for index, phase in [(1, "pool_wait"), (2, "awaiting_response")]:
+                with pytest.raises(RuntimeError) as failure:
+                    await submit(server.port, "fixture-probe", index, "run")
+                assert "fixture-probe" not in str(failure.value)
+                log = tmp_path / "failure.log"
+                log.write_text(str(failure.value))
+                result = scheduler_scale.failure_details(log)["first_submission_error"]
+                assert (result["index"], result["type"], result["phase"]) == (
+                    index,
+                    "TIMEOUT",
+                    phase,
+                )
+                assert result["elapsed_ms"] >= 80 and result["phase_ms"] >= 80
+                if index == 1:
+                    assert result["pool_ms"] >= 80
+                    assert accepted == [0]
+                    release[0].set()
+                    assert await blocker == "0"
+                else:
+                    assert result["pool_ms"] == 0
+                    assert accepted == [0, 2]
+        finally:
+            for gate in release.values():
+                gate.set()
+            await asyncio.gather(blocker, return_exceptions=True)
+
+
 @pytest.mark.parametrize("shards", [1, 5])
 async def test_http_submissions_use_the_gateways_subscribed_queue(
     shards: int, monkeypatch
@@ -47,12 +108,15 @@ async def test_http_submissions_use_the_gateways_subscribed_queue(
         ]
         assert action["name"] == run.job_name == expected[run.job_index % len(ports)]
         assert action["metadata"]["planner"] == "ha-suspension"
+        assert client._http_session.connector.limit == 128
         assert client.api_key == "mau_" + str(run.job_index % 2) * 54
         assert "api_key" not in action and "hitl_scope" not in action
         return SimpleNamespace(success=True, job_id=str(run.job_index))
 
     monkeypatch.setattr(sender._FixtureStresser, "_submit_http", capture)
-    async with sender.stress_submitter(dict(zip(ports, queues))) as submit:
+    async with sender.stress_submitter(
+        dict(zip(ports, queues)), in_flight=128
+    ) as submit:
         for index in range(20):
             token = "mau_" + str(index % 2) * 54
             assert await submit(ports[index % 10], token, index, "run") == str(index)

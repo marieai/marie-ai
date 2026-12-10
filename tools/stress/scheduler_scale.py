@@ -197,10 +197,21 @@ def failure_details(log_file: Path) -> dict:
                 r"Fixture submission (\d+) failed \(([A-Z_a-z0-9]+)\)", line
             )
             if rejection and "first_submission_error" not in details:
-                details["first_submission_error"] = {
-                    "index": int(rejection[1]),
-                    "type": rejection[2],
-                }
+                error = {"index": int(rejection[1]), "type": rejection[2]}
+                timing = re.match(
+                    r" phase=(preparing|acquiring_connection|pool_wait|connecting|connected|"
+                    r"writing_request|awaiting_response|reading_response|response_read)"
+                    r" elapsed_ms=(\d+) phase_ms=(\d+) pool_ms=(\d+) connect_ms=(\d+)\b",
+                    line[rejection.end() :],
+                )
+                if timing:
+                    error["phase"] = timing[1]
+                    for key, value in zip(
+                        ("elapsed_ms", "phase_ms", "pool_ms", "connect_ms"),
+                        timing.groups()[1:],
+                    ):
+                        error[key] = int(value)
+                details["first_submission_error"] = error
             if line.startswith("Capacity completions "):
                 details["last_completed"] = int(line.split()[2].split("/")[0])
             if line.startswith("HA phase "):
