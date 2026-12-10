@@ -55,6 +55,7 @@ async def _serve(settings: dict) -> None:
     from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 
     name = settings['name']
+    queue_name = settings.get('queue_name', 'ha')
     artifacts = Path(settings['artifacts'])
     artifacts.mkdir(parents=True, exist_ok=True)
     (artifacts / 'base').mkdir(exist_ok=True)
@@ -309,7 +310,7 @@ async def _serve(settings: dict) -> None:
         dict(
             settings['database'],
             gateway_instance_id=name,
-            queue_names=['ha'],
+            queue_names=[queue_name],
             maintenance_interval=1,
             lease_ttl_seconds=2,
             run_ttl_seconds=6,
@@ -356,10 +357,11 @@ async def _serve(settings: dict) -> None:
                 ready = await scheduler.frontier.peek_ready(64)
                 eligible = await pool.fetchval(
                     '''SELECT count(*) FROM marie_scheduler.job j
-                    WHERE j.name='ha' AND j.state IN ('created','retry') AND j.start_after<=clock_timestamp()
+                    WHERE j.name=%s AND j.state IN ('created','retry') AND j.start_after<=clock_timestamp()
                     AND (j.lease_owner IS NULL OR j.lease_expires_at<=clock_timestamp())
                     AND NOT EXISTS(SELECT 1 FROM marie_scheduler.job_dependencies d JOIN marie_scheduler.job p ON p.id=d.depends_on_id
                         WHERE d.job_id=j.id AND p.state NOT IN ('completed','skipped'))''',
+                    queue_name,
                 )
                 holders = await asyncio.to_thread(
                     scheduler._semaphore_store.list_holders_all
@@ -464,6 +466,7 @@ async def _serve(settings: dict) -> None:
             'gateway': name,
             'pid': os.getpid(),
             'owner': scheduler.lease_owner,
+            'subscribed_queues': sorted(scheduler.subscribed_queues or ()),
             'active_dags': len(scheduler.dag_service.active_dags),
         }
 

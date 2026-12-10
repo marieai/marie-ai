@@ -1,6 +1,6 @@
 # Compare scheduler revisions with ten gateways
 
-Run this recipe from the Marie-AI repository with Docker, Git, uv and the project Python test environment. Each workload size and gateway layout starts with a fresh PostgreSQL 17 server and etcd on loopback, temporary tenant credentials and ten independent HTTP gateway processes. Each gateway shares the same queue and competes for the same eight executor slots.
+Run this recipe from the Marie-AI repository with Docker, Git, uv and the project Python test environment. Each workload size and gateway layout starts with a fresh PostgreSQL 17 server and etcd on loopback, temporary tenant credentials and ten independent HTTP gateway processes. By default every gateway subscribes to the same queue and competes for eight shared executor slots.
 
 ```bash
 ./stress-test.sh scheduler-scale --baseline dcfc8a48 --candidate 67c18d6e
@@ -35,6 +35,20 @@ With `--job-shape single`, each HTTP submission runs one scheduler node. The rep
 To measure draining an existing backlog, pass `--workload capacity --job-shape single --traffic preloaded`. All gateways accept HTTP submissions at zero shared executor capacity. The controller verifies that every single-node job is durable and that no attempt, dispatch, or effect occurred. It then grants the configured slots and signals a deployment update to each gateway. `--in-flight` limits concurrent HTTP submissions during preload. All queued jobs are eligible after the grant.
 
 The comparison table shows both combined workflows/s and preloaded drain jobs/s. The combined clock starts with the first HTTP request. The drain clock starts immediately before the shared capacity grant and includes the normal scheduler wakes. Both end at the controller’s observation of the last committed PostgreSQL completion. The JSON includes preload and drain durations and grant-to-completion latency percentiles.
+
+### Compare queue subscriptions
+
+Healthy single-job runs accept `--queue-shards` with rolling or preloaded traffic. The default of one puts every gateway on `ha`. With ten gateways and five shards, gateways 0 and 5 subscribe to `ha-0`, 1 and 6 to `ha-1`, and so on. Every job still competes for the same `ha://single` executor and the same `--capacity` slots. Each HTTP request goes to the next gateway in rotation and uses its subscribed queue. The queue count must divide the gateway count with at least two gateways per queue.
+
+```bash
+for shards in 1 5; do
+  ./stress-test.sh scheduler-scale --workload capacity --job-shape single --traffic preloaded \
+    --jobs 1000 --gateways 10 --queue-shards "$shards" --capacity 32 --in-flight 128 \
+    --layouts candidate --candidate HEAD
+done
+```
+
+The comparison table includes the queue count. The case report lists each gateway’s live subscriptions, per-queue dispatch counts, and the number of jobs whose persisted queue, activation owner and dispatching gateway matched those subscriptions. It also verifies each stored tenant against the bearer token used to submit that job.
 
 ## Compare results
 

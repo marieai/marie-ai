@@ -196,6 +196,7 @@ def run_case(
     workload_type: str = "failover",
     job_shape: str = "suspension",
     in_flight: int | None = None,
+    queue_shards: int = 1,
 ) -> dict:
     case_dir.mkdir()
     report = case_dir / "ha-report.json"
@@ -218,6 +219,7 @@ def run_case(
         MARIE_SUSPENSION_HA_GATEWAYS=str(len(roots)),
         MARIE_SUSPENSION_HA_DAGS=str(submissions),
         MARIE_SUSPENSION_HA_CAPACITY=str(capacity),
+        MARIE_SUSPENSION_HA_QUEUE_SHARDS=str(queue_shards),
         MARIE_SUSPENSION_HA_TRAFFIC=traffic,
         MARIE_SUSPENSION_HA_WORKLOAD=workload_type,
         MARIE_SUSPENSION_HA_JOB_SHAPE=job_shape,
@@ -299,6 +301,13 @@ def run_case(
         or data["traffic"] != traffic
         or data["workload_type"] != workload_type
         or data["job_shape"] != job_shape
+        or (
+            job_shape == "single"
+            and (
+                data["queue_shards"] != queue_shards
+                or data["subscription_verified_jobs"] != submissions
+            )
+        )
         or (in_flight is not None and data["offered_in_flight"] != in_flight)
     ):
         raise RuntimeError("Verified workload differs from the requested dimensions")
@@ -317,8 +326,8 @@ def comparison_table(suites: list[dict]) -> str:
         for suite in suites
     ] + [
         "",
-        "| Run | Layout | Workload | Job shape | Traffic | In flight | HTTP jobs | Gateways | Slots | Result | Workflows/s | Nodes/s | Preloaded drain jobs/s | Submit p50/p95 (ms) | Resume or dispatch p50/p95 (ms) | Killed/recovered |",
-        "| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Run | Layout | Workload | Job shape | Traffic | In flight | HTTP jobs | Gateways | Queue shards | Slots | Result | Workflows/s | Nodes/s | Preloaded drain jobs/s | Submit p50/p95 (ms) | Resume or dispatch p50/p95 (ms) | Killed/recovered |",
+        "| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for suite in suites:
         for case in suite["cases"]:
@@ -334,6 +343,7 @@ def comparison_table(suites: list[dict]) -> str:
                 ),
                 case["submissions"],
                 suite["gateway_count"],
+                suite.get("queue_shards", 1),
                 suite["capacity"],
             ]
             if case["passed"]:
@@ -387,6 +397,12 @@ def main() -> int:
     parser.add_argument("--candidate", default="HEAD", help="Candidate Git revision")
     parser.add_argument("--gateways", type=int, default=10)
     parser.add_argument(
+        "--queue-shards",
+        type=int,
+        default=1,
+        help="Equal groups of subscribed gateways for healthy independent jobs",
+    )
+    parser.add_argument(
         "--jobs",
         type=int,
         nargs="+",
@@ -433,6 +449,21 @@ def main() -> int:
         parser.error("provide each layout once")
     if args.gateways < 2 or args.capacity < 1:
         parser.error("use at least two gateways and one executor slot")
+    if (
+        args.queue_shards < 1
+        or args.gateways % args.queue_shards
+        or args.gateways // args.queue_shards < 2
+    ):
+        parser.error(
+            "queue shards must divide the gateway count with at least two gateways per queue"
+        )
+    if args.queue_shards > 1 and (args.workload, args.job_shape) != (
+        "capacity",
+        "single",
+    ):
+        parser.error(
+            "multiple queue shards require --workload capacity --job-shape single"
+        )
     if args.traffic == "preloaded" and (args.workload, args.job_shape) != (
         "capacity",
         "single",
@@ -495,6 +526,7 @@ def main() -> int:
             else os.cpu_count()
         ),
         "gateway_count": args.gateways,
+        "queue_shards": args.queue_shards,
         "capacity": args.capacity,
         "traffic": args.traffic,
         "workload_type": args.workload,
@@ -548,6 +580,7 @@ def main() -> int:
                         args.workload,
                         args.job_shape,
                         args.in_flight,
+                        args.queue_shards,
                     )
                 except RuntimeError as error:
                     case = {"passed": False, "verification_error": str(error)}

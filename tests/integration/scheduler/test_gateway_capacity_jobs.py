@@ -27,6 +27,14 @@ from tests.integration.scheduler._gateway_suspension_ha_worker import run_gatewa
 from tests.integration.scheduler._queue_consumer_harness import owned_database
 
 
+def _gateway_queues(gateways: int, shards: int) -> list[str]:
+    if shards < 1 or gateways % shards or gateways // shards < 2:
+        raise ValueError("Queue shards require equal groups of at least two gateways")
+    if shards == 1:
+        return ['ha'] * gateways
+    return [f'ha-{slot % shards}' for slot in range(gateways)]
+
+
 def _latency(samples: list[float]) -> dict[str, float]:
     samples = sorted(samples)
     return {
@@ -130,6 +138,8 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
 
     count = int(os.getenv('MARIE_SUSPENSION_HA_DAGS', '30'))
     gateways = int(os.getenv('MARIE_SUSPENSION_HA_GATEWAYS', '2'))
+    shards = int(os.getenv('MARIE_SUSPENSION_HA_QUEUE_SHARDS', '1'))
+    queues = _gateway_queues(gateways, shards)
     capacity = int(os.getenv('MARIE_SUSPENSION_HA_CAPACITY', '8'))
     offered = int(os.getenv('MARIE_SUSPENSION_HA_IN_FLIGHT', '64'))
     traffic = os.getenv('MARIE_SUSPENSION_HA_TRAFFIC', 'rolling')
@@ -148,7 +158,6 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
         await ha.install_ha_tables(conn)
         scopes, tokens = ha.seed_credentials(config)
         client = await stack.enter_async_context(httpx.AsyncClient(timeout=10))
-        submit = await stack.enter_async_context(stress_submitter())
         etcd = EtcdClient('127.0.0.1', int(etcd_port), namespace=namespace, timeout=3)
         stack.callback(etcd.close)
         stack.callback(etcd.delete_prefix, '')
@@ -178,17 +187,22 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
                 scopes=scopes,
                 tokens=tokens,
                 job_shape='single',
+                queue_name=queues[slot],
                 configure_rules=False,
                 max_active_dags=capacity if preloaded else min(capacity, offered),
                 artifacts=str(tmp_path / name),
                 log=str(tmp_path / (name + '.log')),
             )
             proc, identity = await ha.start_gateway(settings, client)
-            ports.append(port)
             processes.append(proc)
+            assert identity['subscribed_queues'] == [queues[slot]]
+            ports.append(port)
             topology.append(dict(identity, port=port))
         assert len({g['owner'] for g in topology}) == gateways
         boot_seconds = time.monotonic() - boot_start
+        submit = await stack.enter_async_context(
+            stress_submitter(dict(zip(ports, queues)))
+        )
 
         async def grant_preloaded(dag_ids):
             async def persisted():
@@ -242,11 +256,19 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
                 AND d.attempt_id=a.run_attempt_id AND e.attempt_id=a.run_attempt_id
                 AND e.session_id IS NOT DISTINCT FROM j.session_id
                 AND d.endpoint='ha://single') AS accepted_effect,
-               d.gateway, d.pid, extract(epoch FROM (d.at-j.created_on))::float
+               d.gateway, d.pid, extract(epoch FROM (d.at-j.created_on))::float,
+               j.name, j.data->'hitl_scope'->>'organization_id',
+               (sub.gateway IS NOT NULL AND a.job_name=j.name
+                AND a.gateway_instance_id=d.gateway AND a.run_owner=sub.owner) AS subscribed
                FROM marie_scheduler.job j JOIN marie_scheduler.dag g ON g.id=j.dag_id
                LEFT JOIN marie_scheduler.job_attempt a ON a.job_id=j.id AND a.dag_id=g.id
                LEFT JOIN public.ha_dispatch d ON d.job_id=j.id AND d.dag_id=g.id
-               LEFT JOIN public.ha_effect e ON e.job_id=j.id"""
+               LEFT JOIN public.ha_effect e ON e.job_id=j.id
+               LEFT JOIN unnest(%s::text[], %s::text[], %s::text[]) AS sub(gateway, queue, owner)
+                   ON sub.gateway=a.gateway_instance_id AND sub.queue=j.name""",
+            [gateway['gateway'] for gateway in topology],
+            [gateway['subscribed_queues'][0] for gateway in topology],
+            [gateway['owner'] for gateway in topology],
         )
         assert len(rows) == len({r[1] for r in rows}) == count
         assert {r[0] for r in rows} == set(submitted)
@@ -256,6 +278,15 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
         assert {(row[3], row[4]) for row in rows} <= {
             (g['gateway'], g['pid']) for g in topology
         }
+        for dag_id, _, _, _, _, _, queue, org, subscribed in rows:
+            index, slot, _, _ = submitted[dag_id]
+            assert (
+                subscribed
+            ), f'DAG {dag_id} was dispatched outside its queue subscription'
+            assert (
+                queue == queues[slot]
+            ), f'DAG {dag_id} was persisted to the wrong queue'
+            assert org == scopes[index % len(tokens)]['organization_id']
         counts = await conn.fetchrow(
             """SELECT (SELECT count(*) FROM marie_scheduler.dag),
                       (SELECT count(*) FROM marie_scheduler.job_attempt),
@@ -330,6 +361,9 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
             'dags': count,
             'jobs': count,
             'capacity_limit': capacity,
+            'queue_shards': shards,
+            'dispatches_by_queue': dict(Counter(row[6] for row in rows)),
+            'subscription_verified_jobs': sum(row[8] for row in rows),
             'offered_in_flight': offered,
             'initial_boot_seconds': boot_seconds,
             'workload_seconds': workload_seconds,

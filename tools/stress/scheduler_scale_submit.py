@@ -23,9 +23,9 @@ class _FixtureStresser(GatewayE2EStresser):
 
 
 @asynccontextmanager
-async def stress_submitter() -> AsyncIterator[
-    Callable[[int, str, int, str], Awaitable[str]]
-]:
+async def stress_submitter(
+    queue_by_port: dict[int, str] | None = None,
+) -> AsyncIterator[Callable[[int, str, int, str], Awaitable[str]]]:
     """Share an HTTP session while submitting fixture DAGs under bearer-token scope."""
     clients: dict[tuple[int, str], _FixtureStresser] = {}
     async with aiohttp.ClientSession() as session:
@@ -41,7 +41,7 @@ async def stress_submitter() -> AsyncIterator[
                     protocol='http',
                     endpoint='/api/v1/invoke',
                     api_key=token,
-                    queue_name='ha',
+                    queue_name='ha' if queue_by_port is None else queue_by_port[port],
                     planner='ha-suspension',
                     input_assets=[],
                     job_count=1,

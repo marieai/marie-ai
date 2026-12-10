@@ -27,6 +27,68 @@ def test_failure_receipt_keeps_only_submission_index_type_and_progress(tmp_path)
     }
 
 
+@pytest.mark.parametrize("shards", [1, 5])
+async def test_http_submissions_use_the_gateways_subscribed_queue(
+    shards: int, monkeypatch
+) -> None:
+    from tests.integration.scheduler.test_gateway_capacity_jobs import _gateway_queues
+
+    monkeypatch.syspath_prepend(str(scheduler_scale.TOOL_DIR))
+    import scheduler_scale_submit as sender
+
+    ports = list(range(18000, 18010))
+    queues = _gateway_queues(len(ports), shards)
+    expected = ["ha"] * 10 if shards == 1 else [f"ha-{i}" for i in range(5)] * 2
+    assert queues == expected
+
+    async def capture(client, run, metadata):
+        action = client._build_submit_request(run, metadata)["parameters"][
+            "invoke_action"
+        ]
+        assert action["name"] == run.job_name == expected[run.job_index % len(ports)]
+        assert action["metadata"]["planner"] == "ha-suspension"
+        assert client.api_key == "mau_" + str(run.job_index % 2) * 54
+        assert "api_key" not in action and "hitl_scope" not in action
+        return SimpleNamespace(success=True, job_id=str(run.job_index))
+
+    monkeypatch.setattr(sender._FixtureStresser, "_submit_http", capture)
+    async with sender.stress_submitter(dict(zip(ports, queues))) as submit:
+        for index in range(20):
+            token = "mau_" + str(index % 2) * 54
+            assert await submit(ports[index % 10], token, index, "run") == str(index)
+
+
+@pytest.mark.parametrize(
+    ("gateways", "shards", "mode"),
+    [(10, 0, "single"), (10, 3, "single"), (10, 10, "single"), (10, 5, "suspension")],
+)
+def test_cli_rejects_invalid_queue_shards_before_provisioning(
+    gateways: int, shards: int, mode: str, monkeypatch, tmp_path: Path, capsys
+) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "scheduler_scale",
+            "--workload",
+            "capacity",
+            "--job-shape",
+            mode,
+            "--gateways",
+            str(gateways),
+            "--queue-shards",
+            str(shards),
+            "--output-dir",
+            str(tmp_path),
+        ],
+    )
+    with pytest.raises(SystemExit) as exit_code:
+        scheduler_scale.main()
+    assert exit_code.value.code == 2
+    assert "queue shards" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
 def test_pytest_skip_with_zero_exit_cannot_pass_a_scale_case(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -203,6 +265,8 @@ def test_single_node_capacity_case_requires_healthy_gateway_receipts(
         "jobs": 10,
         "capacity_limit": 8,
         "offered_in_flight": 3,
+        "queue_shards": 1,
+        "subscription_verified_jobs": 10,
         "traffic": "rolling",
         "workload_type": "capacity",
         "job_shape": "single",
@@ -214,6 +278,7 @@ def test_single_node_capacity_case_requires_healthy_gateway_receipts(
     def spawn(command, **kwargs):
         env = kwargs["env"]
         assert env["MARIE_SUSPENSION_HA_IN_FLIGHT"] == "3"
+        assert env["MARIE_SUSPENSION_HA_QUEUE_SHARDS"] == "1"
         assert env["MARIE_SUSPENSION_HA_WORKLOAD"] == "capacity"
         assert env["MARIE_SUSPENSION_HA_JOB_SHAPE"] == "single"
         Path(env["MARIE_SCHEDULER_SCALE_SERVICE_RECEIPT"]).write_text("1" * 32)
