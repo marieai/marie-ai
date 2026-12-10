@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import subprocess
@@ -7,6 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID
+
+import pytest
 
 from tools.stress import scheduler_scale
 
@@ -28,6 +31,207 @@ def test_pytest_skip_with_zero_exit_cannot_pass_a_scale_case(
         sys.executable,
     ]
     assert spawn.call_args.kwargs["start_new_session"] is True
+    assert spawn.call_args.kwargs["env"]["MARIE_SUSPENSION_HA_TRAFFIC"] == "windowed"
+
+
+async def test_rolling_traffic_refills_while_a_slow_workflow_is_pending() -> None:
+    from tests.integration.scheduler.test_gateway_suspension_ha import (
+        run_rolling_traffic,
+    )
+
+    probe = "dag-3"
+    submitted = [probe]
+    resumed = {}
+    checkpoints = []
+    wake_offsets = []
+
+    async def poll(dags):
+        assert len(dags) <= 3
+        rows = []
+        for dag in dags:
+            if dag == probe and len(submitted) < 7:
+                rows.append((dag, "active", None))
+            elif resumed.get(dag) == 2:
+                rows.append((dag, "completed", None))
+            else:
+                rows.append((dag, "suspended", {"dag_id": dag}))
+                if dag in resumed:
+                    resumed[dag] += 1
+        return rows
+
+    async def submit(i):
+        dag = f"dag-{i}"
+        assert dag not in submitted
+        submitted.append(dag)
+        return dag
+
+    async def resume(waits, offset):
+        wake_offsets.extend(range(offset, offset + len(waits)))
+        for wait in waits:
+            dag = wait["dag_id"]
+            assert dag not in resumed
+            resumed[dag] = 1
+
+    async def checkpoint(label):
+        checkpoints.append(label)
+
+    async with asyncio.timeout(3):
+        result = await run_rolling_traffic(
+            [probe],
+            3,
+            14,
+            3,
+            poll=poll,
+            submit=submit,
+            resume=resume,
+            checkpoint=checkpoint,
+        )
+    assert submitted == [f"dag-{i}" for i in range(3, 14)]
+    assert set(resumed) == set(submitted)
+    assert wake_offsets == list(range(3, 14))
+    assert checkpoints[-1] == "completed_14_workflows"
+    assert result["peak_in_flight"] == 3
+    assert result["submissions_refilling_live_workflows"] > 0
+
+
+async def test_rolling_traffic_reaps_pending_submissions_on_wake_failure() -> None:
+    from tests.integration.scheduler.test_gateway_suspension_ha import (
+        run_rolling_traffic,
+    )
+
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def poll(dags):
+        return [(dags[0], "suspended", {"dag_id": dags[0]})]
+
+    async def submit(index):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    async def resume(waits, offset):
+        await started.wait()
+        raise RuntimeError("wake failed")
+
+    async def checkpoint(label):
+        pytest.fail("A failed wake cannot complete a workflow")
+
+    with pytest.raises(ExceptionGroup) as exc:
+        await run_rolling_traffic(
+            ["probe"],
+            3,
+            6,
+            2,
+            poll=poll,
+            submit=submit,
+            resume=resume,
+            checkpoint=checkpoint,
+        )
+    assert exc.value.subgroup(RuntimeError)
+    assert stopped.is_set()
+
+
+async def test_healthy_rolling_traffic_starts_from_empty_and_honors_offered_limit() -> (
+    None
+):
+    from tests.integration.scheduler.test_gateway_suspension_ha import (
+        run_rolling_traffic,
+    )
+
+    submitted = []
+    resumed = set()
+    checkpoints = []
+
+    async def poll(dags):
+        assert 0 < len(dags) <= 2
+        return [
+            (
+                (dag, "completed", None)
+                if dag in resumed
+                else (dag, "suspended", {"dag_id": dag})
+            )
+            for dag in dags
+        ]
+
+    async def submit(index):
+        submitted.append(index)
+        return str(index)
+
+    async def wake(waits, offset):
+        for wait in waits:
+            assert wait["dag_id"] not in resumed
+            resumed.add(wait["dag_id"])
+
+    async def checkpoint(label):
+        checkpoints.append(label)
+
+    result = await run_rolling_traffic(
+        [], 0, 7, 2, poll=poll, submit=submit, resume=wake, checkpoint=checkpoint
+    )
+    assert submitted == list(range(7))
+    assert len(resumed) == 7 and result["peak_in_flight"] == 2
+    assert checkpoints[-1] == "completed_7_workflows"
+
+
+@pytest.mark.parametrize("recovered", [False, True])
+def test_single_node_capacity_case_requires_healthy_gateway_receipts(
+    tmp_path: Path, monkeypatch, recovered: bool
+) -> None:
+    case = tmp_path / "case"
+    receipts = [
+        {"gateway": f"gateway-{i}", "pid": 10 + i, "revision": "abc"} for i in range(2)
+    ]
+    data = {
+        "topology": receipts,
+        "dags": 10,
+        "jobs": 10,
+        "capacity_limit": 8,
+        "offered_in_flight": 3,
+        "traffic": "rolling",
+        "workload_type": "capacity",
+        "job_shape": "single",
+        "retry_count": 0,
+        "killed_attempts": [],
+        "recovered_attempts": ["unexpected"] if recovered else [],
+    }
+
+    def spawn(command, **kwargs):
+        env = kwargs["env"]
+        assert env["MARIE_SUSPENSION_HA_IN_FLIGHT"] == "3"
+        assert env["MARIE_SUSPENSION_HA_WORKLOAD"] == "capacity"
+        assert env["MARIE_SUSPENSION_HA_JOB_SHAPE"] == "single"
+        Path(env["MARIE_SCHEDULER_SCALE_SERVICE_RECEIPT"]).write_text("1" * 32)
+        Path(env["MARIE_SUSPENSION_HA_REPORT"]).write_text(json.dumps(data))
+        for r in receipts:
+            (case / (r["gateway"] + ".source.json")).write_text(json.dumps(r))
+        controller = Mock()
+        controller.wait.return_value = 0
+        return controller
+
+    monkeypatch.setattr(scheduler_scale.subprocess, "Popen", spawn)
+    monkeypatch.setattr(scheduler_scale, "stop_process_group", Mock())
+    monkeypatch.setattr(scheduler_scale, "git", Mock(return_value="abc"))
+    args = (
+        case,
+        tmp_path / "scenario.py",
+        [tmp_path] * 2,
+        10,
+        8,
+        "case",
+        "rolling",
+        "capacity",
+        "single",
+        3,
+    )
+    if recovered:
+        with pytest.raises(RuntimeError, match="lost a gateway or an attempt"):
+            scheduler_scale.run_case(*args)
+    else:
+        result = scheduler_scale.run_case(*args)
+        assert result["passed"] and len(result["gateways"]) == 2
 
 
 def test_failure_report_keeps_only_progress_and_counts(tmp_path: Path) -> None:

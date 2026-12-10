@@ -73,10 +73,13 @@ async def _serve(settings: dict) -> None:
     for scope, token in zip(settings['scopes'], settings['tokens']):
         APIKeyManager.add_key(dict(name='ha-test', api_key=token, **scope))
 
+    single_job = settings.get('job_shape') == 'single'
+
     def plan(_info):
         if 'plan_factory' in settings:
             return settings['plan_factory'](_info, settings)
-        ids = [str(uuid4()) for _ in range(3)]
+        roles = ('single',) if single_job else ('prepare', 'wait', 'child')
+        ids = [str(uuid4()) for _ in roles]
         return QueryPlan(
             nodes=[
                 Query(
@@ -87,9 +90,7 @@ async def _serve(settings: dict) -> None:
                         endpoint='ha://' + role, params={}
                     ),
                 )
-                for index, (job, role) in enumerate(
-                    zip(ids, ('prepare', 'wait', 'child'))
-                )
+                for index, (job, role) in enumerate(zip(ids, roles))
             ]
         )
 
@@ -231,11 +232,12 @@ async def _serve(settings: dict) -> None:
                 info.entrypoint,
             )
             await self.publish(job, info, JobStatus.RUNNING)
-            while not await pool.fetchval('SELECT released FROM public.ha_control'):
-                await asyncio.sleep(0.025)
-            await asyncio.sleep(0.01)
-            if info.entrypoint == 'ha://wait':
-                if row['current_suspension_id'] is None:
+            if not single_job:
+                while not await pool.fetchval('SELECT released FROM public.ha_control'):
+                    await asyncio.sleep(0.025)
+                await asyncio.sleep(0.01)
+            if single_job or info.entrypoint == 'ha://wait':
+                if not single_job and row['current_suspension_id'] is None:
                     wait = await SuspensionStore(pool).suspend(
                         job_id=job,
                         run_owner=info.run_owner,

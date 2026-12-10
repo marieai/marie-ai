@@ -24,6 +24,7 @@ from uuid import UUID, uuid4
 TOOL_DIR = Path(__file__).resolve().parent
 REPO = TOOL_DIR.parents[1]
 SCENARIO = Path("tests/integration/scheduler/test_gateway_suspension_ha.py")
+SINGLE_SCENARIO = SCENARIO.with_name("test_gateway_capacity_jobs.py")
 WORKER_FIXTURE = SCENARIO.with_name("_gateway_suspension_ha_worker.py")
 
 
@@ -180,6 +181,10 @@ def run_case(
     submissions: int,
     capacity: int,
     case_id: str,
+    traffic: str = "windowed",
+    workload_type: str = "failover",
+    job_shape: str = "suspension",
+    in_flight: int | None = None,
 ) -> dict:
     case_dir.mkdir()
     report = case_dir / "ha-report.json"
@@ -202,10 +207,15 @@ def run_case(
         MARIE_SUSPENSION_HA_GATEWAYS=str(len(roots)),
         MARIE_SUSPENSION_HA_DAGS=str(submissions),
         MARIE_SUSPENSION_HA_CAPACITY=str(capacity),
+        MARIE_SUSPENSION_HA_TRAFFIC=traffic,
+        MARIE_SUSPENSION_HA_WORKLOAD=workload_type,
+        MARIE_SUSPENSION_HA_JOB_SHAPE=job_shape,
         MARIE_SUSPENSION_HA_STRESS_CLIENT="1",
         MARIE_SUSPENSION_HA_REPORT=str(report),
         MARIE_SUSPENSION_HA_RUN_ID=case_id,
     )
+    if in_flight is not None:
+        env["MARIE_SUSPENSION_HA_IN_FLIGHT"] = str(in_flight)
     storage = etcd_storage_location()
     if "parent" in storage:
         env["MARIE_SCHEDULER_TEST_ETCD_STORAGE_DIR"] = storage["parent"]
@@ -253,19 +263,32 @@ def run_case(
         json.loads(path.read_text()) for path in case_dir.rglob("*.source.json")
     ]
     topology = {(g["gateway"], g["pid"]) for g in data["topology"]}
-    if (
-        topology != {(g["gateway"], g["pid"]) for g in receipts}
-        or len(topology) != len(roots) + 1
-    ):
+    if topology != {(g["gateway"], g["pid"]) for g in receipts} or len(topology) != len(
+        roots
+    ) + int(workload_type == "failover"):
         raise RuntimeError("Gateway provenance disagrees with the live topology")
+    if workload_type == "capacity":
+        expected_gateways = {f"gateway-{i}" for i in range(len(roots))}
+        if (
+            {name for name, pid in topology} != expected_gateways
+            or len({pid for name, pid in topology}) != len(roots)
+            or data["killed_attempts"]
+            or data["recovered_attempts"]
+            or data["retry_count"]
+        ):
+            raise RuntimeError("Healthy capacity case lost a gateway or an attempt")
     for receipt in receipts:
         slot = int(receipt["gateway"].split("-")[1])
         if receipt["revision"] != git(roots[slot], "rev-parse", "HEAD"):
             raise RuntimeError("Gateway is running an unexpected revision")
     if (
         data["dags"] != submissions
-        or data["jobs"] != submissions * 3
+        or data["jobs"] != submissions * (1 if job_shape == "single" else 3)
         or data["capacity_limit"] != capacity
+        or data["traffic"] != traffic
+        or data["workload_type"] != workload_type
+        or data["job_shape"] != job_shape
+        or (in_flight is not None and data["offered_in_flight"] != in_flight)
     ):
         raise RuntimeError("Verified workload differs from the requested dimensions")
     return {
@@ -283,33 +306,55 @@ def comparison_table(suites: list[dict]) -> str:
         for suite in suites
     ] + [
         "",
-        "| Run | Layout | HTTP jobs | Gateways | Slots | Result | HTTP jobs/s | Submit p50/p95 (ms) | Resume p50/p95 (ms) | Killed/recovered |",
-        "| --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |",
+        "| Run | Layout | Workload | Job shape | Traffic | In flight | HTTP jobs | Gateways | Slots | Result | Workflows/s | Nodes/s | Submit p50/p95 (ms) | Resume or dispatch p50/p95 (ms) | Killed/recovered |",
+        "| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for suite in suites:
         for case in suite["cases"]:
+            shape = suite.get("job_shape", "suspension")
             row = [
                 suite["run_id"],
                 case["layout"],
+                suite.get("workload_type", "failover"),
+                shape,
+                suite.get("traffic", "windowed"),
+                suite.get(
+                    "in_flight", max(suite["gateway_count"], 4 * suite["capacity"])
+                ),
                 case["submissions"],
                 suite["gateway_count"],
                 suite["capacity"],
             ]
             if case["passed"]:
                 w = case["workload"]
-                row.extend(["pass", f"{w['workflows_per_second']:.2f}"])
+                row.extend(
+                    [
+                        "pass",
+                        f"{w['workflows_per_second']:.2f}",
+                        f"{w['nodes_per_second']:.2f}",
+                    ]
+                )
                 for key in (
                     "submission_latency_seconds",
-                    "continuation_latency_seconds",
+                    (
+                        "enqueue_to_dispatch_latency_seconds"
+                        if shape == "single"
+                        else "continuation_latency_seconds"
+                    ),
                 ):
                     row.append(
                         f"{1000 * w[key]['p50']:.1f} / {1000 * w[key]['p95']:.1f}"
+                        + (
+                            (" dispatch" if shape == "single" else " resume")
+                            if key != "submission_latency_seconds"
+                            else ""
+                        )
                     )
                 row.append(
                     f"{len(w['killed_attempts'])} / {len(w['recovered_attempts'])}"
                 )
             else:
-                row.extend(["failed", "—", "—", "—", "—"])
+                row.extend(["failed", "—", "—", "—", "—", "—"])
             lines.append("| " + " | ".join(map(str, row)) + " |")
     return "\n".join(lines)
 
@@ -334,6 +379,22 @@ def main() -> int:
     )
     parser.add_argument("--capacity", type=int, default=8, help="Shared executor slots")
     parser.add_argument(
+        "--traffic",
+        choices=("windowed", "rolling"),
+        help="Submission and wake scheduling (capacity runs use rolling traffic)",
+    )
+    parser.add_argument(
+        "--workload", choices=("failover", "capacity"), default="failover"
+    )
+    parser.add_argument(
+        "--job-shape", choices=("suspension", "single"), default="suspension"
+    )
+    parser.add_argument(
+        "--in-flight",
+        type=int,
+        help="Maximum outstanding workflows in a healthy capacity case",
+    )
+    parser.add_argument(
         "--layouts",
         nargs="+",
         choices=("baseline", "candidate", "mixed"),
@@ -354,14 +415,30 @@ def main() -> int:
         return 0
     if len(set(args.layouts)) != len(args.layouts):
         parser.error("provide each layout once")
-    if (
-        args.gateways < 2
-        or args.capacity < 1
-        or min(args.jobs) < max(10, args.gateways + 1, args.capacity + 2)
-    ):
-        parser.error(
-            "use at least two gateways and enough submissions to reach every gateway and saturate capacity"
-        )
+    if args.gateways < 2 or args.capacity < 1:
+        parser.error("use at least two gateways and one executor slot")
+    if args.workload == "capacity":
+        if args.traffic == "windowed" or min(args.jobs) < args.gateways:
+            parser.error(
+                "capacity requires rolling traffic and enough submissions to reach every gateway"
+            )
+        args.traffic = "rolling"
+        if args.in_flight is None:
+            args.in_flight = 4 * args.capacity
+        if args.in_flight < 1:
+            parser.error("--in-flight must be positive")
+    else:
+        if args.job_shape == "single" or args.in_flight is not None:
+            parser.error(
+                "--job-shape single and --in-flight require --workload capacity"
+            )
+        if min(args.jobs) < max(10, args.gateways + 1, args.capacity + 2):
+            parser.error(
+                "failover requires enough submissions to reach every gateway and saturate capacity"
+            )
+        args.traffic = args.traffic or "windowed"
+        args.in_flight = max(args.gateways, 4 * args.capacity)
+    scenario_source = SINGLE_SCENARIO if args.job_shape == "single" else SCENARIO
     run_id = (
         datetime.now(timezone.utc).strftime("scale-%Y%m%dT%H%M%SZ-") + uuid4().hex[:8]
     )
@@ -379,7 +456,7 @@ def main() -> int:
         "harness_sha256": {
             p.name: hashlib.sha256(p.read_bytes()).hexdigest()
             for p in (
-                REPO / SCENARIO,
+                REPO / scenario_source,
                 REPO / WORKER_FIXTURE,
                 TOOL_DIR / "with_scheduler_test_services.sh",
                 Path(__file__),
@@ -396,6 +473,10 @@ def main() -> int:
         ),
         "gateway_count": args.gateways,
         "capacity": args.capacity,
+        "traffic": args.traffic,
+        "workload_type": args.workload,
+        "job_shape": args.job_shape,
+        "in_flight": args.in_flight,
         "service_isolation": "fresh_postgres_and_etcd_per_case",
         "etcd_storage": etcd_storage_location(),
         "sql_profiling": os.environ.get("MARIE_SCHEDULER_SCALE_PROFILE_SQL") == "1",
@@ -412,7 +493,7 @@ def main() -> int:
     ):
         private = Path(tmp)
         scenario = private / "test_gateway_scale.py"
-        shutil.copyfile(REPO / SCENARIO, scenario)
+        shutil.copyfile(REPO / scenario_source, scenario)
         trees = {}
         for rev in dict.fromkeys(revisions):
             tree = private / rev
@@ -440,6 +521,10 @@ def main() -> int:
                         count,
                         args.capacity,
                         run_id + "-" + tag,
+                        args.traffic,
+                        args.workload,
+                        args.job_shape,
+                        args.in_flight,
                     )
                 except RuntimeError as error:
                     case = {"passed": False, "verification_error": str(error)}

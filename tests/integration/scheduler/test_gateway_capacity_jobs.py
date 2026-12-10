@@ -1,0 +1,293 @@
+"""Healthy active-active HTTP capacity case with one executor job per submitted DAG.
+
+The controller refills each outstanding HTTP submission after PostgreSQL delivers
+the committed DAG completion notification. Executor work is one fenced SQL effect.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import statistics
+import time
+from collections import Counter
+from contextlib import AsyncExitStack
+from pathlib import Path
+from uuid import uuid4
+
+import httpx
+import psycopg
+import pytest
+
+from marie.serve.discovery.etcd_client import EtcdClient
+from marie.state.semaphore_store import SemaphoreStore
+from tests.integration.scheduler import test_gateway_suspension_ha as ha
+from tests.integration.scheduler._gateway_suspension_ha_worker import run_gateway
+from tests.integration.scheduler._queue_consumer_harness import owned_database
+
+
+def _latency(samples: list[float]) -> dict[str, float]:
+    samples = sorted(samples)
+    return {
+        'p50': statistics.median(samples),
+        'p95': samples[int(0.95 * (len(samples) - 1))],
+        'max': samples[-1],
+    }
+
+
+async def _stop_gateways(processes: list) -> None:
+    for process in processes:
+        if process.is_alive():
+            process.terminate()
+    for process in processes:
+        await asyncio.to_thread(process.join, 8)
+        if process.is_alive():
+            process.kill()
+            await asyncio.to_thread(process.join, 3)
+
+
+async def _run_rolling(
+    submit, listener, ports, tokens, count, offered, run_id, tickets
+):
+    loop = asyncio.get_running_loop()
+    indices = iter(range(count))
+    completions: dict[str, asyncio.Future] = {}
+    submissions = {}
+    samples = []
+
+    def completion(dag_id):
+        if dag_id not in completions:
+            completions[dag_id] = loop.create_future()
+        return completions[dag_id]
+
+    async def observe_completions():
+        async for note in listener.notifies():
+            event = json.loads(note.payload)
+            if event.get('state') in ('completed', 'failed', 'cancelled'):
+                assert event['state'] == 'completed', event
+                completion(event['dag_id']).set_result(loop.time())
+
+    async def observe_tickets():
+        while True:
+            samples.append(await asyncio.to_thread(tickets.read_count, 'ha'))
+            await asyncio.sleep(0.05)  # Only the observer is paced.
+
+    async def send_until_done():
+        for index in indices:
+            start = loop.time()
+            slot = index % len(ports)
+            dag_id = await submit(
+                ports[slot], tokens[index % len(tokens)], index, run_id
+            )
+            accepted = loop.time()
+            assert dag_id not in submissions
+            submissions[dag_id] = (index, slot, start, accepted)
+            await asyncio.wait_for(completion(dag_id), timeout=90)
+
+    async with asyncio.TaskGroup() as group:
+        observer = group.create_task(observe_completions())
+        sampler = group.create_task(observe_tickets())
+        senders = [
+            group.create_task(send_until_done()) for _ in range(min(count, offered))
+        ]
+        await asyncio.gather(*senders)
+        sampler.cancel()
+        observer.cancel()
+    assert len(submissions) == len(completions) == count
+    assert samples
+    return submissions, {key: f.result() for key, f in completions.items()}, samples
+
+
+@pytest.mark.timeout(480 + 6 * int(os.getenv('MARIE_SUSPENSION_HA_DAGS', '10')))
+async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
+    pg_port = os.getenv('MARIE_SCHEDULER_SQL_TEST_POSTGRES_PORT')
+    etcd_port = os.getenv('MARIE_SUSPENSION_HA_ETCD_PORT')
+    if not (
+        pg_port and etcd_port and os.getenv('MARIE_SUSPENSION_HA_JOB_SHAPE') == 'single'
+    ):
+        pytest.skip('Enable single-job capacity with owned PostgreSQL and etcd ports')
+    assert int(etcd_port) not in (2379, 2380) and int(pg_port) != 5432
+    from scheduler_scale_submit import stress_submitter
+
+    count = int(os.getenv('MARIE_SUSPENSION_HA_DAGS', '30'))
+    gateways = int(os.getenv('MARIE_SUSPENSION_HA_GATEWAYS', '2'))
+    capacity = int(os.getenv('MARIE_SUSPENSION_HA_CAPACITY', '8'))
+    offered = int(os.getenv('MARIE_SUSPENSION_HA_IN_FLIGHT', '64'))
+    assert count >= gateways >= 2 and min(capacity, offered) >= 1
+    namespace = 'capacity-' + uuid4().hex
+    run_id = os.getenv('MARIE_SUSPENSION_HA_RUN_ID', namespace)
+    processes, topology, ports = [], [], []
+    # The scale plugin chooses the revision-aware subprocess entry point.
+    monkeypatch.setattr(ha, 'run_gateway', run_gateway)
+    async with owned_database() as (_, conn, config), AsyncExitStack() as stack:
+        await ha.install_ha_tables(conn)
+        scopes, tokens = ha.seed_credentials(config)
+        client = await stack.enter_async_context(httpx.AsyncClient(timeout=10))
+        submit = await stack.enter_async_context(stress_submitter())
+        etcd = EtcdClient('127.0.0.1', int(etcd_port), namespace=namespace, timeout=3)
+        stack.callback(etcd.close)
+        stack.callback(etcd.delete_prefix, '')
+        tickets = SemaphoreStore(etcd)
+        tickets.set_capacity('ha', capacity)
+        listener = await stack.enter_async_context(
+            await psycopg.AsyncConnection.connect(
+                host='127.0.0.1',
+                port=int(pg_port),
+                user='postgres',
+                dbname=config['database'],
+                autocommit=True,
+            )
+        )
+        await listener.execute('LISTEN dag_state_changed')
+        stack.push_async_callback(_stop_gateways, processes)
+        boot_start = time.monotonic()
+        for slot in range(gateways):
+            port = ha.free_port()
+            name = f'gateway-{slot}'
+            settings = dict(
+                name=name,
+                port=port,
+                database=config,
+                etcd_port=int(etcd_port),
+                namespace=namespace,
+                scopes=scopes,
+                tokens=tokens,
+                job_shape='single',
+                configure_rules=False,
+                max_active_dags=min(capacity, offered),
+                artifacts=str(tmp_path / name),
+                log=str(tmp_path / (name + '.log')),
+            )
+            proc, identity = await ha.start_gateway(settings, client)
+            ports.append(port)
+            processes.append(proc)
+            topology.append(dict(identity, port=port))
+        assert len({g['owner'] for g in topology}) == gateways
+        boot_seconds = time.monotonic() - boot_start
+        submitted, completed, samples = await _run_rolling(
+            submit, listener, ports, tokens, count, offered, run_id, tickets
+        )
+
+        rows = await conn.fetch(
+            """SELECT j.dag_id::text, j.id,
+               (a.terminal_accepted IS TRUE AND a.terminal_work_state='completed'
+                AND j.state='completed' AND g.state='completed'
+                AND j.retry_count=0 AND a.recovery_at IS NULL
+                AND d.attempt_id=a.run_attempt_id AND e.attempt_id=a.run_attempt_id
+                AND e.session_id IS NOT DISTINCT FROM j.session_id
+                AND d.endpoint='ha://single') AS accepted_effect,
+               d.gateway, d.pid, extract(epoch FROM (d.at-j.created_on))::float
+               FROM marie_scheduler.job j JOIN marie_scheduler.dag g ON g.id=j.dag_id
+               LEFT JOIN marie_scheduler.job_attempt a ON a.job_id=j.id AND a.dag_id=g.id
+               LEFT JOIN public.ha_dispatch d ON d.job_id=j.id AND d.dag_id=g.id
+               LEFT JOIN public.ha_effect e ON e.job_id=j.id"""
+        )
+        assert len(rows) == len({r[1] for r in rows}) == count
+        assert {r[0] for r in rows} == set(submitted)
+        assert all(
+            row[2] for row in rows
+        ), 'Terminal, dispatch, or fenced effect mismatch'
+        assert {(row[3], row[4]) for row in rows} <= {
+            (g['gateway'], g['pid']) for g in topology
+        }
+        counts = await conn.fetchrow(
+            """SELECT (SELECT count(*) FROM marie_scheduler.dag),
+                      (SELECT count(*) FROM marie_scheduler.job_attempt),
+                      (SELECT count(*) FROM public.ha_dispatch),
+                      (SELECT count(*) FROM public.ha_effect),
+                      (SELECT count(*) FROM public.ha_errors)"""
+        )
+        assert tuple(counts) == (count, count, count, count, 0)
+        assert min(samples) >= 0 and max(samples) <= capacity
+
+        async def drained():
+            health = await asyncio.gather(
+                *(
+                    client.get(f'http://127.0.0.1:{port}/_qualification/health')
+                    for port in ports
+                )
+            )
+            for i, reply in enumerate(health):
+                reply.raise_for_status()
+                assert (
+                    processes[i].is_alive() and reply.json()['pid'] == processes[i].pid
+                )
+            return (
+                all(reply.json()['active_dags'] == 0 for reply in health)
+                and not await conn.fetchval(
+                    """SELECT count(*) FROM marie_scheduler.job
+                       WHERE lease_owner IS NOT NULL OR run_owner IS NOT NULL"""
+                )
+                and not (await asyncio.to_thread(tickets.list_holders_all)).get('ha')
+                and (await asyncio.to_thread(tickets.available_count_all)).get('ha')
+                == capacity
+            )
+
+        await ha.until(drained, timeout=40)
+        ordered = sorted(submitted.values())
+        starts = [s[2] for s in ordered]
+        acks = [s[3] for s in ordered]
+        last_accepted = max(acks)
+        done_times = sorted(completed.values())
+        begin = min(starts)
+        workload_seconds = done_times[-1] - begin
+        # Exclude the initial fill and final drain from the sustained service sample.
+        steady = [
+            t for t in done_times if starts[min(count, offered) - 1] <= t <= starts[-1]
+        ]
+        report = {
+            'workload_type': 'capacity',
+            'job_shape': 'single',
+            'traffic': 'rolling',
+            'run_id': run_id,
+            'gateways': gateways,
+            'topology': topology,
+            'dags': count,
+            'jobs': count,
+            'capacity_limit': capacity,
+            'offered_in_flight': offered,
+            'initial_boot_seconds': boot_seconds,
+            'workload_seconds': workload_seconds,
+            'elapsed_seconds': time.monotonic() - boot_start,
+            'workflows_per_second': count / workload_seconds,
+            'nodes_per_second': count / workload_seconds,
+            'acceptance_per_second': count / (last_accepted - begin),
+            'steady_workflows_per_second': (
+                (len(steady) - 1) / (steady[-1] - steady[0])
+                if len(steady) > 1 and steady[-1] > steady[0]
+                else None
+            ),
+            'steady_completions': len(steady),
+            'steady_seconds': steady[-1] - steady[0] if steady else 0,
+            'submission_latency_seconds': _latency(
+                [ack - start for _, _, start, ack in ordered]
+            ),
+            'enqueue_to_dispatch_latency_seconds': _latency([r[5] for r in rows]),
+            'submit_to_completion_latency_seconds': _latency(
+                [t - submitted[dag][2] for dag, t in completed.items()]
+            ),
+            'submissions_by_gateway': dict(Counter(f'gateway-{s[1]}' for s in ordered)),
+            'dispatches_by_gateway': dict(Counter(r[3] for r in rows)),
+            'accepted_jobs': count,
+            'completed_jobs': len(completed),
+            'effects': counts[3],
+            'accepted_terminal_attempts': count,
+            'killed_attempts': [],
+            'recovered_attempts': [],
+            'retry_count': 0,
+            'backlog_at_last_acceptance': sum(t > last_accepted for t in done_times),
+            'final_backlog': 0,
+            'final_tickets': 0,
+            'final_run_or_queue_leases': 0,
+            'final_available_capacity': capacity,
+            'final_active_dags_per_gateway': 0,
+            'peak_observed_tickets': max(samples),
+            'capacity_samples': len(samples),
+            'oversubscription_samples': sum(x > capacity for x in samples),
+            'boundaries': __doc__,
+        }
+        destination = Path(
+            os.getenv('MARIE_SUSPENSION_HA_REPORT', str(tmp_path / 'ha-report.json'))
+        )
+        destination.write_text(json.dumps(report, indent=2))

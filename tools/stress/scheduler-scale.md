@@ -12,9 +12,25 @@ For a new comparison, replace either revision with a local commit or branch name
 
 The first stage submits 30 HTTP jobs. The second submits 1,000. One accepted submission creates a three-node workflow. The second stage therefore checks 1,000 distinct workflows, 3,000 completed scheduler nodes, and 1,000 fixture effects **per layout**. The runner tests all-baseline, all-candidate and alternating baseline/candidate gateways. To run a single layout, add `--layouts candidate`.
 
-Each case waits for all gateways to become healthy, submits work through every gateway and fills the shared slots. It kills a gateway holding active attempts, verifies recovery on the survivors, and restarts the victim. Each workflow suspends once and receives two wake requests. The database must show one accepted completion per node, one effect per workflow, and one routed delivery per wake pair. All slots must be available and all run and queue leases must be clear at drain.
+Each failover case waits for all gateways to become healthy, submits work through every gateway and fills the shared slots. It kills a gateway holding active attempts, verifies recovery on the survivors, and restarts the victim. Each workflow suspends once and receives two wake requests. The database must show one accepted completion per node, one effect per workflow, and one routed delivery per wake pair. All slots must be available and all run and queue leases must be clear at drain.
 
 The workload uses the production HTTP submission and event routes, schedulers, PostgreSQL state transitions and shared etcd ticket store. The executor transport, runtime-status store and effects come from the HA integration fixture. The workload exercises scheduler coordination and failover. The full production broker and model execution have separate qualification procedures.
+
+The default `--traffic windowed` submits a batch, waits for all its suspensions, sends duplicate wakes, and waits for every completion before submitting the next batch. Use `--traffic rolling` to measure sustained work after the same failover and restart probe. The controller polls the outstanding workflow IDs together, wakes each suspension as it appears, and refills slots freed by completed workflows. Both modes use the same in-flight limit (32 at the default settings), round-robin HTTP submissions and durable checks. The limit counts workflows, each with three scheduler nodes.
+
+```bash
+./stress-test.sh scheduler-scale --traffic rolling --jobs 30 1000 --baseline dcfc8a48 --candidate HEAD
+```
+
+## Measure healthy capacity
+
+Use `--workload capacity` to keep every gateway serving throughout the measured run. The executor fixture accepts work from the first submission. Rolling traffic refills completed workflows up to `--in-flight`, independently of the shared executor slots set by `--capacity`. Its default offered limit is four times the slot count. Fix the offered limit when comparing different slot counts. For example, to measure 1,000 independent jobs on ten active gateways:
+
+```bash
+./stress-test.sh scheduler-scale --workload capacity --job-shape single --jobs 1000 --gateways 10 --capacity 16 --in-flight 128 --layouts candidate --candidate HEAD
+```
+
+With `--job-shape single`, each HTTP submission runs one scheduler node. The report includes HTTP acceptance and enqueue-to-dispatch latency. The default `--job-shape suspension` runs three scheduler nodes, with one suspension and two wake deliveries per workflow. Here the continuation latency measures durable resume to dispatch. Healthy cases use exactly the original gateway processes and require zero recovered attempts or retries. The controller records the observed peak ticket usage, even when the offered workload uses fewer slots than configured.
 
 ## Compare results
 
@@ -24,7 +40,7 @@ The runner prints the path to `comparison.json` and updates it after each case. 
 ./stress-test.sh scheduler-scale --compare output/scheduler-scale/scale-*/comparison.json
 ```
 
-Compare rows with the same workload size, gateway count, slot limit and controller version. `workflows_per_second` counts completed HTTP jobs from the first submission through final drain. It includes the owner kill, restart and recovery, and excludes initial gateway startup. `nodes_per_second` counts scheduler nodes over that same interval. After the restart probe, the driver submits up to 32 workflows at a time with the default capacity. It waits for the batch to suspend, sends both wakes per workflow, and waits for the batch to finish. The JSON includes the wall time spent in each of these phases and the post-failover completion rate. Submission latency measures HTTP acceptance. Continuation latency measures durable resume to the next dispatch. The JSON also records per-gateway participation, sampled capacity, stage timings and recovery counts. Repeat the recipe under comparable host load before drawing a performance conclusion.
+Compare rows with the same workload, job shape, traffic mode, offered concurrency, submission count, gateway count, slot limit and controller version. Older reports use the failover workload with windowed suspension traffic. `workflows_per_second` counts completed HTTP jobs from the first submission through final drain. Gateway startup precedes that interval. Failover measurements include the owner kill, restart and recovery. `nodes_per_second` counts scheduler nodes over that same interval. `post_failover_workflows_per_second` covers the work after the initial workflows finish, including completion of the replacement gateway's probe. Windowed reports include time spent in each batch phase. Rolling reports include peak in-flight workflows and the number of refill submissions that overlapped outstanding workflows. A small stage may fit within one batch, leaving no opportunity to refill. Submission latency measures HTTP acceptance. Continuation latency measures durable resume to the next dispatch. The JSON also records per-gateway participation, sampled capacity, stage timings and recovery counts. Repeat the recipe under comparable host load before drawing a performance conclusion.
 
 The suite records `service_isolation` and a `service_instance_id` for each case. The case owns both containers and its Docker network through cleanup. Older reports used one service pair across the matrix and retain that run order as a potential source of timing differences. To profile SQL in a separate run, set `MARIE_SCHEDULER_SCALE_PROFILE_SQL=1`. PostgreSQL then preloads `pg_stat_statements` with nested statement tracking. The suite records whether profiling was enabled. Each profiled case reports the 25 SQL statements with the highest cumulative execution time, identified by query ID, command, and relation or function names. Nested statement times can overlap their callers.
 

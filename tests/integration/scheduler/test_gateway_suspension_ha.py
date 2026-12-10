@@ -17,6 +17,7 @@ import os
 import socket
 import statistics
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from pathlib import Path
 from uuid import uuid4
@@ -59,9 +60,9 @@ async def start_gateway(settings, client):
     process.start()
 
     async def healthy():
-        assert process.is_alive(), (
-            f"Gateway {settings['name']} exited {process.exitcode}; see {settings['log']}"
-        )
+        assert (
+            process.is_alive()
+        ), f"Gateway {settings['name']} exited {process.exitcode}; see {settings['log']}"
         try:
             reply = await client.get(
                 f"http://127.0.0.1:{settings['port']}/_qualification/health"
@@ -150,6 +151,70 @@ def seed_credentials(config):
     return scopes, tokens
 
 
+async def run_rolling_traffic(
+    seeded: list[str],
+    already_completed: int,
+    count: int,
+    limit: int,
+    *,
+    poll: Callable[[list[str]], Awaitable[list[tuple[str, str, dict | None]]]],
+    submit: Callable[[int], Awaitable[str]],
+    resume: Callable[[list[dict], int], Awaitable[None]],
+    checkpoint: Callable[[str], Awaitable[None]],
+) -> dict[str, int]:
+    active = dict.fromkeys(seeded, time.monotonic())
+    woke: set[str] = set()
+    next_index = already_completed + len(seeded)
+    wake_offset = already_completed
+    completed_count = already_completed
+    progress_at = already_completed + limit
+    peak = len(active)
+    overlapping_refills = 0
+    while active or next_index < count:
+        waits = []
+        finished = []
+        timeout = 180 - (time.monotonic() - min(active.values())) if active else 180
+        async with asyncio.timeout(timeout):
+            observations = await poll(list(active)) if active else []
+            for dag, state, wait in observations:
+                assert state not in ('failed', 'cancelled', 'expired'), (dag, state)
+                if state == 'completed':
+                    assert dag in woke, dag
+                    finished.append(dag)
+                elif wait is not None and dag not in woke:
+                    waits.append(wait)
+            assert len({w['dag_id'] for w in waits}) == len(waits)
+            for dag in finished:
+                del active[dag]
+                woke.remove(dag)
+            completed_count += len(finished)
+            end = min(count, next_index + limit - len(active))
+            if finished and active and end > next_index:
+                overlapping_refills += end - next_index
+            async with asyncio.TaskGroup() as group:
+                if waits:
+                    group.create_task(resume(waits, wake_offset))
+                pending = [group.create_task(submit(i)) for i in range(next_index, end)]
+            for task in pending:
+                dag = task.result()
+                assert dag not in active, dag
+                active[dag] = time.monotonic()
+            woke.update(w['dag_id'] for w in waits)
+            wake_offset += len(waits)
+            next_index = end
+            peak = max(peak, len(active))
+            if completed_count >= progress_at or completed_count == count:
+                await checkpoint(f'completed_{completed_count}_workflows')
+                progress_at = completed_count + limit
+            if not waits and not finished and not pending:
+                await asyncio.sleep(0.05)
+    assert completed_count == count and not woke
+    return {
+        'peak_in_flight': peak,
+        'submissions_refilling_live_workflows': overlapping_refills,
+    }
+
+
 @pytest.mark.timeout(
     480 + 6 * max(0, int(os.getenv('MARIE_SUSPENSION_HA_DAGS', '10')) - 10)
 )
@@ -165,10 +230,23 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
     count = int(os.environ.get('MARIE_SUSPENSION_HA_DAGS', '10'))
     gateway_count = int(os.environ.get('MARIE_SUSPENSION_HA_GATEWAYS', '2'))
     capacity = int(os.environ.get('MARIE_SUSPENSION_HA_CAPACITY', '4'))
+    workload_type = os.environ.get('MARIE_SUSPENSION_HA_WORKLOAD', 'failover')
+    assert workload_type in ('failover', 'capacity')
+    healthy = workload_type == 'capacity'
+    traffic = os.environ.get(
+        'MARIE_SUSPENSION_HA_TRAFFIC', 'rolling' if healthy else 'windowed'
+    )
+    assert traffic in ('windowed', 'rolling') and (not healthy or traffic == 'rolling')
     assert gateway_count >= 2 and capacity >= 1
-    assert count >= max(10, gateway_count + 1, capacity + 2)
-    window = max(4 * capacity, gateway_count)
-    initial_count = max(gateway_count, capacity + 1, min(count // 2, window))
+    if healthy:
+        assert count >= gateway_count
+        window = int(os.environ.get('MARIE_SUSPENSION_HA_IN_FLIGHT', 4 * capacity))
+        assert window >= 1
+        initial_count = 0
+    else:
+        assert count >= max(10, gateway_count + 1, capacity + 2)
+        window = max(4 * capacity, gateway_count)
+        initial_count = max(gateway_count, capacity + 1, min(count // 2, window))
     namespace = 'ha-qualification-' + uuid4().hex
     run_id = os.environ.get('MARIE_SUSPENSION_HA_RUN_ID', namespace)
     etcd = EtcdClient(
@@ -222,7 +300,9 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                 from scheduler_scale_submit import stress_submitter
 
                 stress_submit = await stack.enter_async_context(stress_submitter())
-            check_scope_override = gateway_count == 2 and stress_submit is None
+            check_scope_override = (
+                not healthy and gateway_count == 2 and stress_submit is None
+            )
 
             async def sample_tickets():
                 while not sampling_stop.is_set():
@@ -375,22 +455,49 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
 
             async def capture_waits(dags: list[str]) -> list[dict]:
                 waits = await until(lambda: waits_for(dags), timeout=180)
+                await snapshot_sessions(dags)
+                return waits
+
+            async def snapshot_sessions(dags: list[str]) -> None:
                 sessions = await pool.fetch(
                     'SELECT id::text,session_id::text FROM marie_scheduler.job WHERE dag_id=ANY(%s::uuid[])',
                     dags,
                 )
                 assert len(sessions) == 3 * len(dags)
                 identity_snapshot.update(sessions)
-                return waits
+
+            def paired_wakes(waits: list[dict], offset: int):
+                return (
+                    wake(wait, (offset + index + duplicate) % gateway_count)
+                    for index, wait in enumerate(waits)
+                    for duplicate in (0, 1)
+                )
 
             async def wake_pairs(waits: list[dict], offset: int) -> None:
-                await asyncio.gather(
-                    *(
-                        wake(wait, (offset + index + duplicate) % gateway_count)
-                        for index, wait in enumerate(waits)
-                        for duplicate in (0, 1)
-                    )
+                await asyncio.gather(*paired_wakes(waits, offset))
+
+            async def rolling_poll(
+                dags: list[str],
+            ) -> list[tuple[str, str, dict | None]]:
+                await no_errors()
+                if healthy:
+                    assert all(process.is_alive() for process in processes)
+                return await pool.fetch(
+                    """SELECT d.id::text, d.state::text,
+                           CASE WHEN s.id IS NOT NULL THEN jsonb_build_object(
+                               'id',s.id,'dag_id',d.id,'job_id',s.job_id,'organization_id',s.organization_id) END
+                       FROM marie_scheduler.dag d
+                       LEFT JOIN marie_scheduler.job j ON j.dag_id=d.id AND j.current_suspension_id IS NOT NULL
+                       LEFT JOIN marie_scheduler.job_suspension s ON s.id=j.current_suspension_id
+                       WHERE d.id=ANY(%s::uuid[])""",
+                    dags,
                 )
+
+            async def rolling_resume(waits: list[dict], offset: int) -> None:
+                await snapshot_sessions([w['dag_id'] for w in waits])
+                async with asyncio.TaskGroup() as group:
+                    for request in paired_wakes(waits, offset):
+                        group.create_task(request)
 
             async def completed(dags: list[str]) -> bool:
                 await no_errors()
@@ -400,18 +507,7 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                     dags,
                 )
 
-            try:
-                for setting in settings:
-                    # Pick the port immediately before binding so prior gateways already own theirs.
-                    setting['port'] = free_port()
-                    process, identity = await start_gateway(setting, client)
-                    processes.append(process)
-                    topology.append({**identity, 'port': setting['port']})
-                assert len({p.pid for p in processes}) == gateway_count
-                assert len({item['owner'] for item in topology}) == gateway_count
-                assert all(p.is_alive() for p in processes)
-                await checkpoint('initial_gateways_healthy')
-                workload_started = time.monotonic()
+            async def exercise_failover():
                 initial = await asyncio.gather(
                     *(submit(i, i % gateway_count) for i in range(initial_count))
                 )
@@ -532,37 +628,85 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                 await wake_pairs(initial_waits[1:], 1)
                 await until(lambda: completed(initial), timeout=180)
 
-                steady_started = time.monotonic()
+                return (
+                    probe,
+                    killed_attempts,
+                    killed_wall_time,
+                    rejected_cross_org_wakes,
+                )
+
+            try:
+                for setting in settings:
+                    # Pick the port immediately before binding so prior gateways already own theirs.
+                    setting['port'] = free_port()
+                    process, identity = await start_gateway(setting, client)
+                    processes.append(process)
+                    topology.append({**identity, 'port': setting['port']})
+                assert len({p.pid for p in processes}) == gateway_count
+                assert len({item['owner'] for item in topology}) == gateway_count
+                assert all(p.is_alive() for p in processes)
+                await checkpoint('initial_gateways_healthy')
+                if healthy:
+                    await pool.execute('UPDATE public.ha_control SET released=true')
+                workload_started = time.monotonic()
+                if healthy:
+                    seeded = []
+                    killed_attempts = []
+                    killed_wall_time = None
+                    rejected_cross_org_wakes = 0
+                else:
+                    (
+                        probe,
+                        killed_attempts,
+                        killed_wall_time,
+                        rejected_cross_org_wakes,
+                    ) = await exercise_failover()
+                    seeded = [probe]
+
+                steady_started = workload_started if healthy else time.monotonic()
                 windows = []
-                for start in range(initial_count, count, window):
-                    batch_started = time.monotonic()
-                    end = min(start + window, count)
-                    batch = [probe] if start == initial_count else []
-                    batch.extend(
-                        await asyncio.gather(
-                            *(
-                                submit(i, i % gateway_count)
-                                for i in range(start + len(batch), end)
+                rolling = None
+                if traffic == 'rolling':
+                    rolling = await run_rolling_traffic(
+                        seeded,
+                        initial_count,
+                        count,
+                        window,
+                        poll=rolling_poll,
+                        submit=lambda i: submit(i, i % gateway_count),
+                        resume=rolling_resume,
+                        checkpoint=checkpoint,
+                    )
+                else:
+                    for start in range(initial_count, count, window):
+                        batch_started = time.monotonic()
+                        end = min(start + window, count)
+                        batch = list(seeded) if start == initial_count else []
+                        batch.extend(
+                            await asyncio.gather(
+                                *(
+                                    submit(i, i % gateway_count)
+                                    for i in range(start + len(batch), end)
+                                )
                             )
                         )
-                    )
-                    submitted_at = time.monotonic()
-                    waits = await capture_waits(batch)
-                    suspended_at = time.monotonic()
-                    await wake_pairs(waits, start)
-                    wakes_sent_at = time.monotonic()
-                    await until(lambda: completed(batch), timeout=180)
-                    windows.append(
-                        {
-                            'workflows': len(batch),
-                            'submit_seconds': submitted_at - batch_started,
-                            'await_suspension_seconds': suspended_at - submitted_at,
-                            'wake_http_seconds': wakes_sent_at - suspended_at,
-                            'await_completion_seconds': time.monotonic()
-                            - wakes_sent_at,
-                        }
-                    )
-                    await checkpoint(f'completed_{end}_workflows')
+                        submitted_at = time.monotonic()
+                        waits = await capture_waits(batch)
+                        suspended_at = time.monotonic()
+                        await wake_pairs(waits, start)
+                        wakes_sent_at = time.monotonic()
+                        await until(lambda: completed(batch), timeout=180)
+                        windows.append(
+                            {
+                                'workflows': len(batch),
+                                'submit_seconds': submitted_at - batch_started,
+                                'await_suspension_seconds': suspended_at - submitted_at,
+                                'wake_http_seconds': wakes_sent_at - suspended_at,
+                                'await_completion_seconds': time.monotonic()
+                                - wakes_sent_at,
+                            }
+                        )
+                        await checkpoint(f'completed_{end}_workflows')
                 steady_seconds = time.monotonic() - steady_started
 
                 assert await pool.fetchval(
@@ -602,7 +746,13 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                 workload_seconds = time.monotonic() - workload_started
                 sampling_stop.set()
                 await sampling_task
-                assert ticket_samples and max(n for _, n in ticket_samples) == capacity
+                assert ticket_samples
+                if healthy:
+                    assert len(processes) == gateway_count and all(
+                        p.is_alive() for p in processes
+                    )
+                else:
+                    assert max(n for _, n in ticket_samples) == capacity
                 assert all(0 <= n <= capacity for _, n in ticket_samples)
                 await checkpoint('final_drain')
                 rows = await pool.fetch(
@@ -645,6 +795,8 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                 recovered = await pool.fetch(
                     "SELECT job_id::text,run_attempt_id::text FROM marie_scheduler.job_attempt WHERE recovery_at IS NOT NULL"
                 )
+                if healthy:
+                    assert not recovered, recovered
                 recovery_timings = [
                     {
                         'job_id': job,
@@ -701,6 +853,15 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                 )
                 report = {
                     'run_id': run_id,
+                    'traffic': traffic,
+                    'workload_type': workload_type,
+                    'job_shape': 'suspension',
+                    'offered_in_flight': window,
+                    'workload_start_offset_seconds': workload_started - started,
+                    'steady_start_offset_seconds': steady_started - started,
+                    'steady_seconds': steady_seconds,
+                    'steady_workflows_per_second': (count - initial_count)
+                    / steady_seconds,
                     'gateways': gateway_count,
                     'dags': count,
                     'jobs': len(rows),
@@ -713,9 +874,6 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                     'dags_per_second': count / (time.monotonic() - started),
                     'nodes_per_second': len(rows) / workload_seconds,
                     'window_dags': window,
-                    'post_failover_windows': windows,
-                    'post_failover_workflows_per_second': (count - initial_count)
-                    / steady_seconds,
                     'submission_latency_seconds': {
                         'median': statistics.median(latencies),
                         'p50': statistics.median(latencies),
@@ -754,7 +912,9 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                     'effects': count,
                     'durable_event_deliveries': count,
                     'shared_rules': 2,
-                    'max_sampled_tickets': high_water,
+                    'max_sampled_tickets': (
+                        max(n for _, n in ticket_samples) if healthy else high_water
+                    ),
                     'capacity_limit': capacity,
                     'max_active_dags_per_gateway': 8,
                     'capacity_samples': len(ticket_samples),
@@ -776,7 +936,7 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                         '''SELECT DISTINCT ON(gateway,pid) gateway,pid,reservation_requests,reservation_denials,reservation_statuses
                         FROM public.ha_capacity ORDER BY gateway,pid,at DESC'''
                     ),
-                    'stale_attempt_ticket_releases_rejected': 1,
+                    'stale_attempt_ticket_releases_rejected': 0 if healthy else 1,
                     'cross_organization_http_wakes_rejected': rejected_cross_org_wakes,
                     'final_tickets': 0,
                     'final_available_capacity': capacity,
@@ -788,6 +948,18 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                     'boundaries': __doc__,
                     'wall_started': wall_started,
                 }
+                if healthy:
+                    report['peak_observed_eligible_jobs'] = await pool.fetchval(
+                        'SELECT max(eligible) FROM public.ha_capacity'
+                    )
+                else:
+                    report['post_failover_windows'] = windows
+                    report['post_failover_seconds'] = steady_seconds
+                    report['post_failover_workflows_per_second'] = report[
+                        'steady_workflows_per_second'
+                    ]
+                if rolling is not None:
+                    report['rolling_traffic'] = rolling
                 if profile_sql:
                     report['sql_profile'] = await sql_profile(conn)
                 destination = Path(
