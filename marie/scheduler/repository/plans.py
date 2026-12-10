@@ -481,7 +481,7 @@ def mark_as_active_dags(
     scope = dag_queue_predicate(schema, "dag", subscribed_queues)
     if confirm_started and len(ids) != 1:
         raise ValueError("Shared admission requires one DAG")
-    return _dag_activation_sql(
+    admission = _dag_admission_ctes(
         schema,
         f"id IN (SELECT UNNEST({ids_string}::uuid[]))",
         scope,
@@ -489,22 +489,39 @@ def mark_as_active_dags(
         return_event_scope,
         confirm_started,
     )
+    return f"{admission} SELECT * FROM admission"
 
 
 @lru_cache(maxsize=32)
 def mark_as_active_dag(
-    schema: str, *, restricted: bool, return_event_scope: bool, confirm_started: bool
+    schema: str,
+    *,
+    restricted: bool,
+    confirm_started: bool,
+    return_event_scope: bool = False,
+    publish_started: bool = False,
 ) -> str:
-    """Bind one DAG ID and, for a restricted consumer, its queue array."""
+    """Bind one DAG activation and optionally publish its started phase atomically."""
     scope = (
         _restricted_dag_queue_predicate(schema, "dag", "$2") if restricted else "TRUE"
     )
-    return _dag_activation_sql(
-        schema, "dag.id = $1::uuid", scope, False, return_event_scope, confirm_started
+    admission = _dag_admission_ctes(
+        schema,
+        "dag.id = $1::uuid",
+        scope,
+        False,
+        return_event_scope or publish_started,
+        confirm_started,
     )
+    if not publish_started:
+        return f"{admission} SELECT * FROM admission"
+    return f"""{admission}
+        SELECT has_event_owner, CASE WHEN has_event_owner
+            THEN {schema}.event_bus_publish_dag_phase($1::uuid, 'started') END
+        FROM admission"""
 
 
-def _dag_activation_sql(
+def _dag_admission_ctes(
     schema: str,
     eligible_ids: str,
     scope: str,
@@ -553,12 +570,13 @@ def _dag_activation_sql(
           AND dag.state IN ('{WorkState.CREATED.value}', '{WorkState.ACTIVE.value}')
           AND (eligible.state = '{WorkState.CREATED.value}' OR eligible.started_on IS NULL)
         RETURNING {columns}
+    ), admission AS (
+        SELECT * FROM activated
+        UNION ALL
+        SELECT {columns} FROM eligible dag
+        WHERE dag.state = '{WorkState.ACTIVE.value}' AND dag.started_on IS NOT NULL
+        {confirmed_result}
     )
-    SELECT * FROM activated
-    UNION ALL
-    SELECT {columns} FROM eligible dag
-    WHERE dag.state = '{WorkState.ACTIVE.value}' AND dag.started_on IS NOT NULL
-    {confirmed_result}
     """
 
 

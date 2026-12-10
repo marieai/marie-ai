@@ -274,12 +274,13 @@ async def test_repository_initializes_pool_in_autocommit_mode() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "idle,events,transactions", [(True, False, 0), (False, False, 2), (True, True, 2)]
+    "idle,events,transactions",
+    [(True, False, 0), (False, False, 2), (True, True, 0), (False, True, 2)],
 )
 async def test_activation_reuses_bound_sql_and_fences_lifecycle(
     idle: bool, events: bool, transactions: int
 ) -> None:
-    connection = FakeConnection(fetchval=[False, False])
+    connection = FakeConnection(fetchval=[True, True])
     connection.idle_autocommit = idle
     repository = build_repository(connection)
     repository.event_bus_enabled = events

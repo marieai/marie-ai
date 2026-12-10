@@ -2157,7 +2157,7 @@ class AsyncJobRepository:
         )
         publish_events = self.event_bus_enabled
         async with self._pool.acquire() as conn:
-            autocommit = not publish_events and conn.idle_autocommit
+            autocommit = conn.idle_autocommit
             transaction = nullcontext if autocommit else conn.transaction
             for confirm_started in (True, False):
                 async with transaction():
@@ -2165,7 +2165,7 @@ class AsyncJobRepository:
                         mark_as_active_dag(
                             DEFAULT_SCHEMA,
                             restricted=subscribed_queues is not None,
-                            return_event_scope=publish_events,
+                            publish_started=publish_events,
                             confirm_started=confirm_started,
                         ),
                         *args,
@@ -2176,8 +2176,6 @@ class AsyncJobRepository:
                         # Release any row lock left by a failed shared recheck
                         # before retrying under the exclusive admission guard.
                         raise psycopg.Rollback()
-                    if publish_events and admission:
-                        await self._publish_dag_event(conn, dag_id, 'started')
                     return admission is not None
         return False
 

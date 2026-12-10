@@ -242,19 +242,25 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
         )
     ]
     repo = scheduler.repository
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            repo,
-            '_publish_dag_event',
-            AsyncMock(side_effect=RuntimeError('unavailable')),
-        )
-        with pytest.raises(RuntimeError, match='unavailable'):
-            await repo.mark_dag_as_active(dag_id, subscribed_queues=None)
+    await pool.execute(
+        'UPDATE marie_scheduler.dag SET event_organization_id=%s WHERE id=%s',
+        uuid4(),
+        UUID(dag_id),
+    )
+    with pytest.raises(
+        psycopg.errors.InsufficientPrivilege, match='Organization unavailable'
+    ):
+        await repo.mark_dag_as_active(dag_id, subscribed_queues=None)
     assert (
         await pool.fetchval(
             'SELECT state FROM marie_scheduler.dag WHERE id=%s', UUID(dag_id)
         )
         == 'created'
+    )
+    await pool.execute(
+        'UPDATE marie_scheduler.dag SET event_organization_id=%s WHERE id=%s',
+        ORG,
+        UUID(dag_id),
     )
     for _ in range(2):
         assert await repo.mark_dag_as_active(dag_id, subscribed_queues=None)

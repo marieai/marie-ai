@@ -1,6 +1,5 @@
 import asyncio
 from collections.abc import AsyncIterator
-from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import psycopg
@@ -220,18 +219,17 @@ async def test_terminal_dag_resolution_is_atomic_with_lifecycle_event(
     ) == ("active", None)
 
 
-async def test_unowned_activations_skip_lifecycle_publication(
-    database, monkeypatch
-) -> None:
+async def test_unowned_activations_skip_lifecycle_publication(database) -> None:
     repo, conn, _ = database
     unowned, _ = await seed_dag(repo, conn, "extract")
     repo.event_bus_enabled = True
     scope = frozenset({"extract"})
-    publish = AsyncMock()
-    monkeypatch.setattr(repo, "_publish_dag_event", publish)
+    await conn.execute(
+        """CREATE OR REPLACE FUNCTION marie_scheduler.event_bus_publish_dag_phase(p_dag uuid, phase text)
+           RETURNS void LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'unexpected lifecycle publication'; END $$"""
+    )
     assert await repo.mark_dag_as_active(unowned, subscribed_queues=scope)
     assert await repo.mark_dag_as_active(unowned, subscribed_queues=scope)
-    publish.assert_not_awaited()
 
 
 async def test_new_admission_uses_activation_guard_without_extra_identity_query(
