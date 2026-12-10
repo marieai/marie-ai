@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 import platform
+import re
 import runpy
 import shutil
 import signal
@@ -162,6 +163,16 @@ def failure_details(log_file: Path) -> dict:
     details = {}
     with log_file.open(errors="replace") as log:
         for line in log:
+            rejection = re.search(
+                r"Fixture submission (\d+) failed \(([A-Z_a-z0-9]+)\)", line
+            )
+            if rejection and "first_submission_error" not in details:
+                details["first_submission_error"] = {
+                    "index": int(rejection[1]),
+                    "type": rejection[2],
+                }
+            if line.startswith("Capacity completions "):
+                details["last_completed"] = int(line.split()[2].split("/")[0])
             if line.startswith("HA phase "):
                 details["last_checkpoint"] = line.split(",", 1)[0].removeprefix(
                     "HA phase "

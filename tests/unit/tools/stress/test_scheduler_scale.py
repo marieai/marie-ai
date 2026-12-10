@@ -14,6 +14,19 @@ import pytest
 from tools.stress import scheduler_scale
 
 
+def test_failure_receipt_keeps_only_submission_index_type_and_progress(tmp_path):
+    log = tmp_path / "pytest.log"
+    log.write_text(
+        "Capacity completions 1000/50000\n"
+        "RuntimeError: Fixture submission 14832 failed (HTTP_503) private details\n"
+        "RuntimeError: Fixture submission 14835 failed (HTTP_403)\n"
+    )
+    assert scheduler_scale.failure_details(log) == {
+        "last_completed": 1000,
+        "first_submission_error": {"index": 14832, "type": "HTTP_503"},
+    }
+
+
 def test_pytest_skip_with_zero_exit_cannot_pass_a_scale_case(
     tmp_path: Path, monkeypatch
 ) -> None:
