@@ -34,22 +34,15 @@ the exact HTTP request count for every phase.
 
 ## Reproduce The Dispatch-Confirmation Race
 
-Run the focused reproducer before changing scheduler behavior:
+Run the dispatch handoff regressions with the project Python environment.
 
 ```bash
 ./stress-test.sh reproduce-dispatch-race
 ```
 
-The test uses the production `PostgreSQLJobScheduler.enqueue`, dispatch-failure,
-and `AttemptLifecycleService` paths. It holds only the external job-manager and
-repository boundaries so a supervisor confirms after the dispatch deadline and
-the job becomes terminal while the dispatch loop's batch barrier is still open.
-A passing test means it reproduced all of the current symptoms:
-
-- dispatch confirmation times out
-- `enqueue` returns `False`
-- failure metadata degrades to `dispatch_error: "False"`
-- fenced cleanup is rejected because the attempt is already terminal
+The tests exercise confirmation delays before and after the supervisor takes
+ownership of a send. They check when failure cleanup can release an attempt’s
+ticket and when the scheduler must await reconciliation.
 
 Run the original live load separately. Supply the API key through the process
 environment; do not store it in this script or a tracked config:

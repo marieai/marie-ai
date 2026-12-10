@@ -8,6 +8,7 @@ import marie.scheduler.memory_frontier as memory_frontier_module
 from marie.scheduler.global_execution_planner import GlobalPriorityExecutionPlanner
 from marie.scheduler.in_memory_scheduling_engine import InMemorySchedulingEngine
 from marie.scheduler.memory_frontier import MemoryFrontier
+from marie.scheduler.state import WorkState
 
 
 def wi_factory(
@@ -718,6 +719,135 @@ async def test_on_jobs_skipped_waits_for_all_selected_merger_parents(
 
     await frontier.on_job_completed("selected-b")
     assert "multi-merger" in [wi.id for wi in await frontier.peek_ready(10)]
+
+
+@pytest.mark.asyncio
+async def test_replayed_completion_waits_for_other_join_parent(
+    frontier: MemoryFrontier,
+) -> None:
+    a, b = wi_factory("a"), wi_factory("b")
+    join = wi_factory("join", deps=["a", "b"])
+    await add_ready_jobs(frontier, a, b, join)
+
+    await frontier.on_job_completed("a")
+    assert await frontier.on_job_completed("a") == []
+    assert await frontier.peek_ready(10) == [b]
+    assert await frontier.on_job_completed("b") == [join]
+    assert await frontier.select_ready(10) == [join]
+    assert await frontier.on_job_completed("b") == []
+    assert await frontier.peek_ready(10) == []
+
+
+@pytest.mark.asyncio
+async def test_replayed_branch_completion_keeps_join_blocked(
+    frontier: MemoryFrontier,
+) -> None:
+    branch = wi_factory("branch")
+    skipped = wi_factory("skipped", deps=["branch"])
+    selected = wi_factory("selected", deps=["branch"])
+    join = wi_factory("join", deps=["branch", "selected", "skipped"])
+    await add_ready_jobs(frontier, branch, skipped, selected, join)
+
+    # Event processing may already have updated the shared WorkInfo.
+    skipped.state = "skipped"
+    assert await frontier.on_job_completed_with_skips("branch", ["skipped"]) == [
+        selected
+    ]
+    assert frontier.unmet_count["join"] == 1
+    assert await frontier.on_job_skipped("skipped") == []
+    assert await frontier.on_job_completed_with_skips("branch", ["skipped"]) == []
+    assert await frontier.on_job_completed("branch") == []
+    assert await frontier.peek_ready(10) == [selected]
+    assert await frontier.on_job_completed("selected") == [join]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", ["completed", "skipped"])
+async def test_partial_hydration_tracks_absent_parent_once(
+    frontier: MemoryFrontier, terminal: str
+) -> None:
+    other = wi_factory("other")
+    join = wi_factory("join", deps=["absent", "other"])
+    await add_ready_jobs(frontier, other, join)
+    observe = getattr(frontier, f"on_job_{terminal}")
+    assert await observe("absent") == []
+    assert frontier.unmet_count["join"] == 1
+
+    late_child = wi_factory("late-child", deps=["absent"])
+    await add_ready_jobs(frontier, late_child, join)
+    assert await observe("absent") == []
+    assert [wi.id for wi in await frontier.peek_ready(10)] == ["other", "late-child"]
+    assert await frontier.on_job_completed("other") == [join]
+
+    await frontier.finalize_dag(join.dag_id)
+    await add_ready_jobs(frontier, wi_factory("new-child", deps=["absent"]))
+    assert await frontier.peek_ready(10) == []
+
+
+@pytest.mark.asyncio
+async def test_stale_hydration_cannot_requeue_a_completed_parent(
+    frontier: MemoryFrontier,
+) -> None:
+    child = wi_factory("child", deps=["parent"])
+    await add_ready_jobs(frontier, child)
+    assert await frontier.on_job_completed("parent") == [child]
+    await add_ready_jobs(frontier, wi_factory("parent", deps=["root"]))
+    assert await frontier.on_job_completed("root") == []
+    assert await frontier.peek_ready(10) == [child]
+
+
+@pytest.mark.asyncio
+async def test_partial_rehydration_omits_satisfied_edges(
+    frontier: MemoryFrontier,
+) -> None:
+    other = wi_factory("other")
+    join = wi_factory("join", deps=["done", "other"])
+    await add_ready_jobs(frontier, wi_factory("done"), other, join)
+    await add_ready_jobs(frontier, wi_factory("join", deps=["other"]))
+
+    assert [wi.id for wi in await frontier.peek_ready(10)] == ["other"]
+    assert await frontier.on_job_completed("done") == []
+    assert [wi.id for wi in await frontier.peek_ready(10)] == ["other"]
+    assert [wi.id for wi in await frontier.on_job_completed("other")] == ["join"]
+
+
+@pytest.mark.asyncio
+async def test_hydrated_terminal_parent_unblocks_existing_child(
+    frontier: MemoryFrontier,
+) -> None:
+    join = wi_factory("join", deps=["done"])
+    await add_ready_jobs(frontier, join)
+    await add_ready_jobs(frontier, wi_factory("done", state="completed"))
+
+    assert await frontier.select_ready(10) == [join]
+    await add_ready_jobs(frontier, wi_factory("done"), join)
+    assert await frontier.peek_ready(10) == []
+
+
+@pytest.mark.asyncio
+async def test_rehydration_refreshes_schedulable_jobs_without_rewinding_attempts(
+    frontier: MemoryFrontier,
+) -> None:
+    first, second = wi_factory("first", priority=2), wi_factory("second")
+    await add_ready_jobs(frontier, first, second)
+    deferred = wi_factory("first", executor="retry://queue")
+    deferred.start_after = datetime.now(timezone.utc) + timedelta(hours=1)
+    promoted = wi_factory("second", priority=3)
+    await add_ready_jobs(frontier, deferred, promoted)
+    assert await frontier.peek_ready(10) == [promoted]
+    assert frontier.jobs_by_id["first"] is deferred
+
+    due = wi_factory("first", priority=4)
+    await add_ready_jobs(frontier, due)
+    assert await frontier.select_ready(1) == [due]
+    await add_ready_jobs(frontier, wi_factory("first"))
+    assert frontier.jobs_by_id["first"] is due
+    assert await frontier.peek_ready(10) == [promoted]
+
+    await frontier.update_job_state("second", WorkState.ACTIVE)
+    await add_ready_jobs(frontier, wi_factory("second"))
+    assert frontier.jobs_by_id["second"] is promoted
+    assert await frontier.peek_ready(10) == []
 
 
 @pytest.mark.asyncio

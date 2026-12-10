@@ -58,6 +58,15 @@ class JobSubmissionModel(BaseModel):
 
 
 @dataclass(frozen=True)
+class OwnedRunLease:
+    id: str
+    dag_id: str | None
+    run_owner: str
+    run_attempt_id: str
+    entrypoint: str | None
+
+
+@dataclass(frozen=True)
 class RecoveredRunLease:
     id: str
     name: str

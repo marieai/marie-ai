@@ -7,7 +7,9 @@ from typing import Any, Dict, Optional, Protocol, Union
 from uuid import UUID
 
 from marie.constants import JOB_INFO_KEY_PREFIX, KV_NAMESPACE_JOB
+from marie.job.dispatch_confirmation import WorkerAttemptAlreadyRunning
 from marie.storage.kv.storage_client import StorageArea
+from marie.utils.scheduler_trace import scheduler_trace
 
 JOB_ID_METADATA_KEY = "job_submission_id"
 JOB_NAME_METADATA_KEY = "job_name"
@@ -21,6 +23,7 @@ RUNTIME_PARAMETER_KEYS = frozenset(
         "partition_key",
         "run_owner",
         "run_attempt_id",
+        "run_lease_seconds",
         "submission_trace_context",
         "__results__",
     }
@@ -271,6 +274,7 @@ class JobInfoStorageClient:
 
     def __init__(self, storage: StorageArea):
         self.storage = storage
+        self.unconfirmed_attempts: set[str] = set()
 
     async def close(self) -> None:
         await self.storage.close()
@@ -372,6 +376,7 @@ class JobInfoStorageClient:
         force: bool = False,
         *,
         expected_attempt: tuple[str, str] | None = None,
+        worker_lease_seconds: int | None = None,
     ) -> JobInfo | None:
         """Update job status. Fenced updates return None for stale or terminal attempts."""
         fields = dict(jobinfo_replace_kwargs or {}, status=status, message=message)
@@ -383,6 +388,14 @@ class JobInfoStorageClient:
                 )
             marker = validate_job_suspension(runtime_env.get("job_suspension"))
             fields["runtime_env"] = {**runtime_env, "job_suspension": marker}
+        if worker_lease_seconds is not None and (
+            status != JobStatus.RUNNING
+            or expected_attempt is None
+            or worker_lease_seconds <= 0
+        ):
+            raise ValueError(
+                "Worker admission requires an identified RUNNING update and positive lease"
+            )
         if expected_attempt is not None:
             if len(expected_attempt) != 2 or get_job_attempt(*expected_attempt) is None:
                 raise ValueError("Incomplete durable run identity")
@@ -399,6 +412,13 @@ class JobInfoStorageClient:
                 or old_info.status.is_attempt_terminal()
             ):
                 return None
+            if (
+                worker_lease_seconds is not None
+                and old_info.status == JobStatus.RUNNING
+            ):
+                raise WorkerAttemptAlreadyRunning(
+                    f"Run attempt {expected_attempt[1]} already started"
+                )
             if old_info is None:
                 new_info = JobInfo(entrypoint="Entrypoint not found.", **fields)
             else:
@@ -422,6 +442,11 @@ class JobInfoStorageClient:
                 json.dumps(new_info.to_json()).encode(),
                 True,
                 namespace=KV_NAMESPACE_JOB,
+                **(
+                    {"active_run": (*expected_attempt, worker_lease_seconds)}
+                    if worker_lease_seconds is not None
+                    else {}
+                ),
                 expected_value=(
                     snapshot
                     if isinstance(snapshot, bytes)
@@ -429,6 +454,49 @@ class JobInfoStorageClient:
                 ),
             ):
                 return new_info
+
+    async def mark_dispatch_unknown(
+        self, job_id: str, expected_attempt: tuple[str, str]
+    ) -> JobStatus | None:
+        """Stop pending renewal unless this attempt has already reached a worker."""
+        self.unconfirmed_attempts.add(expected_attempt[1])
+        try:
+            snapshot, info = await self._read_info(job_id)
+            if (
+                info is None
+                or (info.run_owner, info.run_attempt_id) != expected_attempt
+            ):
+                self.unconfirmed_attempts.discard(expected_attempt[1])
+                return None
+            if info.status == JobStatus.PENDING and not (info.runtime_env or {}).get(
+                "dispatch_unknown"
+            ):
+                marked = replace(
+                    info,
+                    runtime_env={**(info.runtime_env or {}), "dispatch_unknown": True},
+                )
+                applied = await self.storage.internal_kv_put(
+                    self.JOB_DATA_KEY.format(job_id=job_id).encode(),
+                    json.dumps(marked.to_json()).encode(),
+                    True,
+                    namespace=KV_NAMESPACE_JOB,
+                    expected_value=snapshot
+                    if isinstance(snapshot, bytes)
+                    else json.dumps(snapshot).encode(),
+                )
+                if not applied:
+                    return JobStatus.PENDING
+            self.unconfirmed_attempts.discard(expected_attempt[1])
+            return info.status
+        except Exception as error:
+            # The local owner retries persistence during renewal and prunes recovered attempts.
+            scheduler_trace(
+                "dispatch_unknown_write_deferred",
+                job_id=job_id,
+                run_attempt_id=expected_attempt[1],
+                error_type=type(error).__name__,
+            )
+            return JobStatus.PENDING
 
     async def get_status(self, job_id: str) -> Optional[JobStatus]:
         job_info = await self.get_info(job_id)

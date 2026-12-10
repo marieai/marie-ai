@@ -17,6 +17,7 @@ from marie.job.common import (
     validate_job_suspension,
 )
 from marie.job.desired_state_executor import DesiredStateExecutor
+from marie.job.dispatch_confirmation import DispatchConfirmation
 from marie.job.event_publisher import EventPublisher
 from marie.job.job_distributor import JobDistributor
 from marie.job.job_log_storage_client import JobLogStorageClient
@@ -456,6 +457,14 @@ class JobManager:
                     assert job_info is not None
 
                     if time.time() - job_info.start_time / 1000 > timeout:
+                        if expected_attempt is not None and isinstance(
+                            getattr(job_supervisor, 'confirmation_event', None),
+                            DispatchConfirmation,
+                        ):
+                            await self._job_info_client.mark_dispatch_unknown(
+                                job_id, expected_attempt
+                            )
+                            return
                         err_msg = (
                             "Job supervisor actor failed to start within "
                             f"{timeout} seconds. This timeout can be "
@@ -549,6 +558,14 @@ class JobManager:
                         )
             except Exception as e:
                 is_alive = False
+                if expected_attempt and isinstance(
+                    getattr(job_supervisor, "confirmation_event", None),
+                    DispatchConfirmation,
+                ):
+                    await self._job_info_client.mark_dispatch_unknown(
+                        job_id, expected_attempt
+                    )
+                    return
                 job_status = await self._job_info_client.get_status(job_id)
                 job_error_message = None
                 if job_status == JobStatus.FAILED:
@@ -712,12 +729,22 @@ class JobManager:
                     initial_job_info=job_info,
                 )
             )
+            if isinstance(confirmation_event, DispatchConfirmation):
+                confirmation_event.handed_off = True
             task.set_name(f"supervisor:{submission_id}")
             self._active_tasks.add(task)
 
             def _done(t: asyncio.Task) -> None:
                 self._active_tasks.discard(t)
+                if t.cancelled():
+                    return
                 exc = t.exception()
+                if (
+                    exc
+                    and isinstance(confirmation_event, DispatchConfirmation)
+                    and not confirmation_event.send_detached
+                ):
+                    confirmation_event.reject(str(exc))
                 if exc:
                     self.logger.exception(
                         "Supervisor task crashed for %s", submission_id, exc_info=exc
@@ -736,6 +763,16 @@ class JobManager:
                 )
             )
         except Exception as e:
+            if isinstance(confirmation_event, DispatchConfirmation):
+                if confirmation_event.handed_off:
+                    # Monitor setup failed after the supervisor escaped this caller.
+                    self.logger.exception(
+                        "Failed to start monitor for %s", submission_id
+                    )
+                    return submission_id
+                confirmation_event.reject(str(e))
+                if get_job_attempt(run_owner, run_attempt_id):
+                    return submission_id
             tb_str = get_exception_traceback()
 
             self.logger.warning(

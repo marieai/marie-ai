@@ -7,7 +7,7 @@ import os
 import random
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -24,7 +24,7 @@ from marie.messaging.publisher import JobPhase
 from marie.query_planner.base import QueryPlan
 from marie.scheduler.fixtures import create_sql_from_file
 from marie.scheduler.llm_routing import PlannedLlmRoute
-from marie.scheduler.models import RecoveredRunLease, WorkInfo
+from marie.scheduler.models import OwnedRunLease, RecoveredRunLease, WorkInfo
 from marie.scheduler.repository.plans import (
     cancel_jobs,
     cancel_pending_jobs_for_dag,
@@ -58,7 +58,9 @@ from marie.storage.submission.types import SubmissionDocument
 from marie.utils.scheduler_trace import scheduler_trace
 
 DEFAULT_SCHEMA = "marie_scheduler"
-SCHEDULER_SCHEMA_VERSION = 123
+# A 123 gateway checks its exact marker before deciding to reinstall its lease SQL.
+_SCHEMA_VERSION_MARKERS = (123, 124)
+SCHEDULER_SCHEMA_VERSION = _SCHEMA_VERSION_MARKERS[-1]
 
 _WORK_INFO_COLUMNS = (
     "id, name, priority, state, retry_limit, start_after, "
@@ -279,6 +281,57 @@ class AsyncJobRepository:
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(query, job_id)
         return self._record_to_work_info(row) if row else None
+
+    async def get_jobs_by_ids(self, ids: list[str]) -> dict[str, WorkInfo]:
+        if not ids:
+            return {}
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"SELECT {_WORK_INFO_COLUMNS} FROM {DEFAULT_SCHEMA}.job WHERE id = ANY(%s::uuid[])",
+                ids,
+            )
+        return {str(row[0]): self._record_to_work_info(row) for row in rows}
+
+    async def run_lease_renewal_pages(
+        self, owner: str, ttl_seconds: int, *, page_size: int = 16
+    ) -> AsyncIterator[list[OwnedRunLease]]:
+        """Read owned attempts in expiry order without holding a connection during renewal."""
+        if page_size < 1:
+            raise ValueError("page_size must be positive")
+        horizon = None
+        cursor = None
+        expiry = "COALESCE(run_lease_expires_at, 'epoch'::timestamptz)"
+        while True:
+            after = f"AND ({expiry}, id) > (%s, %s::uuid)" if cursor else ""
+            query = f"""
+                WITH scan AS (
+                    SELECT COALESCE(%s::timestamptz, statement_timestamp() + %s::interval) AS horizon
+                )
+                SELECT id::text, dag_id::text, run_owner, run_attempt_id::text,
+                       data #>> '{{metadata,on}}', {expiry}, scan.horizon
+                FROM {DEFAULT_SCHEMA}.job CROSS JOIN scan
+                WHERE state = 'active' AND run_owner = %s AND run_attempt_id IS NOT NULL
+                  AND {expiry} <= scan.horizon {after}
+                ORDER BY {expiry}, {DEFAULT_SCHEMA}.job.id
+                LIMIT %s
+            """
+            async with self._pool.acquire() as conn:
+                rows = await conn.fetch(
+                    query,
+                    horizon,
+                    timedelta(seconds=ttl_seconds),
+                    owner,
+                    *(cursor or ()),
+                    page_size,
+                )
+            if not rows:
+                return
+            # A successful extension moves past this pass's fixed horizon.
+            horizon = rows[0][6]
+            cursor = (rows[-1][5], rows[-1][0])
+            yield [OwnedRunLease(*row[:5]) for row in rows]
+            if len(rows) < page_size:
+                return
 
     async def get_dependency_outputs(
         self, dag_id: str, queue: str, dependencies: list[str]
@@ -4000,7 +4053,10 @@ class AsyncJobRepository:
         migrations.append(
             (
                 "schema version",
-                insert_version(schema, SCHEDULER_SCHEMA_VERSION),
+                ";\n".join(
+                    insert_version(schema, str(version))
+                    for version in _SCHEMA_VERSION_MARKERS
+                ),
             )
         )
         self.logger.info(

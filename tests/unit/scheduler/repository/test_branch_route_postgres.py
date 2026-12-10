@@ -42,7 +42,8 @@ async def database() -> AsyncIterator[
                     id uuid PRIMARY KEY, name text, state text,
                     completed_on timestamptz, output jsonb, branch_metadata jsonb,
                     lease_owner text, lease_expires_at timestamptz,
-                    lease_epoch int DEFAULT 0, run_owner text, run_attempt_id uuid,
+                    lease_epoch int DEFAULT 0, start_after timestamptz NOT NULL DEFAULT now(),
+                    run_owner text, run_attempt_id uuid,
                     run_lease_expires_at timestamptz
                 );
             ''')

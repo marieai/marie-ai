@@ -107,7 +107,7 @@ class DAGManagementService:
         metadata = wi.data.get("metadata", {}) if isinstance(wi.data, dict) else {}
         return metadata.get("on", "") if isinstance(metadata, dict) else ""
 
-    def _admission_gate(self, nodes: List[WorkInfo]) -> tuple[bool, set[str]]:
+    async def _admission_gate(self, nodes: List[WorkInfo]) -> tuple[bool, set[str]]:
         jobs = {wi.id: wi for wi in nodes}
         dependents: dict[str, list[str]] = defaultdict(list)
         blocked_executors: set[str] = set()
@@ -124,7 +124,7 @@ class DAGManagementService:
         if not ready:
             return False, set()
 
-        slots = self._slot_snapshot_provider() or {}
+        slots = await asyncio.to_thread(self._slot_snapshot_provider) or {}
         traversed_control: set[str] = set()
         seen: set[str] = set()
 
@@ -436,7 +436,7 @@ class DAGManagementService:
                 return False, "active_limit"
 
             if nodes is not None:
-                admissible, blocked_executors = self._admission_gate(nodes)
+                admissible, blocked_executors = await self._admission_gate(nodes)
                 if not admissible:
                     blocked_summary = ", ".join(sorted(blocked_executors)) or "none"
                     self.logger.debug(

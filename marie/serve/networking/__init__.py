@@ -22,6 +22,7 @@ from marie.engine.circuit_breaker import CircuitBreakerConfig
 from marie.constants import __default_endpoint__
 from marie.enums import PollingType
 from marie.excepts import EstablishGrpcConnectionError, InternalNetworkError
+from marie.job.dispatch_confirmation import DispatchCallbacks, DispatchRejected
 from marie.logging_core.logger import MarieLogger
 from marie.proto import jina_pb2
 from marie.serve.networking.balancer.load_balancer import ConnectionLease, LoadBalancer
@@ -245,6 +246,8 @@ class GrpcConnectionPool:
             self._logger.warning(
                 f"no available connections for deployment {deployment} and shard {shard_id}"
             )
+            if isinstance(send_callback, DispatchCallbacks):
+                raise DispatchRejected(f"no_available_replicas: {deployment}")
             return None
 
     def send_single_document_request(
@@ -628,7 +631,10 @@ class GrpcConnectionPool:
         async def task_wrapper():
             tried_addresses = set()
             last_error = None
-            if retries is None or retries < 0:
+            if isinstance(send_callback, DispatchCallbacks):
+                # A lost response cannot prove the worker did not start this attempt.
+                total_num_tries = 1
+            elif retries is None or retries < 0:
                 total_num_tries = (
                     max(DEFAULT_MINIMUM_RETRIES, len(connections.get_all_connections()))
                     + 1
@@ -638,9 +644,17 @@ class GrpcConnectionPool:
             for i in range(total_num_tries):
                 lease = None
                 try:
-                    lease = await self._acquire_request_connection(
-                        connections, tried_addresses, requests[0].request_id, last_error
-                    )
+                    try:
+                        lease = await self._acquire_request_connection(
+                            connections,
+                            tried_addresses,
+                            requests[0].request_id,
+                            last_error,
+                        )
+                    except Exception as error:
+                        if isinstance(send_callback, DispatchCallbacks):
+                            return DispatchRejected(f"connection_unavailable: {error}")
+                        raise
                     current_connection = lease.connection
                     ctx = {
                         "request_id": requests[0].request_id,
@@ -648,9 +662,19 @@ class GrpcConnectionPool:
                         "deployment": current_connection.deployment_name,
                     }
                     # 1) BEFORE the RPC (awaited)
-                    await self._safe_send_callback(
-                        pre_send_cb, requests, ctx, timeout=3.0
-                    )
+                    if isinstance(send_callback, DispatchCallbacks):
+                        try:
+                            await asyncio.wait_for(
+                                pre_send_cb(requests, ctx), timeout=3.0
+                            )
+                        except Exception as error:
+                            raise DispatchRejected(
+                                f"pre_send_rejected: {error}"
+                            ) from error
+                    else:
+                        await self._safe_send_callback(
+                            pre_send_cb, requests, ctx, timeout=3.0
+                        )
 
                     # 2) Start the RPC and 3) start AFTER-SEND at the *same time*
                     rpc_task = asyncio.create_task(

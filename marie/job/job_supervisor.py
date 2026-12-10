@@ -21,6 +21,12 @@ from marie.job.common import (
     validate_job_suspension,
 )
 from marie.job.desired_state_executor import DesiredStateExecutor
+from marie.job.dispatch_confirmation import (
+    DispatchCallbacks,
+    DispatchConfirmation,
+    DispatchRejected,
+    WorkerAttemptAlreadyRunning,
+)
 from marie.job.event_publisher import EventPublisher
 from marie.job.job_distributor import JobDistributor
 from marie.logging_core.logger import MarieLogger
@@ -278,6 +284,19 @@ class JobSupervisor:
                 )
                 # If the job is still in PENDING state, then mark it as FAILED
                 old_info = await self._job_info_client.get_info(self._job_id)
+                if (
+                    isinstance(self.confirmation_event, DispatchConfirmation)
+                    and self.confirmation_event.send_detached
+                ):
+                    if expected_attempt is not None:
+                        await self._job_info_client.mark_dispatch_unknown(
+                            self._job_id, expected_attempt
+                        )
+                    return
+                if isinstance(self.confirmation_event, DispatchConfirmation):
+                    self.confirmation_event.reject("supervisor_submission_timeout")
+                    if expected_attempt:
+                        return
                 if old_info is not None:
                     if old_info.status.is_attempt_terminal() is False:
                         await self._job_info_client.put_status(
@@ -367,14 +386,19 @@ class JobSupervisor:
             job_id=self._job_id,
             deployment=deployment,
         )
-        self._signal_confirmation_threadsafe()
-        scheduler_trace(
-            "job_supervisor_dispatch_admitted",
-            job_id=self._job_id,
-            deployment=deployment,
-            elapsed_ms=(time.perf_counter() - callback_started) * 1000.0,
-        )
 
+        def admit() -> None:
+            self._signal_confirmation_threadsafe()
+            scheduler_trace(
+                "job_supervisor_dispatch_admitted",
+                job_id=self._job_id,
+                deployment=deployment,
+                elapsed_ms=(time.perf_counter() - callback_started) * 1000.0,
+            )
+
+        managed = isinstance(self.confirmation_event, DispatchConfirmation)
+        if not managed:
+            admit()
         try:
             node_addr = ctx["address"]
             deployment = ctx["deployment"]
@@ -391,6 +415,10 @@ class JobSupervisor:
                 epoch=self._current_job_epoch,
                 elapsed_ms=(time.perf_counter() - callback_started) * 1000.0,
             )
+            if managed and self._current_job_epoch is None:
+                raise DispatchRejected(
+                    "pre_send_rejected: desired state was not written"
+                )
             await asyncio.sleep(0.01)
 
         except Exception as e:
@@ -404,6 +432,9 @@ class JobSupervisor:
             self.logger.error(f"pre-send callback failed: {e}")
             self._current_job_epoch = None
             raise
+
+        if managed:
+            admit()
 
     async def after_send_callback(
         self,
@@ -482,6 +513,11 @@ class JobSupervisor:
 
         start_time = time.monotonic()
 
+        confirmation = self.confirmation_event
+        managed = (
+            isinstance(confirmation, DispatchConfirmation)
+            and expected_attempt is not None
+        )
         try:
             self.logger.debug(
                 "Starting background submission for job: %s", self._job_id
@@ -493,6 +529,9 @@ class JobSupervisor:
                 self.failure_callback,
             )
 
+            if managed:
+                send_callbacks = DispatchCallbacks(*send_callbacks)
+
             # Submit using the non-blocking wrapper, but DO NOT await the result here.
             send_task = await self._job_distributor.send_nowait(
                 submission_id=self._job_id,
@@ -500,6 +539,9 @@ class JobSupervisor:
                 send_callback=send_callbacks,
                 wait_for_ack=0.0,  # no extra wait here
             )
+
+            if managed:
+                confirmation.send_detached = True
 
             self.logger.debug(
                 "Job enqueued in %.2fs for job %s",
@@ -681,6 +723,11 @@ class JobSupervisor:
                         # Failure path
                         exception_proto = response.status.exception
                         error_name = str(exception_proto.name)
+                        if (
+                            managed
+                            and error_name == WorkerAttemptAlreadyRunning.__name__
+                        ):
+                            return
 
                         if current_status.is_attempt_terminal():
                             # Job is already in terminal state but infrastructure failed
@@ -703,6 +750,11 @@ class JobSupervisor:
                             )
                             await put_status(JobStatus.FAILED, message=error_name)
                 except asyncio.CancelledError:
+                    if managed:
+                        await self._job_info_client.mark_dispatch_unknown(
+                            self._job_id, expected_attempt
+                        )
+                        raise
                     curr = await self._job_info_client.get_status(self._job_id)
                     if curr and not curr.is_attempt_terminal():
                         await put_status(
@@ -711,6 +763,24 @@ class JobSupervisor:
                         )
                     raise  # ?? should we re-raise here?
                 except Exception as e:
+                    if managed:
+                        if (
+                            isinstance(e, DispatchRejected)
+                            and not confirmation.is_set()
+                        ):
+                            confirmation.reject(str(e))
+                            # Scheduler settles the fenced failure and its ticket together.
+                            return
+                        else:
+                            await self._job_info_client.mark_dispatch_unknown(
+                                self._job_id, expected_attempt
+                            )
+                            self.logger.warning(
+                                "Dispatch response unavailable for %s: %s",
+                                self._job_id,
+                                e,
+                            )
+                            return
                     curr = await self._job_info_client.get_status(self._job_id)
                     if curr and not curr.is_attempt_terminal():
                         await put_status(
@@ -733,7 +803,14 @@ class JobSupervisor:
             self.logger.error(
                 "Exception during job submission for %s: %s", self._job_id, e
             )
-            await put_status(JobStatus.FAILED, message="Submission error")
+            if managed and confirmation.send_detached:
+                await self._job_info_client.mark_dispatch_unknown(
+                    self._job_id, expected_attempt
+                )
+            elif managed:
+                confirmation.reject(str(e))
+            else:
+                await put_status(JobStatus.FAILED, message="Submission error")
             raise
 
     @staticmethod

@@ -8,6 +8,7 @@ import pytest
 
 from marie.job.common import JobInfo, JobStatus
 from marie.scheduler.job_lock import AsyncJobLock
+from marie.scheduler.models import OwnedRunLease
 from marie.scheduler.psql import PostgreSQLJobScheduler
 from marie.scheduler.repository import JobRepository
 from marie.scheduler.services.attempt_lifecycle_service import AttemptLifecycleService
@@ -318,6 +319,16 @@ async def test_storage_sync_logs_repair_after_terminal_grace() -> None:
     assert terminal_age >= 300
 
 
+def supply_renewal_candidate(scheduler, item) -> None:
+    async def pages(owner, ttl_seconds):
+        yield [
+            OwnedRunLease(item.id, item.dag_id, owner, item.run_attempt_id, "extract")
+        ]
+
+    scheduler.run_ttl_seconds = 60
+    scheduler.repository.run_lease_renewal_pages = pages
+
+
 @pytest.mark.asyncio
 async def test_pending_job_renews_matching_run_lease() -> None:
     work_item = build_work_item()
@@ -331,7 +342,7 @@ async def test_pending_job_renews_matching_run_lease() -> None:
             run_attempt_id=work_item.run_attempt_id,
         )
     )
-    scheduler.list_jobs = AsyncMock(return_value={JOB_ID: work_item})
+    supply_renewal_candidate(scheduler, work_item)
     scheduler.job_manager = SimpleNamespace(
         job_info_client=MagicMock(return_value=SimpleNamespace(get_info=get_info))
     )
@@ -357,7 +368,7 @@ async def test_terminal_job_does_not_renew_run_lease() -> None:
     work_item = build_work_item()
     scheduler = build_scheduler(work_item, set())
     scheduler.lease_owner = work_item.run_owner
-    scheduler.list_jobs = AsyncMock(return_value={JOB_ID: work_item})
+    supply_renewal_candidate(scheduler, work_item)
     scheduler.job_manager = SimpleNamespace(
         job_info_client=MagicMock(
             return_value=SimpleNamespace(

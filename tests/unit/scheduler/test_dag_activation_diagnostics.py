@@ -14,7 +14,7 @@ async def test_hydrated_dag_activation_failure_logs_database_reason() -> None:
     service._admission_lock = asyncio.Lock()
     service.active_dags = {}
     service.max_active_dags = 10
-    service._admission_gate = MagicMock(return_value=(True, set()))
+    service._admission_gate = AsyncMock(return_value=(True, set()))
     service.repository = MagicMock()
     service.repository.mark_dag_as_active = AsyncMock(return_value=False)
     service.repository.diagnose_dag_activation_failure = AsyncMock(

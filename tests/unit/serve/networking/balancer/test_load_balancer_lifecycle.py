@@ -814,3 +814,26 @@ async def test_request_cancellation_keeps_shared_grpc_channel_usable():
         finish.set()
         await replicas.close()
         await server.stop(None)
+
+
+async def test_scheduler_dispatch_does_not_retry_lost_rpc_on_another_replica(replicas):
+    from unittest.mock import AsyncMock
+
+    from marie.job.dispatch_confirmation import DispatchCallbacks
+
+    a, b = replicas.get_all_connections()
+    lost = AioRpcError(grpc.StatusCode.UNAVAILABLE, (), (), 'response lost', 'test')
+    a.send_requests = AsyncMock(side_effect=lost)
+    b.send_requests = AsyncMock(return_value=('second invocation', {}))
+    pool = object.__new__(GrpcConnectionPool)
+    pool._logger = Mock()
+    pool.compression = None
+    callbacks = DispatchCallbacks(AsyncMock(), None, AsyncMock())
+    await pool._send_requests(
+        [SimpleNamespace(request_id='job')],
+        replicas,
+        retries=3,
+        send_callback=callbacks,
+    )
+    a.send_requests.assert_awaited_once()
+    b.send_requests.assert_not_awaited()

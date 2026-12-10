@@ -13,10 +13,11 @@ $$
     WHERE cardinality(_ids) = cardinality(_run_attempt_ids)
       AND input.run_attempt_id IS NOT NULL
   ), locked AS MATERIALIZED (
-    SELECT j.id, j.lease_expires_at, requested.run_attempt_id
+    SELECT j.id, j.start_after, j.lease_expires_at, requested.run_attempt_id
     FROM {schema}.job j
     JOIN requested ON requested.job_id = j.id
     WHERE j.state IN ('created', 'retry')
+      AND j.start_after <= statement_timestamp()
       AND j.lease_owner = _run_owner
       AND j.lease_expires_at > statement_timestamp()
     ORDER BY j.id
@@ -37,6 +38,7 @@ $$
     FROM locked
     WHERE j.id = locked.id
       AND j.state IN ('created', 'retry')
+      AND locked.start_after <= clock_timestamp()
       AND j.lease_owner = _run_owner
       AND j.lease_expires_at IS NOT NULL
       -- Check the clock when the target and the locked row are joined. A batch

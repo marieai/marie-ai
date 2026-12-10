@@ -260,7 +260,19 @@ def test_legacy_worker_request_can_reserve_missing_ticket() -> None:
 
 
 @pytest.mark.asyncio
-async def test_scheduler_managed_request_requires_complete_run_identity() -> None:
+@pytest.mark.parametrize(
+    ("identity", "reason"),
+    [
+        ({"run_owner": "scheduler-1"}, "Incomplete durable run identity"),
+        (
+            {"run_owner": "scheduler-1", "run_attempt_id": "attempt-1"},
+            "requires the scheduler's PostgreSQL job store",
+        ),
+    ],
+)
+async def test_worker_rejects_unverifiable_attempt_before_adopting_capacity(
+    identity: dict[str, str], reason: str
+) -> None:
     handler = object.__new__(WorkerRequestHandler)
     handler.logger = MagicMock()
     handler.args = SimpleNamespace(name="mock_executor_a/rep-0")
@@ -269,16 +281,18 @@ async def test_scheduler_managed_request_requires_complete_run_identity() -> Non
     handler._job_info_client = None
     handler._set_deployment_status = MagicMock()
     handler._sem_track = MagicMock()
+    handler._sem_untrack = MagicMock()
     handler.is_dry_run = MagicMock(return_value=False)
 
-    with pytest.raises(RuntimeError, match="Incomplete durable run identity"):
+    with pytest.raises(RuntimeError, match=reason):
         await handler._record_started_job(
             "job-1",
             [],
-            {"dag_id": "dag-1", "run_owner": "scheduler-1"},
+            {"dag_id": "dag-1", **identity},
         )
 
     handler._sem_track.assert_not_called()
+    handler._sem_untrack.assert_not_called()
 
 
 def test_old_attempt_cannot_release_replacement_ticket() -> None:
@@ -308,3 +322,17 @@ async def test_superseded_worker_cannot_start_after_adopting_its_slot() -> None:
             'job', [], {'run_owner': 'owner', 'run_attempt_id': 'A'}
         )
     handler._sem_untrack.assert_called_once_with('job', expected_attempt=('owner', 'A'))
+
+
+def test_same_worker_rejects_duplicate_adoption_without_touching_its_active_ticket():
+    handler = object.__new__(WorkerRequestHandler)
+    handler._sem_ticket_lock = threading.Lock()
+    handler._sem_default_ttl = 30
+    handler._semaphore = MagicMock()
+    handler.logger = MagicMock()
+    active = {'slot': 'extract', 'run_attempt_id': 'attempt-A'}
+    handler._active_sem_tickets = {'job': active}
+    with pytest.raises(RuntimeError, match='already started'):
+        handler._sem_track('job', 'extract', run_attempt_id='attempt-A')
+    assert handler._active_sem_tickets['job'] is active
+    handler._semaphore.release_owned_result.assert_not_called()

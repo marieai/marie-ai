@@ -11,6 +11,7 @@ from marie.api import ASSET_PAYLOAD_KEYS, AssetKeyDoc, parse_payload_to_docs
 from marie.constants import __default_endpoint__
 from marie.excepts import ExecutorError, InternalNetworkError
 from marie.job.common import RUNTIME_PARAMETER_KEYS, JobInfo, JobStatus
+from marie.job.dispatch_confirmation import DispatchCallbacks, DispatchRejected
 from marie.job.job_distributor import DocumentArray, JobDistributor, SendCb
 from marie.logging_core.logger import MarieLogger
 from marie.serve.runtimes.gateway.streamer import GatewayStreamer
@@ -156,33 +157,37 @@ class GatewayJobDistributor(JobDistributor):
         job_info: JobInfo,
         send_callback: Optional[SendCb] = None,
     ) -> DataRequest:
-        self._validate_preconditions(submission_id, job_info, send_callback)
+        try:
+            self._validate_preconditions(submission_id, job_info, send_callback)
 
-        wrapped_cb = self._wrap_callback(submission_id, send_callback)  # type: ignore
-        parameters, asset_doc = await self._build_payload(submission_id, job_info)
-        target_exec, endpoint = self._resolve_endpoint(
-            submission_id, job_info.entrypoint
-        )
+            parameters, asset_doc = await self._build_payload(submission_id, job_info)
+            target_exec, endpoint = self._resolve_endpoint(
+                submission_id, job_info.entrypoint
+            )
 
-        # build the DataRequest
-        request = DataRequest()
-        request.document_array_cls = DocList[AssetKeyDoc]()
-        request.header.exec_endpoint = endpoint
-        if target_exec:
-            request.header.target_executor = target_exec
-        request.parameters = parameters
-        request.data.docs = DocList[AssetKeyDoc](
-            [asset_doc] if asset_doc is not None else []
-        )
+            # build the DataRequest
+            request = DataRequest()
+            request.document_array_cls = DocList[AssetKeyDoc]()
+            request.header.exec_endpoint = endpoint
+            if target_exec:
+                request.header.target_executor = target_exec
+            request.parameters = parameters
+            request.data.docs = DocList[AssetKeyDoc](
+                [asset_doc] if asset_doc is not None else []
+            )
 
-        session_id = self._resolve_session_id(submission_id, job_info)
-        self.logger.debug(
-            f"[{submission_id}] Publishing job via single-send (session={session_id})"
-        )
+            session_id = self._resolve_session_id(submission_id, job_info)
+            self.logger.debug(
+                f"[{submission_id}] Publishing job via single-send (session={session_id})"
+            )
+        except Exception as error:
+            if isinstance(send_callback, DispatchCallbacks):
+                raise DispatchRejected(f"prepare_request: {error}") from error
+            raise
+
         with using_attributes(session_id=session_id):
             return await self.streamer.process_single_data(
                 request=request,
-                # send_callback=wrapped_cb
                 send_callback=send_callback,
             )
 

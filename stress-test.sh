@@ -14,7 +14,7 @@ fi
 case "${1:-}" in
   reproduce-dispatch-race)
     exec "${MARIE_STRESS_PYTHON}" -m pytest -vv \
-      tests/unit/scheduler/test_dispatch_confirmation_race.py::test_late_confirmation_reproduces_false_dispatch_cleanup_race
+      tests/unit/scheduler/test_dispatch_confirmation_race.py
     ;;
   llm-aimock-e2e)
     : "${OPENAI_API_KEY:?Set OPENAI_API_KEY to the AIMock test key}"

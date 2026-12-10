@@ -123,6 +123,7 @@ class MemoryFrontier:
         self.dependents: dict[str, list[str]] = defaultdict(list)  # parent -> children
         self.parents: dict[str, list[str]] = defaultdict(list)  # child -> parents
         self.unmet_count: dict[str, int] = defaultdict(int)
+        self._satisfied_parents: set[str] = set()
 
         # Keep this aligned with the planner's static sort factors.
         self._ready_heap: list[ReadyEntry] = []
@@ -162,7 +163,9 @@ class MemoryFrontier:
         control_rank = 1 if is_control_flow_entrypoint(entrypoint) else 0
         return (priority_key, -sla_bucket, control_rank, -level)
 
-    def _push_ready(self, wi: WorkInfo) -> None:
+    def _push_ready(self, wi: WorkInfo) -> bool:
+        if wi.id in self._satisfied_parents:
+            return False
         # Always bump version when (re)adding to ready
         self._ver[wi.id] += 1
         v = self._ver[wi.id]
@@ -176,6 +179,7 @@ class MemoryFrontier:
                 self._priority_key(wi), self._added_at[wi.id], self._seq, v, wi.id
             ),
         )
+        return True
 
     async def _rebuild_ready_heap_locked(self) -> None:
         rebuilt: list[ReadyEntry] = []
@@ -265,23 +269,55 @@ class MemoryFrontier:
             )
         return md.get("on", "")
 
+    def _refresh_hydrated_job(self, resident: WorkInfo, wi: WorkInfo) -> None:
+        if (
+            resident is wi
+            or wi.id in self.leased_until
+            or wi.id in self._satisfied_parents
+            or not self._is_schedulable_state(resident.state)
+        ):
+            return
+        self.jobs_by_id[wi.id] = wi
+        if wi.id in self._ready_set and self._priority_key(wi) != self._priority_key(
+            resident
+        ):
+            self._push_ready(wi)
+
     async def add_dag(self, dag: "QueryPlan", nodes: list[WorkInfo]) -> None:
         """Adds a new DAG to the frontier, building the dependency graph."""
         async with self._lock:
-            # Build graph + unmet dependency counts
+            satisfied: list[str] = []
             for wi in nodes:
-                self.jobs_by_id[wi.id] = wi
-                self.dag_nodes[wi.dag_id].add(wi.id)
-                deps = wi.dependencies or []
-                self.unmet_count[wi.id] = len(deps)
-                for d in deps:
-                    self.dependents[d].append(wi.id)  # parent -> child
-                    self.parents[wi.id].append(d)  # child  -> parent
+                deps = dict.fromkeys(wi.dependencies or ())
+                resident = self.jobs_by_id.get(wi.id)
+                if resident is not None:
+                    self._refresh_hydrated_job(resident, wi)
+                    # Hydration returns only unmet dependencies of an immutable DAG.
+                    satisfied.extend(
+                        p for p in self.parents.get(wi.id, ()) if p not in deps
+                    )
+                else:
+                    self.jobs_by_id[wi.id] = wi
+                    self.dag_nodes[wi.dag_id].add(wi.id)
+                    self.unmet_count[wi.id] = sum(
+                        p not in self._satisfied_parents for p in deps
+                    )
+                    for p in deps:
+                        self.dependents[p].append(wi.id)
+                        self.parents[wi.id].append(p)
+                    if self.unmet_count[wi.id] == 0 and self._is_schedulable_state(
+                        wi.state
+                    ):
+                        self._push_ready(wi)
 
-            # Seed roots into ready heap
-            for wi in nodes:
-                if self.unmet_count[wi.id] == 0:
-                    self._push_ready(wi)
+                state = wi.state
+                if isinstance(state, str) and state.lower() in ("completed", "skipped"):
+                    state = WorkState(state.lower())
+                if isinstance(state, WorkState) and state.is_successful_terminal():
+                    self._mark_terminal(wi.id, state)
+                    satisfied.append(wi.id)
+
+            self._satisfy_parents(satisfied)
 
     async def get_jobs_by_dag_id(self, dag_id: str) -> list[WorkInfo]:
         """
@@ -354,94 +390,49 @@ class MemoryFrontier:
                 self._push_ready(current)
             return True
 
-    async def on_job_completed(self, job_id: str) -> list[WorkInfo]:
-        """
-        Marks a job as complete, decrements the dependency count of its children,
-        and moves any newly ready children to the ready heap.
-        """
-        async with self._lock:
-            # we do this to ensure that the job is marked appropriately when job completes
-            # this will allow us to interrogate the state of the job later
-            # Update the job's state to COMPLETED
-            if job_id in self.jobs_by_id:
-                self.jobs_by_id[job_id].state = WorkState.COMPLETED
-                self._remove_from_ready_set(job_id)
-                self.leased_until.pop(job_id, None)
-            else:
-                logger.warning(
-                    f"Job with id {job_id} not found in memory frontier for completion."
-                )
+    def _mark_terminal(self, job_id: str, state: WorkState) -> None:
+        wi = self.jobs_by_id.get(job_id)
+        if wi is not None:
+            wi.state = state
 
-            now_ready = []
-            for child_id in self.dependents.get(job_id, []):
-                if child_id not in self.jobs_by_id:
-                    continue
-                # decrease unmet count
-                self.unmet_count[child_id] = max(0, self.unmet_count[child_id] - 1)
-                if self.unmet_count[child_id] == 0:
-                    wi = self.jobs_by_id[child_id]
-                    # if child wasn’t ready before, set added_at now for fair aging
-                    if child_id not in self._added_at:
-                        self._added_at[child_id] = self._now()
-                    self._push_ready(wi)
-                    now_ready.append(wi)
-            return now_ready
+    def _satisfy_parents(self, job_ids: Iterable[str]) -> list[WorkInfo]:
+        ready: list[WorkInfo] = []
+        for job_id in job_ids:
+            self._remove_from_ready_set(job_id)
+            self.leased_until.pop(job_id, None)
+            if job_id in self._satisfied_parents:
+                continue
+            children = self.dependents.get(job_id, ())
+            if not children and job_id not in self.jobs_by_id:
+                continue
+            self._satisfied_parents.add(job_id)
+            for child_id in children:
+                self.unmet_count[child_id] -= 1
+                wi = self.jobs_by_id[child_id]
+                if (
+                    self.unmet_count[child_id] == 0
+                    and self._is_schedulable_state(wi.state)
+                    and self._push_ready(wi)
+                ):
+                    ready.append(wi)
+        return ready
+
+    async def on_job_completed(self, job_id: str) -> list[WorkInfo]:
+        """Complete a job and release each dependent when its last parent settles."""
+        async with self._lock:
+            self._mark_terminal(job_id, WorkState.COMPLETED)
+            return self._satisfy_parents((job_id,))
 
     async def on_job_completed_with_skips(
         self, job_id: str, skipped_job_ids: Iterable[str]
     ) -> list[WorkInfo]:
         """Complete one job and skip its unselected descendants atomically."""
         async with self._lock:
-            skipped = set(skipped_job_ids)
-            completed = self.jobs_by_id.get(job_id)
-            if completed is None:
-                logger.warning(
-                    f"Job with id {job_id} not found in memory frontier for completion."
-                )
-            else:
-                completed.state = WorkState.COMPLETED
-                self._remove_from_ready_set(job_id)
-                self.leased_until.pop(job_id, None)
-
-            newly_skipped: set[str] = set()
-            for skipped_id in sorted(skipped):
-                wi = self.jobs_by_id.get(skipped_id)
-                if wi is None:
-                    logger.warning(
-                        f"Job with id {skipped_id} not found in memory frontier for skip."
-                    )
-                    continue
-                already_skipped = wi.state == WorkState.SKIPPED or (
-                    isinstance(wi.state, str)
-                    and wi.state.lower() == WorkState.SKIPPED.value
-                )
-                if not already_skipped:
-                    newly_skipped.add(skipped_id)
-                wi.state = WorkState.SKIPPED
-                self._remove_from_ready_set(skipped_id)
-                self.leased_until.pop(skipped_id, None)
-
-            now_ready: list[WorkInfo] = []
-            for terminal_id in [job_id, *sorted(newly_skipped)]:
-                for child_id in self.dependents.get(terminal_id, []):
-                    if child_id in skipped:
-                        continue
-                    wi = self.jobs_by_id.get(child_id)
-                    if wi is None:
-                        continue
-                    unmet = self.unmet_count[child_id]
-                    if unmet == 0:
-                        continue
-                    self.unmet_count[child_id] = unmet - 1
-                    if self.unmet_count[child_id] == 0 and self._is_schedulable_state(
-                        wi.state
-                    ):
-                        if child_id not in self._added_at:
-                            self._added_at[child_id] = self._now()
-                        self._push_ready(wi)
-                        now_ready.append(wi)
-
-            return now_ready
+            self._mark_terminal(job_id, WorkState.COMPLETED)
+            skipped = sorted(set(skipped_job_ids))
+            for skipped_id in skipped:
+                self._mark_terminal(skipped_id, WorkState.SKIPPED)
+            return self._satisfy_parents([job_id, *skipped])
 
     async def on_job_failed(self, job_id: str) -> list[WorkInfo]:
         """
@@ -482,49 +473,10 @@ class MemoryFrontier:
     async def on_jobs_skipped(self, job_ids: Iterable[str]) -> list[WorkInfo]:
         """Mark jobs skipped and satisfy their dependencies for surviving children."""
         async with self._lock:
-            newly_skipped: list[str] = []
-            newly_skipped_set: set[str] = set()
-            for job_id in job_ids:
-                wi = self.jobs_by_id.get(job_id)
-                if wi is None:
-                    logger.warning(
-                        f"Job with id {job_id} not found in memory frontier for skip."
-                    )
-                    continue
-
-                already_skipped = wi.state == WorkState.SKIPPED or (
-                    isinstance(wi.state, str)
-                    and wi.state.lower() == WorkState.SKIPPED.value
-                )
-                if not already_skipped and job_id not in newly_skipped_set:
-                    newly_skipped.append(job_id)
-                    newly_skipped_set.add(job_id)
-                wi.state = WorkState.SKIPPED
-                self._remove_from_ready_set(job_id)
-                self.leased_until.pop(job_id, None)
-
-            now_ready: list[WorkInfo] = []
-            for job_id in newly_skipped:
-                for child_id in self.dependents.get(job_id, []):
-                    if child_id in newly_skipped_set:
-                        continue
-
-                    wi = self.jobs_by_id.get(child_id)
-                    if wi is None:
-                        continue
-
-                    unmet = self.unmet_count[child_id]
-                    if unmet == 0:
-                        continue
-
-                    self.unmet_count[child_id] = unmet - 1
-                    if self.unmet_count[child_id] == 0 and self._is_schedulable_state(
-                        wi.state
-                    ):
-                        self._push_ready(wi)
-                        now_ready.append(wi)
-
-            return now_ready
+            skipped = dict.fromkeys(job_ids)
+            for job_id in skipped:
+                self._mark_terminal(job_id, WorkState.SKIPPED)
+            return self._satisfy_parents(skipped)
 
     async def on_job_skipped(self, job_id: str) -> list[WorkInfo]:
         """Mark one job skipped and satisfy it as a parent dependency."""
@@ -1090,6 +1042,8 @@ class MemoryFrontier:
                             removed_edges += 1
                             if not cl:
                                 self.dependents.pop(p, None)
+                                if p not in self.jobs_by_id:
+                                    self._satisfied_parents.discard(p)
                         except ValueError:
                             pass
 
@@ -1099,6 +1053,7 @@ class MemoryFrontier:
                 self._added_at.pop(jid, None)
                 self.leased_until.pop(jid, None)
                 self.unmet_count.pop(jid, None)
+                self._satisfied_parents.discard(jid)
                 self._ver.pop(jid, None)
                 removed_jobs += 1
 

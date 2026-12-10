@@ -1207,9 +1207,9 @@ async def test_dispatch_lease_shortfall_evicts_missing_db_job_without_requeue():
             super().__init__(dag_state="active")
             self.lookup_calls: list[str] = []
 
-        async def get_job_by_id(self, job_id: str):
-            self.lookup_calls.append(job_id)
-            return None
+        async def get_jobs_by_ids(self, job_ids: list[str]):
+            self.lookup_calls.extend(job_ids)
+            return {}
 
     repository = MissingJobRepository()
     scheduler = build_scheduler(repository, frontier)

@@ -4,7 +4,26 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from marie.job.common import JobStatus
+from marie.scheduler.models import OwnedRunLease
 from marie.scheduler.psql import PostgreSQLJobScheduler
+
+
+def renewal_repository(*jobs: SimpleNamespace) -> SimpleNamespace:
+    async def pages(owner: str, ttl_seconds: int):
+        assert owner == "scheduler-1"
+        assert ttl_seconds == 60
+        yield [
+            OwnedRunLease(
+                job.id,
+                job.dag_id,
+                job.run_owner,
+                job.run_attempt_id,
+                getattr(job, "data", {}).get("metadata", {}).get("on"),
+            )
+            for job in jobs
+        ]
+
+    return SimpleNamespace(run_lease_renewal_pages=pages)
 
 
 def build_scheduler(
@@ -12,7 +31,8 @@ def build_scheduler(
 ) -> PostgreSQLJobScheduler:
     scheduler = object.__new__(PostgreSQLJobScheduler)
     scheduler.subscribed_queues = None
-    scheduler.list_jobs = AsyncMock(return_value={work_item.id: work_item})
+    scheduler.repository = renewal_repository(work_item)
+    scheduler.run_ttl_seconds = 60
     scheduler.job_manager = SimpleNamespace(
         job_info_client=lambda: SimpleNamespace(
             get_info=AsyncMock(return_value=job_info)
@@ -86,6 +106,7 @@ async def test_pending_attempt_renews_ticket_before_run_lease() -> None:
     )
     job_info = SimpleNamespace(
         status=JobStatus.PENDING,
+        runtime_env={},
         run_owner="scheduler-1",
         run_attempt_id="attempt-1",
     )
@@ -117,6 +138,7 @@ async def test_pending_attempt_does_not_extend_run_lease_when_ticket_is_stale() 
     )
     job_info = SimpleNamespace(
         status=JobStatus.PENDING,
+        runtime_env={},
         run_owner="scheduler-1",
         run_attempt_id="attempt-1",
     )
@@ -172,9 +194,8 @@ async def test_one_storage_error_does_not_block_other_renewals() -> None:
     )
     scheduler = object.__new__(PostgreSQLJobScheduler)
     scheduler.subscribed_queues = None
-    scheduler.list_jobs = AsyncMock(
-        return_value={failed.id: failed, healthy.id: healthy}
-    )
+    scheduler.repository = renewal_repository(failed, healthy)
+    scheduler.run_ttl_seconds = 60
     scheduler.job_manager = SimpleNamespace(
         job_info_client=lambda: SimpleNamespace(get_info=get_info)
     )
@@ -193,3 +214,23 @@ async def test_one_storage_error_does_not_block_other_renewals() -> None:
         run_attempt_id="attempt-healthy",
     )
     scheduler.logger.error.assert_called_once()
+
+
+async def test_pending_unknown_handoff_expires_for_recovery() -> None:
+    item = SimpleNamespace(
+        id="job-1",
+        dag_id="dag-1",
+        run_owner="scheduler-1",
+        run_attempt_id="attempt-1",
+        data={"metadata": {"on": "extract://default"}},
+    )
+    info = SimpleNamespace(
+        status=JobStatus.PENDING,
+        run_owner=item.run_owner,
+        run_attempt_id=item.run_attempt_id,
+        runtime_env={"dispatch_unknown": True},
+    )
+    scheduler = build_scheduler(item, info)
+    await scheduler._renew_active_run_leases()
+    scheduler._extend_run_lease_db.assert_not_awaited()
+    scheduler._semaphore_store.renew.assert_not_called()

@@ -40,6 +40,10 @@ from marie.job.common import (
     validate_job_output,
     validate_job_suspension,
 )
+from marie.job.dispatch_confirmation import (
+    InactiveRunAttempt,
+    WorkerAttemptAlreadyRunning,
+)
 from marie.job.lease_cache import LeaseCache, is_poisoned_lease_client_error
 from marie.proto import jina_pb2
 from marie.serve.discovery.base import ConnectionState
@@ -1783,6 +1787,19 @@ class WorkerRequestHandler:
         if self.is_dry_run(requests):
             return
 
+        run_owner = params.get("run_owner") if params else None
+        run_attempt_id = params.get("run_attempt_id") if params else None
+        scheduler_managed = bool(run_owner or run_attempt_id)
+        if scheduler_managed and (not run_owner or not run_attempt_id):
+            raise RuntimeError(
+                f"Incomplete durable run identity for job {job_id}: "
+                f"run_owner={run_owner}, run_attempt_id={run_attempt_id}"
+            )
+        if scheduler_managed and self._job_info_client is None:
+            raise RuntimeError(
+                "Worker admission requires the scheduler's PostgreSQL job store"
+            )
+
         self.logger.info(f"Record job started: {job_id}")
         self._worker_state = health_pb2.HealthCheckResponse.ServingStatus.SERVING
         dag_id = params.get("dag_id") if params is not None else None
@@ -1802,14 +1819,6 @@ class WorkerRequestHandler:
             )
 
         slot_type = self._deployment
-        run_owner = params.get("run_owner") if params else None
-        run_attempt_id = params.get("run_attempt_id") if params else None
-        scheduler_managed = bool(run_owner or run_attempt_id)
-        if scheduler_managed and (not run_owner or not run_attempt_id):
-            raise RuntimeError(
-                f"Incomplete durable run identity for job {job_id}: "
-                f"run_owner={run_owner}, run_attempt_id={run_attempt_id}"
-            )
         tracked = self._sem_track(
             job_id,
             slot_type,
@@ -1845,6 +1854,15 @@ class WorkerRequestHandler:
                     job_id,
                     JobStatus.RUNNING,
                     expected_attempt=get_job_attempt(run_owner, run_attempt_id),
+                    **(
+                        {
+                            "worker_lease_seconds": params.get(
+                                "run_lease_seconds", self._sem_default_ttl
+                            )
+                        }
+                        if scheduler_managed
+                        else {}
+                    ),
                     jobinfo_replace_kwargs={
                         "runtime_env": {
                             # "params": params,
@@ -1854,6 +1872,16 @@ class WorkerRequestHandler:
                 )
             except Exception as e:
                 self.logger.error(f"Error recording job status RUNNING {job_id} : {e}")
+                if scheduler_managed:
+                    self._sem_untrack(
+                        job_id,
+                        release=isinstance(e, InactiveRunAttempt),
+                        expected_attempt=(run_owner, run_attempt_id),
+                    )
+                    self._schedule_deployment_ready_after_terminal(
+                        job_id, dag_id, "admission_failed"
+                    )
+                    raise
                 return
             if scheduler_managed and recorded is None:
                 self._sem_untrack(job_id, expected_attempt=(run_owner, run_attempt_id))
@@ -2530,6 +2558,11 @@ class WorkerRequestHandler:
         owner = job_id  # must match supervisor's owner / scheduler
 
         with self._sem_ticket_lock:
+            active = self._active_sem_tickets.get(job_id)
+            if active and active.get("run_attempt_id") == run_attempt_id:
+                raise WorkerAttemptAlreadyRunning(
+                    f"Run attempt {run_attempt_id} already started"
+                )
             try:
                 ok = self._semaphore.validate_holder(
                     slot_type,

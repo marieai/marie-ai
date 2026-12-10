@@ -124,23 +124,22 @@ injector.
 
 ## Reproduce The Dispatch Confirmation Race
 
-Run the deterministic unit reproducer before changing dispatch lifecycle code:
+Run the dispatch handoff regression suite after changing scheduler or supervisor
+delivery behavior.
 
 ```bash
 ./stress-test.sh reproduce-dispatch-race
 ```
 
-This target needs no PostgreSQL service or live gateway. It freezes one race
-signature: confirmation times out, detached work succeeds late, the boolean
-enqueue result becomes `dispatch_error="False"`, and failure cleanup loses its
-terminal transition to the late success.
+The suite uses a controlled transport to delay or reject the send. It covers
+pre-handoff failure, ambiguous delivery, and late admission. The worker’s durable
+attempt fence is exercised separately against a disposable PostgreSQL server
+in `tests/integration/job/test_runtime_status_fencing.py`.
 
-The same test module contains seven strict expected-failure contract cases for
-the corrected lifecycle. They use distinct job and run-attempt identifiers and
-cover pre-detach timeout, post-detach unknown delivery, late admission, safe
-pre-RPC rejection, no replicas, post-RPC send failure, and recovery fencing.
-Remove each expected-failure marker only when the slice implementing that
-behavior connects the case to production code and makes its assertions pass.
+For scheduler-managed workers, configure the PostgreSQL job-info connection to
+the database containing `marie_scheduler.job`. Worker admission checks the
+active lease and records `RUNNING` in that database transaction. Upgrade the
+workers as well as the gateways to enforce this check on every dispatch.
 
 ## Required Privileges
 

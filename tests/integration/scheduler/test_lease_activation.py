@@ -4,13 +4,17 @@ from uuid import UUID, uuid4
 import psycopg
 import pytest
 
+from marie.excepts import RuntimeFailToStart
+from marie.scheduler.repository import async_job_repository
 from marie.scheduler.repository.plans import cancel_jobs
 from marie.storage.database.postgres_pool import AsyncPostgresConnection
 from tests.integration.scheduler._queue_consumer_harness import owned_database, seed_dag
 
 
 @pytest.mark.parametrize("executor", [True, False], ids=["executor", "control_flow"])
-@pytest.mark.parametrize("conflict", ["cancel", "replace_owner", "expire_while_locked"])
+@pytest.mark.parametrize(
+    "conflict", ["cancel", "replace_owner", "expire_while_locked", "defer_while_locked"]
+)
 async def test_activation_rechecks_lease_after_waiting(
     executor: bool, conflict: str
 ) -> None:
@@ -46,6 +50,13 @@ async def test_activation_rechecks_lease_after_waiting(
                     elif conflict == "replace_owner":
                         await blocker.execute(
                             "UPDATE marie_scheduler.job SET lease_owner='successor' WHERE id=%s",
+                            job_id,
+                        )
+                    elif conflict == "defer_while_locked":
+                        await blocker.execute(
+                            """UPDATE marie_scheduler.job
+                               SET start_after=clock_timestamp() + interval '1 minute'
+                               WHERE id=%s""",
                             job_id,
                         )
                     else:
@@ -84,6 +95,7 @@ async def test_activation_rechecks_lease_after_waiting(
                 "cancel": None,
                 "replace_owner": "successor",
                 "expire_while_locked": "owner",
+                "defer_while_locked": "owner",
             }
             job = await conn.fetchrow(
                 """SELECT state::text, completed_on, lease_owner, run_owner, run_attempt_id
@@ -96,6 +108,34 @@ async def test_activation_rechecks_lease_after_waiting(
                 job_id,
             )
             assert attempts == 0
+
+
+@pytest.mark.parametrize("state", ["created", "retry"])
+async def test_peer_cannot_claim_deferred_job_before_due(state: str) -> None:
+    async with owned_database() as (repo, conn, _):
+        _, jobs = await seed_dag(repo, conn, "extract", children=2)
+        deferred, due = jobs
+        await conn.execute(
+            "UPDATE marie_scheduler.job SET state=%s WHERE id=%s", state, deferred
+        )
+        assert await repo.lease_jobs([deferred], "first", 60, "extract") == {deferred}
+        assert await repo.defer_leased_job(
+            job_id=deferred, owner="first", delay_seconds=60
+        )
+
+        assert await repo.lease_jobs(jobs, "peer", 60, "extract") == {due}
+        row = await conn.fetchrow(
+            """SELECT lease_owner, lease_expires_at, lease_epoch, start_after > clock_timestamp()
+               FROM marie_scheduler.job WHERE id=%s""",
+            deferred,
+        )
+        assert row == (None, None, 1, True)
+
+        await conn.execute(
+            "UPDATE marie_scheduler.job SET start_after=clock_timestamp() WHERE id=%s",
+            deferred,
+        )
+        assert await repo.lease_jobs([deferred], "peer", 60, "extract") == {deferred}
 
 
 @pytest.mark.parametrize("executor", [True, False], ids=["executor", "control_flow"])
@@ -149,3 +189,32 @@ async def test_fresh_database_installs_current_activation_signatures() -> None:
             "uuid[], text, interval, text",
         }
         await repo.validate_durable_scheduler_schema()
+
+
+async def test_fresh_install_is_recognized_by_revision_123_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with owned_database() as (repo, _, _):
+        assert await repo.is_installed()
+        # The 123 gateway checks for its exact marker before deciding to replay its SQL.
+        monkeypatch.setattr(async_job_repository, "SCHEDULER_SCHEMA_VERSION", 123)
+        assert await repo.is_installed()
+
+
+async def test_failed_fresh_install_leaves_no_version_markers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    load_sql = async_job_repository.create_sql_from_file
+
+    def fail_last_migration(schema: str, path: str) -> str:
+        if path.endswith("monitoring/throughput_analysis.sql"):
+            return "SELECT 1 / 0"
+        return load_sql(schema, path)
+
+    monkeypatch.setattr(
+        async_job_repository, "create_sql_from_file", fail_last_migration
+    )
+    async with owned_database(install_schema=False) as (repo, conn, _):
+        with pytest.raises(RuntimeFailToStart, match="throughput_analysis.sql"):
+            await repo.create_tables()
+        assert await conn.fetch("SELECT version FROM marie_scheduler.version") == []

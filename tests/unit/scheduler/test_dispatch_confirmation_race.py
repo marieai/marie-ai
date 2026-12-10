@@ -1,5 +1,5 @@
 import asyncio
-from dataclasses import dataclass
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -8,152 +8,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from marie.job.common import DuplicateJobSubmissionError, JobStatus
-from marie.scheduler.job_lock import AsyncJobLock
+from marie.job.dispatch_confirmation import DispatchRejected
+from marie.job.job_manager import JobManager
 from marie.scheduler.models import WorkInfo
-from marie.scheduler.psql import PostgreSQLJobScheduler
-from marie.scheduler.services import SchedulerRuntime
-from marie.scheduler.services.attempt_lifecycle_service import AttemptLifecycleService
+from marie.scheduler.psql import PostgreSQLJobScheduler, _PendingDispatch
 from marie.scheduler.state import WorkState
-
-
-@dataclass(frozen=True)
-class DispatchContractCase:
-    name: str
-    job_id: str
-    run_attempt_id: str
-    initial_stage: str
-    event: str
-    expected_outcome: str
-    expected_attempt_state: str
-    expected_capacity_action: str
-    expected_reason: str | None = None
-
-
-DISPATCH_CONTRACT_CASES = {
-    'timeout_before_detached_send': DispatchContractCase(
-        name='timeout_before_detached_send',
-        job_id='06a63f90-0001-7000-8000-000000000001',
-        run_attempt_id='10000000-0000-4000-8000-000000000001',
-        initial_stage='pre_detach',
-        event='dispatch_confirmation_timeout',
-        expected_outcome='failed',
-        expected_attempt_state='dispatch_failed',
-        expected_capacity_action='scheduler_release',
-        expected_reason='dispatch_timeout',
-    ),
-    'timeout_after_detached_send': DispatchContractCase(
-        name='timeout_after_detached_send',
-        job_id='06a63f90-0002-7000-8000-000000000002',
-        run_attempt_id='10000000-0000-4000-8000-000000000002',
-        initial_stage='post_detach_pre_rpc',
-        event='dispatch_confirmation_timeout',
-        expected_outcome='unknown',
-        expected_attempt_state='dispatch_unknown',
-        expected_capacity_action='scheduler_retain',
-        expected_reason='dispatch_timeout',
-    ),
-    'unknown_later_admitted': DispatchContractCase(
-        name='unknown_later_admitted',
-        job_id='06a63f90-0003-7000-8000-000000000003',
-        run_attempt_id='10000000-0000-4000-8000-000000000003',
-        initial_stage='dispatch_unknown',
-        event='admission_accepted',
-        expected_outcome='confirmed',
-        expected_attempt_state='dispatched',
-        expected_capacity_action='retain_until_worker_adoption',
-    ),
-    'unknown_later_rejected_before_rpc': DispatchContractCase(
-        name='unknown_later_rejected_before_rpc',
-        job_id='06a63f90-0004-7000-8000-000000000004',
-        run_attempt_id='10000000-0000-4000-8000-000000000004',
-        initial_stage='dispatch_unknown',
-        event='pre_rpc_rejection',
-        expected_outcome='failed',
-        expected_attempt_state='dispatch_failed',
-        expected_capacity_action='scheduler_release',
-        expected_reason='pre_send_rejected',
-    ),
-    'no_replicas': DispatchContractCase(
-        name='no_replicas',
-        job_id='06a63f90-0005-7000-8000-000000000005',
-        run_attempt_id='10000000-0000-4000-8000-000000000005',
-        initial_stage='post_detach_pre_rpc',
-        event='replica_lookup_empty',
-        expected_outcome='failed',
-        expected_attempt_state='dispatch_failed',
-        expected_capacity_action='scheduler_release',
-        expected_reason='no_available_replicas',
-    ),
-    'send_crash_after_rpc_start': DispatchContractCase(
-        name='send_crash_after_rpc_start',
-        job_id='06a63f90-0006-7000-8000-000000000006',
-        run_attempt_id='10000000-0000-4000-8000-000000000006',
-        initial_stage='post_rpc',
-        event='send_task_crashed',
-        expected_outcome='unknown',
-        expected_attempt_state='dispatch_unknown',
-        expected_capacity_action='scheduler_retain',
-        expected_reason='send_task_crashed',
-    ),
-    'recovered_attempt_late_worker_start': DispatchContractCase(
-        name='recovered_attempt_late_worker_start',
-        job_id='06a63f90-0007-7000-8000-000000000007',
-        run_attempt_id='10000000-0000-4000-8000-000000000007',
-        initial_stage='recovered',
-        event='late_worker_start',
-        expected_outcome='rejected',
-        expected_attempt_state='recovered',
-        expected_capacity_action='no_executor_invocation',
-        expected_reason='stale_run_attempt',
-    ),
-}
-
-
-@pytest.fixture
-def dispatch_contract_cases() -> dict[str, DispatchContractCase]:
-    cases = dict(DISPATCH_CONTRACT_CASES)
-    assert len({case.job_id for case in cases.values()}) == len(cases)
-    assert len({case.run_attempt_id for case in cases.values()}) == len(cases)
-    return cases
-
-
-class RaceRepository:
-    def __init__(self) -> None:
-        self.job_state = WorkState.ACTIVE
-        self.fail_calls: list[dict[str, Any]] = []
-
-    async def transition_job_attempt_terminal(self, **fields: Any) -> tuple[bool, None]:
-        self.fail_calls.append(fields)
-        if self.job_state == WorkState.COMPLETED:
-            return False, None
-        raise AssertionError(f'Unexpected job state: {self.job_state}')
-
-
-class LateConfirmingJobManager:
-    def __init__(self, repository: RaceRepository) -> None:
-        self.repository = repository
-        self.task: asyncio.Task[None] | None = None
-        self.completed = asyncio.Event()
-
-    async def submit_job(
-        self,
-        *,
-        submission_id: str,
-        confirmation_event: asyncio.Event,
-        **_fields: Any,
-    ) -> str:
-        self.task = asyncio.create_task(
-            self._complete_after_dispatch_timeout(confirmation_event)
-        )
-        return submission_id
-
-    async def _complete_after_dispatch_timeout(
-        self, confirmation_event: asyncio.Event
-    ) -> None:
-        await asyncio.sleep(0.2)
-        confirmation_event.set()
-        self.repository.job_state = WorkState.COMPLETED
-        self.completed.set()
+from tests.unit.job.test_job_suspension import client_with_storage
 
 
 class DuplicateAwareJobManager:
@@ -177,22 +37,6 @@ class DuplicateAwareJobManager:
 
     async def get_job_status(self, _job_id: str) -> JobStatus:
         return self.existing_status
-
-
-class RecordingSemaphoreStore:
-    def __init__(self) -> None:
-        self.releases: list[tuple[str, str, str, str | None]] = []
-
-    def release(
-        self,
-        executor: str,
-        job_id: str,
-        *,
-        owner: str,
-        run_attempt_id: str | None = None,
-    ) -> bool:
-        self.releases.append((executor, job_id, owner, run_attempt_id))
-        return True
 
 
 def build_work_item() -> WorkInfo:
@@ -256,152 +100,281 @@ async def test_enqueue_keeps_duplicate_protection_for_running_job() -> None:
     assert job_manager.retry_flags == [False]
 
 
-@pytest.mark.asyncio
-async def test_late_confirmation_reproduces_false_dispatch_cleanup_race() -> None:
-    repository = RaceRepository()
-    job_manager = LateConfirmingJobManager(repository)
-    semaphore_store = RecordingSemaphoreStore()
-    frontier = SimpleNamespace(release_lease_local=AsyncMock())
-    scheduler = object.__new__(PostgreSQLJobScheduler)
-    scheduler.subscribed_queues = None
-    scheduler.logger = MagicMock()
-    scheduler.repository = repository
-    scheduler.job_manager = job_manager
-    scheduler.frontier = frontier
-    scheduler._semaphore_store = semaphore_store
-    scheduler.lease_ttl_seconds = 1
+def managed_scheduler(send):
+    manager = object.__new__(JobManager)
+    manager.logger = MagicMock()
+    manager.event_logger = None
+    manager.event_publisher = SimpleNamespace(publish=AsyncMock())
+    manager._job_info_client = client_with_storage()
+    manager._etcd_client = MagicMock()
+    manager._desired_state_executor = SimpleNamespace(
+        schedule_new_epoch=AsyncMock(return_value=SimpleNamespace(epoch=7))
+    )
+    manager._job_distributor = SimpleNamespace(send_nowait=send)
+    manager._recover_running_jobs_event = asyncio.Event()
+    manager._recover_running_jobs_event.set()
+    manager._published_terminal_events = {}
+    manager._committed_terminal_events = {}
+    manager._terminal_notifications = {}
+    manager._active_run_attempts = {}
+    manager._active_tasks = set()
+    manager._get_scheduling_strategy = AsyncMock()
+    manager._monitor_job = AsyncMock()
+    manager._publish_terminal_event = AsyncMock()
+    scheduler = build_scheduler_for_enqueue(manager)
     scheduler.run_ttl_seconds = 1
-    scheduler.lease_owner = 'reproducer-scheduler'
-    scheduler.gateway_instance_id = 'reproducer-gateway'
-    scheduler.notify_event = AsyncMock(return_value=True)
-    scheduler.runtime = SchedulerRuntime(scheduler.logger)
-
-    counters: list[tuple[str, dict[str, Any]]] = []
-    scheduler.attempt_lifecycle_service = AttemptLifecycleService(
-        repository=repository,
-        frontier=frontier,
-        dag_service=SimpleNamespace(),
-        control_flow_service=SimpleNamespace(),
-        status_update_lock=AsyncJobLock(),
-        job_cache={},
-        scheduler_lease_owner=scheduler.lease_owner,
-        gateway_instance_id=scheduler.gateway_instance_id,
-        notify_callback=scheduler.notify_event,
-        counter_callback=lambda name, **fields: counters.append((name, fields)),
-    )
-
-    work_item = build_work_item()
-    run_attempt_id = 'e72e442c-a836-45a4-b66d-a4a460c3b04e'
-
-    enqueued, _ = await asyncio.gather(
-        scheduler.enqueue(
-            work_item,
-            run_owner=scheduler.lease_owner,
-            run_attempt_id=run_attempt_id,
-        ),
-        job_manager.completed.wait(),
-    )
-
-    # Freeze the current four-part race signature. The confirmation waiter times
-    # out, detached work completes late, the bool result becomes the error text
-    # "False", and cleanup loses its terminal transition to that late success.
-    assert enqueued is False
-    assert job_manager.task is not None
-    assert job_manager.task.done()
-    # This COMPLETED state is the late success interleaved with the timeout errors.
-    assert repository.job_state == WorkState.COMPLETED
-
-    await scheduler._handle_dispatch_failure(
-        work_item,
+    scheduler.running = False
+    scheduler._job_cache = {}
+    scheduler.frontier = SimpleNamespace(update_job_state=AsyncMock())
+    scheduler._handle_dispatch_failure = AsyncMock()
+    wi = build_work_item()
+    pending = _PendingDispatch(
+        wi,
         'patient_indexing_executor',
-        work_item.id,
-        enqueued,
-        run_owner=scheduler.lease_owner,
-        run_attempt_id=run_attempt_id,
+        wi.id,
+        scheduler.lease_owner,
+        '10000000-0000-4000-8000-000000000001',
+    )
+    return scheduler, manager, pending
+
+
+async def test_timeout_before_handoff_cancels_the_submitter():
+    send = AsyncMock()
+    scheduler, manager, pending = managed_scheduler(send)
+    manager._recover_running_jobs_event.clear()
+    await scheduler._settle_pending_dispatch(pending, time.perf_counter())
+    manager._recover_running_jobs_event.set()
+    assert not manager._active_tasks
+    send.assert_not_awaited()
+    assert 'dispatch_timeout' in str(
+        scheduler._handle_dispatch_failure.await_args.args[3]
     )
 
-    assert repository.fail_calls[0]['output_metadata'] == {
-        'dispatch_failed': True,
-        'dispatch_error': 'False',
-        'failure_stage': 'enqueue',
-        'failure_source': 'dispatch_failure',
-        'error_message': 'False',
-    }
-    assert repository.fail_calls[0]['terminal_status'] == 'FAILED'
-    assert semaphore_store.releases == [
-        ('patient_indexing_executor', work_item.id, work_item.id, run_attempt_id)
+
+@pytest.mark.parametrize('late', ['admitted', 'rejected', 'after_recovery_window'])
+async def test_timeout_after_handoff_preserves_ticket_until_disposition(late):
+    send_started = asyncio.Event()
+    allow_send = asyncio.Event()
+
+    async def send_nowait(**kwargs):
+        async def deliver():
+            send_started.set()
+            await allow_send.wait()
+            if late != 'admitted':
+                raise DispatchRejected('pre_send_rejected')
+            if late == 'admitted':
+                await kwargs['send_callback'][0](
+                    [], {'address': 'worker:123', 'deployment': 'worker'}
+                )
+                await manager._job_info_client.put_status(
+                    pending.work_info.id,
+                    JobStatus.SUCCEEDED,
+                    expected_attempt=(pending.run_owner, pending.run_attempt_id),
+                )
+                return SimpleNamespace(status=SimpleNamespace(code=0))
+
+        return asyncio.create_task(deliver())
+
+    scheduler, manager, pending = managed_scheduler(send_nowait)
+    task = asyncio.create_task(
+        scheduler._settle_pending_dispatch(pending, time.perf_counter())
+    )
+    await asyncio.wait_for(send_started.wait(), 2)
+
+    async def wait_for_unknown():
+        while True:
+            info = await manager._job_info_client.get_info(pending.work_info.id)
+            if (info.runtime_env or {}).get('dispatch_unknown'):
+                return
+            await asyncio.sleep(0.005)
+
+    try:
+        await asyncio.wait_for(wait_for_unknown(), 2)
+        scheduler._handle_dispatch_failure.assert_not_awaited()
+        if late != 'after_recovery_window':
+            allow_send.set()
+        await asyncio.wait_for(task, 2)
+        if late == 'rejected':
+            assert 'pre_send_rejected' in str(
+                scheduler._handle_dispatch_failure.await_args.args[3]
+            )
+        else:
+            scheduler._handle_dispatch_failure.assert_not_awaited()
+    finally:
+        allow_send.set()
+        await task
+    if late == 'after_recovery_window':
+        # The finalizer must leave recovery in charge of both the state and the ticket.
+        supervisor = manager._monitor_job.await_args.kwargs["job_supervisor"]
+        await asyncio.gather(*supervisor._active_tasks)
+        info = await manager._job_info_client.get_info(pending.work_info.id)
+        assert info.status == JobStatus.PENDING
+        assert info.runtime_env['dispatch_unknown']
+
+
+async def test_no_replica_rejection_reaches_scheduler_before_timeout():
+    from marie.serve.networking import GrpcConnectionPool
+
+    pool = object.__new__(GrpcConnectionPool)
+    pool._connections = SimpleNamespace(get_replicas=lambda *_args: None)
+    pool._logger = MagicMock()
+
+    async def send_nowait(**kwargs):
+        async def deliver():
+            return pool.send_requests_once(
+                [], 'worker', send_callback=kwargs['send_callback']
+            )
+
+        return asyncio.create_task(deliver())
+
+    scheduler, manager, pending = managed_scheduler(send_nowait)
+    scheduler.run_ttl_seconds = 30
+    await asyncio.wait_for(
+        scheduler._settle_pending_dispatch(pending, time.perf_counter()), 2
+    )
+    assert 'no_available_replicas' in str(
+        scheduler._handle_dispatch_failure.await_args.args[3]
+    )
+
+
+async def test_post_rpc_transport_loss_keeps_pending_for_worker_or_recovery():
+    async def send_nowait(**kwargs):
+        async def deliver():
+            await kwargs['send_callback'][0](
+                [], {'address': 'worker:123', 'deployment': 'worker'}
+            )
+            raise ConnectionError('response lost')
+
+        return asyncio.create_task(deliver())
+
+    scheduler, manager, pending = managed_scheduler(send_nowait)
+    await scheduler._settle_pending_dispatch(pending, time.perf_counter())
+    supervisor = manager._monitor_job.await_args.kwargs["job_supervisor"]
+    await asyncio.gather(*supervisor._active_tasks)
+    info = await manager._job_info_client.get_info(pending.work_info.id)
+    assert info.status == JobStatus.PENDING
+    assert info.runtime_env['dispatch_unknown']
+    scheduler._handle_dispatch_failure.assert_not_awaited()
+
+
+async def test_failed_desired_state_never_starts_an_rpc():
+    from marie.serve.networking import GrpcConnectionPool
+
+    pool = object.__new__(GrpcConnectionPool)
+    pool._logger = MagicMock()
+    connection = SimpleNamespace(
+        address='worker:123', deployment_name='worker', send_requests=AsyncMock()
+    )
+    pool._acquire_request_connection = AsyncMock(
+        return_value=SimpleNamespace(connection=connection)
+    )
+    replicas = MagicMock()
+
+    async def send_nowait(**kwargs):
+        async def deliver():
+            result = await pool._send_requests(
+                [SimpleNamespace(request_id='job')],
+                replicas,
+                retries=0,
+                send_callback=kwargs['send_callback'],
+            )
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        return asyncio.create_task(deliver())
+
+    scheduler, manager, pending = managed_scheduler(send_nowait)
+    manager._desired_state_executor.schedule_new_epoch.side_effect = RuntimeError(
+        'etcd write failed'
+    )
+    scheduler.run_ttl_seconds = 30
+    await asyncio.wait_for(
+        scheduler._settle_pending_dispatch(pending, time.perf_counter()), 2
+    )
+    connection.send_requests.assert_not_awaited()
+    assert 'etcd write failed' in str(
+        scheduler._handle_dispatch_failure.await_args.args[3]
+    )
+
+
+async def test_unknown_marker_write_outage_cannot_renew_or_leak_recovered_identity(
+    monkeypatch,
+):
+    from marie.job.common import JobInfo
+    from marie.scheduler.models import OwnedRunLease
+
+    scheduler, manager, pending = managed_scheduler(AsyncMock())
+    job = pending.work_info
+    job.run_owner, job.run_attempt_id = pending.run_owner, pending.run_attempt_id
+    client = manager.job_info_client()
+    await client.put_info(
+        job.id,
+        JobInfo(
+            entrypoint='worker://run',
+            status=JobStatus.PENDING,
+            run_owner=job.run_owner,
+            run_attempt_id=job.run_attempt_id,
+        ),
+    )
+    monkeypatch.setattr(
+        client.storage,
+        'internal_kv_put',
+        AsyncMock(side_effect=OSError('KV unavailable')),
+    )
+    await client.mark_dispatch_unknown(job.id, (job.run_owner, job.run_attempt_id))
+    owned = [
+        OwnedRunLease(
+            job.id, job.dag_id, job.run_owner, job.run_attempt_id, "worker://run"
+        )
     ]
-    scheduler.logger.error.assert_any_call(
-        f'Timeout waiting for dispatch confirmation for job {work_item.id}'
+
+    async def pages(_owner, _ttl):
+        yield owned
+
+    scheduler.repository = SimpleNamespace(run_lease_renewal_pages=pages)
+    scheduler._extend_run_lease_db = AsyncMock()
+    scheduler._semaphore_store = MagicMock()
+    await scheduler._renew_active_run_leases()
+    scheduler._extend_run_lease_db.assert_not_awaited()
+    scheduler._semaphore_store.renew.assert_not_called()
+    assert client.unconfirmed_attempts == {job.run_attempt_id}
+    owned.clear()
+    await scheduler._renew_active_run_leases()
+    assert not client.unconfirmed_attempts
+
+
+async def test_losing_terminal_transition_cannot_release_adopted_capacity():
+    scheduler = build_scheduler_for_enqueue(AsyncMock())
+    scheduler.attempt_lifecycle_service = SimpleNamespace(
+        transition_terminal=AsyncMock(return_value=False)
     )
-    scheduler.logger.error.assert_any_call(
-        f'Dispatch failure cleanup could not transition job {work_item.id}; '
-        f'run_attempt_id={run_attempt_id}'
+    scheduler.frontier = SimpleNamespace(release_lease_local=AsyncMock())
+    scheduler._semaphore_store = MagicMock()
+    scheduler.notify_event = AsyncMock()
+    wi = build_work_item()
+    await scheduler._handle_dispatch_failure(
+        wi,
+        "extract",
+        wi.id,
+        DispatchRejected("rejected"),
+        run_owner="owner",
+        run_attempt_id="attempt",
     )
-    assert counters[0][0] == 'terminal_event_stale_attempt_total'
+    scheduler._semaphore_store.release.assert_not_called()
+    scheduler.frontier.release_lease_local.assert_not_awaited()
 
 
-TARGET_CONTRACT_PENDING = pytest.mark.xfail(
-    strict=True,
-    reason='Target dispatch lifecycle is implemented by Slices 02 through 07',
-)
+async def test_gateway_payload_setup_failure_rejects_before_creating_an_rpc():
+    from marie.job.gateway_job_distributor import GatewayJobDistributor
 
-
-def _fail_pending_contract(case: DispatchContractCase) -> None:
-    pytest.fail(
-        f'{case.name}: {case.initial_stage} + {case.event} must produce '
-        f'outcome={case.expected_outcome}, '
-        f'attempt_state={case.expected_attempt_state}, '
-        f'capacity={case.expected_capacity_action}, reason={case.expected_reason}'
+    scheduler, manager, pending = managed_scheduler(AsyncMock())
+    streamer = SimpleNamespace(process_single_data=AsyncMock())
+    manager._job_distributor = GatewayJobDistributor(
+        gateway_streamer=streamer, deployment_nodes={}
     )
-
-
-@TARGET_CONTRACT_PENDING
-def test_timeout_before_detached_send_is_safe_failure(
-    dispatch_contract_cases: dict[str, DispatchContractCase],
-) -> None:
-    _fail_pending_contract(dispatch_contract_cases['timeout_before_detached_send'])
-
-
-@TARGET_CONTRACT_PENDING
-def test_timeout_after_detached_send_is_unknown(
-    dispatch_contract_cases: dict[str, DispatchContractCase],
-) -> None:
-    _fail_pending_contract(dispatch_contract_cases['timeout_after_detached_send'])
-
-
-@TARGET_CONTRACT_PENDING
-def test_unknown_later_admitted_becomes_dispatched(
-    dispatch_contract_cases: dict[str, DispatchContractCase],
-) -> None:
-    _fail_pending_contract(dispatch_contract_cases['unknown_later_admitted'])
-
-
-@TARGET_CONTRACT_PENDING
-def test_unknown_later_rejected_before_rpc_becomes_failure(
-    dispatch_contract_cases: dict[str, DispatchContractCase],
-) -> None:
-    _fail_pending_contract(dispatch_contract_cases['unknown_later_rejected_before_rpc'])
-
-
-@TARGET_CONTRACT_PENDING
-def test_no_replicas_rejects_before_confirmation_timeout(
-    dispatch_contract_cases: dict[str, DispatchContractCase],
-) -> None:
-    _fail_pending_contract(dispatch_contract_cases['no_replicas'])
-
-
-@TARGET_CONTRACT_PENDING
-def test_send_crash_after_rpc_start_remains_unknown(
-    dispatch_contract_cases: dict[str, DispatchContractCase],
-) -> None:
-    _fail_pending_contract(dispatch_contract_cases['send_crash_after_rpc_start'])
-
-
-@TARGET_CONTRACT_PENDING
-def test_recovered_attempt_rejects_late_worker_start(
-    dispatch_contract_cases: dict[str, DispatchContractCase],
-) -> None:
-    _fail_pending_contract(
-        dispatch_contract_cases['recovered_attempt_late_worker_start']
+    await scheduler._settle_pending_dispatch(pending, time.perf_counter())
+    streamer.process_single_data.assert_not_awaited()
+    assert 'Invalid entrypoint' in str(
+        scheduler._handle_dispatch_failure.await_args.args[3]
     )

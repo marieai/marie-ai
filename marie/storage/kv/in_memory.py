@@ -45,7 +45,10 @@ class InMemoryKV(StorageArea):
         timeout: Optional[float] = None,
         *,
         expected_value: bytes | None = None,
+        active_run: tuple[str, str, int] | None = None,
     ) -> int:
+        if active_run is not None:
+            raise RuntimeError("Durable worker admission requires PostgreSQL")
         self.logger.debug(
             f"internal_kv_put: {key!r}, {namespace!r}, {overwrite}, {value!r}"
         )

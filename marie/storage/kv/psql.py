@@ -12,6 +12,7 @@ from marie.constants import (
     JOB_STATUS_NOTIFICATION_CHANNEL,
     KV_NAMESPACE_JOB,
 )
+from marie.job.dispatch_confirmation import InactiveRunAttempt
 from marie.logging_core.logger import MarieLogger
 from marie.storage.database.postgres import PostgresqlMixin
 from marie.storage.database.postgres_pool import (
@@ -251,6 +252,7 @@ class PostgreSQLKV(PostgresqlMixin, StorageArea):
         timeout: Optional[float] = None,
         *,
         expected_value: bytes | None = None,
+        active_run: tuple[str, str, int] | None = None,
     ) -> int:
         self.logger.debug(
             f"internal_kv_put: {key!r}, {namespace!r}, {overwrite}, {value!r}"
@@ -293,9 +295,33 @@ class PostgreSQLKV(PostgresqlMixin, StorageArea):
             query += " RETURNING id"
             notify_started: float | None = None
             async with connection.transaction():
+                if active_run is not None:
+                    owner, attempt, lease_seconds = active_run
+                    # Lock before checking the clock: admission can wait behind recovery.
+                    locked = await connection.fetchval(
+                        "SELECT id FROM marie_scheduler.job WHERE id = %s::uuid FOR UPDATE",
+                        job_id,
+                    )
                 row = await connection.fetchrow(query, *params)
                 if row is None:
                     return 0
+                if active_run is not None:
+                    admitted = locked and await connection.fetchval(
+                        """UPDATE marie_scheduler.job
+                           SET run_lease_expires_at = GREATEST(run_lease_expires_at,
+                               clock_timestamp() + make_interval(secs => %s))
+                           WHERE id = %s::uuid AND state = 'active' AND run_owner = %s
+                             AND run_attempt_id = %s::uuid AND run_lease_expires_at > clock_timestamp()
+                           RETURNING id""",
+                        lease_seconds,
+                        job_id,
+                        owner,
+                        attempt,
+                    )
+                    if not admitted:
+                        raise InactiveRunAttempt(
+                            f"Run attempt {attempt} is no longer active for job {job_id}"
+                        )
                 if terminal_notification is not None:
                     notify_started = time.perf_counter()
                     scheduler_trace(

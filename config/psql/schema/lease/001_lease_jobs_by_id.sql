@@ -18,6 +18,7 @@ $$
     FROM {schema}.job j
     JOIN requested r ON r.id = j.id
     WHERE j.state IN ('created', 'retry')
+      AND j.start_after <= statement_timestamp()
       AND (_name IS NULL OR j.name = _name)
       AND (j.lease_expires_at IS NULL OR j.lease_expires_at <= now())
     ORDER BY r.ord
@@ -31,6 +32,7 @@ $$
     FROM cand
     WHERE j.id = cand.id
       AND j.state IN ('created', 'retry')
+      AND j.start_after <= statement_timestamp()
       AND (_name IS NULL OR j.name = _name)
       AND (j.lease_expires_at IS NULL OR j.lease_expires_at <= now())
     RETURNING j.id, cand.ord

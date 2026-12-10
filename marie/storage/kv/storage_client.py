@@ -44,12 +44,14 @@ class StorageArea(abc.ABC):
         timeout: Optional[float] = None,
         *,
         expected_value: bytes | None = None,
+        active_run: tuple[str, str, int] | None = None,
     ) -> int:
         """
         Stores a value in the internal key-value store.
         :param key: the key to store
         :param value: the value to store
         :param expected_value: when supplied, update only if the existing value matches
+        :param active_run: fence worker admission against this scheduler owner, attempt and lease duration
         :param overwrite: whether to overwrite an existing value
         :param namespace: the namespace to store the key in
         :param timeout: the timeout in seconds

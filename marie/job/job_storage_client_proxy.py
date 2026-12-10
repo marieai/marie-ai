@@ -47,6 +47,7 @@ class JobInfoStorageClientProxy(JobInfoStorageClient):
         force: bool = False,
         *,
         expected_attempt: tuple[str, str] | None = None,
+        worker_lease_seconds: int | None = None,
     ) -> JobInfo | None:
         job_info = await super().put_status(
             job_id,
@@ -55,6 +56,7 @@ class JobInfoStorageClientProxy(JobInfoStorageClient):
             jobinfo_replace_kwargs,
             force,
             expected_attempt=expected_attempt,
+            worker_lease_seconds=worker_lease_seconds,
         )
         if job_info is None:
             return
