@@ -91,6 +91,8 @@ Compare rows with the same workload, job shape, traffic mode, offered concurrenc
 
 The suite records `service_isolation` and a `service_instance_id` for each case. The case owns both containers and its Docker network through cleanup. Older reports used one service pair across the matrix and retain that run order as a potential source of timing differences. To profile SQL in a separate run, set `MARIE_SCHEDULER_SCALE_PROFILE_SQL=1`. PostgreSQL then preloads `pg_stat_statements` with nested statement tracking. The suite records whether profiling was enabled. Each profiled case reports the 25 SQL statements with the highest cumulative execution time, identified by query ID, command, and relation or function names. Nested statement times can overlap their callers.
 
+Healthy single-job reports include `ticket_observation` for the configured executor counters. A missed read records its transport status, reconnect count and blind interval. The case fails if the observer cannot recover within three reads or if its recovery gap exceeds 12 seconds. The comparison table labels cases with recovered sampling gaps. Final database, executor and capacity checks still apply. Failed cases retain diagnostic counts and exception locations in `comparison.json`.
+
 The command returns a failure status when a case fails or skips. Private process logs and temporary checkouts are removed at the end. The Docker wrapper removes the containers, volumes and network carrying its run label. The result directory persists for comparison.
 
 ## Compare service storage
