@@ -2096,19 +2096,25 @@ class AsyncJobRepository:
         self, dag_id: str, *, subscribed_queues: frozenset[str] | None
     ) -> bool:
         async with self._pool.acquire() as conn:
-            async with conn.transaction():
-                admission = await conn.fetchval(
-                    mark_as_active_dags(
-                        DEFAULT_SCHEMA,
-                        [dag_id],
-                        subscribed_queues=subscribed_queues,
-                        return_event_scope=self.event_bus_enabled,
+            for confirm_started in (True, False):
+                async with conn.transaction():
+                    admission = await conn.fetchval(
+                        mark_as_active_dags(
+                            DEFAULT_SCHEMA,
+                            [dag_id],
+                            subscribed_queues=subscribed_queues,
+                            return_event_scope=self.event_bus_enabled,
+                            confirm_started=confirm_started,
+                        )
                     )
-                )
-                # Scoped active DAGs may still need their first started event after an upgrade.
-                if self.event_bus_enabled and admission:
-                    await self._publish_dag_event(conn, dag_id, 'started')
-        return admission is not None
+                    if confirm_started and admission is None:
+                        # Release any row lock left by a failed shared recheck
+                        # before retrying under the exclusive admission guard.
+                        raise psycopg.Rollback()
+                    if self.event_bus_enabled and admission:
+                        await self._publish_dag_event(conn, dag_id, 'started')
+                    return admission is not None
+        return False
 
     async def lease_jobs(
         self, job_ids: List[str], owner: str, ttl_seconds: int, job_name: str

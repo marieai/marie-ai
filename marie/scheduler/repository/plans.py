@@ -470,6 +470,7 @@ def mark_as_active_dags(
     *,
     subscribed_queues: frozenset[str] | None,
     return_event_scope: bool = False,
+    confirm_started: bool = False,
 ) -> str:
     ids_string = "ARRAY[" + ",".join(_literal(str(_id)) for _id in ids) + "]"
     scope = dag_queue_predicate(schema, "dag", subscribed_queues)
@@ -479,11 +480,32 @@ def mark_as_active_dags(
         columns = "dag.event_organization_id IS NOT NULL AS has_event_owner"
         locked_columns = "dag.id, dag.state, dag.started_on, dag.event_organization_id"
 
+    eligible_ids = f"id IN (SELECT UNNEST({ids_string}::uuid[]))"
+    confirmed = needs_exclusive_lock = confirmed_result = ""
+    if confirm_started:
+        if len(ids) != 1:
+            raise ValueError("Shared admission requires one DAG")
+        # Choose a lock mode from the statement snapshot. A row changed by a
+        # concurrent writer can still hold a shared lock after its recheck fails.
+        confirmed = f"""was_started AS MATERIALIZED (
+            SELECT id FROM {schema}.dag dag
+            WHERE {eligible_ids} AND dag.state = '{WorkState.ACTIVE.value}'
+              AND dag.started_on IS NOT NULL
+        ), confirmed AS MATERIALIZED (
+            SELECT {columns} FROM {schema}.dag dag
+            JOIN was_started ON was_started.id = dag.id
+            WHERE dag.state = '{WorkState.ACTIVE.value}'
+              AND dag.started_on IS NOT NULL AND ({scope})
+            FOR SHARE OF dag
+        ),"""
+        needs_exclusive_lock = "AND NOT EXISTS (SELECT FROM was_started)"
+        confirmed_result = "UNION ALL SELECT * FROM confirmed"
+
     return f"""
-    WITH eligible AS MATERIALIZED (
+    WITH {confirmed} eligible AS MATERIALIZED (
         SELECT {locked_columns}
         FROM {schema}.dag dag
-        WHERE id IN (SELECT UNNEST({ids_string}::uuid[]))
+        WHERE {eligible_ids} {needs_exclusive_lock}
           AND state IN ('{WorkState.CREATED.value}', '{WorkState.ACTIVE.value}')
           AND ({scope})
         FOR UPDATE
@@ -501,6 +523,7 @@ def mark_as_active_dags(
     UNION ALL
     SELECT {columns} FROM eligible dag
     WHERE dag.state = '{WorkState.ACTIVE.value}' AND dag.started_on IS NOT NULL
+    {confirmed_result}
     """
 
 

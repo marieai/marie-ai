@@ -9,6 +9,7 @@ import pytest_asyncio
 
 from marie.query_planner.base import QueryPlan
 from marie.scheduler.memory_frontier import MemoryFrontier
+from marie.scheduler.repository.plans import mark_as_active_dags
 from marie.scheduler.services.dag_management_service import DAGManagementService
 from tests.integration.scheduler._queue_consumer_harness import (
     owned_database,
@@ -23,9 +24,10 @@ async def database() -> AsyncIterator[tuple]:
         yield value
 
 
-async def test_competing_admissions_write_once_and_serialize_with_cancellation() -> (
-    None
-):
+@pytest.mark.parametrize("change", ["cancel", "reassign_queue", "reset"])
+async def test_competing_admissions_write_once_and_recheck_after_blocking(
+    change: str,
+) -> None:
     async with production_database() as (repo, conn, _):
         dag_id, _ = await seed_dag(repo, conn, "extract")
         await conn.execute(
@@ -54,24 +56,44 @@ async def test_competing_admissions_write_once_and_serialize_with_cancellation()
         assert await conn.fetchval(
             "SELECT started_on IS NOT NULL FROM marie_scheduler.dag WHERE id=%s", dag_id
         )
-        blocker = await conn.fetchval("SELECT pg_backend_pid()")
-        async with conn.transaction():
-            await conn.execute(
-                "UPDATE marie_scheduler.dag SET state='cancelled' WHERE id=%s", dag_id
-            )
-            pending = asyncio.create_task(
-                repo.mark_dag_as_active(dag_id, subscribed_queues=scope)
-            )
-            async with asyncio.timeout(5):
-                while not await repo._pool.fetchval(
-                    "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid)))",
-                    blocker,
-                ):
-                    await asyncio.sleep(0.01)
-        assert not await pending
-        assert (
-            await conn.fetchval("SELECT count(*) FROM public.activation_updates") == 2
+        # Keep one gateway's admission transaction open while a peer validates.
+        query = mark_as_active_dags(
+            "marie_scheduler", [dag_id], subscribed_queues=scope, confirm_started=True
         )
+        async with conn.transaction():
+            assert await conn.fetchval(query)
+            async with repo._pool.acquire() as peer, peer.transaction():
+                await peer.execute("SET LOCAL lock_timeout = '500ms'")
+                assert await peer.fetchval(query)
+        async with conn.transaction():
+            if change == "cancel":
+                await conn.execute(
+                    "UPDATE marie_scheduler.dag SET state='cancelled' WHERE id=%s",
+                    dag_id,
+                )
+            elif change == "reassign_queue":
+                await conn.execute(
+                    "UPDATE marie_scheduler.dag SET submission_name='other' WHERE id=%s",
+                    dag_id,
+                )
+            else:
+                await conn.execute(
+                    "UPDATE marie_scheduler.dag SET state='created',started_on=NULL WHERE id=%s",
+                    dag_id,
+                )
+            pending = [
+                asyncio.create_task(repo.mark_dag_as_active(dag_id, subscribed_queues=scope))
+                for _ in range(2)
+            ]
+            async with asyncio.timeout(5):
+                while await repo._pool.fetchval(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() "
+                    "AND wait_event_type='Lock'"
+                ) != len(pending):
+                    await asyncio.sleep(0.01)
+        assert await asyncio.gather(*pending) == [change == "reset"] * len(pending)
+        updates = await conn.fetchval("SELECT count(*) FROM public.activation_updates")
+        assert updates == (3 if change == "reset" else 2)
 
 
 async def test_legacy_active_dag_repairs_timestamp_and_publishes_missing_started_event(
