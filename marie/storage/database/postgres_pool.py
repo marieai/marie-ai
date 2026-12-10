@@ -214,6 +214,15 @@ class AsyncPostgresConnection:
     def __init__(self, connection: psycopg.AsyncConnection[Any]) -> None:
         self._connection = connection
 
+    @property
+    def idle_autocommit(self) -> bool:
+        """Whether the next statement owns its transaction and releases its locks."""
+        return (
+            self._connection.autocommit
+            and self._connection.info.transaction_status
+            == psycopg.pq.TransactionStatus.IDLE
+        )
+
     async def execute(self, query: str, *args: Any) -> str:
         started = time.perf_counter()
         query, params = _normalize(query, args)

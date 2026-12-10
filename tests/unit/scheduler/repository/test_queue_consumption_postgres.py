@@ -25,10 +25,14 @@ async def database() -> AsyncIterator[tuple]:
 
 
 @pytest.mark.parametrize("change", ["cancel", "reassign_queue", "reset"])
+@pytest.mark.parametrize("autocommit", [False, True])
 async def test_competing_admissions_write_once_and_recheck_after_blocking(
-    change: str,
+    change: str, autocommit: bool,
 ) -> None:
     async with production_database() as (repo, conn, _):
+        if autocommit:
+            await repo._pool.close()
+            await repo.initialize()
         dag_id, _ = await seed_dag(repo, conn, "extract")
         await conn.execute(
             """
@@ -39,7 +43,7 @@ async def test_competing_admissions_write_once_and_recheck_after_blocking(
                 FOR EACH ROW EXECUTE FUNCTION public.record_activation_update()
         """
         )
-        scope = frozenset({"extract"})
+        scope = frozenset({"extract", "worker%'$2"})
         results = await asyncio.gather(
             *(
                 repo.mark_dag_as_active(dag_id, subscribed_queues=scope)
@@ -96,6 +100,20 @@ async def test_competing_admissions_write_once_and_recheck_after_blocking(
         assert updates == (3 if change == "reset" else 2)
 
 
+async def test_nested_activation_preserves_callers_transaction(database) -> None:
+    repo, conn, _ = database
+    dag_id, _ = await seed_dag(repo, conn, "extract")
+    assert conn.idle_autocommit
+    async with conn.transaction():
+        assert not conn.idle_autocommit
+        assert not await repo.mark_dag_as_active(dag_id, subscribed_queues=frozenset({"other"}))
+        assert await repo.mark_dag_as_active(dag_id, subscribed_queues=None)
+        raise psycopg.Rollback()
+    assert await conn.fetchval(
+        "SELECT state::text FROM marie_scheduler.dag WHERE id=%s", dag_id
+    ) == "created"
+
+
 async def test_legacy_active_dag_repairs_timestamp_and_publishes_missing_started_event(
     database,
 ) -> None:
@@ -137,12 +155,16 @@ async def test_legacy_active_dag_repairs_timestamp_and_publishes_missing_started
         == 1
     )
     await conn.execute(
-        "UPDATE marie_scheduler.dag SET event_depth=1 WHERE id=%s", dag_id
+        "UPDATE marie_scheduler.dag SET event_depth=1,state='created',started_on=NULL WHERE id=%s",
+        dag_id,
     )
     with pytest.raises(
         psycopg.errors.UniqueViolation, match="Conflicting scheduler lifecycle"
     ):
         await repo.mark_dag_as_active(dag_id, subscribed_queues=scope)
+    assert await conn.fetchrow(
+        "SELECT state::text,started_on FROM marie_scheduler.dag WHERE id=%s", dag_id
+    ) == ("created", None)
 
 
 @pytest.mark.parametrize("final_state", ["completed", "failed"])

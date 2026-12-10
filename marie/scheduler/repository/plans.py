@@ -1,3 +1,4 @@
+from functools import lru_cache
 from typing import Any, Dict
 
 from psycopg import sql
@@ -454,7 +455,11 @@ def dag_queue_predicate(
     if subscribed_queues is None:
         return "TRUE"
     queues = ",".join(_literal(name) for name in sorted(subscribed_queues))
-    return f"""{alias}.submission_name = ANY(ARRAY[{queues}]::text[])
+    return _restricted_dag_queue_predicate(schema, alias, f"ARRAY[{queues}]")
+
+
+def _restricted_dag_queue_predicate(schema: str, alias: str, queues: str) -> str:
+    return f"""{alias}.submission_name = ANY({queues}::text[])
         AND EXISTS (SELECT 1 FROM {schema}.job child WHERE child.dag_id = {alias}.id)
         AND NOT EXISTS (
             SELECT 1 FROM {schema}.job mismatch
@@ -474,17 +479,47 @@ def mark_as_active_dags(
 ) -> str:
     ids_string = "ARRAY[" + ",".join(_literal(str(_id)) for _id in ids) + "]"
     scope = dag_queue_predicate(schema, "dag", subscribed_queues)
+    if confirm_started and len(ids) != 1:
+        raise ValueError("Shared admission requires one DAG")
+    return _dag_activation_sql(
+        schema,
+        f"id IN (SELECT UNNEST({ids_string}::uuid[]))",
+        scope,
+        include_metadata,
+        return_event_scope,
+        confirm_started,
+    )
+
+
+@lru_cache(maxsize=32)
+def mark_as_active_dag(
+    schema: str, *, restricted: bool, return_event_scope: bool, confirm_started: bool
+) -> str:
+    """Bind one DAG ID and, for a restricted consumer, its queue array."""
+    scope = (
+        _restricted_dag_queue_predicate(schema, "dag", "$2") if restricted else "TRUE"
+    )
+    return _dag_activation_sql(
+        schema, "dag.id = $1::uuid", scope, False, return_event_scope, confirm_started
+    )
+
+
+def _dag_activation_sql(
+    schema: str,
+    eligible_ids: str,
+    scope: str,
+    include_metadata: bool,
+    return_event_scope: bool,
+    confirm_started: bool,
+) -> str:
     columns = "dag.*" if include_metadata else "dag.id, dag.name, dag.state"
     locked_columns = "dag.*" if include_metadata else columns + ", dag.started_on"
     if return_event_scope:
         columns = "dag.event_organization_id IS NOT NULL AS has_event_owner"
         locked_columns = "dag.id, dag.state, dag.started_on, dag.event_organization_id"
 
-    eligible_ids = f"id IN (SELECT UNNEST({ids_string}::uuid[]))"
     confirmed = needs_exclusive_lock = confirmed_result = ""
     if confirm_started:
-        if len(ids) != 1:
-            raise ValueError("Shared admission requires one DAG")
         # Choose a lock mode from the statement snapshot. A row changed by a
         # concurrent writer can still hold a shared lock after its recheck fails.
         confirmed = f"""was_started AS MATERIALIZED (

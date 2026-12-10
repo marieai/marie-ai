@@ -8,6 +8,7 @@ import random
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -43,7 +44,7 @@ from marie.scheduler.repository.plans import (
     insert_llm_routes,
     insert_version,
     load_dag,
-    mark_as_active_dags,
+    mark_as_active_dag,
     mark_as_active_jobs,
     resume_jobs,
 )
@@ -2148,23 +2149,34 @@ class AsyncJobRepository:
     async def mark_dag_as_active(
         self, dag_id: str, *, subscribed_queues: frozenset[str] | None
     ) -> bool:
+        validate_queue_scope(subscribed_queues)
+        args = (
+            (dag_id,)
+            if subscribed_queues is None
+            else (dag_id, sorted(subscribed_queues))
+        )
+        publish_events = self.event_bus_enabled
         async with self._pool.acquire() as conn:
+            autocommit = not publish_events and conn.idle_autocommit
+            transaction = nullcontext if autocommit else conn.transaction
             for confirm_started in (True, False):
-                async with conn.transaction():
+                async with transaction():
                     admission = await conn.fetchval(
-                        mark_as_active_dags(
+                        mark_as_active_dag(
                             DEFAULT_SCHEMA,
-                            [dag_id],
-                            subscribed_queues=subscribed_queues,
-                            return_event_scope=self.event_bus_enabled,
+                            restricted=subscribed_queues is not None,
+                            return_event_scope=publish_events,
                             confirm_started=confirm_started,
-                        )
+                        ),
+                        *args,
                     )
                     if confirm_started and admission is None:
+                        if autocommit:
+                            continue
                         # Release any row lock left by a failed shared recheck
                         # before retrying under the exclusive admission guard.
                         raise psycopg.Rollback()
-                    if self.event_bus_enabled and admission:
+                    if publish_events and admission:
                         await self._publish_dag_event(conn, dag_id, 'started')
                     return admission is not None
         return False

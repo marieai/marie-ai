@@ -273,6 +273,34 @@ async def test_repository_initializes_pool_in_autocommit_mode() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "idle,events,transactions", [(True, False, 0), (False, False, 2), (True, True, 2)]
+)
+async def test_activation_reuses_bound_sql_and_fences_lifecycle(
+    idle: bool, events: bool, transactions: int
+) -> None:
+    connection = FakeConnection(fetchval=[False, False])
+    connection.idle_autocommit = idle
+    repository = build_repository(connection)
+    repository.event_bus_enabled = events
+    queues = ["inbound%'$1", "other"]
+    ids = [
+        "00000000-0000-0000-0000-000000000001",
+        "00000000-0000-0000-0000-000000000002",
+    ]
+    for dag_id in ids:
+        assert await repository.mark_dag_as_active(
+            dag_id, subscribed_queues=frozenset(queues)
+        )
+    first, second = connection.calls
+    assert first[1] == second[1]
+    assert "FOR SHARE OF dag" in first[1]
+    assert all(value not in first[1] for value in [*queues, *ids])
+    assert [first[2], second[2]] == [(dag_id, queues) for dag_id in ids]
+    assert len(connection.transactions) == transactions
+
+
+@pytest.mark.asyncio
 async def test_release_expired_leases_uses_bounded_batch() -> None:
     connection = FakeConnection(fetchval=[17])
     repository = build_repository(connection)
