@@ -59,3 +59,37 @@ MARIE_SCHEDULER_TEST_ETCD_STORAGE_DIR=/tmp ./stress-test.sh scheduler-scale --ba
 ```
 
 The suite and each provisioned case record `etcd_storage`. Each completed pytest session records `etcd_metrics_delta` across gateway startup, workload and shutdown. It includes Range and applied Txn counts and cumulative seconds, slow apply count, and WAL fsync count and cumulative seconds. Divide cumulative seconds by the matching count to get mean latency. A null delta means a metrics scrape was unavailable.
+
+## Replicate the pg-boss backlog result
+
+Use Node 22.12 or later, npm, and the same Docker host as the Marie trials. The reference uses pg-boss 12.38.0, ten worker loops, batches of 50, and 50,000 preloaded no-op jobs. Each repetition provisions fresh PostgreSQL and checks the number of unique callbacks, durable completions, and retries. The timer includes worker startup after preload and ends when PostgreSQL confirms the final completion. The output also includes bulk enqueue time and combined jobs/s. [Published workload](https://fabwaseem.com/blog/postgres-job-queue-pg-boss-vs-bullmq)
+
+```bash
+reference_dir=$(mktemp -d)
+cp tools/stress/pg-boss-reference/{benchmark.mjs,package.json,package-lock.json} "$reference_dir/"
+npm ci --ignore-scripts --no-audit --no-fund --prefix "$reference_dir"
+for trial in 1 2 3; do
+  tools/stress/with_scheduler_test_services.sh node "$reference_dir/benchmark.mjs" 50000 50 >> "$reference_dir/results.jsonl" || break
+done
+cat "$reference_dir/results.jsonl"
+```
+
+For the Marie comparison, measure both the preloaded drain and the rolling HTTP-to-completion rate. Run layouts sequentially on the same host. The fixture uses a fenced SQL effect in place of application work, alongside real PostgreSQL state transitions and shared etcd tickets. Keep the revisions, slot limit, offered concurrency, and service storage in the report.
+
+```bash
+for traffic in preloaded rolling; do
+  ./stress-test.sh scheduler-scale --workload capacity --job-shape single --traffic "$traffic" \
+    --gateways 10 --capacity 32 --in-flight 128 --jobs 1000 --layouts baseline candidate mixed \
+    --baseline 67c18d6e --candidate HEAD || break
+done
+```
+
+Track the 1,000 completed jobs/s target against each saved case. The percent below uses first HTTP submission through last committed completion. The drain column uses the capacity grant as its start. A failed correctness audit has no qualifying rate.
+
+```bash
+jq -r 'select(.job_shape=="single") | .run_id as $run | .cases[] |
+  [$run,.layout,.submissions,.passed,.workload.completed_jobs,
+   .workload.workflows_per_second,.workload.drain_jobs_per_second,
+   (if .passed then (.workload.workflows_per_second / 1000 * 100) else null end)] | @tsv' \
+  output/scheduler-scale/scale-*/comparison.json
+```
