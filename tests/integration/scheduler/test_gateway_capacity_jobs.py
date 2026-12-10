@@ -36,6 +36,19 @@ def _gateway_queues(gateways: int, shards: int) -> list[str]:
     return [f'ha-{slot % shards}' for slot in range(gateways)]
 
 
+def _executor_layout(
+    queues: list[str], capacity: int, mode: str
+) -> tuple[dict[str, str], dict[str, int]]:
+    if mode not in ('shared', 'per-queue'):
+        raise ValueError(f'Unknown executor pool mode {mode}')
+    routing = {q: q if mode == 'per-queue' else 'ha' for q in queues}
+    pools = dict.fromkeys(routing.values())
+    slots, extra = divmod(capacity, len(pools))
+    if slots < 1:
+        raise ValueError('Each executor pool requires at least one slot')
+    return routing, {name: slots + (i < extra) for i, name in enumerate(pools)}
+
+
 async def _verify_lifecycle_events(
     conn, count: int, *, enabled: bool, accepted: bool
 ) -> dict:
@@ -91,13 +104,13 @@ async def _stop_gateways(processes: list) -> None:
 
 
 async def _run_jobs(
-    submit, listener, ports, tokens, count, offered, run_id, tickets, grant=None
+    submit, listener, ports, tokens, count, offered, run_id, read_tickets, grant=None
 ):
     loop = asyncio.get_running_loop()
     indices = iter(range(count))
     completions: dict[str, asyncio.Future] = {}
     submissions = {}
-    samples = [await asyncio.to_thread(tickets.read_count, 'ha')]
+    samples = [await asyncio.to_thread(read_tickets)]
     grant_at = None
 
     def completion(dag_id):
@@ -118,7 +131,7 @@ async def _run_jobs(
 
     async def observe_tickets():
         while True:
-            samples.append(await asyncio.to_thread(tickets.read_count, 'ha'))
+            samples.append(await asyncio.to_thread(read_tickets))
             await asyncio.sleep(0.05)  # Only the observer is paced.
 
     async def send_until_done():
@@ -176,6 +189,8 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
     shards = int(os.getenv('MARIE_SUSPENSION_HA_QUEUE_SHARDS', '1'))
     queues = _gateway_queues(gateways, shards)
     capacity = int(os.getenv('MARIE_SUSPENSION_HA_CAPACITY', '8'))
+    pool_mode = os.getenv('MARIE_SUSPENSION_HA_EXECUTOR_POOLS', 'shared')
+    routing, limits = _executor_layout(queues, capacity, pool_mode)
     offered = int(os.getenv('MARIE_SUSPENSION_HA_IN_FLIGHT', '64'))
     traffic = os.getenv('MARIE_SUSPENSION_HA_TRAFFIC', 'rolling')
     assert traffic in ('rolling', 'preloaded')
@@ -201,7 +216,17 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
         stack.callback(etcd.close)
         stack.callback(etcd.delete_prefix, '')
         tickets = SemaphoreStore(etcd)
-        tickets.set_capacity('ha', 0 if preloaded else capacity)
+
+        def set_capacities(granted: bool) -> None:
+            for executor, limit in limits.items():
+                tickets.set_capacity(executor, limit if granted else 0)
+
+        def read_tickets() -> dict[str, int]:
+            if pool_mode == 'shared':
+                return {'ha': tickets.read_count('ha')}
+            return tickets.read_count_all()
+
+        await asyncio.to_thread(set_capacities, not preloaded)
         listener = await stack.enter_async_context(
             await psycopg.AsyncConnection.connect(
                 host='127.0.0.1',
@@ -228,6 +253,7 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
                 job_shape='single',
                 lifecycle_events=lifecycle_events,
                 queue_name=queues[slot],
+                executor_name=routing[queues[slot]],
                 configure_rules=False,
                 max_active_dags=capacity if preloaded else min(capacity, offered),
                 artifacts=str(tmp_path / name),
@@ -238,6 +264,7 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
             assert identity['lifecycle_events'] is lifecycle_events
             assert identity['event_router_running'] is lifecycle_events
             assert identity['subscribed_queues'] == [queues[slot]]
+            assert identity['executor_name'] == routing[queues[slot]]
             ports.append(port)
             topology.append(dict(identity, port=port))
         assert len({g['owner'] for g in topology}) == gateways
@@ -255,7 +282,9 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
                 )
 
             await ha.until(persisted, timeout=90 + count / 100)
-            assert (await asyncio.to_thread(tickets.available_count_all)).get('ha') == 0
+            assert await asyncio.to_thread(tickets.available_count_all) == dict.fromkeys(
+                limits, 0
+            )
             assert (
                 await conn.fetchrow(
                     """SELECT (SELECT count(*) FROM marie_scheduler.job_attempt),
@@ -265,7 +294,7 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
                 == (0, 0, 0)
             )
             grant_started = asyncio.get_running_loop().time()
-            await asyncio.to_thread(tickets.set_capacity, 'ha', capacity)
+            await asyncio.to_thread(set_capacities, True)
             replies = await asyncio.gather(
                 *(
                     client.post(
@@ -286,7 +315,7 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
             count,
             offered,
             run_id,
-            tickets,
+            read_tickets,
             grant_preloaded if preloaded else None,
         )
 
@@ -297,7 +326,8 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
                 AND j.retry_count=0 AND a.recovery_at IS NULL
                 AND d.attempt_id=a.run_attempt_id AND e.attempt_id=a.run_attempt_id
                 AND e.session_id IS NOT DISTINCT FROM j.session_id
-                AND d.endpoint='ha://single') AS accepted_effect,
+                AND d.endpoint=j.data #>> '{metadata,on}'
+                AND d.endpoint=a.executor || '://single') AS accepted_effect,
                d.gateway, d.pid, extract(epoch FROM (d.at-j.created_on))::float,
                j.name, j.data->'hitl_scope'->>'organization_id',
                (sub.gateway IS NOT NULL AND a.job_name=j.name
@@ -305,7 +335,7 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
                extract(epoch FROM (a.activated_at-j.created_on))::float,
                extract(epoch FROM (d.at-a.activated_at))::float,
                extract(epoch FROM (e.at-d.at))::float,
-               extract(epoch FROM (a.terminal_at-e.at))::float
+               extract(epoch FROM (a.terminal_at-e.at))::float, a.executor
                FROM marie_scheduler.job j JOIN marie_scheduler.dag g ON g.id=j.dag_id
                LEFT JOIN marie_scheduler.job_attempt a ON a.job_id=j.id AND a.dag_id=g.id
                LEFT JOIN public.ha_dispatch d ON d.job_id=j.id AND d.dag_id=g.id
@@ -335,6 +365,7 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
                 queue == queues[slot]
             ), f'DAG {dag_id} was persisted to the wrong queue'
             assert org == scopes[index % len(tokens)]['organization_id']
+            assert row[13] == routing[queue], f'DAG {dag_id} reached the wrong executor'
         counts = await conn.fetchrow(
             """SELECT (SELECT count(*) FROM marie_scheduler.dag),
                       (SELECT count(*) FROM marie_scheduler.job_attempt),
@@ -343,7 +374,12 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
                       (SELECT count(*) FROM public.ha_errors)"""
         )
         assert tuple(counts) == (count, count, count, count, 0)
-        assert min(samples) >= 0 and max(samples) <= capacity
+        assert all(
+            sample.keys() == limits.keys()
+            and all(0 <= used <= limits[name] for name, used in sample.items())
+            for sample in samples
+        ), 'Executor counters exceeded their assigned capacity'
+        total_samples = [sum(sample.values()) for sample in samples]
 
         async def drained():
             health = await asyncio.gather(
@@ -364,12 +400,18 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
                     """SELECT count(*) FROM marie_scheduler.job
                        WHERE lease_owner IS NOT NULL OR run_owner IS NOT NULL"""
                 )
-                and not (await asyncio.to_thread(tickets.list_holders_all)).get('ha')
-                and (await asyncio.to_thread(tickets.available_count_all)).get('ha')
-                == capacity
+                and not any((await asyncio.to_thread(tickets.list_holders_all)).values())
+                and await asyncio.to_thread(tickets.available_count_all) == limits
             )
 
         await ha.until(drained, timeout=40)
+        final_holders = {
+            name: len(holders)
+            for name, holders in (await asyncio.to_thread(tickets.list_holders_all)).items()
+        }
+        final_available = await asyncio.to_thread(tickets.available_count_all)
+        assert final_holders == dict.fromkeys(limits, 0)
+        assert final_available == limits
         phase_counts = await _verify_lifecycle_events(
             conn, count, enabled=lifecycle_events, accepted=accepted_events
         )
@@ -417,6 +459,15 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
             'publish_accepted_event': accepted_events,
             'lifecycle_occurrences_by_phase': phase_counts,
             'queue_shards': shards,
+            'executor_pool_mode': pool_mode,
+            'executor_for_queue': routing,
+            'executor_slot_limits': limits,
+            'dispatches_by_executor': dict(Counter(row[13] for row in rows)),
+            'peak_tickets_by_executor': {
+                name: max(sample[name] for sample in samples) for name in limits
+            },
+            'final_holders_by_executor': final_holders,
+            'final_available_by_executor': final_available,
             'dispatches_by_queue': dict(Counter(row[6] for row in rows)),
             'subscription_verified_jobs': sum(row[8] for row in rows),
             'durable_phase_seconds': {
@@ -462,9 +513,9 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
             'final_run_or_queue_leases': 0,
             'final_available_capacity': capacity,
             'final_active_dags_per_gateway': 0,
-            'peak_observed_tickets': max(samples),
+            'peak_observed_tickets': max(total_samples),
             'capacity_samples': len(samples),
-            'oversubscription_samples': sum(x > capacity for x in samples),
+            'oversubscription_samples': sum(x > capacity for x in total_samples),
             'boundaries': __doc__,
         }
         if profile_sql:

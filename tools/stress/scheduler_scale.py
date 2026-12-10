@@ -305,6 +305,7 @@ def run_case(
     in_flight: int | None = None,
     queue_shards: int = 1,
     lifecycle_events: bool = False,
+    executor_pools: str = "shared",
 ) -> dict:
     case_dir.mkdir()
     report = case_dir / "ha-report.json"
@@ -330,6 +331,7 @@ def run_case(
         MARIE_SUSPENSION_HA_DAGS=str(submissions),
         MARIE_SUSPENSION_HA_CAPACITY=str(capacity),
         MARIE_SUSPENSION_HA_QUEUE_SHARDS=str(queue_shards),
+        MARIE_SUSPENSION_HA_EXECUTOR_POOLS=executor_pools,
         MARIE_SUSPENSION_HA_LIFECYCLE_EVENTS=str(int(lifecycle_events)),
         MARIE_SUSPENSION_HA_TRAFFIC=traffic,
         MARIE_SUSPENSION_HA_WORKLOAD=workload_type,
@@ -430,6 +432,7 @@ def run_case(
             and (
                 data["lifecycle_events"] is not lifecycle_events
                 or data["queue_shards"] != queue_shards
+                or data["executor_pool_mode"] != executor_pools
                 or data["subscription_verified_jobs"] != submissions
             )
         )
@@ -467,8 +470,8 @@ def comparison_table(suites: list[dict]) -> str:
         for suite in suites
     ] + [
         "",
-        "| Run | Layout | Workload | Job shape | Lifecycle events | Acquire/run/renew/maintenance (s) | Traffic | In flight | HTTP jobs | Gateways | Queue shards | Slots | Result | Workflows/s | Nodes/s | Preloaded drain jobs/s | Submit p50/p95 (ms) | Resume or dispatch p50/p95 (ms) | Killed/recovered |",
-        "| --- | --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Run | Layout | Workload | Job shape | Lifecycle events | Acquire/run/renew/maintenance (s) | Traffic | In flight | HTTP jobs | Gateways | Queue shards | Executor pools | Slots | Result | Workflows/s | Nodes/s | Preloaded drain jobs/s | Submit p50/p95 (ms) | Resume or dispatch p50/p95 (ms) | Killed/recovered |",
+        "| --- | --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for suite in suites:
         for case in suite["cases"]:
@@ -500,6 +503,7 @@ def comparison_table(suites: list[dict]) -> str:
                 case["submissions"],
                 suite["gateway_count"],
                 suite.get("queue_shards", 1),
+                suite.get("executor_pool_mode", "shared"),
                 suite["capacity"],
             ]
             if case["passed"]:
@@ -564,6 +568,12 @@ def main() -> int:
         type=int,
         default=1,
         help="Equal groups of subscribed gateways for healthy independent jobs",
+    )
+    parser.add_argument(
+        "--executor-pools",
+        choices=("shared", "per-queue"),
+        default="shared",
+        help="Share all executor slots or divide them between subscribed queues",
     )
     parser.add_argument(
         "--jobs",
@@ -633,6 +643,12 @@ def main() -> int:
     ):
         parser.error(
             "multiple queue shards require --workload capacity --job-shape single"
+        )
+    if args.executor_pools == "per-queue" and (
+        args.queue_shards < 2 or args.capacity < args.queue_shards
+    ):
+        parser.error(
+            "per-queue executor pools require multiple queue shards and at least one slot per pool"
         )
     if args.traffic == "preloaded" and (args.workload, args.job_shape) != (
         "capacity",
@@ -712,7 +728,12 @@ def run_suite(
         "gateway_count": args.gateways,
         "queue_shards": args.queue_shards,
         **(
-            {"lifecycle_events": lifecycle_events} if args.job_shape == "single" else {}
+            {
+                "lifecycle_events": lifecycle_events,
+                "executor_pool_mode": args.executor_pools,
+            }
+            if args.job_shape == "single"
+            else {}
         ),
         "capacity": args.capacity,
         "traffic": args.traffic,
@@ -764,6 +785,7 @@ def run_suite(
                         args.in_flight,
                         args.queue_shards,
                         lifecycle_events,
+                        args.executor_pools,
                     )
                 except RuntimeError as error:
                     case = {"passed": False, "verification_error": str(error)}

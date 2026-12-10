@@ -81,6 +81,7 @@ async def _serve(settings: dict) -> None:
 
     name = settings['name']
     queue_name = settings.get('queue_name', 'ha')
+    executor_name = settings.get('executor_name', 'ha')
     artifacts = Path(settings['artifacts'])
     artifacts.mkdir(parents=True, exist_ok=True)
     (artifacts / 'base').mkdir(exist_ok=True)
@@ -114,7 +115,7 @@ async def _serve(settings: dict) -> None:
                     query_str=role,
                     dependencies=[] if index == 0 else [ids[index - 1]],
                     definition=ExecutorEndpointQueryDefinition(
-                        endpoint='ha://' + role, params={}
+                        endpoint=f'{executor_name}://{role}', params={}
                     ),
                 )
                 for index, (job, role) in enumerate(zip(ids, roles))
@@ -321,7 +322,7 @@ async def _serve(settings: dict) -> None:
             )
             await asyncio.to_thread(
                 scheduler._semaphore_store.release,
-                'ha',
+                executor_name,
                 job,
                 run_attempt_id=info.run_attempt_id,
                 owner=job,
@@ -504,6 +505,7 @@ async def _serve(settings: dict) -> None:
                         'maintenance_interval': scheduler.maintenance_service.maintenance_interval,
                     },
                     'lifecycle_events': scheduler.repository.event_bus_enabled,
+                    'executor_name': executor_name,
                     'event_router_running': router_task is not None
                     and not router_task.done(),
                 }

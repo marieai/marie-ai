@@ -226,6 +226,35 @@ def test_cli_rejects_invalid_queue_shards_before_provisioning(
     assert not list(tmp_path.iterdir())
 
 
+def test_executor_pool_layout_preserves_total_slots_across_queue_peers() -> None:
+    from tests.integration.scheduler.test_gateway_capacity_jobs import (
+        _executor_layout,
+        _gateway_queues,
+    )
+
+    queues = _gateway_queues(10, 5)
+    routing, slots = _executor_layout(queues, 32, 'per-queue')
+    assert slots == {'ha-0': 7, 'ha-1': 7, 'ha-2': 6, 'ha-3': 6, 'ha-4': 6}
+    assert [routing[q] for q in queues] == list(slots) * 2
+    routing, slots = _executor_layout(queues, 32, 'shared')
+    assert slots == {'ha': 32}
+    assert set(routing.values()) == {'ha'}
+    with pytest.raises(ValueError, match='slot'):
+        _executor_layout(queues, 4, 'per-queue')
+
+
+def test_per_queue_pool_rejects_insufficient_total_capacity(monkeypatch, capsys, tmp_path) -> None:
+    monkeypatch.setattr(sys, 'argv', [
+        'scheduler_scale', '--workload', 'capacity', '--job-shape', 'single',
+        '--gateways', '10', '--queue-shards', '5', '--executor-pools', 'per-queue',
+        '--capacity', '4', '--output-dir', str(tmp_path),
+    ])
+    with pytest.raises(SystemExit) as error:
+        scheduler_scale.main()
+    assert error.value.code == 2
+    assert 'at least one slot per pool' in capsys.readouterr().err
+
+
 def test_pytest_skip_with_zero_exit_cannot_pass_a_scale_case(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -410,6 +439,7 @@ def test_single_node_capacity_case_requires_healthy_gateway_receipts(
         "capacity_limit": 8,
         "offered_in_flight": 3,
         "queue_shards": 1,
+        "executor_pool_mode": "shared",
         "lifecycle_events": False,
         "subscription_verified_jobs": 10,
         "traffic": "rolling",
@@ -791,7 +821,7 @@ async def test_preloaded_jobs_are_all_accepted_before_capacity_grant() -> None:
             8,
             2,
             'preload',
-            SimpleNamespace(read_count=lambda _: 0),
+            lambda: {'ha': 0},
             grant,
         ),
         timeout=3,

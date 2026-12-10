@@ -63,6 +63,18 @@ done
 
 The comparison table includes the queue count. The case report lists each gateway’s live subscriptions, per-queue dispatch counts, and the number of jobs whose persisted queue, activation owner and dispatching gateway matched those subscriptions. It also verifies each stored tenant against the bearer token used to submit that job.
 
+### Divide executor capacity between queues
+
+Healthy single-job runs can model independent executor pools with `--executor-pools per-queue`. With ten gateways and five queues, each pair of subscribed gateways competes for its queue’s executor. Jobs on `ha-0` dispatch to `ha-0://single`, and each executor has its own etcd semaphore counter. The default `--executor-pools shared` keeps every queue on `ha://single`.
+
+```bash
+./stress-test.sh scheduler-scale --workload capacity --job-shape single --traffic preloaded \
+  --jobs 1000 --gateways 10 --queue-shards 5 --executor-pools per-queue \
+  --capacity 32 --in-flight 128 --layouts candidate
+```
+
+`--capacity` sets the total slots for either topology. Five pools divide 32 slots as 7, 7, 6, 6 and 6 in queue order. Each pool requires at least one slot. The report records the queue-to-executor mapping, per-executor dispatch counts, peak sampled ticket counts, final holders and available slots. Each dispatch must match the endpoint in the persisted job and the executor on its accepted attempt. Compare revisions using the same pool mode. Changing the mode measures a different contention workload.
+
 ## Compare results
 
 Each comparison snapshots the controller, pytest configuration, service wrapper, gateway fixture and their repository-local test and HTTP-client helpers before starting the first arm. All arms use that private copy. Each gateway loads production code and SQL from its assigned revision, and the controller uses the first gateway’s production revision for its database setup. The snapshot is deleted at exit. The JSON records the repository-relative paths and SHA-256 digests in `harness_sha256`. When `harness_matches_revision` is false, reproducing the inputs requires the local changes listed in `harness_revision_mismatches`.
