@@ -2084,14 +2084,18 @@ class AsyncJobRepository:
     ) -> bool:
         async with self._pool.acquire() as conn:
             async with conn.transaction():
-                rows = await conn.fetch(
+                admission = await conn.fetchval(
                     mark_as_active_dags(
-                        DEFAULT_SCHEMA, [dag_id], subscribed_queues=subscribed_queues
+                        DEFAULT_SCHEMA,
+                        [dag_id],
+                        subscribed_queues=subscribed_queues,
+                        return_event_scope=self.event_bus_enabled,
                     )
                 )
-                if rows and self.event_bus_enabled:
+                # Scoped active DAGs may still need their first started event after an upgrade.
+                if self.event_bus_enabled and admission:
                     await self._publish_dag_event(conn, dag_id, 'started')
-        return bool(rows)
+        return admission is not None
 
     async def lease_jobs(
         self, job_ids: List[str], owner: str, ttl_seconds: int, job_name: str

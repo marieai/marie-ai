@@ -2,6 +2,7 @@ import asyncio
 import time
 import traceback
 from collections import defaultdict, deque
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
 from marie.logging_core.logger import MarieLogger
@@ -21,6 +22,12 @@ from marie.utils.scheduler_trace import scheduler_trace
 ADMISSION_OVERSCAN = 4
 ADMISSION_RETRY_MIN_SECONDS = 1.0
 ADMISSION_RETRY_MAX_SECONDS = 5.0
+
+
+@dataclass
+class _AdmissionCapacity:
+    generation: int = -1
+    slots: dict[str, int] | None = None
 
 
 class DAGManagementService:
@@ -82,6 +89,7 @@ class DAGManagementService:
         self._admission_running = False
         self._admission_source = "startup"
         self._capacity_deferred_dag_ids: dict[str, None] = {}
+        self._capacity_generation = 0
 
         # Sync task
         self._sync_task: Optional[asyncio.Task] = None
@@ -107,7 +115,9 @@ class DAGManagementService:
         metadata = wi.data.get("metadata", {}) if isinstance(wi.data, dict) else {}
         return metadata.get("on", "") if isinstance(metadata, dict) else ""
 
-    async def _admission_gate(self, nodes: List[WorkInfo]) -> tuple[bool, set[str]]:
+    async def _admission_gate(
+        self, nodes: List[WorkInfo], capacity: _AdmissionCapacity
+    ) -> tuple[bool, set[str]]:
         jobs = {wi.id: wi for wi in nodes}
         dependents: dict[str, list[str]] = defaultdict(list)
         blocked_executors: set[str] = set()
@@ -121,10 +131,11 @@ class DAGManagementService:
             for wi in nodes
             if self._is_schedulable_state(wi.state) and not (wi.dependencies or [])
         )
+        if capacity.generation != self._capacity_generation:
+            capacity.generation = self._capacity_generation
+            capacity.slots = None
         if not ready:
             return False, set()
-
-        slots = await asyncio.to_thread(self._slot_snapshot_provider) or {}
         traversed_control: set[str] = set()
         seen: set[str] = set()
 
@@ -152,7 +163,11 @@ class DAGManagementService:
                 continue
 
             executor = executor_name(entrypoint)
-            if slots.get(executor, 0) > 0:
+            if capacity.slots is None:
+                capacity.slots = (
+                    await asyncio.to_thread(self._slot_snapshot_provider) or {}
+                )
+            if capacity.slots.get(executor, 0) > 0:
                 return True, set()
             blocked_executors.add(executor)
 
@@ -173,6 +188,7 @@ class DAGManagementService:
     async def request_admission(self, source: str) -> bool:
         """Wake the single durable admission worker."""
         if source in {"deployment_update", "executor_capacity_released"}:
+            self._capacity_generation += 1
             self._capacity_deferred_dag_ids.clear()
         coalesced = self._admission_event.is_set()
         self._admission_source = source
@@ -331,6 +347,7 @@ class DAGManagementService:
 
         admitted = 0
         deferred = 0
+        advisory_capacity = _AdmissionCapacity()
         for dag_id, serialized_dag in candidate_rows:
             dag_id = str(dag_id)
             if dag_id in self.active_dags:
@@ -353,8 +370,12 @@ class DAGManagementService:
                 job_count=len(nodes),
                 source=source,
             )
-            was_admitted, reason = await self._admit_hydrated_dag(
-                dag_id, dag, nodes, source=f"durable_admission:{source}"
+            was_admitted, reason = await self._admit_dag(
+                dag_id,
+                dag,
+                nodes=nodes,
+                source=f"durable_admission:{source}",
+                capacity=advisory_capacity,
             )
             if was_admitted:
                 self._capacity_deferred_dag_ids.pop(dag_id, None)
@@ -378,7 +399,11 @@ class DAGManagementService:
                     skipped += 1
                     continue
                 deferred += 1
-                if reason == "executor_capacity":
+                # A release during the background read already requested a fresh pass.
+                if (
+                    reason == "executor_capacity"
+                    and advisory_capacity.generation == self._capacity_generation
+                ):
                     self._capacity_deferred_dag_ids[dag_id] = None
                 scheduler_trace(
                     "dag_frontier_deferred",
@@ -415,6 +440,7 @@ class DAGManagementService:
         *,
         source: str,
         nodes: Optional[List[WorkInfo]] = None,
+        capacity: _AdmissionCapacity | None = None,
     ) -> tuple[bool, str]:
         async with self._admission_lock:
             if dag_id in self.active_dags:
@@ -436,7 +462,9 @@ class DAGManagementService:
                 return False, "active_limit"
 
             if nodes is not None:
-                admissible, blocked_executors = await self._admission_gate(nodes)
+                admissible, blocked_executors = await self._admission_gate(
+                    nodes, capacity or _AdmissionCapacity()
+                )
                 if not admissible:
                     blocked_summary = ", ".join(sorted(blocked_executors)) or "none"
                     self.logger.debug(

@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
@@ -418,6 +419,7 @@ async def test_sync_task_is_owned_and_stopped_by_service() -> None:
 async def test_admission_worker_uses_durable_candidate_function_and_stops() -> None:
     repo = FakeRepository(priorities={}, hydratable_dags=[])
     service, _, _ = make_service({"mock_executor_a": 1}, repo=repo)
+    service._slot_snapshot_provider = MagicMock(wraps=service._slot_snapshot_provider)
 
     await service.start_admission()
     task = service._admission_task
@@ -427,6 +429,7 @@ async def test_admission_worker_uses_durable_candidate_function_and_stops() -> N
     await service.stop_admission()
 
     assert repo.admission_candidate_calls == [(100, 900, ())]
+    service._slot_snapshot_provider.assert_not_called()
     assert task is not None
     assert task.done()
     assert service._admission_task is None
@@ -629,6 +632,8 @@ async def test_durable_admission_advances_past_capacity_deferred_window():
         max_active_dags=1,
         repo=repo,
     )
+    snapshot = MagicMock(wraps=service._slot_snapshot_provider)
+    service._slot_snapshot_provider = snapshot
 
     first = await service.admit_durable_candidates(source="test")
     second = await service.admit_durable_candidates(source="deferred_retry")
@@ -636,6 +641,7 @@ async def test_durable_admission_advances_past_capacity_deferred_window():
     assert first == {"candidates": 4, "admitted": 0, "deferred": 4, "skipped": 0}
     assert second == {"candidates": 1, "admitted": 1, "deferred": 0, "skipped": 0}
     assert list(active_dags) == [runnable_dag_id]
+    assert snapshot.call_count == 2
     assert repo.admission_candidate_calls == [
         (4, 900, ()),
         (4, 900, tuple(blocked_dag_ids)),
@@ -667,6 +673,43 @@ async def test_deployment_update_reconsiders_capacity_deferred_dags():
     assert first == {"candidates": 1, "admitted": 0, "deferred": 1, "skipped": 0}
     assert second == {"candidates": 1, "admitted": 1, "deferred": 0, "skipped": 0}
     assert list(active_dags) == [dag_id]
+
+
+@pytest.mark.asyncio
+async def test_capacity_release_during_snapshot_wakes_admission() -> None:
+    dag_id = "dag-release-during-read"
+    job = make_wi("job", dag_id, "executor://default")
+    repo = FakeRepository({}, [(dag_id, {"nodes": []})], {dag_id: [serialize_wi(job)]})
+    service, _, active_dags = make_service({}, max_active_dags=1, repo=repo)
+    loop = asyncio.get_running_loop()
+    snapshot_taken = asyncio.Event()
+    release_snapshot = threading.Event()
+    admitted = asyncio.Event()
+    slots = {"executor": 0}
+
+    def read_slots() -> dict[str, int]:
+        snapshot = slots.copy()
+        if not snapshot["executor"]:
+            loop.call_soon_threadsafe(snapshot_taken.set)
+            assert release_snapshot.wait(timeout=5)
+        return snapshot
+
+    async def notify() -> None:
+        admitted.set()
+
+    service._slot_snapshot_provider = read_slots
+    service._notify_callback = notify
+    await service.start_admission()
+    try:
+        await asyncio.wait_for(snapshot_taken.wait(), timeout=5)
+        slots["executor"] = 1
+        await service.request_admission("executor_capacity_released")
+        release_snapshot.set()
+        await asyncio.wait_for(admitted.wait(), timeout=2)
+        assert list(active_dags) == [dag_id]
+    finally:
+        release_snapshot.set()
+        await service.stop_admission()
 
 
 @pytest.mark.asyncio
@@ -749,6 +792,7 @@ async def test_hydrated_dag_with_only_control_flow_work_is_admitted():
     service, _, active_dags = make_service(
         {"annotator_llm": 0, "annotator_parser": 0}, repo=repo
     )
+    service._slot_snapshot_provider = MagicMock(wraps=service._slot_snapshot_provider)
 
     dag_id = "dag-noop"
     nodes = [
@@ -764,6 +808,7 @@ async def test_hydrated_dag_with_only_control_flow_work_is_admitted():
     assert reason == "admitted"
     assert repo.marked_active_dags == [dag_id]
     assert dag_id in active_dags
+    service._slot_snapshot_provider.assert_not_called()
 
 
 @pytest.mark.asyncio

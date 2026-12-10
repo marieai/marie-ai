@@ -546,6 +546,11 @@ class MemoryFrontier:
                 # keep original added_at to preserve aging
                 self._push_ready(wi)
 
+    async def has_ready_candidates(self) -> bool:
+        """Whether any job is queued for readiness and due-time checks."""
+        async with self._lock:
+            return bool(self._ready_set)
+
     async def peek_ready(self, max_n: int, filter_fn=None) -> list[WorkInfo]:
         """Return up to max_n in true heap order without mutating state."""
         async with self._lock:

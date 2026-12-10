@@ -82,6 +82,7 @@ def build_scheduler() -> PostgreSQLJobScheduler:
     scheduler._request_priority_refresh = MagicMock()
     scheduler._wait_for_dispatch_wake = AsyncMock(return_value=False)
     frontier = SimpleNamespace(
+        has_ready_candidates=AsyncMock(return_value=True),
         reap_expired_soft_leases=AsyncMock(return_value=0),
         peek_ready=AsyncMock(return_value=[]),
         summary=AsyncMock(return_value={}),
@@ -1316,3 +1317,25 @@ async def test_shortfall_read_failure_preserves_dag_and_releases_local_claims() 
     ] == [w.id for w in missed]
     scheduler.dag_service.evict_dag.assert_not_awaited()
     scheduler._release_lease_db.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_idle_frontier_skips_distributed_capacity_read() -> None:
+    from datetime import datetime, timezone
+
+    from tests.unit.scheduler.test_memory_frontier_deferred import job
+
+    scheduler = build_scheduler()
+    scheduler.frontier = MemoryFrontier()
+    scheduler._semaphore_store.available_count_all.return_value = {"extract": 1}
+    result = await scheduler.run_dispatch_cycle(1)
+    assert result == DispatchCycleResult(
+        scheduled=False, wait_interval=SLOT_POLL_INTERVAL
+    )
+    scheduler._semaphore_store.available_count_all.assert_not_called()
+    scheduler.scheduling_engine.select_ready.assert_not_awaited()
+
+    await scheduler.frontier.add_dag(None, [job("wake", datetime.now(timezone.utc))])
+    await scheduler.run_dispatch_cycle(2)
+    scheduler._semaphore_store.available_count_all.assert_called_once()
+    scheduler.scheduling_engine.select_ready.assert_awaited_once()

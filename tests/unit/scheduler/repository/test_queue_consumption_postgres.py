@@ -1,19 +1,140 @@
+import asyncio
 from collections.abc import AsyncIterator
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import psycopg
 import pytest
 import pytest_asyncio
 
 from marie.query_planner.base import QueryPlan
 from marie.scheduler.memory_frontier import MemoryFrontier
 from marie.scheduler.services.dag_management_service import DAGManagementService
-from tests.integration.scheduler._queue_consumer_harness import owned_database, seed_dag
+from tests.integration.scheduler._queue_consumer_harness import (
+    owned_database,
+    production_database,
+    seed_dag,
+)
 
 
 @pytest_asyncio.fixture
 async def database() -> AsyncIterator[tuple]:
     async with owned_database() as value:
         yield value
+
+
+async def test_competing_admissions_write_once_and_serialize_with_cancellation() -> (
+    None
+):
+    async with production_database() as (repo, conn, _):
+        dag_id, _ = await seed_dag(repo, conn, "extract")
+        await conn.execute(
+            """
+            CREATE TABLE public.activation_updates(id uuid);
+            CREATE FUNCTION public.record_activation_update() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN INSERT INTO public.activation_updates VALUES (NEW.id); RETURN NULL; END $$;
+            CREATE TRIGGER count_updates AFTER UPDATE ON marie_scheduler.dag
+                FOR EACH ROW EXECUTE FUNCTION public.record_activation_update()
+        """
+        )
+        scope = frozenset({"extract"})
+        results = await asyncio.gather(
+            *(
+                repo.mark_dag_as_active(dag_id, subscribed_queues=scope)
+                for _ in range(8)
+            )
+        )
+        assert all(results)
+        assert (
+            await conn.fetchval("SELECT count(*) FROM public.activation_updates") == 1
+        )
+        assert not await repo.mark_dag_as_active(
+            dag_id, subscribed_queues=frozenset({"other"})
+        )
+        assert await conn.fetchval(
+            "SELECT started_on IS NOT NULL FROM marie_scheduler.dag WHERE id=%s", dag_id
+        )
+        blocker = await conn.fetchval("SELECT pg_backend_pid()")
+        async with conn.transaction():
+            await conn.execute(
+                "UPDATE marie_scheduler.dag SET state='cancelled' WHERE id=%s", dag_id
+            )
+            pending = asyncio.create_task(
+                repo.mark_dag_as_active(dag_id, subscribed_queues=scope)
+            )
+            async with asyncio.timeout(5):
+                while not await repo._pool.fetchval(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid)))",
+                    blocker,
+                ):
+                    await asyncio.sleep(0.01)
+        assert not await pending
+        assert (
+            await conn.fetchval("SELECT count(*) FROM public.activation_updates") == 2
+        )
+
+
+async def test_legacy_active_dag_repairs_timestamp_and_publishes_missing_started_event(
+    database,
+) -> None:
+    repo, conn, _ = database
+    dag_id, _ = await seed_dag(repo, conn, "extract")
+    org = uuid4()
+    await conn.execute(
+        "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES(%s,'Lifecycle',%s,%s)",
+        org,
+        str(org),
+        uuid4(),
+    )
+    await conn.execute(
+        "UPDATE marie_scheduler.dag SET state='active',event_organization_id=%s WHERE id=%s",
+        org,
+        dag_id,
+    )
+    scope = frozenset({"extract"})
+    assert await repo.mark_dag_as_active(dag_id, subscribed_queues=scope)
+    original = await conn.fetchrow(
+        "SELECT started_on,ctid::text FROM marie_scheduler.dag WHERE id=%s", dag_id
+    )
+    assert original[0] is not None
+    repo.event_bus_enabled = True
+    for _ in range(2):
+        assert await repo.mark_dag_as_active(dag_id, subscribed_queues=scope)
+    assert (
+        await conn.fetchrow(
+            "SELECT started_on,ctid::text FROM marie_scheduler.dag WHERE id=%s", dag_id
+        )
+        == original
+    )
+    assert (
+        await conn.fetchval(
+            "SELECT count(*) FROM marie_scheduler.event_bus_receipt WHERE organization_id=%s AND ce_id=%s",
+            org,
+            dag_id + "/started",
+        )
+        == 1
+    )
+    await conn.execute(
+        "UPDATE marie_scheduler.dag SET event_depth=1 WHERE id=%s", dag_id
+    )
+    with pytest.raises(
+        psycopg.errors.UniqueViolation, match="Conflicting scheduler lifecycle"
+    ):
+        await repo.mark_dag_as_active(dag_id, subscribed_queues=scope)
+
+
+async def test_unowned_activations_skip_lifecycle_publication(
+    database, monkeypatch
+) -> None:
+    repo, conn, _ = database
+    unowned, _ = await seed_dag(repo, conn, "extract")
+    repo.event_bus_enabled = True
+    scope = frozenset({"extract"})
+    publish = AsyncMock()
+    monkeypatch.setattr(repo, "_publish_dag_event", publish)
+    assert await repo.mark_dag_as_active(unowned, subscribed_queues=scope)
+    assert await repo.mark_dag_as_active(unowned, subscribed_queues=scope)
+    publish.assert_not_awaited()
 
 
 async def test_new_admission_uses_activation_guard_without_extra_identity_query(

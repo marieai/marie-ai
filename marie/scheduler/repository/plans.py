@@ -469,26 +469,38 @@ def mark_as_active_dags(
     include_metadata: bool = False,
     *,
     subscribed_queues: frozenset[str] | None,
+    return_event_scope: bool = False,
 ) -> str:
     ids_string = "ARRAY[" + ",".join(_literal(str(_id)) for _id in ids) + "]"
     scope = dag_queue_predicate(schema, "dag", subscribed_queues)
+    columns = "dag.*" if include_metadata else "dag.id, dag.name, dag.state"
+    locked_columns = "dag.*" if include_metadata else columns + ", dag.started_on"
+    if return_event_scope:
+        columns = "dag.event_organization_id IS NOT NULL AS has_event_owner"
+        locked_columns = "dag.id, dag.state, dag.started_on, dag.event_organization_id"
 
     return f"""
-    WITH next AS (
-        SELECT dag.id
+    WITH eligible AS MATERIALIZED (
+        SELECT {locked_columns}
         FROM {schema}.dag dag
         WHERE id IN (SELECT UNNEST({ids_string}::uuid[]))
           AND state IN ('{WorkState.CREATED.value}', '{WorkState.ACTIVE.value}')
           AND ({scope})
         FOR UPDATE
+    ), activated AS (
+        UPDATE {schema}.dag dag SET
+            started_on = COALESCE(dag.started_on, now()),
+            state = '{WorkState.ACTIVE.value}'
+        FROM eligible
+        WHERE dag.id = eligible.id
+          AND dag.state IN ('{WorkState.CREATED.value}', '{WorkState.ACTIVE.value}')
+          AND (eligible.state = '{WorkState.CREATED.value}' OR eligible.started_on IS NULL)
+        RETURNING {columns}
     )
-    UPDATE {schema}.dag j SET
-        started_on = COALESCE(j.started_on, now()),
-        state = '{WorkState.ACTIVE.value}'
-    FROM next
-    WHERE j.id = next.id
-      AND j.state IN ('{WorkState.CREATED.value}', '{WorkState.ACTIVE.value}')
-    RETURNING j.{'*' if include_metadata else 'id, name, state '}
+    SELECT * FROM activated
+    UNION ALL
+    SELECT {columns} FROM eligible dag
+    WHERE dag.state = '{WorkState.ACTIVE.value}' AND dag.started_on IS NOT NULL
     """
 
 

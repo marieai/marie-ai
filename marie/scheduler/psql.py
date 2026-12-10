@@ -1052,6 +1052,11 @@ class PostgreSQLJobScheduler(JobScheduler):
                         )
                     return DispatchCycleResult(scheduled=False)
 
+                if not await self.frontier.has_ready_candidates():
+                    return DispatchCycleResult(
+                        scheduled=False, wait_interval=SLOT_POLL_INTERVAL
+                    )
+
                 capacity_started = time.perf_counter()
                 slots_by_executor = (
                     await asyncio.to_thread(self.get_available_slots)
