@@ -32,6 +32,10 @@ Use `--workload capacity` to keep every gateway serving throughout the measured 
 
 With `--job-shape single`, each HTTP submission runs one scheduler node. The report includes HTTP acceptance and enqueue-to-dispatch latency. The default `--job-shape suspension` runs three scheduler nodes, with one suspension and two wake deliveries per workflow. Here the continuation latency measures durable resume to dispatch. Healthy cases use exactly the original gateway processes and require zero recovered attempts or retries. The controller records the observed peak ticket usage, even when the offered workload uses fewer slots than configured.
 
+To measure draining an existing backlog, pass `--workload capacity --job-shape single --traffic preloaded`. All gateways accept HTTP submissions at zero shared executor capacity. The controller verifies that every single-node job is durable and that no attempt, dispatch, or effect occurred. It then grants the configured slots and signals a deployment update to each gateway. `--in-flight` limits concurrent HTTP submissions during preload. All queued jobs are eligible after the grant.
+
+The comparison table shows both combined workflows/s and preloaded drain jobs/s. The combined clock starts with the first HTTP request. The drain clock starts immediately before the shared capacity grant and includes the normal scheduler wakes. Both end at the controller’s observation of the last committed PostgreSQL completion. The JSON includes preload and drain durations and grant-to-completion latency percentiles.
+
 ## Compare results
 
 The runner prints the path to `comparison.json` and updates it after each case. To view one or more saved runs side by side, use the report command. It runs without starting services.

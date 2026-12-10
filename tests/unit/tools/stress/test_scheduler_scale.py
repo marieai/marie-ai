@@ -423,3 +423,50 @@ def test_scale_plugin_records_only_counter_deltas(tmp_path: Path, monkeypatch) -
         "wal_fsync_count": 6,
         "wal_fsync_seconds": 0,
     }
+
+
+async def test_preloaded_jobs_are_all_accepted_before_capacity_grant() -> None:
+    from tests.integration.scheduler.test_gateway_capacity_jobs import _run_jobs
+
+    accepted = []
+    notifications = asyncio.Queue()
+    granted = False
+
+    class Listener:
+        async def notifies(self):
+            while True:
+                yield await notifications.get()
+
+    async def submit(port, token, index, run_id):
+        assert not granted
+        accepted.append(str(index))
+        return str(index)
+
+    async def grant(dag_ids):
+        nonlocal granted
+        assert set(dag_ids) == set(accepted) == {str(i) for i in range(8)}
+        granted = True
+        started = asyncio.get_running_loop().time()
+        for dag_id in dag_ids:
+            await notifications.put(
+                SimpleNamespace(
+                    payload=json.dumps({'dag_id': dag_id, 'state': 'completed'})
+                )
+            )
+        return started
+
+    results, done, _, grant_at = await asyncio.wait_for(
+        _run_jobs(
+            submit,
+            Listener(),
+            [1, 2],
+            ['a', 'b'],
+            8,
+            2,
+            'preload',
+            SimpleNamespace(read_count=lambda _: 0),
+            grant,
+        ),
+        timeout=3,
+    )
+    assert max(s[3] for s in results.values()) <= grant_at <= min(done.values())

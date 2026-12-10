@@ -445,6 +445,14 @@ async def _serve(settings: dict) -> None:
         setattr(marie_gateway, symbol, lambda *args: None)
     app = FunctionType(code, vars(marie_gateway), closure=(cell,))(FastAPI())
 
+    if single_job:
+        @app.post('/_qualification/capacity-changed')
+        async def notify_capacity_change():
+            from marie.serve.runtimes.servers.cluster_state import ClusterState
+
+            ClusterState.notify_deployment_update()
+            return {'status': 'OK'}
+
     @app.get('/_qualification/health')
     async def health():
         return {

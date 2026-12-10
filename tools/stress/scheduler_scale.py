@@ -306,8 +306,8 @@ def comparison_table(suites: list[dict]) -> str:
         for suite in suites
     ] + [
         "",
-        "| Run | Layout | Workload | Job shape | Traffic | In flight | HTTP jobs | Gateways | Slots | Result | Workflows/s | Nodes/s | Submit p50/p95 (ms) | Resume or dispatch p50/p95 (ms) | Killed/recovered |",
-        "| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |",
+        "| Run | Layout | Workload | Job shape | Traffic | In flight | HTTP jobs | Gateways | Slots | Result | Workflows/s | Nodes/s | Preloaded drain jobs/s | Submit p50/p95 (ms) | Resume or dispatch p50/p95 (ms) | Killed/recovered |",
+        "| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for suite in suites:
         for case in suite["cases"]:
@@ -332,6 +332,11 @@ def comparison_table(suites: list[dict]) -> str:
                         "pass",
                         f"{w['workflows_per_second']:.2f}",
                         f"{w['nodes_per_second']:.2f}",
+                        (
+                            f"{w['drain_jobs_per_second']:.2f}"
+                            if 'drain_jobs_per_second' in w
+                            else '—'
+                        ),
                     ]
                 )
                 for key in (
@@ -354,7 +359,7 @@ def comparison_table(suites: list[dict]) -> str:
                     f"{len(w['killed_attempts'])} / {len(w['recovered_attempts'])}"
                 )
             else:
-                row.extend(["failed", "—", "—", "—", "—", "—"])
+                row.extend(["failed", "—", "—", "—", "—", "—", "—"])
             lines.append("| " + " | ".join(map(str, row)) + " |")
     return "\n".join(lines)
 
@@ -380,8 +385,8 @@ def main() -> int:
     parser.add_argument("--capacity", type=int, default=8, help="Shared executor slots")
     parser.add_argument(
         "--traffic",
-        choices=("windowed", "rolling"),
-        help="Submission and wake scheduling (capacity runs use rolling traffic)",
+        choices=("windowed", "rolling", "preloaded"),
+        help="Submission scheduling; preloaded drains a single-job capacity backlog",
     )
     parser.add_argument(
         "--workload", choices=("failover", "capacity"), default="failover"
@@ -417,12 +422,19 @@ def main() -> int:
         parser.error("provide each layout once")
     if args.gateways < 2 or args.capacity < 1:
         parser.error("use at least two gateways and one executor slot")
+    if args.traffic == "preloaded" and (args.workload, args.job_shape) != (
+        "capacity",
+        "single",
+    ):
+        parser.error(
+            "--traffic preloaded requires --workload capacity --job-shape single"
+        )
     if args.workload == "capacity":
         if args.traffic == "windowed" or min(args.jobs) < args.gateways:
             parser.error(
-                "capacity requires rolling traffic and enough submissions to reach every gateway"
+                "capacity requires rolling or preloaded traffic and enough submissions to reach every gateway"
             )
-        args.traffic = "rolling"
+        args.traffic = args.traffic or "rolling"
         if args.in_flight is None:
             args.in_flight = 4 * args.capacity
         if args.in_flight < 1:

@@ -47,14 +47,15 @@ async def _stop_gateways(processes: list) -> None:
             await asyncio.to_thread(process.join, 3)
 
 
-async def _run_rolling(
-    submit, listener, ports, tokens, count, offered, run_id, tickets
+async def _run_jobs(
+    submit, listener, ports, tokens, count, offered, run_id, tickets, grant=None
 ):
     loop = asyncio.get_running_loop()
     indices = iter(range(count))
     completions: dict[str, asyncio.Future] = {}
     submissions = {}
-    samples = []
+    samples = [await asyncio.to_thread(tickets.read_count, 'ha')]
+    grant_at = None
 
     def completion(dag_id):
         if dag_id not in completions:
@@ -83,7 +84,8 @@ async def _run_rolling(
             accepted = loop.time()
             assert dag_id not in submissions
             submissions[dag_id] = (index, slot, start, accepted)
-            await asyncio.wait_for(completion(dag_id), timeout=90)
+            if grant is None:
+                await asyncio.wait_for(completion(dag_id), timeout=90)
 
     async with asyncio.TaskGroup() as group:
         observer = group.create_task(observe_completions())
@@ -92,11 +94,23 @@ async def _run_rolling(
             group.create_task(send_until_done()) for _ in range(min(count, offered))
         ]
         await asyncio.gather(*senders)
+        if grant is not None:
+            assert (
+                not completions
+            ), 'A job reached terminal state before the capacity grant'
+            grant_at = await grant(submissions.keys())
+            async with asyncio.timeout(90 + count):
+                await asyncio.gather(*(completion(dag) for dag in submissions))
         sampler.cancel()
         observer.cancel()
     assert len(submissions) == len(completions) == count
     assert samples
-    return submissions, {key: f.result() for key, f in completions.items()}, samples
+    return (
+        submissions,
+        {key: f.result() for key, f in completions.items()},
+        samples,
+        grant_at,
+    )
 
 
 @pytest.mark.timeout(480 + 6 * int(os.getenv('MARIE_SUSPENSION_HA_DAGS', '10')))
@@ -114,6 +128,9 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
     gateways = int(os.getenv('MARIE_SUSPENSION_HA_GATEWAYS', '2'))
     capacity = int(os.getenv('MARIE_SUSPENSION_HA_CAPACITY', '8'))
     offered = int(os.getenv('MARIE_SUSPENSION_HA_IN_FLIGHT', '64'))
+    traffic = os.getenv('MARIE_SUSPENSION_HA_TRAFFIC', 'rolling')
+    assert traffic in ('rolling', 'preloaded')
+    preloaded = traffic == 'preloaded'
     assert count >= gateways >= 2 and min(capacity, offered) >= 1
     namespace = 'capacity-' + uuid4().hex
     run_id = os.getenv('MARIE_SUSPENSION_HA_RUN_ID', namespace)
@@ -132,7 +149,7 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
         stack.callback(etcd.close)
         stack.callback(etcd.delete_prefix, '')
         tickets = SemaphoreStore(etcd)
-        tickets.set_capacity('ha', capacity)
+        tickets.set_capacity('ha', 0 if preloaded else capacity)
         listener = await stack.enter_async_context(
             await psycopg.AsyncConnection.connect(
                 host='127.0.0.1',
@@ -158,7 +175,7 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
                 tokens=tokens,
                 job_shape='single',
                 configure_rules=False,
-                max_active_dags=min(capacity, offered),
+                max_active_dags=capacity if preloaded else min(capacity, offered),
                 artifacts=str(tmp_path / name),
                 log=str(tmp_path / (name + '.log')),
             )
@@ -168,8 +185,49 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
             topology.append(dict(identity, port=port))
         assert len({g['owner'] for g in topology}) == gateways
         boot_seconds = time.monotonic() - boot_start
-        submitted, completed, samples = await _run_rolling(
-            submit, listener, ports, tokens, count, offered, run_id, tickets
+
+        async def grant_preloaded(dag_ids):
+            async def persisted():
+                return count == await conn.fetchval(
+                    """SELECT count(*) FROM marie_scheduler.job
+                       WHERE state='created' AND dag_id=ANY(%s::uuid[])""",
+                    list(dag_ids),
+                )
+
+            await ha.until(persisted)
+            assert (await asyncio.to_thread(tickets.available_count_all)).get('ha') == 0
+            assert (
+                await conn.fetchrow(
+                    """SELECT (SELECT count(*) FROM marie_scheduler.job_attempt),
+                          (SELECT count(*) FROM public.ha_dispatch),
+                          (SELECT count(*) FROM public.ha_effect)"""
+                )
+                == (0, 0, 0)
+            )
+            grant_started = asyncio.get_running_loop().time()
+            await asyncio.to_thread(tickets.set_capacity, 'ha', capacity)
+            replies = await asyncio.gather(
+                *(
+                    client.post(
+                        f'http://127.0.0.1:{port}/_qualification/capacity-changed'
+                    )
+                    for port in ports
+                )
+            )
+            for reply in replies:
+                reply.raise_for_status()
+            return grant_started
+
+        submitted, completed, samples, grant_at = await _run_jobs(
+            submit,
+            listener,
+            ports,
+            tokens,
+            count,
+            offered,
+            run_id,
+            tickets,
+            grant_preloaded if preloaded else None,
         )
 
         rows = await conn.fetch(
@@ -239,10 +297,29 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
         steady = [
             t for t in done_times if starts[min(count, offered) - 1] <= t <= starts[-1]
         ]
+        preload_metrics = {}
+        if grant_at is not None:
+            drain_seconds = done_times[-1] - grant_at
+            assert last_accepted <= grant_at <= done_times[0] and drain_seconds > 0
+            preload_metrics.update(
+                preloaded_jobs=count,
+                pregrant_dispatches=0,
+                pregrant_attempts=0,
+                pregrant_effects=0,
+                preload_http_seconds=last_accepted - begin,
+                preload_seconds=grant_at - begin,
+                preload_jobs_per_second=count / (grant_at - begin),
+                drain_seconds=drain_seconds,
+                drain_jobs_per_second=count / drain_seconds,
+                grant_to_completion_latency_seconds=_latency(
+                    [t - grant_at for t in done_times]
+                ),
+            )
         report = {
+            **preload_metrics,
             'workload_type': 'capacity',
             'job_shape': 'single',
-            'traffic': 'rolling',
+            'traffic': traffic,
             'run_id': run_id,
             'gateways': gateways,
             'topology': topology,
