@@ -142,11 +142,20 @@ def sample_etcd() -> dict[str, float] | None:
         return None
 
 
-def etcd_storage_location() -> dict[str, str]:
-    parent = os.environ.get("MARIE_SCHEDULER_TEST_ETCD_STORAGE_DIR")
-    if parent:
-        return {"mode": "host_bind", "parent": str(Path(parent).resolve())}
-    return {"mode": "docker_default"}
+def service_storage_locations() -> dict[str, dict[str, str]]:
+    locations = {"etcd_storage": {"mode": "docker_default"}}
+    for service in ("etcd", "postgres"):
+        if parent := os.environ.get(
+            f"MARIE_SCHEDULER_TEST_{service.upper()}_STORAGE_DIR"
+        ):
+            path = Path(parent).resolve(strict=True)
+            device = path.stat().st_dev
+            locations[f"{service}_storage"] = {
+                "mode": "host_bind",
+                "parent": str(path),
+                "device": f"{os.major(device)}:{os.minor(device)}",
+            }
+    return locations
 
 
 def pytest_sessionstart(session) -> None:
@@ -277,9 +286,13 @@ def run_case(
     )
     if in_flight is not None:
         env["MARIE_SUSPENSION_HA_IN_FLIGHT"] = str(in_flight)
-    storage = etcd_storage_location()
-    if "parent" in storage:
-        env["MARIE_SCHEDULER_TEST_ETCD_STORAGE_DIR"] = storage["parent"]
+    storage = service_storage_locations()
+    for service in ("etcd", "postgres"):
+        placement = storage.get(f"{service}_storage", {})
+        if "parent" in placement:
+            env[f"MARIE_SCHEDULER_TEST_{service.upper()}_STORAGE_DIR"] = placement[
+                "parent"
+            ]
     command = [
         str(TOOL_DIR / "with_scheduler_test_services.sh"),
         sys.executable,
@@ -312,7 +325,7 @@ def run_case(
     result = {"exit_code": code, "passed": False}
     if service_receipt.is_file():
         result["service_instance_id"] = UUID(service_receipt.read_text().strip()).hex
-        result["etcd_storage"] = storage
+        result.update(storage)
     if metrics.is_file():
         result["etcd_metrics_delta"] = json.loads(metrics.read_text())
     if code or not report.is_file():
@@ -615,7 +628,7 @@ def main() -> int:
         "job_shape": args.job_shape,
         "in_flight": args.in_flight,
         "service_isolation": "fresh_postgres_and_etcd_per_case",
-        "etcd_storage": etcd_storage_location(),
+        **service_storage_locations(),
         "sql_profiling": os.environ.get("MARIE_SCHEDULER_SCALE_PROFILE_SQL") == "1",
         "stages": args.jobs,
         "layouts": args.layouts,

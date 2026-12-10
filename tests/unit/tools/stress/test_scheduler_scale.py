@@ -319,6 +319,7 @@ async def test_healthy_rolling_traffic_starts_from_empty_and_honors_offered_limi
 def test_single_node_capacity_case_requires_healthy_gateway_receipts(
     tmp_path: Path, monkeypatch, recovered: bool
 ) -> None:
+    monkeypatch.setenv("MARIE_SCHEDULER_TEST_POSTGRES_STORAGE_DIR", str(tmp_path))
     case = tmp_path / "case"
     receipts = [
         {
@@ -348,6 +349,9 @@ def test_single_node_capacity_case_requires_healthy_gateway_receipts(
 
     def spawn(command, **kwargs):
         env = kwargs["env"]
+        assert env["MARIE_SCHEDULER_TEST_POSTGRES_STORAGE_DIR"] == str(
+            tmp_path.resolve()
+        )
         assert env["MARIE_SUSPENSION_HA_IN_FLIGHT"] == "3"
         assert env["MARIE_SUSPENSION_HA_QUEUE_SHARDS"] == "1"
         assert env["MARIE_SUSPENSION_HA_LIFECYCLE_EVENTS"] == "0"
@@ -381,6 +385,10 @@ def test_single_node_capacity_case_requires_healthy_gateway_receipts(
             scheduler_scale.run_case(*args)
     else:
         result = scheduler_scale.run_case(*args)
+        assert (
+            result["postgres_storage"]
+            == scheduler_scale.service_storage_locations()["postgres_storage"]
+        )
         assert result["passed"] and len(result["gateways"]) == 2
 
 
@@ -405,6 +413,15 @@ def fake_docker(tmp_path: Path) -> dict[str, str]:
         """#!/bin/sh
 printf '%s\\n' "$*" >> "$DOCKER_TEST_LOG"
 case "$1 $2" in
+    'run --rm')
+        for argument in "$@"; do
+            case "$argument" in *:/owned-pg) mounted=${argument%:/owned-pg} ;; esac
+        done
+        case "$argument" in
+            'mkdir -m 0700 /owned-pg/pgdata') mkdir -m 0700 -- "$mounted/pgdata" ;;
+            'find /owned-pg -xdev -mindepth 1 -delete') find "$mounted" -xdev -mindepth 1 -delete ;;
+        esac ;;
+    'rm --force') exit "${MOCK_DOCKER_RM_STATUS:-0}" ;;
     'port '*) echo '127.0.0.1:15432' ;;
     'ps -aq') echo 'owned-container' ;;
     'network ls') echo 'owned-network' ;;
@@ -458,6 +475,7 @@ def test_terminating_service_wrapper_stops_workers_and_cleans_its_resources(
     storage = tmp_path / "storage"
     storage.mkdir()
     env["MARIE_SCHEDULER_TEST_ETCD_STORAGE_DIR"] = str(storage)
+    env["MARIE_SCHEDULER_TEST_POSTGRES_STORAGE_DIR"] = str(storage)
     worker = tmp_path / "worker.py"
     worker.write_text(
         """import signal
@@ -491,7 +509,7 @@ signal.pause()
             while not (tmp_path / "ready").exists() and time.monotonic() < deadline:
                 time.sleep(0.02)
             assert (tmp_path / "ready").is_file()
-            assert len(list(storage.iterdir())) == 1
+            assert len(list(storage.iterdir())) == 2
         finally:
             process.terminate()
             assert process.wait(timeout=15) == 143
@@ -500,6 +518,92 @@ signal.pause()
     assert "rm --force --volumes owned-container" in calls
     assert "network rm owned-network" in calls
     assert not list(storage.iterdir())
+
+
+@pytest.mark.parametrize("command_status,remove_status", [(0, 0), (3, 0), (0, 1)])
+def test_postgres_bind_is_private_and_cleaned_only_after_container_removal(
+    tmp_path, monkeypatch, command_status, remove_status
+):
+    parent = tmp_path / "host storage"
+    parent.mkdir(mode=0o750)
+    sentinel = parent / "keep"
+    sentinel.touch()
+    monkeypatch.setenv("MARIE_SCHEDULER_TEST_POSTGRES_STORAGE_DIR", str(parent))
+    env = {**fake_docker(tmp_path), "MOCK_DOCKER_RM_STATUS": str(remove_status)}
+    device = parent.stat().st_dev
+    assert scheduler_scale.service_storage_locations()["postgres_storage"] == {
+        "mode": "host_bind",
+        "parent": str(parent),
+        "device": f"{os.major(device)}:{os.minor(device)}",
+    }
+
+    probe = """
+import os, sys
+from pathlib import Path
+parent = Path(os.environ["MARIE_SCHEDULER_TEST_POSTGRES_STORAGE_DIR"])
+owned, = parent.glob("marie-postgres-*")
+data = owned / "private" / "pgdata"
+assert all(path.stat().st_mode & 0o777 == 0o700 for path in [owned, data.parent, data])
+(data / "pg_wal").mkdir()
+(data / "pg_wal" / "segment").touch()
+sys.exit(int(sys.argv[1]))
+"""
+    result = subprocess.run(
+        [
+            scheduler_scale.TOOL_DIR / "with_scheduler_test_services.sh",
+            sys.executable,
+            "-c",
+            probe,
+            str(command_status),
+        ],
+        env=env,
+    )
+    assert parent.stat().st_mode & 0o777 == 0o750
+    assert sentinel.exists() and result.returncode == (remove_status or command_status)
+    calls = (tmp_path / "docker.log").read_text()
+    assert ":/tmp/pgdata" in calls
+    assert "--user postgres --cap-drop ALL --security-opt no-new-privileges" in calls
+    cleanup = "find /owned-pg -xdev -mindepth 1 -delete"
+    if remove_status:
+        assert cleanup not in calls
+        assert len(list(parent.glob("*/private/pgdata/pg_wal/segment"))) == 1
+    else:
+        assert calls.index("rm --force --volumes owned-container") < calls.index(
+            cleanup
+        )
+        assert list(parent.iterdir()) == [sentinel]
+
+
+def test_postgres_cleanup_preserves_replacement_directory(tmp_path: Path) -> None:
+    parent = tmp_path / "storage"
+    parent.mkdir()
+    replacement = parent / "replacement"
+    replacement.mkdir()
+    sentinel = replacement / "keep"
+    sentinel.touch()
+    env = {
+        **fake_docker(tmp_path),
+        "MARIE_SCHEDULER_TEST_POSTGRES_STORAGE_DIR": str(parent),
+    }
+    replace = """
+import os
+from pathlib import Path
+parent = Path(os.environ["MARIE_SCHEDULER_TEST_POSTGRES_STORAGE_DIR"])
+data, = parent.glob("marie-postgres-*/private/pgdata")
+data.rename(data.with_name("original"))
+data.symlink_to(parent / "replacement", target_is_directory=True)
+"""
+    result = subprocess.run(
+        [
+            scheduler_scale.TOOL_DIR / "with_scheduler_test_services.sh",
+            sys.executable,
+            "-c",
+            replace,
+        ],
+        env=env,
+    )
+    assert result.returncode == 1 and sentinel.exists()
+    assert "find /owned-pg" not in (tmp_path / "docker.log").read_text()
 
 
 def test_etcd_bind_mount_cleans_only_the_owned_directory(tmp_path: Path) -> None:

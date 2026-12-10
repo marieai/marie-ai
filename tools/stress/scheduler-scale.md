@@ -75,15 +75,23 @@ The suite records `service_isolation` and a `service_instance_id` for each case.
 
 The command returns a failure status when a case fails or skips. Private process logs and temporary checkouts are removed at the end. The Docker wrapper removes the containers, volumes and network carrying its run label. The result directory persists for comparison.
 
-## Compare etcd storage
+## Compare service storage
 
-By default etcd writes to Docker-managed storage. To place its data and WAL on a chosen filesystem, set `MARIE_SCHEDULER_TEST_ETCD_STORAGE_DIR` to an existing writable parent directory. Choose a disk-backed directory on the device under test. The wrapper creates a private child directory for each case and removes that child after removing the containers. Both modes use etcd's default WAL fsync behavior and the same PostgreSQL placement.
+PostgreSQL and etcd use Docker-managed storage by default. Use `MARIE_SCHEDULER_TEST_POSTGRES_STORAGE_DIR` and `MARIE_SCHEDULER_TEST_ETCD_STORAGE_DIR` independently to place their data and WAL on existing writable, disk-backed directories. The wrapper creates a private directory per service and removes it after its containers stop. PostgreSQL uses the image's `postgres` user and its usual settings for fsync, synchronous commits, and full-page writes. etcd retains its default WAL fsync behavior.
+
+For a split-device comparison, verify the backing disks and select the same parents for each revision.
 
 ```bash
-MARIE_SCHEDULER_TEST_ETCD_STORAGE_DIR=/tmp ./stress-test.sh scheduler-scale --baseline dcfc8a48 --candidate 67c18d6e
+findmnt -no SOURCE,MAJ:MIN -T /mnt/nvme-a/scheduler
+findmnt -no SOURCE,MAJ:MIN -T /mnt/nvme-b/scheduler
+lsblk -o NAME,MAJ:MIN,PKNAME
+MARIE_SCHEDULER_TEST_POSTGRES_STORAGE_DIR=/mnt/nvme-a/scheduler \
+MARIE_SCHEDULER_TEST_ETCD_STORAGE_DIR=/mnt/nvme-b/scheduler \
+./stress-test.sh scheduler-scale --workload capacity --job-shape single --traffic preloaded \
+  --jobs 1000 --gateways 10 --capacity 32 --in-flight 128 --layouts candidate --candidate HEAD
 ```
 
-The suite and each provisioned case record `etcd_storage`. Each completed pytest session records `etcd_metrics_delta` across gateway startup, workload and shutdown. It includes Range and applied Txn counts and cumulative seconds, slow apply count, and WAL fsync count and cumulative seconds. Divide cumulative seconds by the matching count to get mean latency. A null delta means a metrics scrape was unavailable.
+The suite and each provisioned case record the resolved parent and filesystem device major/minor for each host bind. `etcd_storage` identifies the etcd placement. `postgres_storage` appears when PostgreSQL uses a host bind. Each completed pytest session records `etcd_metrics_delta` across gateway startup, workload and shutdown. It includes Range and applied Txn counts and cumulative seconds, slow apply count, and WAL fsync count and cumulative seconds. Divide cumulative seconds by the matching count to get mean latency. A null delta means a metrics scrape was unavailable.
 
 ## Replicate the pg-boss backlog result
 

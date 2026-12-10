@@ -14,9 +14,29 @@ postgres="$network-postgres"
 etcd="$network-etcd"
 command_pid=
 etcd_data_dir=
+pg_run_dir=
+pg_data_identity=
+pg_image=marieai/postgres-documentdb:17-1.2.0
 if [[ -n ${MARIE_SCHEDULER_SCALE_SERVICE_RECEIPT:-} ]]; then
     printf '%s\n' "$run_id" > "$MARIE_SCHEDULER_SCALE_SERVICE_RECEIPT"
 fi
+
+postgres_storage_helper() {
+    docker run --rm --network none --label "$label" --user postgres --cap-drop ALL \
+        --security-opt no-new-privileges --read-only --tmpfs /data:size=1m \
+        --volume "$1:/owned-pg" --entrypoint sh "$pg_image" -ec "$2"
+}
+
+cleanup_postgres_data() {
+    local staging="$pg_run_dir/private" data="$pg_run_dir/private/pgdata"
+    if [[ -n $pg_data_identity ]]; then
+        [[ $(stat -c '%d:%i' -- "$data") == "$pg_data_identity" ]] || return 1
+        postgres_storage_helper "$data" 'find /owned-pg -xdev -mindepth 1 -delete' || return 1
+    fi
+    if [[ -d $data ]]; then rmdir -- "$data" || return 1; fi
+    if [[ -d $staging ]]; then rmdir -- "$staging" || return 1; fi
+    rmdir -- "$pg_run_dir"
+}
 
 cleanup() {
     local status=$? containers networks containers_removed=0
@@ -43,6 +63,12 @@ cleanup() {
             printf 'Retained etcd data after container cleanup failed: %s\n' "$etcd_data_dir" >&2
         fi
     fi
+    if [[ -n $pg_run_dir ]]; then
+        if (( ! containers_removed )) || ! cleanup_postgres_data; then
+            printf 'Retained PostgreSQL storage after cleanup failed: %s\n' "$pg_run_dir" >&2
+            status=1
+        fi
+    fi
     networks=$(docker network ls -q --filter "label=$label")
     if [[ -n $networks ]]; then
         docker network rm $networks >/dev/null || status=1
@@ -62,15 +88,28 @@ if [[ -n ${MARIE_SCHEDULER_TEST_ETCD_STORAGE_DIR:-} ]]; then
     etcd_data_dir=$(mktemp -d -- "$storage_parent/marie-etcd-$run_id-XXXXXXXX")
     etcd_storage=(--user "$(id -u):$(id -g)" --volume "$etcd_data_dir:/var/lib/etcd/data")
 fi
+pg_storage=()
+if [[ -n ${MARIE_SCHEDULER_TEST_POSTGRES_STORAGE_DIR:-} ]]; then
+    pg_parent=$(realpath -e -- "$MARIE_SCHEDULER_TEST_POSTGRES_STORAGE_DIR")
+    pg_run_dir=$(mktemp -d -- "$pg_parent/marie-postgres-$run_id-XXXXXXXX")
+    # The 0700 outer directory keeps bootstrap private. Only the image user creates PGDATA.
+    mkdir -m 0733 -- "$pg_run_dir/private"
+    postgres_storage_helper "$pg_run_dir/private" 'mkdir -m 0700 /owned-pg/pgdata'
+    chmod 0700 -- "$pg_run_dir/private"
+    pg_data="$pg_run_dir/private/pgdata"
+    pg_data_identity=$(stat -c '%d:%i' -- "$pg_data")
+    pg_storage=(--volume "$pg_data:/tmp/pgdata")
+    printf 'Scheduler PostgreSQL storage parent=%s device=%s\n' "$pg_parent" "$(stat -c '%Hd:%Ld' -- "$pg_parent")" >&2
+fi
 pg_preload=pg_cron
 pg_options=()
 if [[ ${MARIE_SCHEDULER_SCALE_PROFILE_SQL:-} == 1 ]]; then
     pg_preload+=,pg_stat_statements
     pg_options=(-c pg_stat_statements.track=all)
 fi
-docker run "${common[@]}" --name "$postgres" --publish 127.0.0.1::5432 \
+docker run "${common[@]}" "${pg_storage[@]}" --name "$postgres" --publish 127.0.0.1::5432 \
     --shm-size 512m --tmpfs /data:size=1m --user postgres --entrypoint sh \
-    marieai/postgres-documentdb:17-1.2.0 -ec '
+    "$pg_image" -ec '
         initdb --no-sync --encoding=UTF8 --locale=C --auth=trust -D /tmp/pgdata
         echo "host all postgres samenet trust" >> /tmp/pgdata/pg_hba.conf
         exec postgres -D /tmp/pgdata -k /tmp -h "*" \
