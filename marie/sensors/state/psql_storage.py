@@ -523,10 +523,11 @@ class PostgreSQLSensorStorage(SensorStateStorage):
                     f"SELECT updated_at FROM {self._schema}.sensor WHERE id=$1 FOR UPDATE",
                     UUID(sensor_id),
                 )
-                if (
+                configuration_changed = (
                     expected_updated_at is not None
                     and current_updated_at != expected_updated_at
-                ):
+                )
+                if configuration_changed:
                     status = TickStatus.SKIPPED
                     skip_reason = 'Configuration changed while evaluating; admission receipts retained'
                     cursor = None
@@ -580,8 +581,10 @@ class PostgreSQLSensorStorage(SensorStateStorage):
                     )
 
                 # Update sensor state atomically
-                if status == TickStatus.SUCCESS:
-                    # Success: reset failure_count, update last_tick_at
+                if not configuration_changed and status in (
+                    TickStatus.SUCCESS,
+                    TickStatus.SKIPPED,
+                ):
                     await conn.execute(
                         f"""
                         UPDATE {self._schema}.sensor
@@ -610,7 +613,7 @@ class PostgreSQLSensorStorage(SensorStateStorage):
                         error_message,
                     )
                 else:
-                    # Skipped/Started: just update last_tick_at
+                    # An unfinished or superseded evaluation cannot establish recovery.
                     await conn.execute(
                         f"""
                         UPDATE {self._schema}.sensor

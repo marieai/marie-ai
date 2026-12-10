@@ -134,6 +134,29 @@ async def test_concurrent_evaluations_admit_one_dag(runtime):
     assert (await runtime.storage.get_sensor(source['id']))['last_run_key']
 
 
+async def test_idle_evaluation_clears_previous_failure(runtime: SimpleNamespace) -> None:
+    source = await add_source(runtime)
+    sensor_id = source['id']
+    error = 'Could not connect to the storage endpoint'
+    failed_tick = await runtime.storage.record_tick(
+        sensor_id, TickStatus.FAILED, error_message=error
+    )
+    # A result from the previous configuration cannot establish recovery.
+    await runtime.storage.record_tick(
+        sensor_id, TickStatus.SKIPPED, expected_updated_at=source['updated_at']
+    )
+    sensor = await runtime.storage.get_sensor(sensor_id)
+    assert (sensor['failure_count'], sensor['last_error']) == (1, error)
+
+    await runtime.storage.record_tick(
+        sensor_id, TickStatus.SKIPPED, skip_reason='No new files detected',
+        expected_updated_at=sensor['updated_at'],
+    )
+    sensor = await runtime.storage.get_sensor(sensor_id)
+    assert (sensor['failure_count'], sensor['last_error']) == (0, None)
+    assert (await runtime.storage.get_tick(failed_tick))['error_message'] == error
+
+
 async def test_crash_after_durable_admission_and_partial_recovery(runtime, monkeypatch):
     source = await add_source(runtime)
     request = RunRequest(run_key='first', job_name='mock_connector_tool')
