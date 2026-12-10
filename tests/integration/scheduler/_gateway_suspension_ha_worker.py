@@ -117,7 +117,11 @@ async def _serve(settings: dict) -> None:
     class Worker:
         def __init__(self):
             self._etcd_client = etcd
-            self.event_publisher = EventPublisher(worker_count=2, publish_blocking=True)
+            self.event_publisher = (
+                EventPublisher(publish_blocking=True, subscriber_timeout_s=0)
+                if single_job
+                else EventPublisher(worker_count=2, publish_blocking=True)
+            )
             self.tasks = set()
 
         def job_info_client(self):
@@ -166,7 +170,8 @@ async def _serve(settings: dict) -> None:
                     jobinfo_replace_kwargs={'runtime_env': runtime_env},
                 ),
             )
-            await self.event_publisher.join()
+            if not single_job:
+                await self.event_publisher.join()
 
         async def submit_job(
             self,
