@@ -41,6 +41,11 @@ _ATTEMPTS = _METER.create_counter('event_bus_delivery_attempts')
 _TARGET_SECONDS = _METER.create_histogram('event_bus_target_seconds', unit='s')
 _DB = 'marie_scheduler'
 _BATCH = 100
+# Keep the indexed event position inside the live/archive union during point lookups.
+DELIVERY_LOOKUP = f"""LATERAL (
+    SELECT h.* FROM {_DB}.event_delivery_readable h
+    WHERE h.id=d.id AND h.event_log_id=d.event_log_id OFFSET 0
+) hydrated"""
 _RULE = f"""
     SELECT r.id,r.organization_id,
            r.name,r.deleted,r.revision,r.created_at,r.updated_at,
@@ -682,14 +687,14 @@ class EventRouter:
             row = await conn.fetchval(
                 f'''WITH due AS (
                 SELECT d.id FROM {_DB}.event_delivery d
-                JOIN {_DB}.event_delivery_readable hydrated ON hydrated.id=d.id
+                CROSS JOIN {DELIVERY_LOOKUP}
                 WHERE d.status IN ('pending','retrying') AND d.next_attempt_at<=now()
                 AND (hydrated.target->>'delivery_fabric' IS NULL OR hydrated.target->>'delivery_fabric'=$1::text)
                 AND (d.organization_id IS NULL
                     OR EXISTS (SELECT FROM marie_runtime.organization o WHERE o.id=d.organization_id))
                 AND CASE WHEN d.organization_id IS NULL THEN
-                    (SELECT count(*) FROM {_DB}.event_delivery_readable busy WHERE busy.organization_id IS NULL
-                        AND busy.target->>'delivery_fabric'=$1 AND busy.status='in_flight')
+                    (SELECT count(*) FROM {_DB}.event_delivery d CROSS JOIN {DELIVERY_LOOKUP}
+                     WHERE d.organization_id IS NULL AND hydrated.target->>'delivery_fabric'=$1 AND d.status='in_flight')
                     ELSE (SELECT count(*) FROM {_DB}.event_delivery busy WHERE busy.organization_id=d.organization_id
                         AND busy.status='in_flight') END < 20
                 AND (d.order_key IS NULL OR NOT EXISTS (SELECT FROM {_DB}.event_delivery prior
@@ -708,9 +713,9 @@ class EventRouter:
                 return None
             row = loads(
                 await conn.fetchval(
-                    f'''SELECT (to_jsonb(d) || jsonb_build_object(
+                    f'''SELECT (to_jsonb(hydrated) || jsonb_build_object(
                     'scope',{_DB}.event_owner_scope(d.organization_id),'bus','default'))::text
-                    FROM {_DB}.event_delivery_readable d WHERE d.id=$1''',
+                    FROM {_DB}.event_delivery d CROSS JOIN {DELIVERY_LOOKUP} WHERE d.id=$1''',
                     row,
                 )
             )

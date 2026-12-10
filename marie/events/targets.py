@@ -10,6 +10,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from jsonschema import Draft202012Validator
 
 from marie.events.json_codec import dumps, loads
+from marie.events.routing import DELIVERY_LOOKUP
 from marie.events.target_registry import (
     TargetRegistry,
     TargetRejected,
@@ -44,8 +45,9 @@ def native_json(value: Any) -> Any:
 async def lock_delivery_target(conn, delivery_id, org) -> None:
     """Hold the pinned registration of an in-flight delivery owned by ``org``."""
     row = await conn.fetchval(
-        """SELECT (target-'retry'-'on_dead'-'ordered')::text
-        FROM marie_scheduler.event_delivery_readable WHERE id=$1 AND organization_id=$2 AND status='in_flight'""",
+        f"""SELECT (hydrated.target-'retry'-'on_dead'-'ordered')::text
+        FROM marie_scheduler.event_delivery d CROSS JOIN {DELIVERY_LOOKUP}
+        WHERE d.id=$1 AND d.organization_id=$2 AND d.status='in_flight'""",
         delivery_id,
         org,
     )
@@ -238,8 +240,8 @@ class SchedulerTargetDispatcher(TargetRegistry):
             record = await lock_suspension(conn, marker['id'], org)
             await lock_delivery_target(conn, delivery_id, org)
             delivered = await conn.fetchval(
-                '''SELECT hydrated.event=%s::jsonb AND d.input=%s::jsonb FROM marie_scheduler.event_delivery d
-                   JOIN marie_scheduler.event_delivery_readable hydrated ON hydrated.id=d.id
+                f'''SELECT hydrated.event=%s::jsonb AND d.input=%s::jsonb FROM marie_scheduler.event_delivery d
+                   CROSS JOIN {DELIVERY_LOOKUP}
                    WHERE d.id=%s::uuid AND d.organization_id=%s::uuid AND d.status='in_flight'
                    FOR UPDATE OF d''',
                 Jsonb(event, dumps=dumps),

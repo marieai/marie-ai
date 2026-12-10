@@ -12,6 +12,7 @@ from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
 
 from marie.events.routing import (
+    DELIVERY_LOOKUP,
     EventRouter,
     PermanentDeliveryError,
     PlatformSubscriptions,
@@ -116,6 +117,61 @@ async def bus(request):
         await pool.close()
         await admin.execute(f'DROP DATABASE {database} WITH (FORCE)')
         await admin.close()
+
+
+async def test_delivery_lookup_uses_event_position_in_live_and_archived_history(bus):
+    await bus.router.save_rule(bus.org, bus.body)
+    await bus.publish(7)
+    await bus.router.match_pending()
+    delivery = await bus.router.claim()
+    await bus.router._finish(delivery, receipt={'accepted': True})
+    # Give both history tables enough unrelated rows to exercise the production plan.
+    await bus.pool.execute(
+        """
+        INSERT INTO marie_scheduler.event_log(bus,source,payload)
+        SELECT 'default','/history','{}'::jsonb FROM generate_series(1,512);
+        WITH receipts AS (
+            INSERT INTO marie_scheduler.event_bus_receipt(source,ce_id,event_id,event_log_id)
+            SELECT '/archive',n::text,gen_random_uuid(),-n FROM generate_series(1,512) n
+            RETURNING event_log_id,event_id,source
+        ) INSERT INTO marie_scheduler.event_log_archive(event_log_id,event_id,source,received_at,payload)
+          SELECT event_log_id,event_id,source,now(),'{}'::jsonb FROM receipts;
+        ANALYZE marie_scheduler.event_log;
+        ANALYZE marie_scheduler.event_log_archive;
+    """
+    )
+
+    query = f"""SELECT hydrated.event,hydrated.target FROM marie_scheduler.event_delivery d
+                CROSS JOIN {DELIVERY_LOOKUP} WHERE d.id=$1"""
+    for archived in (False, True):
+        if archived:
+            assert (
+                await bus.pool.fetchval(
+                    "SELECT marie_scheduler.event_bus_archive(now()+interval '1 hour',10)"
+                )
+                == 1
+            )
+        assert await bus.pool.fetchrow(query, delivery['id']) == (
+            delivery['event'],
+            delivery['target'],
+        )
+        explain = await bus.pool.fetchval(
+            'EXPLAIN (ANALYZE,FORMAT JSON) ' + query, delivery['id']
+        )
+        nodes = [explain[0]['Plan']]
+        history = {}
+        while nodes:
+            node = nodes.pop()
+            nodes.extend(node.get('Plans', ()))
+            if node.get('Relation Name') in ('event_log', 'event_log_archive'):
+                assert 'event_log_id' in node.get('Index Cond', ''), node
+                history[node['Relation Name']] = (
+                    node['Actual Rows'] * node['Actual Loops']
+                )
+        assert history == {
+            'event_log': int(not archived),
+            'event_log_archive': int(archived),
+        }
 
 
 async def test_delivery_hydrates_canonical_event_and_pinned_target(bus):
