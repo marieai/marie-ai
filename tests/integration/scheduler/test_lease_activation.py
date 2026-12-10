@@ -247,7 +247,7 @@ async def test_fresh_install_supports_mixed_gateway_revisions(
         )
         assert index[0]
         assert await repo.is_installed()
-        for revision in (123, 124):
+        for revision in (123, 124, 125):
             monkeypatch.setattr(async_job_repository, "SCHEDULER_SCHEMA_VERSION", revision)
             assert await repo.is_installed()
 

@@ -7,9 +7,14 @@ $$
 DECLARE
     v_any_failed    BOOLEAN;
     v_all_done      BOOLEAN;
-    v_updated_rows  INT;
     v_new_state     TEXT := NULL;
 BEGIN
+    -- A competing resolver must commit before we read the children.
+    PERFORM 1 FROM {schema}.dag WHERE id = p_dag_id FOR NO KEY UPDATE;
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+
     SELECT EXISTS (
         SELECT 1
         FROM {schema}.job
@@ -55,18 +60,10 @@ BEGIN
             THEN NOW()
             ELSE completed_on
         END
-    WHERE id = p_dag_id;
+    WHERE id = p_dag_id
+      AND (state IS DISTINCT FROM v_new_state
+           OR (v_new_state IN ('completed', 'failed') AND completed_on IS NULL));
 
-    GET DIAGNOSTICS v_updated_rows = ROW_COUNT;
-
-    IF v_updated_rows > 0 THEN
-        RETURN v_new_state;
-    END IF;
-
-    RETURN (
-        SELECT state
-        FROM {schema}.dag
-        WHERE id = p_dag_id
-    );
+    RETURN v_new_state;
 END;
 $$;

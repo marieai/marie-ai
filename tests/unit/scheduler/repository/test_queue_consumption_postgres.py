@@ -167,6 +167,40 @@ async def test_legacy_active_dag_repairs_timestamp_and_publishes_missing_started
 
 
 @pytest.mark.parametrize("final_state", ["completed", "failed"])
+async def test_peer_resolution_observes_committed_child_state(final_state: str) -> None:
+    async with production_database() as (repo, conn, _):
+        dag_id, _ = await seed_dag(repo, conn, "extract")
+        resolve = "SELECT marie_scheduler.resolve_dag_state(%s)"
+        async with conn.transaction():
+            await conn.execute(
+                "SELECT id FROM marie_scheduler.dag WHERE id=%s FOR NO KEY UPDATE", dag_id
+            )
+            peer = asyncio.create_task(repo.resolve_dag_state(dag_id))
+            async with asyncio.timeout(5):
+                while not await repo._pool.fetchval(
+                    "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname=current_database() "
+                    "AND wait_event_type='Lock' AND query LIKE '%resolve_dag_state%')"
+                ):
+                    await asyncio.sleep(0.01)
+            await conn.execute(
+                "UPDATE marie_scheduler.job SET state=%s WHERE dag_id=%s", final_state, dag_id
+            )
+            assert await conn.fetchval(resolve, dag_id) == final_state
+            row_version = await conn.fetchval(
+                "SELECT ctid::text FROM marie_scheduler.dag WHERE id=%s", dag_id
+            )
+        assert await peer == final_state
+        assert await conn.fetchrow(
+            "SELECT state, completed_on IS NOT NULL, ctid::text FROM marie_scheduler.dag WHERE id=%s",
+            dag_id,
+        ) == (final_state, True, row_version)
+        await conn.execute(
+            "UPDATE marie_scheduler.job SET state='retry' WHERE dag_id=%s", dag_id
+        )
+        assert await repo.resolve_dag_state(dag_id) == "active"
+
+
+@pytest.mark.parametrize("final_state", ["completed", "failed"])
 async def test_terminal_dag_resolution_is_atomic_with_lifecycle_event(
     database, final_state: str
 ) -> None:
