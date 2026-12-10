@@ -129,25 +129,46 @@ def pytest_exception_interact(node, call, report) -> None:
     """Keep source locations for failed cases without printing request data."""
     if not report.failed or call.excinfo is None:
         return
-    errors = [call.excinfo.value]
+    import grpc
+
     locations = []
-    while errors and len(locations) < 8:
-        error = errors.pop()
+    seen = set()
+
+    def collect(error) -> None:
+        if id(error) in seen or len(locations) >= 12:
+            return
+        seen.add(id(error))
+        cause = error.__cause__
+        if cause is None and not error.__suppress_context__:
+            cause = error.__context__
+        if cause is not None:
+            collect(cause)
         if isinstance(error, BaseExceptionGroup):
-            errors.extend(reversed(error.exceptions))
-            continue
+            for child in error.exceptions:
+                collect(child)
+            return
         trace = error.__traceback__
-        if trace is None:
-            continue
+        if trace is None or len(locations) >= 12:
+            return
+        fixture = None
         while trace.tb_next is not None:
+            name = Path(trace.tb_frame.f_code.co_filename).name
+            if name in (SCENARIO.name, SINGLE_SCENARIO.name):
+                fixture = {"fixture_file": name, "fixture_line": trace.tb_lineno}
             trace = trace.tb_next
-        locations.append(
-            {
-                "error": type(error).__name__,
-                "file": Path(trace.tb_frame.f_code.co_filename).name,
-                "line": trace.tb_lineno,
-            }
-        )
+        location = {
+            "error": type(error).__name__,
+            "file": Path(trace.tb_frame.f_code.co_filename).name,
+            "line": trace.tb_lineno,
+            **(fixture or {}),
+        }
+        if isinstance(error, grpc.RpcError) and isinstance(
+            code := getattr(error, "code", lambda: None)(), grpc.StatusCode
+        ):
+            location["grpc_status"] = code.name
+        locations.append(location)
+
+    collect(call.excinfo.value)
     print("Capacity failure locations " + json.dumps(locations), flush=True)
 
 
@@ -255,6 +276,16 @@ def failure_details(log_file: Path) -> dict:
     details = {}
     with log_file.open(errors="replace") as log:
         for line in log:
+            # Pytest can emit a result marker before a captured diagnostic line.
+            line = re.sub(r"^[.FEsxX]+(?=Capacity |HA )", "", line)
+            if line.startswith("Capacity durable counts "):
+                details["durable_counts"] = json.loads(
+                    line.removeprefix("Capacity durable counts ")
+                )
+            if line.startswith("Capacity ticket sampling "):
+                details["ticket_observation"] = json.loads(
+                    line.removeprefix("Capacity ticket sampling ")
+                )
             if line.startswith("Capacity failure locations "):
                 details["failure_locations"] = json.loads(
                     line.removeprefix("Capacity failure locations ")
@@ -510,7 +541,11 @@ def comparison_table(suites: list[dict]) -> str:
                 w = case["workload"]
                 row.extend(
                     [
-                        "pass",
+                        (
+                            "pass (sampling gaps)"
+                            if w.get("ticket_observation", {}).get("missed_samples")
+                            else "pass"
+                        ),
                         f"{w['workflows_per_second']:.2f}",
                         f"{w['nodes_per_second']:.2f}",
                         (

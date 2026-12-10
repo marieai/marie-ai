@@ -782,6 +782,83 @@ def test_scale_plugin_records_only_counter_deltas(tmp_path: Path, monkeypatch) -
     }
 
 
+def test_interleaved_pytest_marker_preserves_failure_evidence(tmp_path):
+    log = tmp_path / "case.log"
+    log.write_text('FCapacity failure locations [{"error": "AssertionError","file":"fixture.py","line":5}]\n'
+                   'Capacity durable counts {"jobs":50,"effects":49}\n')
+    receipt = scheduler_scale.failure_details(log)
+    assert receipt["failure_locations"][0]["line"] == 5
+    assert receipt["durable_counts"] == {"jobs": 50, "effects": 49}
+
+
+def test_failure_receipt_preserves_sampler_cause_and_namespace_cleanup(tmp_path, capsys):
+    import grpc
+
+    from tests.integration.scheduler.test_gateway_capacity_jobs import _delete_namespace
+
+    class Deadline(grpc.RpcError):
+        def code(self):
+            return grpc.StatusCode.DEADLINE_EXCEEDED
+
+    etcd = Mock()
+    etcd.delete_prefix.side_effect = ValueError("private cleanup details")
+    try:
+        try:
+            raise Deadline("private transport details")
+        except Deadline as err:
+            try:
+                raise ExceptionGroup("task failed", [err])
+            except ExceptionGroup as primary:
+                _delete_namespace(etcd, type(primary), primary, primary.__traceback__)
+    except BaseExceptionGroup as failures:
+        scheduler_scale.pytest_exception_interact(
+            None, SimpleNamespace(excinfo=SimpleNamespace(value=failures)), SimpleNamespace(failed=True)
+        )
+    log = tmp_path / "private.log"
+    log.write_text(capsys.readouterr().out)
+    details = scheduler_scale.failure_details(log)
+    assert [(r["error"], r.get("grpc_status")) for r in details["failure_locations"]] == [
+        ("Deadline", "DEADLINE_EXCEEDED"), ("ValueError", None),
+    ]
+    assert "private" not in json.dumps(details)
+
+
+@pytest.mark.parametrize("failures", [1, 3])
+async def test_ticket_observation_recovers_or_fails_closed(monkeypatch, failures):
+    from etcd3.exceptions import ConnectionTimeoutError
+
+    from tests.integration.scheduler.test_gateway_capacity_jobs import (
+        TicketObservationUnavailable,
+        _TicketObserver,
+    )
+
+    clients = []
+    def open_client(**kwargs):
+        client = Mock()
+        if len(clients) < failures:
+            client.get.side_effect = ConnectionTimeoutError()
+        else:
+            client.get.return_value = (b"2", None)
+        clients.append(client)
+        return client
+
+    observer = _TicketObserver(12345, {"ha": b"/owned/semaphores/ha/count"})
+    monkeypatch.setattr("etcd3.client", open_client)
+    if failures == 3:
+        with pytest.raises(TicketObservationUnavailable) as failed:
+            await observer.sample()
+        assert isinstance(failed.value.__cause__, ConnectionTimeoutError)
+        assert observer.summary()["status"] == "unavailable"
+    else:
+        assert await observer.sample() == {"ha": 2}
+        assert observer.summary()["status"] == "recovered_with_gaps"
+    assert observer.summary()["missed_samples"] == failures
+    assert observer.summary()["reconnect_attempts"] == len(clients) - 1
+    assert observer.summary()["max_blind_seconds"] > 0
+    observer.close()
+    assert all(client.close.call_count == 1 for client in clients)
+
+
 async def test_preloaded_jobs_are_all_accepted_before_capacity_grant() -> None:
     from tests.integration.scheduler.test_gateway_capacity_jobs import _run_jobs
 
@@ -812,6 +889,9 @@ async def test_preloaded_jobs_are_all_accepted_before_capacity_grant() -> None:
             )
         return started
 
+    async def read_tickets():
+        return {'ha': 0}
+
     results, done, _, grant_at = await asyncio.wait_for(
         _run_jobs(
             submit,
@@ -821,7 +901,7 @@ async def test_preloaded_jobs_are_all_accepted_before_capacity_grant() -> None:
             8,
             2,
             'preload',
-            lambda: {'ha': 0},
+            read_tickets,
             grant,
         ),
         timeout=3,

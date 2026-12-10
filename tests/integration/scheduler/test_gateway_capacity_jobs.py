@@ -13,15 +13,18 @@ import statistics
 import time
 from collections import Counter
 from contextlib import AsyncExitStack
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
+import etcd3
+import grpc
 import httpx
 import psycopg
 import pytest
 
 from marie.serve.discovery.etcd_client import EtcdClient
-from marie.state.semaphore_store import SemaphoreStore
+from marie.state.semaphore_store import SemaphoreStore, _count_key
 from marie.utils.types import strtobool
 from tests.integration.scheduler import test_gateway_suspension_ha as ha
 from tests.integration.scheduler._gateway_suspension_ha_worker import run_gateway
@@ -103,6 +106,133 @@ async def _stop_gateways(processes: list) -> None:
             await asyncio.to_thread(process.join, 3)
 
 
+class TicketObservationUnavailable(RuntimeError):
+    """The observer could not restore bounded coverage of the owned counters."""
+
+
+class _TicketObserver:
+    def __init__(self, port: int, keys: dict[str, bytes]) -> None:
+        self.port = port
+        self.keys = keys
+        self.client = None
+        self.last_observation = None
+        self.missed = 0
+        self.reconnects = 0
+        self.max_blind = 0.0
+        self.blind_seconds = 0.0
+        self.status = 'observed'
+        self.last_transport_status = None
+
+    def _read(self, client) -> dict[str, int]:
+        # Use one linearizable read of the production count keys per sample.
+        if len(self.keys) == 1:
+            name, key = next(iter(self.keys.items()))
+            raw, _ = client.get(key, serializable=False)
+            return {name: 0 if raw is None else int(raw)}
+        reads = [client.transactions.get(key) for key in self.keys.values()]
+        succeeded, rows = client.transaction(compare=[], success=reads, failure=[])
+        assert succeeded
+        return {
+            name: int(row[0][0]) if row else 0
+            for name, row in zip(self.keys, rows, strict=True)
+        }
+
+    def close(self) -> None:
+        if self.client is not None:
+            self.client.close()
+            self.client = None
+
+    def summary(self) -> dict:
+        return {
+            'method': 'linearizable_configured_counts',
+            'status': self.status,
+            'missed_samples': self.missed,
+            'reconnect_attempts': self.reconnects,
+            'max_blind_seconds': self.max_blind,
+            'blind_seconds': self.blind_seconds,
+            'last_transport_status': self.last_transport_status,
+        }
+
+    async def sample(self) -> dict[str, int]:
+        started = time.monotonic()
+        blind_since = self.last_observation or started
+        last_error = None
+        for attempt in range(3):
+            if self.client is None:
+                self.reconnects += int(attempt > 0)
+                self.client = etcd3.client(host='127.0.0.1', port=self.port, timeout=3)
+            try:
+                counts = await asyncio.to_thread(self._read, self.client)
+            except (etcd3.exceptions.ConnectionTimeoutError,
+                    etcd3.exceptions.ConnectionFailedError, grpc.RpcError) as error:
+                if isinstance(error, grpc.RpcError):
+                    if error.code() not in (grpc.StatusCode.DEADLINE_EXCEEDED, grpc.StatusCode.UNAVAILABLE):
+                        raise
+                    self.last_transport_status = error.code().name
+                else:
+                    self.last_transport_status = (
+                        'DEADLINE_EXCEEDED' if isinstance(error, etcd3.exceptions.ConnectionTimeoutError)
+                        else 'UNAVAILABLE'
+                    )
+                self.missed += 1
+                last_error = error
+                self.close()
+            else:
+                self.last_observation = time.monotonic()
+                if last_error is None:
+                    return counts
+                blind = self.last_observation - blind_since
+                if blind <= 12:
+                    self.status = 'recovered_with_gaps'
+                    self.max_blind = max(self.max_blind, blind)
+                    self.blind_seconds += blind
+                    return counts
+                break
+            if time.monotonic() - blind_since >= 12 or attempt == 2:
+                break
+            await asyncio.sleep(0.1)
+        blind = time.monotonic() - blind_since
+        self.status = 'unavailable'
+        self.max_blind = max(self.max_blind, blind)
+        self.blind_seconds += blind
+        raise TicketObservationUnavailable('Ticket observation outage exceeded its limit') from last_error
+
+
+async def _report_failed_counts(conn, exc_type, exc, traceback) -> None:
+    if exc is None:
+        return
+    try:
+        async with asyncio.timeout(6):
+            counts = await conn.fetchval(
+                """SELECT json_build_object(
+                    'dags', (SELECT count(*) FROM marie_scheduler.dag),
+                    'completed_dags', (SELECT count(*) FROM marie_scheduler.dag WHERE state='completed'),
+                    'jobs', (SELECT count(*) FROM marie_scheduler.job),
+                    'retried_jobs', (SELECT count(*) FROM marie_scheduler.job WHERE retry_count>0),
+                    'attempts', (SELECT count(*) FROM marie_scheduler.job_attempt),
+                    'accepted_completions', (SELECT count(*) FROM marie_scheduler.job_attempt
+                        WHERE terminal_accepted AND terminal_work_state='completed'),
+                    'recovered_attempts', (SELECT count(*) FROM marie_scheduler.job_attempt WHERE recovery_at IS NOT NULL),
+                    'dispatches', (SELECT count(*) FROM public.ha_dispatch),
+                    'effects', (SELECT count(*) FROM public.ha_effect),
+                    'fixture_errors', (SELECT count(*) FROM public.ha_errors))"""
+            )
+    except Exception as diagnostic_error:
+        counts = {'unavailable': type(diagnostic_error).__name__}
+    print('Capacity durable counts ' + json.dumps(counts), flush=True)
+
+
+def _delete_namespace(etcd, exc_type, primary, traceback) -> None:
+    try:
+        etcd.delete_prefix('')
+    except Exception as cleanup:
+        if primary is None:
+            raise
+        raise BaseExceptionGroup(
+            'Capacity case and etcd namespace cleanup failed', [primary, cleanup]
+        ) from None
+
+
 async def _run_jobs(
     submit, listener, ports, tokens, count, offered, run_id, read_tickets, grant=None
 ):
@@ -110,7 +240,8 @@ async def _run_jobs(
     indices = iter(range(count))
     completions: dict[str, asyncio.Future] = {}
     submissions = {}
-    samples = [await asyncio.to_thread(read_tickets)]
+    samples = [await read_tickets()]
+    stop_sampling = asyncio.Event()
     grant_at = None
 
     def completion(dag_id):
@@ -130,9 +261,12 @@ async def _run_jobs(
                     print(f'Capacity completions {committed}/{count}', flush=True)
 
     async def observe_tickets():
-        while True:
-            samples.append(await asyncio.to_thread(read_tickets))
-            await asyncio.sleep(0.05)  # Only the observer is paced.
+        while not stop_sampling.is_set():
+            samples.append(await read_tickets())
+            try:
+                await asyncio.wait_for(stop_sampling.wait(), timeout=0.05)
+            except TimeoutError:
+                pass
 
     async def send_until_done():
         for index in indices:
@@ -149,7 +283,7 @@ async def _run_jobs(
 
     async with asyncio.TaskGroup() as group:
         observer = group.create_task(observe_completions())
-        sampler = group.create_task(observe_tickets())
+        group.create_task(observe_tickets())
         senders = [
             group.create_task(send_until_done()) for _ in range(min(count, offered))
         ]
@@ -161,7 +295,7 @@ async def _run_jobs(
             grant_at = await grant(submissions.keys())
             async with asyncio.timeout(90 + count):
                 await asyncio.gather(*(completion(dag) for dag in submissions))
-        sampler.cancel()
+        stop_sampling.set()
         observer.cancel()
     assert len(submissions) == len(completions) == count
     assert samples
@@ -210,21 +344,25 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
         if profile_sql:
             await conn.execute('CREATE EXTENSION pg_stat_statements')
         await ha.install_ha_tables(conn)
+        stack.push_async_exit(partial(_report_failed_counts, conn))
         scopes, tokens = ha.seed_credentials(config)
         client = await stack.enter_async_context(httpx.AsyncClient(timeout=10))
         etcd = EtcdClient('127.0.0.1', int(etcd_port), namespace=namespace, timeout=3)
         stack.callback(etcd.close)
-        stack.callback(etcd.delete_prefix, '')
+        stack.push(partial(_delete_namespace, etcd))
         tickets = SemaphoreStore(etcd)
 
         def set_capacities(granted: bool) -> None:
             for executor, limit in limits.items():
                 tickets.set_capacity(executor, limit if granted else 0)
 
-        def read_tickets() -> dict[str, int]:
-            if pool_mode == 'shared':
-                return {'ha': tickets.read_count('ha')}
-            return tickets.read_count_all()
+        observer = _TicketObserver(
+            int(etcd_port), {name: etcd._mangle_key(_count_key(name)) for name in limits}
+        )
+        stack.callback(observer.close)
+        stack.callback(
+            lambda: print('Capacity ticket sampling ' + json.dumps(observer.summary()), flush=True)
+        )
 
         await asyncio.to_thread(set_capacities, not preloaded)
         listener = await stack.enter_async_context(
@@ -315,7 +453,7 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
             count,
             offered,
             run_id,
-            read_tickets,
+            observer.sample,
             grant_preloaded if preloaded else None,
         )
 
@@ -515,6 +653,7 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
             'final_active_dags_per_gateway': 0,
             'peak_observed_tickets': max(total_samples),
             'capacity_samples': len(samples),
+            'ticket_observation': observer.summary(),
             'oversubscription_samples': sum(x > capacity for x in total_samples),
             'boundaries': __doc__,
         }
