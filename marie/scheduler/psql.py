@@ -81,6 +81,7 @@ INIT_POLL_PERIOD = 0.5  # initial idle wait before the first scheduler wake
 SHORT_POLL_INTERVAL = 0.250  # fallback wait when a wake is missed or no work is visible
 SLOT_POLL_INTERVAL = 0.100  # busy wait while executor work is blocked only by slots
 PEER_LEASE_RECHECK_SECONDS = 0.025  # bound the delay if the peer releases early
+RESERVATION_STATUS_BATCH_SIZE = 32
 
 MIN_POLL_PERIOD = 0.250
 MAX_POLL_PERIOD = 8
@@ -3441,7 +3442,44 @@ class PostgreSQLJobScheduler(JobScheduler):
             if ok:
                 results[wi.id] = SemaphoreReservationStatus.RESERVED
             else:
-                results[wi.id] = await self._classify_reservation_miss(executor, wi.id)
+                results.update(
+                    await self._classify_reservation_misses(executor, [wi.id])
+                )
+        return results
+
+    async def _classify_reservation_misses(
+        self, executor: str, job_ids: list[str]
+    ) -> dict[str, SemaphoreReservationStatus]:
+        results = {}
+        for start in range(0, len(job_ids), RESERVATION_STATUS_BATCH_SIZE):
+            batch = job_ids[start : start + RESERVATION_STATUS_BATCH_SIZE]
+            try:
+                occupied, available = await asyncio.to_thread(
+                    self._semaphore_store.reservation_availability, executor, batch
+                )
+            except Exception:
+                # A combined response can exceed the receive limit, or a key can
+                # be unreadable while the other tickets still have a valid status.
+                for job_id in batch:
+                    results[job_id] = await self._classify_reservation_miss(
+                        executor, job_id
+                    )
+                continue
+            absent = (
+                SemaphoreReservationStatus.CONTENTION
+                if available > 0
+                else SemaphoreReservationStatus.CAPACITY_FULL
+            )
+            results.update(
+                {
+                    job_id: (
+                        SemaphoreReservationStatus.TICKET_EXISTS
+                        if job_id in occupied
+                        else absent
+                    )
+                    for job_id in batch
+                }
+            )
         return results
 
     async def _classify_reservation_miss(
@@ -3505,11 +3543,8 @@ class PostgreSQLJobScheduler(JobScheduler):
             results = {
                 job_id: SemaphoreReservationStatus.RESERVED for job_id in reserved
             }
-            for wi in jobs:
-                if wi.id not in results:
-                    results[wi.id] = await self._classify_reservation_miss(
-                        executor, wi.id
-                    )
+            misses = [job_id for job_id in job_ids if job_id not in reserved]
+            results.update(await self._classify_reservation_misses(executor, misses))
 
         scheduler_trace(
             "semaphore_reserve_batch_done",

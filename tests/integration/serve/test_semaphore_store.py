@@ -986,6 +986,54 @@ def test_oversized_availability_snapshot_pins_the_second_range(
     assert sema.available_count_all() == {"slot": 4}
 
 
+@pytest.mark.parametrize(
+    "cap,count",
+    [('{"limit":4,"requested_limit":2}', "1"), ('{"limit":1}', "oops"), ("{", "0")],
+)
+def test_reservation_availability_matches_point_decoding(
+    sema: SemaphoreStore, cap: str, count: str
+) -> None:
+    sema.etcd.put("capacity/slot", cap)
+    sema.etcd.put("semaphores/slot/count", count)
+    sema.etcd.put("semaphores/slot/holders/legacy", "{}")
+    sema.etcd.put("semaphores/slot/holders/malformed", "{")
+    tickets = ["legacy", "malformed", "absent"]
+    occupied, available = sema.reservation_availability("slot", tickets)
+    assert occupied == {ticket for ticket in tickets if sema.get_holder("slot", ticket)}
+    assert occupied == {"legacy"}
+    assert available == sema.available_slot_count("slot")
+
+
+@pytest.mark.asyncio
+async def test_oversized_miss_snapshot_falls_back_to_individual_tickets(
+    sema: SemaphoreStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from marie.scheduler.psql import PostgreSQLJobScheduler, SemaphoreReservationStatus
+
+    value = json.dumps({"owner": "x" * (600 * 1024)})
+    sema.set_capacity("slot", 5)
+    for ticket in ["a", "b"]:
+        sema.etcd.put(f"semaphores/slot/holders/{ticket}", value)
+    get_holder = sema.get_holder
+    points = []
+
+    def record(slot: str, ticket: str) -> SemaphoreHolder | None:
+        points.append(ticket)
+        return get_holder(slot, ticket)
+
+    monkeypatch.setattr(sema, "get_holder", record)
+    scheduler = object.__new__(PostgreSQLJobScheduler)
+    scheduler._semaphore_store = sema
+    assert await scheduler._classify_reservation_misses(
+        "slot", ["a", "b", "absent"]
+    ) == {
+        "a": SemaphoreReservationStatus.TICKET_EXISTS,
+        "b": SemaphoreReservationStatus.TICKET_EXISTS,
+        "absent": SemaphoreReservationStatus.CONTENTION,
+    }
+    assert points == ["a", "b", "absent"]
+
+
 def test_snapshot_all_basic_and_with_holders(sema: SemaphoreStore):
     s1, s2, s3 = _slot(), _slot(), _slot()
     sema.set_capacity(s1, 3)

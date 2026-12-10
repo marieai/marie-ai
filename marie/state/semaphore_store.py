@@ -119,6 +119,15 @@ class SemaphoreHolder:
         )
 
 
+def _decode_holder(raw: bytes | str | None) -> SemaphoreHolder | None:
+    if raw is None:
+        return None
+    try:
+        return SemaphoreHolder.from_json(raw)
+    except Exception:
+        return None
+
+
 @dataclass(frozen=True)
 class SemaphoreReleaseResult:
     """Outcome of an ownership-fenced semaphore release."""
@@ -373,6 +382,25 @@ class SemaphoreStore(BaseStore):
             return 0
         used = self.read_count(slot_type)
         return max(0, doc.admission_limit - used)
+
+    def reservation_availability(
+        self, slot_type: str, ticket_ids: list[str]
+    ) -> tuple[set[str], int]:
+        """Read decodable holders and available slots at one etcd revision."""
+        keys = [_cap_key(slot_type), _count_key(slot_type)]
+        keys.extend(_holder_key(slot_type, ticket_id) for ticket_id in ticket_ids)
+        get = self.etcd.client.transactions.get
+        reads = [get(self.etcd._mangle_key(key)) for key in keys]
+        _, (capacity, count, *holders) = self.etcd.transaction([], reads, [])
+        occupied = {
+            ticket_id
+            for ticket_id, rows in zip(ticket_ids, holders, strict=True)
+            if rows and _decode_holder(rows[0][0]) is not None
+        }
+        doc = _decode_capacity(capacity[0][0]) if capacity else None
+        used = _decode_count(count[0][0]) if count else 0
+        available = max(0, doc.admission_limit - (used or 0)) if doc else 0
+        return occupied, available
 
     def list_holders(self, slot_type: str) -> Dict[str, SemaphoreHolder]:
         prefix = _holders_prefix(slot_type)
@@ -1013,12 +1041,7 @@ class SemaphoreStore(BaseStore):
 
     def get_holder(self, slot_type: str, ticket_id: str) -> Optional[SemaphoreHolder]:
         raw, _meta = self._get_holder_raw(slot_type, ticket_id)
-        if raw is None:
-            return None
-        try:
-            return SemaphoreHolder.from_json(raw)
-        except Exception:
-            return None
+        return _decode_holder(raw)
 
     def reconcile_all(
         self,
