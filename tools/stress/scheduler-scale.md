@@ -123,6 +123,16 @@ for traffic in preloaded rolling; do
 done
 ```
 
+For a 50,000-job Marie backlog with the same ten gateway processes, preload through 32 concurrent HTTP requests. The grant opens 32 executor slots after the complete backlog is durable. Each completion still includes the fenced executor effect. Use an explicit scheduler revision for saved comparisons.
+
+```bash
+./stress-test.sh scheduler-scale --workload capacity --job-shape single --traffic preloaded \
+  --gateways 10 --queue-shards 1 --capacity 32 --in-flight 32 --jobs 50000 \
+  --lifecycle-events off --layouts candidate --baseline 67c18d6e --candidate HEAD
+```
+
+To include the gateway lifecycle events in a production-style comparison, repeat with `--lifecycle-events on`. Record each mode separately. Every passing enabled run requires exactly one scheduled, started and completed occurrence per job.
+
 Track the 1,000 completed jobs/s target against each saved case. The percent below uses first HTTP submission through last committed completion. The drain column uses the capacity grant as its start. A failed correctness audit has no qualifying rate.
 
 ```bash
