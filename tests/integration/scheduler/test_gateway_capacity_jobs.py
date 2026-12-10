@@ -259,7 +259,11 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
                d.gateway, d.pid, extract(epoch FROM (d.at-j.created_on))::float,
                j.name, j.data->'hitl_scope'->>'organization_id',
                (sub.gateway IS NOT NULL AND a.job_name=j.name
-                AND a.gateway_instance_id=d.gateway AND a.run_owner=sub.owner) AS subscribed
+                AND a.gateway_instance_id=d.gateway AND a.run_owner=sub.owner) AS subscribed,
+               extract(epoch FROM (a.activated_at-j.created_on))::float,
+               extract(epoch FROM (d.at-a.activated_at))::float,
+               extract(epoch FROM (e.at-d.at))::float,
+               extract(epoch FROM (a.terminal_at-e.at))::float
                FROM marie_scheduler.job j JOIN marie_scheduler.dag g ON g.id=j.dag_id
                LEFT JOIN marie_scheduler.job_attempt a ON a.job_id=j.id AND a.dag_id=g.id
                LEFT JOIN public.ha_dispatch d ON d.job_id=j.id AND d.dag_id=g.id
@@ -364,6 +368,13 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
             'queue_shards': shards,
             'dispatches_by_queue': dict(Counter(row[6] for row in rows)),
             'subscription_verified_jobs': sum(row[8] for row in rows),
+            'durable_phase_seconds': {
+                name: _latency([row[column] for row in rows])
+                for column, name in enumerate(
+                    ('enqueue_to_activation', 'activation_to_dispatch',
+                     'dispatch_to_effect', 'effect_to_terminal'), start=9
+                )
+            },
             'offered_in_flight': offered,
             'initial_boot_seconds': boot_seconds,
             'workload_seconds': workload_seconds,
