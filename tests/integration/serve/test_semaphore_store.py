@@ -62,6 +62,26 @@ def _ticket() -> str:
     return f"t-{uuid.uuid4()}"
 
 
+def test_reserve_and_release_each_use_one_read_and_one_write_transaction(
+    sema: SemaphoreStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slot = _slot()
+    sema.set_capacity(slot, 2)
+    client = sema.etcd.client
+    transaction = client.transaction
+    calls = []
+
+    def record(compare, success, failure):
+        calls.append(bool(compare))
+        return transaction(compare, success, failure)
+
+    monkeypatch.setattr(client, "transaction", record)
+    assert sema.reserve_many(slot, ["a", "b"], node="worker") == {"a", "b"}
+    assert sema.release(slot, "a", owner="worker:a")
+    assert calls == [False, True, False, True]
+    assert sema.read_count(slot) == 1
+
+
 def test_capacity_set_get(sema: SemaphoreStore):
     slot = _slot()
     assert sema.get_capacity(slot) is None
@@ -253,6 +273,7 @@ def test_point_read_outage_propagates_before_decoding(
         raise outage
 
     monkeypatch.setattr(sema.etcd, "get", fail_get)
+    monkeypatch.setattr(sema.etcd, "transaction", fail_get)
     for read in (sema.get_capacity, sema.available_slot_count, sema.read_count):
         with pytest.raises(grpc.RpcError) as caught:
             read("llm")
@@ -365,16 +386,16 @@ def test_owned_release_rechecks_owner_after_contention(
     slot, ticket = _slot(), _ticket()
     sema.set_capacity(slot, 1)
     assert sema.reserve(slot, ticket, node="n", owner="A")
-    get_holder_raw = sema._get_holder_raw
+    read_with_count = sema._read_with_count
 
-    def replace_after_read(slot_type: str, ticket_id: str) -> tuple:
-        observed = get_holder_raw(slot_type, ticket_id)
-        monkeypatch.setattr(sema, "_get_holder_raw", get_holder_raw)
+    def replace_after_read(key: str, count_key: str) -> tuple:
+        observed = read_with_count(key, count_key)
+        monkeypatch.setattr(sema, "_read_with_count", read_with_count)
         assert sema.release(slot, ticket, owner="A")
         assert sema.reserve(slot, ticket, node="n", owner="B")
         return observed
 
-    monkeypatch.setattr(sema, "_get_holder_raw", replace_after_read)
+    monkeypatch.setattr(sema, "_read_with_count", replace_after_read)
     assert not sema.release(slot, ticket, owner="A")
     assert sema.get_holder(slot, ticket).owner == "B"
     assert sema.read_count(slot) == 1

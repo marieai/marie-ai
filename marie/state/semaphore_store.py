@@ -20,6 +20,14 @@ class EtcdStoreUnavailable(RuntimeError):
     """Raised when a semaphore-store scan cannot reach etcd (outage/reconnect)."""
 
 
+def _reply_too_large(error: grpc.RpcError) -> bool:
+    return (
+        isinstance(error, grpc.Call)
+        and error.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+        and "received message larger than max" in (error.details() or "").lower()
+    )
+
+
 @dataclass
 class CapacityDoc:
     limit: int
@@ -200,12 +208,7 @@ class SemaphoreStore(BaseStore):
             try:
                 _, results = client.transaction(compare=[], success=ranges, failure=[])
             except grpc.RpcError as exc:
-                if (
-                    not isinstance(exc, grpc.Call)
-                    or exc.code() != grpc.StatusCode.RESOURCE_EXHAUSTED
-                    or "received message larger than max"
-                    not in (exc.details() or "").lower()
-                ):
+                if not _reply_too_large(exc):
                     raise
                 # Each range can fit the receive limit even when their combined reply exceeds it.
                 first = client.get_prefix_response(mangled_prefix)
@@ -328,6 +331,22 @@ class SemaphoreStore(BaseStore):
 
     # ---------- Counters & holders (single) ----------
 
+    def _read_with_count(
+        self, key: str, count_key: str
+    ) -> tuple[bytes | None, bytes | None]:
+        """Read both inputs to the reservation or release compare-and-swap."""
+        client = self.etcd
+        get = client.client.transactions.get
+        reads = [get(client._mangle_key(k)) for k in (key, count_key)]
+        try:
+            _, (value, count) = client.transaction([], reads, [])
+        except grpc.RpcError as error:
+            if not _reply_too_large(error):
+                raise
+            # The following write still compares both values on the server.
+            return self._get_raw(key), self._get_raw(count_key)
+        return value[0][0] if value else None, count[0][0] if count else None
+
     def read_count(self, slot_type: str) -> int:
         val = _decode_count(self._get_raw(_count_key(slot_type)))
         return val if val is not None else 0
@@ -376,13 +395,12 @@ class SemaphoreStore(BaseStore):
         cnt_k = _count_key(slot_type)
         h_k = _holder_key(slot_type, ticket_id)
 
-        cap_raw = self._get_raw(cap_k)
+        cap_raw, cnt_raw = self._read_with_count(cap_k, cnt_k)
         doc = _decode_capacity(cap_raw, errors=(Exception,))
         if doc is None or doc.admission_limit <= 0:
             return False
         limit = doc.admission_limit
 
-        cnt_raw = self._get_raw(cnt_k)
         old_count = _decode_count(cnt_raw)
         if old_count is None:
             self.reconcile(slot_type)
@@ -473,13 +491,12 @@ class SemaphoreStore(BaseStore):
         cnt_k = _count_key(slot_type)
 
         for attempt in range(max_retries):
-            cap_raw = self._get_raw(cap_k)
+            cap_raw, cnt_raw = self._read_with_count(cap_k, cnt_k)
             doc = _decode_capacity(cap_raw, errors=(Exception,))
             if doc is None or doc.admission_limit <= 0:
                 return set()
             limit = doc.admission_limit
 
-            cnt_raw = self._get_raw(cnt_k)
             old_count = _decode_count(cnt_raw)
             if old_count is None:
                 self.reconcile(slot_type)
@@ -674,7 +691,7 @@ class SemaphoreStore(BaseStore):
 
         for attempt in range(retries):
             attempts = attempt + 1
-            h_raw, _h_meta = self._get_holder_raw(slot_type, ticket_id)
+            h_raw, cnt_raw = self._read_with_count(h_k, cnt_k)
             if h_raw is None:
                 _count, reconciled, reconcile_attempts = self._reconcile_count(
                     slot_type,
@@ -722,7 +739,6 @@ class SemaphoreStore(BaseStore):
                     attempts=attempts,
                 )
 
-            cnt_raw = self._get_raw(cnt_k)
             old_count = _decode_count(cnt_raw)
             if cnt_raw is None or old_count is None:
                 _count, reconciled, reconcile_attempts = self._reconcile_count(
