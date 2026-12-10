@@ -105,7 +105,9 @@ def has_mapper_config(base_dir: str, layout_name: str) -> bool:
 
 
 @lru_cache(maxsize=128)
-def _parse_mapper(base: tuple[str, str], layout: tuple[str, str] | None) -> DictConfig:
+def _mapper_templates(
+    base: tuple[str, str], layout: tuple[str, str] | None
+) -> tuple[DictConfig, DictConfig | None]:
     def load(source: tuple[str, str]) -> DictConfig:
         name, content = source
         stream = StringIO(content)
@@ -114,9 +116,14 @@ def _parse_mapper(base: tuple[str, str], layout: tuple[str, str] | None) -> Dict
 
     config = load(base)
     if layout is not None:
-        config = OmegaConf.merge(config, load(layout))
-    OmegaConf.set_readonly(config, True)
-    return config
+        override = load(layout)
+        # A mapping override can eagerly resolve a base interpolation during merge.
+        if any(
+            "${" in OmegaConf.to_yaml(cfg, resolve=False) for cfg in (config, override)
+        ):
+            return config, override
+        config = OmegaConf.merge(config, override)
+    return config, None
 
 
 def get_mapper_config(base_dir: str, layout_name: str) -> DictConfig:
@@ -151,7 +158,14 @@ def get_mapper_config(base_dir: str, layout_name: str) -> DictConfig:
         layout_source = None
 
     # Keep resolver state and explicit caller mutations local to this config.
-    return deepcopy(_parse_mapper(base_source, layout_source))
+    base, override = _mapper_templates(base_source, layout_source)
+    config = (
+        deepcopy(base)
+        if override is None
+        else OmegaConf.merge(base, deepcopy(override))
+    )
+    OmegaConf.set_readonly(config, True)
+    return config
 
 
 class JobMetadata(BaseModel):

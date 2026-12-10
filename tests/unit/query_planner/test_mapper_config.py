@@ -58,3 +58,20 @@ def test_mapper_reuses_yaml_and_reloads_base_and_layout(
         config()
     base.write_text('model_executors: {summary: restored}\n')
     assert config().model_executors.summary == 'restored'
+
+
+def test_layout_merge_observes_current_resolver_value(
+    tmp_path: Path, monkeypatch
+) -> None:
+    base = tmp_path / 'base' / 'mapper.yml'
+    layout = tmp_path / 'TID-reports' / 'mapper.yml'
+    base.parent.mkdir()
+    layout.parent.mkdir()
+    base.write_text('model_executors: ${oc.create:${oc.env:MAPPER_TEST_EXECUTORS}}\n')
+    layout.write_text('model_executors: {summary: override}\n')
+
+    for executor in ('first', 'second'):
+        monkeypatch.setenv('MAPPER_TEST_EXECUTORS', '{"extract": "' + executor + '"}')
+        config = get_mapper_config(str(tmp_path), 'reports')
+        assert config.model_executors == {'extract': executor, 'summary': 'override'}
+        assert OmegaConf.is_readonly(config)
