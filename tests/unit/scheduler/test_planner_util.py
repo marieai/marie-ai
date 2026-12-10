@@ -27,6 +27,7 @@ def test_query_plan_work_items_preserves_submission_input(
     monkeypatch.setattr(mapper_module, '__default_extract_dir__', str(extract_dir))
     monkeypatch.setattr(planner_util, '__default_extract_dir__', str(extract_dir))
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv('MARIE_DEBUG_QUERY_PLANNER', raising=False)
     plan = QueryPlan(
         nodes=[
             Query(task_id='root', query_str='start', definition=NoopQueryDefinition()),
@@ -64,6 +65,11 @@ def test_query_plan_work_items_preserves_submission_input(
     original = submitted.model_dump()
 
     _, jobs = planner_util.query_plan_work_items(submitted)
+    diagnostic = tmp_path / 'query_plan_pretty.yaml'
+    assert not diagnostic.exists()
+    monkeypatch.setenv('MARIE_DEBUG_QUERY_PLANNER', 'true')
+    planner_util.query_plan_work_items(submitted)
+    assert 'task_id: child' in diagnostic.read_text()
 
     assert submitted.model_dump() == original
     assert [job.id for job in jobs] == ['root', 'child']

@@ -68,7 +68,8 @@ def query_plan_work_items(work_info: WorkInfo) -> tuple[QueryPlan, list[WorkInfo
     )
     event_plan = getattr(work_info, '_event_plan', None)
     plan = event_plan if event_plan is not None else query_planner(planner_info)
-    plan_to_yaml(plan)
+    if to_bool(os.getenv("MARIE_DEBUG_QUERY_PLANNER"), False):
+        plan_to_yaml(plan)
 
     sorted_nodes = topological_sort(plan)
     job_levels = compute_job_levels(sorted_nodes, plan)

@@ -1,6 +1,9 @@
 import logging
 import os
+from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import lru_cache
+from io import StringIO
 from typing import Any, Dict, Optional
 
 from omegaconf import DictConfig, OmegaConf
@@ -101,6 +104,21 @@ def has_mapper_config(base_dir: str, layout_name: str) -> bool:
     return os.path.exists(layout_cfg_path)
 
 
+@lru_cache(maxsize=128)
+def _parse_mapper(base: tuple[str, str], layout: tuple[str, str] | None) -> DictConfig:
+    def load(source: tuple[str, str]) -> DictConfig:
+        name, content = source
+        stream = StringIO(content)
+        stream.name = name  # Preserve the source path in YAML parse errors.
+        return OmegaConf.load(stream)
+
+    config = load(base)
+    if layout is not None:
+        config = OmegaConf.merge(config, load(layout))
+    OmegaConf.set_readonly(config, True)
+    return config
+
+
 def get_mapper_config(base_dir: str, layout_name: str) -> DictConfig:
     """
     Generate a configuration dictionary by merging a base configuration file
@@ -114,28 +132,26 @@ def get_mapper_config(base_dir: str, layout_name: str) -> DictConfig:
     base_cfg_path = os.path.join(base_dir, "base", "mapper.yml")
     layout_cfg_path = os.path.join(base_dir, f"TID-{layout_name}", "mapper.yml")
 
-    if not os.path.exists(base_cfg_path):
+    try:
+        with open(base_cfg_path, encoding="utf-8") as file:
+            base_source = (os.path.abspath(base_cfg_path), file.read())
+    except (FileNotFoundError, NotADirectoryError) as error:
         raise FileNotFoundError(
             f"Base mapper configuration not found: {base_cfg_path}. "
             "Ensure the base configuration file exists."
-        )
+        ) from error
 
-    parent_cfg = OmegaConf.load(base_cfg_path)
-
-    # If layout-specific config exists, merge it with the base config
-    # Otherwise, just use the base config
-    if os.path.exists(layout_cfg_path):
-        layout_cfg = OmegaConf.load(layout_cfg_path)
-        merged_conf = OmegaConf.merge(parent_cfg, layout_cfg)
-    else:
+    try:
+        with open(layout_cfg_path, encoding="utf-8") as file:
+            layout_source = (os.path.abspath(layout_cfg_path), file.read())
+    except (FileNotFoundError, NotADirectoryError):
         logger.debug(
-            f"Layout-specific mapper config not found: {layout_cfg_path}. "
-            "Using base configuration."
+            "No mapper override at %s. Using base configuration.", layout_cfg_path
         )
-        merged_conf = parent_cfg
+        layout_source = None
 
-    OmegaConf.set_readonly(merged_conf, True)
-    return merged_conf
+    # Keep resolver state and explicit caller mutations local to this config.
+    return deepcopy(_parse_mapper(base_source, layout_source))
 
 
 class JobMetadata(BaseModel):
