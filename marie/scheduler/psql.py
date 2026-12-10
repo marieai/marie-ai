@@ -80,6 +80,7 @@ from marie.utils.scheduler_trace import scheduler_trace, scheduler_trace_enabled
 INIT_POLL_PERIOD = 0.5  # initial idle wait before the first scheduler wake
 SHORT_POLL_INTERVAL = 0.250  # fallback wait when a wake is missed or no work is visible
 SLOT_POLL_INTERVAL = 0.100  # busy wait while executor work is blocked only by slots
+PEER_LEASE_RECHECK_SECONDS = 0.025  # bound the delay if the peer releases early
 
 MIN_POLL_PERIOD = 0.250
 MAX_POLL_PERIOD = 8
@@ -625,6 +626,16 @@ class PostgreSQLJobScheduler(JobScheduler):
                 self._job_cache[wi.id] = db_wi
                 await self.frontier.release_lease_local(wi.id)
             return True
+        if state in (WorkState.CREATED, WorkState.RETRY):
+            observed = db_wi._observed_acquisition_lease
+            if observed and observed[0] != self.lease_owner:
+                delay = min(PEER_LEASE_RECHECK_SECONDS, observed[1] - time.monotonic())
+                if delay > 0:
+                    if await self.frontier.defer_peer_lease_recheck(wi, delay):
+                        wi.start_after = db_wi.start_after
+                        self._job_cache[wi.id] = db_wi
+                    return False
+            wi.start_after = db_wi.start_after
         self._job_cache[wi.id] = db_wi
 
         if state == WorkState.COMPLETED:
@@ -644,8 +655,6 @@ class PostgreSQLJobScheduler(JobScheduler):
             await self.frontier.release_lease_local(wi.id)
             return True
 
-        if state in (WorkState.CREATED, WorkState.RETRY):
-            wi.start_after = db_wi.start_after
         await self.frontier.release_lease_local(wi.id)
         return False
 

@@ -546,6 +546,20 @@ class MemoryFrontier:
                 # keep original added_at to preserve aging
                 self._push_ready(wi)
 
+    async def defer_peer_lease_recheck(self, wi: WorkInfo, seconds: float) -> bool:
+        """Shorten the local take while another gateway holds the acquisition lease."""
+        async with self._lock:
+            taken_until = self.leased_until.get(wi.id)
+            if (
+                taken_until is not None
+                and self.jobs_by_id.get(wi.id) is wi
+                and self._is_schedulable_state(wi.state)
+                and wi.id not in self._ready_set
+            ):
+                self.leased_until[wi.id] = min(taken_until, self._now() + seconds)
+                return True
+            return False
+
     async def has_ready_candidates(self) -> bool:
         """Whether any job is queued for readiness and due-time checks."""
         async with self._lock:

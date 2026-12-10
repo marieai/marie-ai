@@ -5,10 +5,57 @@ import psycopg
 import pytest
 
 from marie.excepts import RuntimeFailToStart
+from marie.scheduler.memory_frontier import MemoryFrontier
+from marie.scheduler.psql import PostgreSQLJobScheduler
 from marie.scheduler.repository import async_job_repository
 from marie.scheduler.repository.plans import cancel_jobs
 from marie.storage.database.postgres_pool import AsyncPostgresConnection
 from tests.integration.scheduler._queue_consumer_harness import owned_database, seed_dag
+
+
+async def test_peer_lease_collapses_claims_and_allows_early_takeover() -> None:
+    async with owned_database() as (repo, conn, _):
+        _, (held, sibling) = await seed_dag(repo, conn, "extract", children=2)
+        _, (other,) = await seed_dag(repo, conn, "classify")
+        assert await repo.lease_jobs([held], "owner", 60, "extract") == {held}
+        original = await conn.fetchrow(
+            "SELECT start_after,lease_expires_at,lease_epoch FROM marie_scheduler.job WHERE id=%s",
+            held,
+        )
+        peer = object.__new__(PostgreSQLJobScheduler)
+        peer.repository = repo
+        peer.lease_owner = "peer"
+        peer.lease_ttl_seconds = 60
+        peer.subscribed_queues = None
+        peer._job_cache = {}
+        peer.frontier = MemoryFrontier()
+        now = 1000.0
+        peer.frontier._now = lambda: now
+        jobs = await repo.get_jobs_by_ids([held, sibling, other])
+        await peer.frontier.add_dag(None, list(jobs.values()))
+
+        claims = 0
+        for _ in range(12):
+            taken = await peer.frontier.take([held])
+            if taken:
+                claims += 1
+                assert await peer._lease_jobs_db("extract", [held]) == set()
+                await peer._reconcile_db_lease_shortfall(taken, set())
+        assert claims == 1
+        assert {wi.id for wi in await peer.frontier.peek_ready(3)} == {sibling, other}
+        assert (
+            await conn.fetchrow(
+                "SELECT start_after,lease_expires_at,lease_epoch FROM marie_scheduler.job WHERE id=%s",
+                held,
+            )
+            == original
+        )
+        assert jobs[held].start_after == original[0]
+        await repo.release_lease([held], "owner")
+        now += 0.025
+        await peer.frontier.reap_expired_soft_leases()
+        assert await peer.frontier.take([held]) == [jobs[held]]
+        assert await peer._lease_jobs_db("extract", [held]) == {held}
 
 
 @pytest.mark.parametrize("executor", [True, False], ids=["executor", "control_flow"])

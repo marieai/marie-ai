@@ -1299,6 +1299,46 @@ async def test_shortfall_refreshes_deferred_candidates_in_one_read() -> None:
     assert await scheduler.frontier.peek_ready(32) == []
 
 
+@pytest.mark.parametrize("notice", ["retry", "completed", "cancelled"])
+@pytest.mark.parametrize("notice_first", [False, True])
+async def test_peer_acquisition_observation_yields_to_job_notice(
+    notice: str, notice_first: bool
+) -> None:
+    import time
+    from datetime import datetime, timezone
+
+    from tests.unit.scheduler.test_memory_frontier_deferred import job
+
+    scheduler = build_scheduler()
+    scheduler.frontier = MemoryFrontier()
+    scheduler._job_cache = {}
+    scheduler.lease_owner = "self"
+    now = datetime.now(timezone.utc)
+    wi = job("contested", now)
+    await scheduler.frontier.add_dag(None, [wi])
+    await scheduler.frontier.take([wi.id])
+    observed = wi.model_copy()
+    observed._observed_acquisition_lease = ("peer", time.monotonic() + 60)
+
+    async def notify() -> None:
+        if notice == "retry":
+            await scheduler.frontier.on_job_retry(wi.id, wi, start_after=now)
+        elif notice == "completed":
+            await scheduler.frontier.on_job_completed(wi.id)
+        else:
+            await scheduler.frontier.on_job_cancelled(wi.id)
+        scheduler._job_cache[wi.id] = wi
+
+    if notice_first:
+        await notify()
+    await scheduler._reconcile_db_lease_miss(wi, observed, context="test")
+    if not notice_first:
+        await notify()
+    assert scheduler._job_cache[wi.id] is wi
+    assert wi.id not in scheduler.frontier.leased_until
+    assert await scheduler.frontier.peek_ready(1) == ([wi] if notice == "retry" else [])
+
+
 async def test_shortfall_read_failure_preserves_dag_and_releases_local_claims() -> None:
     scheduler = build_scheduler()
     del scheduler._reconcile_db_lease_shortfall

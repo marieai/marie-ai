@@ -286,11 +286,24 @@ class AsyncJobRepository:
         if not ids:
             return {}
         async with self._pool.acquire() as conn:
+            read_started = time.monotonic()
             rows = await conn.fetch(
-                f"SELECT {_WORK_INFO_COLUMNS} FROM {DEFAULT_SCHEMA}.job WHERE id = ANY(%s::uuid[])",
+                f"""SELECT {_WORK_INFO_COLUMNS}, lease_owner,
+                           lease_expires_at - statement_timestamp()
+                    FROM {DEFAULT_SCHEMA}.job WHERE id = ANY(%s::uuid[])""",
                 ids,
             )
-        return {str(row[0]): self._record_to_work_info(row) for row in rows}
+        items = {}
+        for row in rows:
+            wi = self._record_to_work_info(row[:-2])
+            owner, remaining = row[-2:]
+            if owner and remaining is not None:
+                wi._observed_acquisition_lease = (
+                    owner,
+                    read_started + remaining.total_seconds(),
+                )
+            items[wi.id] = wi
+        return items
 
     async def run_lease_renewal_pages(
         self, owner: str, ttl_seconds: int, *, page_size: int = 16

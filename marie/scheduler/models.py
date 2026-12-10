@@ -13,6 +13,8 @@ from marie.scheduler.state import WorkState
 
 # https://cs.android.com/androidx/platform/frameworks/support/+/androidx-main:work/work-runtime/src/main/java/androidx/work/WorkInfo.kt
 class WorkInfo(BaseModel):
+    # Reconciliation observation: acquisition owner and local monotonic expiry.
+    _observed_acquisition_lease: tuple[str, float] | None = PrivateAttr(default=None)
     # Set only by trusted admission code; excluded from wire requests and stored jobs.
     _job_event_scope: JobEventScope | None = PrivateAttr(default=None)
     _job_event_depth: int = PrivateAttr(default=0)
