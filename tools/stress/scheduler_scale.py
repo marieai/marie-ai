@@ -388,6 +388,22 @@ def run_case(
     }
 
 
+def scheduler_timing_summary(topology: list[dict]) -> str:
+    if not topology or any("scheduler_timings" not in gateway for gateway in topology):
+        return "unrecorded"
+    fields = (
+        "lease_ttl_seconds",
+        "run_ttl_seconds",
+        "run_lease_renewal_interval_seconds",
+        "maintenance_interval",
+    )
+    values = {
+        "/".join(f"{gateway['scheduler_timings'][field]:g}" for field in fields)
+        for gateway in topology
+    }
+    return values.pop() if len(values) == 1 else "varies by gateway"
+
+
 def comparison_table(suites: list[dict]) -> str:
     lines = [
         f"{suite['run_id']} · {suite['baseline'][:8]} → {suite['candidate'][:8]}"
@@ -395,8 +411,8 @@ def comparison_table(suites: list[dict]) -> str:
         for suite in suites
     ] + [
         "",
-        "| Run | Layout | Workload | Job shape | Lifecycle events | Traffic | In flight | HTTP jobs | Gateways | Queue shards | Slots | Result | Workflows/s | Nodes/s | Preloaded drain jobs/s | Submit p50/p95 (ms) | Resume or dispatch p50/p95 (ms) | Killed/recovered |",
-        "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Run | Layout | Workload | Job shape | Lifecycle events | Acquire/run/renew/maintenance (s) | Traffic | In flight | HTTP jobs | Gateways | Queue shards | Slots | Result | Workflows/s | Nodes/s | Preloaded drain jobs/s | Submit p50/p95 (ms) | Resume or dispatch p50/p95 (ms) | Killed/recovered |",
+        "| --- | --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for suite in suites:
         for case in suite["cases"]:
@@ -414,6 +430,13 @@ def comparison_table(suites: list[dict]) -> str:
                 suite.get("workload_type", "failover"),
                 shape,
                 event_mode,
+                (
+                    scheduler_timing_summary(
+                        case.get("workload", {}).get("topology", [])
+                    )
+                    if shape == "single"
+                    else "—"
+                ),
                 suite.get("traffic", "windowed"),
                 suite.get(
                     "in_flight", max(suite["gateway_count"], 4 * suite["capacity"])

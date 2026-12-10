@@ -36,6 +36,8 @@ To measure draining an existing backlog, pass `--workload capacity --job-shape s
 
 The comparison table shows both combined workflows/s and preloaded drain jobs/s. The combined clock starts with the first HTTP request. The drain clock starts immediately before the shared capacity grant and includes the normal scheduler wakes. Both end at the controller’s observation of the last committed PostgreSQL completion. The JSON includes preload and drain durations and grant-to-completion latency percentiles.
 
+Single-job capacity gateways inherit the scheduler timing defaults from their assigned revision. Each case records the resolved acquisition lease TTL, run lease TTL, run lease renewal interval and maintenance interval in seconds under `workload.topology[].scheduler_timings`. The comparison table lists these four values in that order. Earlier single-job runs used the suspension fixture’s 2/6/1/1-second settings and appear as `unrecorded` because their per-gateway receipts contain no timing measurement.
+
 ### Measure lifecycle publication
 
 For `--workload capacity --job-shape single`, `--lifecycle-events on` enables the production gateway event router, the PostgreSQL notification channels, and scheduler lifecycle publication. The router permits ten concurrent deliveries and uses a one-second fallback poll. A passing case verifies one authenticated `scheduled`, `started`, and `completed` occurrence for every submitted DAG, including the queue, organization and CloudEvent identity. Setting `MARIE_GATEWAY_PUBLISH_ACCEPTED_EVENT=1` adds the optional `accepted` occurrence. The report records the phase counts.

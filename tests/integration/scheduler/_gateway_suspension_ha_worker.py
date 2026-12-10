@@ -19,6 +19,17 @@ from types import CodeType, FunctionType, SimpleNamespace
 from uuid import uuid4
 
 
+def _scheduler_mode_options(*, single_job: bool, lifecycle_events: bool) -> dict:
+    if single_job:
+        return {'event_bus_enabled': lifecycle_events}
+    return {
+        'lease_ttl_seconds': 2,
+        'run_ttl_seconds': 6,
+        'run_lease_renewal_interval_seconds': 1,
+        'maintenance_interval': 1,
+    }
+
+
 def _capacity_router(scheduler, enabled: bool):
     if not enabled:
         return None
@@ -325,12 +336,10 @@ async def _serve(settings: dict) -> None:
         dict(
             settings['database'],
             gateway_instance_id=name,
-            **({'event_bus_enabled': lifecycle_events} if single_job else {}),
+            **_scheduler_mode_options(
+                single_job=single_job, lifecycle_events=lifecycle_events
+            ),
             queue_names=[queue_name],
-            maintenance_interval=1,
-            lease_ttl_seconds=2,
-            run_ttl_seconds=6,
-            run_lease_renewal_interval_seconds=1,
             min_pool_size=2,
             max_pool_size=10,
             dag_manager={'max_concurrent_dags': settings.get('max_active_dags', 2)},
@@ -488,6 +497,12 @@ async def _serve(settings: dict) -> None:
             'active_dags': len(scheduler.dag_service.active_dags),
             **(
                 {
+                    'scheduler_timings': {
+                        'lease_ttl_seconds': scheduler.lease_ttl_seconds,
+                        'run_ttl_seconds': scheduler.run_ttl_seconds,
+                        'run_lease_renewal_interval_seconds': scheduler.run_lease_renewal_interval_seconds,
+                        'maintenance_interval': scheduler.maintenance_service.maintenance_interval,
+                    },
                     'lifecycle_events': scheduler.repository.event_bus_enabled,
                     'event_router_running': router_task is not None
                     and not router_task.done(),

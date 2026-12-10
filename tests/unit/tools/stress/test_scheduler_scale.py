@@ -726,6 +726,22 @@ async def test_preloaded_jobs_are_all_accepted_before_capacity_grant() -> None:
     assert max(s[3] for s in results.values()) <= grant_at <= min(done.values())
 
 
+def test_only_suspension_cases_override_scheduler_timings() -> None:
+    from tests.integration.scheduler._gateway_suspension_ha_worker import (
+        _scheduler_mode_options,
+    )
+
+    assert _scheduler_mode_options(single_job=True, lifecycle_events=True) == {
+        'event_bus_enabled': True,
+    }
+    assert _scheduler_mode_options(single_job=False, lifecycle_events=False) == {
+        'lease_ttl_seconds': 2,
+        'run_ttl_seconds': 6,
+        'run_lease_renewal_interval_seconds': 1,
+        'maintenance_interval': 1,
+    }
+
+
 def test_capacity_lifecycle_router_uses_scheduler_pool_and_notifications():
     from tests.integration.scheduler._gateway_suspension_ha_worker import (
         _capacity_router,
@@ -778,6 +794,23 @@ async def test_capacity_lifecycle_receipts_require_one_owned_occurrence_per_phas
         assert (
             await _verify_lifecycle_events(conn, 3, enabled=False, accepted=False) == {}
         )
+
+
+def test_scheduler_timing_summary_uses_observed_values_from_every_gateway() -> None:
+    timing = {
+        'lease_ttl_seconds': 5,
+        'run_ttl_seconds': 60,
+        'run_lease_renewal_interval_seconds': 20,
+        'maintenance_interval': 60,
+    }
+    current = {'scheduler_timings': timing}
+    other = {'scheduler_timings': dict(timing, run_ttl_seconds=90)}
+    assert scheduler_scale.scheduler_timing_summary([{}, {}]) == 'unrecorded'
+    assert scheduler_scale.scheduler_timing_summary([current, {}]) == 'unrecorded'
+    assert scheduler_scale.scheduler_timing_summary([current, current]) == '5/60/20/60'
+    assert (
+        scheduler_scale.scheduler_timing_summary([current, other]) == 'varies by gateway'
+    )
 
 
 def test_lifecycle_comparison_labels_historical_reports_and_optional_acceptance():
