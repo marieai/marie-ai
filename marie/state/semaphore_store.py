@@ -11,6 +11,7 @@ from typing import Dict, Optional, Set
 import etcd3
 import grpc
 from etcd3.client import KVMetadata
+from etcd3.transactions import BaseCompare, Put
 from etcd3.utils import prefix_range_end
 
 from .base import BaseStore, _now_iso
@@ -25,6 +26,21 @@ def _reply_too_large(error: grpc.RpcError) -> bool:
         isinstance(error, grpc.Call)
         and error.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
         and "received message larger than max" in (error.details() or "").lower()
+    )
+
+
+def _txn_request_too_large(error: grpc.RpcError) -> bool:
+    if not isinstance(error, grpc.Call):
+        return False
+    details = (error.details() or "").lower()
+    if error.code() == grpc.StatusCode.INVALID_ARGUMENT:
+        return details in {
+            "etcdserver: request is too large",
+            "etcdserver: too many operations in txn request",
+        }
+    return error.code() == grpc.StatusCode.RESOURCE_EXHAUSTED and (
+        "sent message larger than max" in details
+        or "server: received message larger than max" in details
     )
 
 
@@ -507,18 +523,12 @@ class SemaphoreStore(BaseStore):
 
             selected = ticket_ids[:available]
             lease = self.etcd.lease(ttl_seconds)
-            tx = self.etcd.txn()
-            tx.if_value(cap_k, "==", cap_raw)
-            if cnt_raw is None:
-                tx.if_missing(cnt_k)
-            else:
-                tx.if_value(cnt_k, "==", cnt_raw)
-
+            operations = self.etcd.client.transactions
+            guards = [operations.value(self.etcd._mangle_key(cap_k)) == cap_raw]
+            holders = []
             for ticket_id in selected:
-                tx.if_missing(_holder_key(slot_type, ticket_id))
-
-            tx.put(cnt_k, str(old_count + len(selected)))
-            for ticket_id in selected:
+                key = self.etcd._mangle_key(_holder_key(slot_type, ticket_id))
+                guards.append(operations.version(key) == 0)
                 holder_doc = SemaphoreHolder(
                     ticket_id=ticket_id,
                     node=node,
@@ -529,13 +539,18 @@ class SemaphoreStore(BaseStore):
                     renewed_at=None,
                     run_attempt_id=(run_attempt_id_by_ticket or {}).get(ticket_id),
                 )
-                tx.put(
-                    _holder_key(slot_type, ticket_id),
-                    json.dumps(asdict(holder_doc)),
-                    lease=lease.id,
-                )
+                holder_value = json.dumps(asdict(holder_doc)).encode(self.etcd.encoding)
+                holders.append(operations.put(key, holder_value, lease=lease.id))
 
-            ok, _resp = tx.commit()
+            ok = self._commit_batch_reservation(
+                guards,
+                holders,
+                self.etcd._mangle_key(cnt_k),
+                cnt_raw,
+                old_count,
+                limit,
+                retry=attempt > 0,
+            )
             if ok:
                 return set(selected)
             if attempt < max_retries - 1:
@@ -553,6 +568,56 @@ class SemaphoreStore(BaseStore):
             ):
                 reserved.add(ticket_id)
         return reserved
+
+    def _commit_batch_reservation(
+        self,
+        guards: list[BaseCompare],
+        holders: list[Put],
+        key: bytes,
+        raw: bytes | None,
+        count: int,
+        limit: int,
+        *,
+        retry: bool,
+    ) -> bool:
+        ops = self.etcd.client.transactions
+        matches = ops.version(key) == 0 if raw is None else ops.value(key) == raw
+        size = len(holders)
+        updated = str(count + size).encode(self.etcd.encoding)
+        writes = [ops.put(key, updated), *holders]
+        if retry and size <= 2:
+            # Other gateways commonly change this counter by one during a grant.
+            # Each alternative writes the count computed for its own exact match.
+            alternatives = []
+            for adjacent in (count - 1, count + 1):
+                if 0 <= adjacent <= limit - size:
+                    expected = str(adjacent).encode(self.etcd.encoding)
+                    updated = str(adjacent + size).encode(self.etcd.encoding)
+                    alternatives = [
+                        ops.txn(
+                            [ops.value(key) == expected],
+                            [ops.put(key, updated), *holders],
+                            alternatives,
+                        )
+                    ]
+            if alternatives:
+                try:
+                    valid, responses = self.etcd.transaction(
+                        guards, [ops.txn([matches], writes, alternatives)], []
+                    )
+                except grpc.RpcError as error:
+                    # A cluster can impose a smaller request or transaction-op limit.
+                    if not _txn_request_too_large(error):
+                        raise
+                else:
+                    while valid and responses:
+                        branch = responses[0].response_txn
+                        if branch.succeeded:
+                            return True
+                        responses = branch.responses
+                    return False
+        committed, _ = self.etcd.transaction([*guards, matches], writes, [])
+        return committed
 
     def renew(
         self,

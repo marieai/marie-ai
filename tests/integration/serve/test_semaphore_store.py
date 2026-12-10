@@ -682,6 +682,95 @@ def test_reserve_many_caps_at_available_capacity(sema: SemaphoreStore):
     assert sema.available_slot_count(slot) == 0
 
 
+@pytest.mark.parametrize(
+    "change,expected,fallback",
+    [
+        ("up", {"a", "b"}, []),
+        ("down", {"a", "b"}, []),
+        ("two", {"a", "b"}, ["a", "b"]),
+        ("full", {"a"}, ["a", "b"]),
+        ("downscale", set(), ["a", "b"]),
+        ("existing", {"b"}, ["a", "b"]),
+    ],
+)
+def test_contended_small_batch_rechecks_counter_capacity_and_holders(
+    sema: SemaphoreStore,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    expected: set[str],
+    fallback: list[str],
+) -> None:
+    slot = _slot()
+    peer = SemaphoreStore(sema.etcd)
+    sema.set_capacity(slot, 4 if change == "full" else 6)
+    assert peer.reserve(slot, "initial", node="peer")
+    read = sema._read_with_count
+    reads = 0
+
+    def concurrent_write(key: str, count_key: str) -> tuple:
+        nonlocal reads
+        snapshot = read(key, count_key)
+        reads += 1
+        if reads == 1:
+            assert peer.reserve(slot, "first", node="peer")
+        elif reads == 2:
+            if change in {"up", "full"}:
+                assert peer.reserve(slot, "second", node="peer")
+            elif change == "down":
+                assert peer.release(slot, "first", owner="peer:first")
+            elif change == "two":
+                assert peer.reserve_many(slot, ["second", "third"], node="peer") == {
+                    "second",
+                    "third",
+                }
+            elif change == "downscale":
+                peer.set_capacity_safe(slot, 2)
+            else:
+                assert peer.reserve(slot, "a", node="peer")
+        return snapshot
+
+    serial_calls = []
+    reserve = sema.reserve
+
+    def serial(slot_type: str, ticket_id: str, **kwargs: Any) -> bool:
+        serial_calls.append(ticket_id)
+        return reserve(slot_type, ticket_id, **kwargs)
+
+    monkeypatch.setattr(sema, "_read_with_count", concurrent_write)
+    monkeypatch.setattr(sema, "reserve", serial)
+    assert sema.reserve_many(slot, ["a", "b"], node="worker", max_retries=2) == expected
+    assert serial_calls == fallback
+    holders = sema.list_holders(slot)
+    assert sema.read_count(slot) == len(holders)
+    for ticket in expected:
+        assert holders[ticket].owner == f"worker:{ticket}"
+    if change == "existing":
+        assert holders["a"].owner == "peer:a"
+
+
+def test_large_contended_holder_uses_flat_request(
+    sema: SemaphoreStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slot = _slot()
+    sema.set_capacity(slot, 4)
+    peer = SemaphoreStore(sema.etcd)
+    read = sema._read_with_count
+
+    def move_counter(key: str, count_key: str) -> tuple:
+        observed = read(key, count_key)
+        monkeypatch.setattr(sema, "_read_with_count", read)
+        assert peer.reserve(slot, "peer", node="peer")
+        return observed
+
+    monkeypatch.setattr(sema, "_read_with_count", move_counter)
+    owner = "x" * 540_000
+    assert sema.reserve_many(slot, ["a"], node="w", owner_by_ticket={"a": owner}) == {
+        "a"
+    }
+    assert sema.get_holder(slot, "a").owner == owner
+    assert sema.read_count(slot) == 2
+
+
 def test_reserve_many_falls_back_when_one_ticket_exists(sema: SemaphoreStore):
     slot = _slot()
     sema.set_capacity(slot, 3)
