@@ -170,10 +170,16 @@ def test_archive_eligibility_and_legacy_retention(database: str) -> None:
             "INSERT INTO marie_scheduler.event_rule(organization_id,name) VALUES (%s,'archive hold') RETURNING id",
             (ORG,),
         ).fetchone()[0]
+        conn.execute(
+            """INSERT INTO marie_scheduler.event_rule_revision
+               (rule_id,revision,after_position,enabled,pattern,targets)
+               VALUES (%s,1,0,true,'{}','[{"id":"sink"}]')""",
+            (rule,),
+        )
         delivery = conn.execute(
             """INSERT INTO marie_scheduler.event_delivery
-               (rule_id,revision,target_id,organization_id,event_id,event_log_id,run_scope,block_on_dead,event,target,input,status)
-               VALUES(%s,1,'sink',%s,%s,%s,'live',true,'{}','{}','{}','retrying') RETURNING id""",
+               (rule_id,revision,target_id,organization_id,event_id,event_log_id,run_scope,block_on_dead,input,status)
+               VALUES(%s,1,'sink',%s,%s,%s,'live',true,'{}','retrying') RETURNING id""",
             (rule, ORG, accepted[1], accepted[2]),
         ).fetchone()[0]
         assert conn.execute(archive).fetchone() == (0,)
@@ -191,10 +197,22 @@ def test_archive_eligibility_and_legacy_retention(database: str) -> None:
         assert conn.execute(archive).fetchone() == (1,)
         assert conn.execute(archive).fetchone() == (0,)
         assert conn.execute(
+            'SELECT count(*) FROM marie_scheduler.event_log WHERE event_id=%s',
+            (accepted[1],),
+        ).fetchone() == (0,)
+        assert conn.execute(
+            'SELECT payload FROM marie_scheduler.event_log_archive WHERE event_id=%s',
+            (accepted[1],),
+        ).fetchone() == ({**EVENT, 'id': 'move-me'},)
+        assert conn.execute(
             'SELECT event_log_id, archived FROM marie_scheduler.event_bus_lookup(%s,%s)',
             (ORG, accepted[1]),
         ).fetchall() == [(accepted[2], True)]
         assert publish(conn, {**EVENT, 'id': 'move-me'}) == ('duplicate', *accepted[1:])
+        assert publish(conn, {**EVENT, 'id': 'move-me', 'data': {'changed': True}}) == (
+            'conflict',
+            *accepted[1:],
+        )
 
 
 def test_duplicate_when_organization_bucket_empty(database: str) -> None:
@@ -403,10 +421,13 @@ def test_external_batch_takes_one_admission_and_charges_only_new_receipts(
         ]
         assert rows[0][1:] == rows[1][1:] == rows[2][1:]
         assert conn.execute(quota_updates).fetchone()[0] == before_updates + 1
-        assert conn.execute(
-            """SELECT calls FROM pg_stat_xact_user_functions
+        assert (
+            conn.execute(
+                """SELECT calls FROM pg_stat_xact_user_functions
                WHERE schemaname='marie_scheduler' AND funcname='event_bus_lock_sources'"""
-        ).fetchone() == (1,)
+            ).fetchone()
+            == (1,)
+        )
         assert conn.execute(
             'SELECT tokens FROM marie_scheduler.event_bus_quota WHERE organization_id=%s',
             (ORG,),

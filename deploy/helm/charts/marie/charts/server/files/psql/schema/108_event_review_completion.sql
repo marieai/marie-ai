@@ -10,7 +10,7 @@ BEGIN
         'review_id', request.id, 'data', d.input, 'origin', d.event
     ) INTO result
     FROM marie_runtime.hitl_request AS request
-    JOIN {schema}.event_delivery d ON d.id=request.id AND d.target->>'type'='human_review'
+    JOIN {schema}.event_delivery_readable d ON d.id=request.id AND d.target->>'type'='human_review'
         AND d.receipt->>'review_id'=request.id::text
     JOIN marie_runtime.organization_membership member ON member.organization_id=d.organization_id
         AND member.user_id=request.responded_by AND member.status='active'

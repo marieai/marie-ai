@@ -117,6 +117,12 @@ With a `subject`, an ordered target serializes live deliveries for the same sour
 
 Retry an operator action using its original request ID if the response was lost. Disabling a rule stops new live matches until it is enabled again. Use an explicit range replay to cover the interval. Rule enable/disable does not implement a subscriber pause cursor.
 
+## Store delivery references
+
+Deliveries reference the stable event receipt and the immutable rule revision's target instead of storing another event envelope and target configuration. They retain their transformed input, leases, retry state and receipt. `event_delivery_readable` reconstructs the event from the active/archive history view and the target from its pinned revision. Rule edits and physical archiving do not change an existing delivery's input or destination.
+
+These definitions target a fresh database. They do not migrate an earlier development delivery schema.
+
 ## Keep the active event log small
 
 PostgreSQL `LISTEN/NOTIFY` wakes the matcher and delivery worker after commit. Pending work and delivery leases live in tables. On restart, reconnection or a missed notification, the worker polls for outstanding work. The default fallback interval is one second. The listener requires a session-preserving database connection.

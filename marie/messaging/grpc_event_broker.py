@@ -342,7 +342,7 @@ class GrpcEventBroker:
             """SELECT jsonb_build_object('event',d.event,'input',d.input,
                        'org',d.organization_id,
                        'time',floor(extract(epoch from d.created_at)*1000)::bigint)::text
-                 FROM marie_scheduler.event_delivery d
+                 FROM marie_scheduler.event_delivery_readable d
                 WHERE d.id=$1 AND d.target->>'type'='messaging'
                   AND ((d.organization_id IS NULL
                         AND d.target->>'binding'='grpc_stream')

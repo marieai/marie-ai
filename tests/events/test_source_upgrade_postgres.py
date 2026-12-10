@@ -147,18 +147,38 @@ def test_review_completion_preserves_archived_receipt(
                 'suspension_id': str(uuid4()),
             }
         )
+        target = {'id': 'review', 'type': 'human_review', 'binding': 'review'}
+        conn.execute(
+            """INSERT INTO marie_scheduler.event_rule_revision
+               (rule_id,revision,after_position,enabled,pattern,targets)
+               VALUES (%s,1,0,true,'{}',%s)""",
+            (rule, Jsonb([target])),
+        )
+        event_id, position = conn.execute(
+            'SELECT event_id,event_log_id FROM marie_scheduler.event_bus_publish(%s,%s)',
+            (
+                org,
+                Jsonb(
+                    {
+                        'specversion': '1.0',
+                        'type': 'review.requested',
+                        'id': str(event),
+                        'source': f'urn:marie:suspension:{org}',
+                    }
+                ),
+            ),
+        ).fetchone()
         conn.execute(
             """INSERT INTO marie_scheduler.event_delivery
                 (id,rule_id,revision,target_id,organization_id,event_id,event_log_id,
-                 run_scope,block_on_dead,event,target,input,receipt,status)
-                VALUES (%s,%s,1,'review',%s,%s,1,'live',true,%s,%s,%s,%s,'succeeded')""",
+                 run_scope,block_on_dead,input,receipt,status)
+                VALUES (%s,%s,1,'review',%s,%s,%s,'live',true,%s,%s,'succeeded')""",
             (
                 review,
                 rule,
                 org,
-                event,
-                Jsonb({'id': str(event), 'source': f'urn:marie:suspension:{org}'}),
-                Jsonb({'type': 'human_review', 'binding': 'review'}),
+                event_id,
+                position,
                 payload,
                 Jsonb({'review_id': str(review)}),
             ),
@@ -167,6 +187,24 @@ def test_review_completion_preserves_archived_receipt(
             SEED_MEMBER,
             (org, reviewer, 'member'),
         )
+        conn.execute(
+            'DELETE FROM marie_scheduler.event_bus_pending WHERE event_log_id=%s',
+            (position,),
+        )
+        conn.execute(
+            "SELECT marie_scheduler.event_bus_archive(now()+interval '1 day',1000)"
+        )
+        assert (
+            conn.execute(
+                'SELECT 1 FROM marie_scheduler.event_log WHERE event_log_id=%s',
+                (position,),
+            ).fetchone()
+            is None
+        )
+        assert conn.execute(
+            'SELECT event_id FROM marie_scheduler.event_log_archive WHERE event_log_id=%s',
+            (position,),
+        ).fetchone() == (event_id,)
         conn.execute(
             """INSERT INTO marie_runtime.hitl_request
                (id,status,request_payload,assigned_user_ids,response_data,responded_by,context_data,

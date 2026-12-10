@@ -1,13 +1,3 @@
--- An earlier scheduler bootstrap installed a different review record layout.
-DO $$
-BEGIN
-    IF to_regclass('marie_scheduler.hitl_request') IS NOT NULL
-       OR to_regclass('marie_scheduler.hitl_response') IS NOT NULL
-       OR to_regclass('marie_scheduler.hitl_notification') IS NOT NULL THEN
-        RAISE EXCEPTION 'Legacy scheduler review tables require the explicit shared identity and HITL handoff before bootstrap';
-    END IF;
-END $$;
-
 CREATE SCHEMA IF NOT EXISTS marie_runtime;
 
 DO $$ BEGIN

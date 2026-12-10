@@ -26,6 +26,7 @@ def test_shared_ddl_is_bundled_and_independent_of_application_schemas() -> None:
         ddl = (SCHEMAS / filename).read_text()
         assert 'marie_studio' not in ddl
         assert (HELM / filename).read_text() == ddl
+    assert 'marie_scheduler' not in (SCHEMAS / REVIEW).read_text()
 
 
 def test_identity_defaults_foreign_keys_and_replay(
@@ -130,15 +131,3 @@ def test_review_records_replay_and_request_deletion(
     assert database.execute(
         'SELECT count(*) FROM marie_runtime.hitl_notification'
     ).fetchone() == (0,)
-
-
-def test_preexisting_scheduler_hitl_requires_the_explicit_transfer(
-    database: psycopg.Connection,
-) -> None:
-    database.execute('CREATE SCHEMA marie_scheduler')
-    database.execute('CREATE TABLE marie_scheduler.hitl_request(id uuid PRIMARY KEY)')
-    with pytest.raises(psycopg.Error, match='handoff'):
-        database.execute((SCHEMAS / REVIEW).read_text())
-    assert database.execute(
-        "SELECT to_regclass('marie_runtime.hitl_request')"
-    ).fetchone() == (None,)

@@ -64,12 +64,10 @@ CREATE TABLE IF NOT EXISTS {schema}.event_delivery (
     target_id text NOT NULL,
     organization_id uuid CHECK (organization_id <> '00000000-0000-0000-0000-000000000000'),
     event_id uuid NOT NULL,
-    event_log_id bigint NOT NULL,
+    event_log_id bigint NOT NULL REFERENCES {schema}.event_bus_receipt(event_log_id),
     run_scope text NOT NULL,
     order_key text,
     block_on_dead boolean NOT NULL,
-    event jsonb NOT NULL,
-    target jsonb NOT NULL,
     input jsonb NOT NULL,
     status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','in_flight','retrying','succeeded','dead','skipped')),
     attempts integer NOT NULL DEFAULT 0,
@@ -87,8 +85,38 @@ CREATE TABLE IF NOT EXISTS {schema}.event_delivery (
     receipt jsonb,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     completed_at timestamptz,
-    UNIQUE(rule_id, target_id, event_id, run_scope)
+    UNIQUE(rule_id, target_id, event_id, run_scope),
+    FOREIGN KEY(rule_id, revision) REFERENCES {schema}.event_rule_revision(rule_id, revision)
 );
+CREATE OR REPLACE FUNCTION {schema}.validate_event_delivery_reference() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT FROM {schema}.event_bus_receipt e
+        JOIN {schema}.event_rule r ON r.id=NEW.rule_id
+        JOIN {schema}.event_rule_revision v ON v.rule_id=r.id AND v.revision=NEW.revision
+        WHERE e.event_log_id=NEW.event_log_id AND e.event_id=NEW.event_id
+          AND e.organization_id IS NOT DISTINCT FROM NEW.organization_id
+          AND r.organization_id IS NOT DISTINCT FROM NEW.organization_id
+          AND EXISTS (SELECT FROM jsonb_array_elements(v.targets) t WHERE t->>'id'=NEW.target_id)
+    ) THEN
+        RAISE EXCEPTION 'Delivery must reference its canonical event and pinned target'
+            USING ERRCODE='23503';
+    END IF;
+    RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS event_delivery_reference ON {schema}.event_delivery;
+CREATE TRIGGER event_delivery_reference
+    BEFORE INSERT OR UPDATE OF event_log_id,event_id,organization_id,rule_id,revision,target_id
+    ON {schema}.event_delivery FOR EACH ROW EXECUTE FUNCTION {schema}.validate_event_delivery_reference();
+
+CREATE OR REPLACE VIEW {schema}.event_delivery_readable AS
+    SELECT d.*, e.payload AS event, t.target
+    FROM {schema}.event_delivery d
+    JOIN {schema}.event_bus_readable e ON e.event_log_id=d.event_log_id
+    JOIN {schema}.event_rule_revision v ON (v.rule_id,v.revision)=(d.rule_id,d.revision)
+    CROSS JOIN LATERAL jsonb_array_elements(v.targets) t(target)
+    WHERE t.target->>'id'=d.target_id;
 CREATE INDEX IF NOT EXISTS event_delivery_due ON {schema}.event_delivery(next_attempt_at, event_log_id)
     WHERE status IN ('pending','retrying');
 CREATE INDEX IF NOT EXISTS event_delivery_leases ON {schema}.event_delivery(lease_until) WHERE status='in_flight';

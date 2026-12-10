@@ -279,7 +279,8 @@ async def _apply_disposition(
 
 
 _DELIVERY_FOR_UPDATE = f'SELECT d.id,d.status,d.last_error,d.attempts,d.exhausted_limit FROM {_DB}.event_delivery d'
-_PLATFORM_DELIVERY = f"""d.organization_id IS NULL AND d.event->>'fabricgroupid'=$1 AND
+_PLATFORM_DELIVERY = f"""d.organization_id IS NULL AND EXISTS (
+    SELECT FROM {_DB}.event_bus_readable e WHERE e.event_log_id=d.event_log_id AND e.payload->>'fabricgroupid'=$1) AND
     d.rule_id=(SELECT id FROM {_DB}.event_rule WHERE organization_id IS NULL AND name=$2)"""
 
 
@@ -586,8 +587,8 @@ class EventRouter:
             row = await conn.fetchval(
                 f'''INSERT INTO {_DB}.event_delivery
                 (rule_id,revision,target_id,organization_id,event_id,event_log_id,
-                 run_scope,order_key,block_on_dead,event,target,input,status,last_error,max_attempts,max_age_seconds)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+                 run_scope,order_key,block_on_dead,input,status,last_error,max_attempts,max_age_seconds)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
                 ON CONFLICT(rule_id,target_id,event_id,run_scope) DO NOTHING RETURNING id''',
                 rule['id'],
                 rule['revision'],
@@ -598,8 +599,6 @@ class EventRouter:
                 run_scope,
                 lane,
                 target.get('on_dead', 'block') == 'block',
-                Jsonb(envelope, dumps=dumps),
-                Jsonb(target, dumps=dumps),
                 Jsonb(payload, dumps=dumps),
                 status,
                 reason,
@@ -683,12 +682,13 @@ class EventRouter:
             row = await conn.fetchval(
                 f'''WITH due AS (
                 SELECT d.id FROM {_DB}.event_delivery d
+                JOIN {_DB}.event_delivery_readable hydrated ON hydrated.id=d.id
                 WHERE d.status IN ('pending','retrying') AND d.next_attempt_at<=now()
-                AND (d.target->>'delivery_fabric' IS NULL OR d.target->>'delivery_fabric'=$1::text)
+                AND (hydrated.target->>'delivery_fabric' IS NULL OR hydrated.target->>'delivery_fabric'=$1::text)
                 AND (d.organization_id IS NULL
                     OR EXISTS (SELECT FROM marie_runtime.organization o WHERE o.id=d.organization_id))
                 AND CASE WHEN d.organization_id IS NULL THEN
-                    (SELECT count(*) FROM {_DB}.event_delivery busy WHERE busy.organization_id IS NULL
+                    (SELECT count(*) FROM {_DB}.event_delivery_readable busy WHERE busy.organization_id IS NULL
                         AND busy.target->>'delivery_fabric'=$1 AND busy.status='in_flight')
                     ELSE (SELECT count(*) FROM {_DB}.event_delivery busy WHERE busy.organization_id=d.organization_id
                         AND busy.status='in_flight') END < 20
@@ -701,13 +701,19 @@ class EventRouter:
                 ) UPDATE {_DB}.event_delivery d SET status='in_flight',attempts=attempts+1,total_attempts=total_attempts+1,
                   retry_started_at=COALESCE(d.retry_started_at,now()),
                   lease_token=gen_random_uuid(),lease_until=now()+interval '2 minutes' FROM due
-                  WHERE d.id=due.id RETURNING (to_jsonb(d) || jsonb_build_object(
-                      'scope',{_DB}.event_owner_scope(d.organization_id),'bus','default'))::text''',
+                  WHERE d.id=due.id RETURNING d.id''',
                 getattr(self.dispatch, 'fabric', None),
             )
             if row is None:
                 return None
-            row = loads(row)
+            row = loads(
+                await conn.fetchval(
+                    f'''SELECT (to_jsonb(d) || jsonb_build_object(
+                    'scope',{_DB}.event_owner_scope(d.organization_id),'bus','default'))::text
+                    FROM {_DB}.event_delivery_readable d WHERE d.id=$1''',
+                    row,
+                )
+            )
             await conn.execute(
                 f'INSERT INTO {_DB}.event_delivery_attempt(delivery_id,number) VALUES ($1,$2)',
                 row['id'],
@@ -850,7 +856,7 @@ class EventRouter:
             f'''SELECT d.*, 'ORGANIZATION' AS scope,'default' AS bus,COALESCE((
             SELECT jsonb_agg(to_jsonb(a) ORDER BY number) FROM {_DB}.event_delivery_attempt a WHERE a.delivery_id=d.id
             ),'[]') AS attempt_history, COALESCE((SELECT jsonb_agg(to_jsonb(o) ORDER BY created_at)
-            FROM {_DB}.event_delivery_disposition o WHERE o.delivery_id=d.id),'[]') AS dispositions FROM {_DB}.event_delivery d WHERE organization_id=$1
+            FROM {_DB}.event_delivery_disposition o WHERE o.delivery_id=d.id),'[]') AS dispositions FROM {_DB}.event_delivery_readable d WHERE organization_id=$1
             AND ($2::uuid IS NULL OR rule_id=$2) AND (NOT $3::boolean OR status='dead')
             AND ($5::uuid IS NULL OR event_id=$5) AND ($6::uuid IS NULL OR id=$6) ORDER BY created_at DESC,id LIMIT $4''',
             org,

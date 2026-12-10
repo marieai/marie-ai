@@ -329,7 +329,7 @@ async def test_cloud_events_invoice_uses_studio_http_decision(
                 )
                 running = asyncio.create_task(router.run())
                 await wait_for(
-                    "SELECT 1 FROM marie_scheduler.event_delivery WHERE event->>'id'=%s AND target->>'binding'='invoice-results' AND status='succeeded'",
+                    "SELECT 1 FROM marie_scheduler.event_delivery_readable WHERE event->>'id'=%s AND target->>'binding'='invoice-results' AND status='succeeded'",
                     str(review),
                 )
                 [completed] = [
@@ -343,7 +343,7 @@ async def test_cloud_events_invoice_uses_studio_http_decision(
                 if decision == 'reject':
                     assert (
                         await pool.fetchval(
-                            "SELECT count(*) FROM marie_scheduler.event_delivery WHERE event->>'id'=%s AND target->>'binding'='invoice-publish'",
+                            "SELECT count(*) FROM marie_scheduler.event_delivery_readable WHERE event->>'id'=%s AND target->>'binding'='invoice-publish'",
                             str(review),
                         )
                         == 0

@@ -118,6 +118,95 @@ async def bus(request):
         await admin.close()
 
 
+async def test_delivery_hydrates_canonical_event_and_pinned_target(bus):
+    rule = await bus.router.save_rule(bus.org, bus.body)
+    position = await bus.publish(7)
+    await bus.router.match_pending()
+    columns = await bus.pool.fetch(
+        """SELECT column_name FROM information_schema.columns
+           WHERE table_schema='marie_scheduler' AND table_name='event_delivery'
+             AND column_name IN ('event','target')"""
+    )
+    assert columns == []
+    await bus.router.save_rule(
+        bus.org,
+        {**bus.body, 'targets': [{**bus.body['targets'][0], 'binding': 'changed'}]},
+        rule_id=rule['id'],
+    )
+    first = await bus.router.claim()
+    assert first['event_log_id'] == position
+    assert first['event']['data']['revision'] == first['input'] == 7
+    assert first['target']['binding'] == 'one'
+    assert first['revision'] == 1
+    await bus.pool.execute(
+        "UPDATE marie_scheduler.event_delivery SET lease_until=now()-interval '1 minute' WHERE id=$1",
+        first['id'],
+    )
+    recovered = await bus.router.claim()
+    assert recovered['event'] == first['event']
+    assert recovered['target'] == first['target']
+    await bus.router._finish(recovered, receipt={'accepted': True})
+    assert (
+        await bus.pool.fetchval(
+            "SELECT marie_scheduler.event_bus_archive(now()+interval '1 hour',100)"
+        )
+        == 1
+    )
+    assert not await bus.pool.fetchval(
+        'SELECT EXISTS (SELECT FROM marie_scheduler.event_log WHERE event_log_id=$1)',
+        position,
+    )
+    assert (
+        await bus.pool.fetchval(
+            'SELECT payload FROM marie_scheduler.event_log_archive WHERE event_log_id=$1',
+            position,
+        )
+        == first['event']
+    )
+    detail = await bus.router.delivery_detail(bus.org, first['id'])
+    assert detail['event'] == first['event']
+    assert detail['target'] == first['target']
+    replay = await bus.router.replay(
+        bus.org,
+        rule['id'],
+        {'from': position, 'to': position, 'request_id': 'archived-delivery'},
+    )
+    assert replay['created_deliveries'] == 1
+    replayed = await bus.router.claim()
+    assert replayed['event'] == first['event']
+    assert replayed['revision'] == 2
+    assert replayed['target']['binding'] == 'changed'
+    assert (await bus.router.delivery_detail(bus.org, first['id']))['target'] == first[
+        'target'
+    ]
+
+
+@pytest.mark.parametrize(
+    'column,value',
+    [
+        ('event_id', str(uuid4())),
+        ('event_log_id', -1),
+        ('organization_id', str(uuid4())),
+        ('revision', 99),
+        ('target_id', 'missing'),
+    ],
+)
+async def test_delivery_rejects_invalid_canonical_references(bus, column, value):
+    await bus.router.save_rule(bus.org, bus.body)
+    await bus.publish(7)
+    await bus.router.match_pending()
+    row = await bus.router.claim()
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        await bus.pool.execute(
+            f'UPDATE marie_scheduler.event_delivery SET {column}=$1 WHERE id=$2',
+            value,
+            row['id'],
+        )
+    assert (await bus.router.delivery_detail(bus.org, row['id']))['target'] == row[
+        'target'
+    ]
+
+
 async def test_concurrent_dag_phase_retries_keep_publication_rule_revision(bus):
     for name in ('007_dag.sql', '115_job_event_scope.sql'):
         await bus.pool.execute(
@@ -939,7 +1028,7 @@ async def test_one_organization_rule_routes_1000_events_without_tenants(bus):
         pass
     rows = await bus.pool.fetch(
         """SELECT organization_id::text,target->>'binding_id'
-           FROM marie_scheduler.event_delivery"""
+           FROM marie_scheduler.event_delivery_readable"""
     )
     assert len(rows) == 1000
     assert set(rows) == {(bus.org, target['id'])}

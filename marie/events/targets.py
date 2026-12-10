@@ -45,7 +45,7 @@ async def lock_delivery_target(conn, delivery_id, org) -> None:
     """Hold the pinned registration of an in-flight delivery owned by ``org``."""
     row = await conn.fetchval(
         """SELECT (target-'retry'-'on_dead'-'ordered')::text
-        FROM marie_scheduler.event_delivery WHERE id=$1 AND organization_id=$2 AND status='in_flight'""",
+        FROM marie_scheduler.event_delivery_readable WHERE id=$1 AND organization_id=$2 AND status='in_flight'""",
         delivery_id,
         org,
     )
@@ -238,9 +238,10 @@ class SchedulerTargetDispatcher(TargetRegistry):
             record = await lock_suspension(conn, marker['id'], org)
             await lock_delivery_target(conn, delivery_id, org)
             delivered = await conn.fetchval(
-                '''SELECT event=%s::jsonb AND input=%s::jsonb FROM marie_scheduler.event_delivery
-                   WHERE id=%s::uuid AND organization_id=%s::uuid AND status='in_flight'
-                   FOR UPDATE''',
+                '''SELECT hydrated.event=%s::jsonb AND d.input=%s::jsonb FROM marie_scheduler.event_delivery d
+                   JOIN marie_scheduler.event_delivery_readable hydrated ON hydrated.id=d.id
+                   WHERE d.id=%s::uuid AND d.organization_id=%s::uuid AND d.status='in_flight'
+                   FOR UPDATE OF d''',
                 Jsonb(event, dumps=dumps),
                 Jsonb(payload, dumps=dumps),
                 delivery_id,

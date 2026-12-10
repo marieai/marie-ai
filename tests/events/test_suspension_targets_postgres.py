@@ -336,7 +336,7 @@ async def test_native_review_event_carries_wait_identity_and_resumes_same_job(
         request,
     )
     event = await pool.fetchval(
-        "SELECT payload FROM marie_scheduler.event_log WHERE payload->>'id'=%s AND payload->>'type'='ai.marie.review.completed.v1'",
+        "SELECT payload FROM marie_scheduler.event_bus_readable WHERE payload->>'id'=%s AND payload->>'type'='ai.marie.review.completed.v1'",
         str(request),
     )
     assert event['source'] == f"urn:marie:review:{scope['organization_id']}"
@@ -653,7 +653,7 @@ async def test_completed_job_review_keeps_exact_completion_data(runtime):
         row['id'],
     )
     event = await pool.fetchval(
-        "SELECT payload FROM marie_scheduler.event_log WHERE payload->>'id'=%s AND payload->>'type'='ai.marie.review.completed.v1'",
+        "SELECT payload FROM marie_scheduler.event_bus_readable WHERE payload->>'id'=%s AND payload->>'type'='ai.marie.review.completed.v1'",
         str(row['id']),
     )
     assert event['data'] == {
@@ -687,7 +687,7 @@ async def test_replayed_native_migration_keeps_suspension_identity(runtime):
         row['id'],
     )
     event = await pool.fetchval(
-        "SELECT payload FROM marie_scheduler.event_log WHERE payload->>'id'=%s AND payload->>'type'='ai.marie.review.completed.v1'",
+        "SELECT payload FROM marie_scheduler.event_bus_readable WHERE payload->>'id'=%s AND payload->>'type'='ai.marie.review.completed.v1'",
         str(row['id']),
     )
     assert event['source'] == f"urn:marie:review:{scope['organization_id']}"
@@ -721,7 +721,7 @@ async def completed_review(pool, dispatcher, scope, data, member, before_vote=No
         row['id'],
     )
     event = await pool.fetchval(
-        "SELECT payload FROM marie_scheduler.event_log WHERE payload->>'id'=%s AND payload->>'type'='ai.marie.review.completed.v1'",
+        "SELECT payload FROM marie_scheduler.event_bus_readable WHERE payload->>'id'=%s AND payload->>'type'='ai.marie.review.completed.v1'",
         str(row['id']),
     )
     return alias, event
