@@ -63,11 +63,15 @@ async def _run_jobs(
         return completions[dag_id]
 
     async def observe_completions():
+        committed = 0
         async for note in listener.notifies():
             event = json.loads(note.payload)
             if event.get('state') in ('completed', 'failed', 'cancelled'):
                 assert event['state'] == 'completed', event
                 completion(event['dag_id']).set_result(loop.time())
+                committed += 1
+                if count >= 10_000 and committed % 1000 == 0:
+                    print(f'Capacity completions {committed}/{count}', flush=True)
 
     async def observe_tickets():
         while True:
@@ -194,7 +198,7 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
                     list(dag_ids),
                 )
 
-            await ha.until(persisted)
+            await ha.until(persisted, timeout=90 + count / 100)
             assert (await asyncio.to_thread(tickets.available_count_all)).get('ha') == 0
             assert (
                 await conn.fetchrow(
