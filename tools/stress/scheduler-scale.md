@@ -29,3 +29,13 @@ Compare rows with the same workload size, gateway count, slot limit and controll
 The suite records `service_isolation` and a `service_instance_id` for each case. The case owns both containers and its Docker network through cleanup. Older reports used one service pair across the matrix and retain that run order as a potential source of timing differences. To profile SQL in a separate run, set `MARIE_SCHEDULER_SCALE_PROFILE_SQL=1`. PostgreSQL then preloads `pg_stat_statements` with nested statement tracking. The suite records whether profiling was enabled. Each profiled case reports the 25 SQL statements with the highest cumulative execution time, identified by query ID, command, and relation or function names. Nested statement times can overlap their callers.
 
 The command returns a failure status when a case fails or skips. Private process logs and temporary checkouts are removed at the end. The Docker wrapper removes the containers, volumes and network carrying its run label. The result directory persists for comparison.
+
+## Compare etcd storage
+
+By default etcd writes to Docker-managed storage. To place its data and WAL on a chosen filesystem, set `MARIE_SCHEDULER_TEST_ETCD_STORAGE_DIR` to an existing writable parent directory. Choose a disk-backed directory on the device under test. The wrapper creates a private child directory for each case and removes that child after removing the containers. Both modes use etcd's default WAL fsync behavior and the same PostgreSQL placement.
+
+```bash
+MARIE_SCHEDULER_TEST_ETCD_STORAGE_DIR=/tmp ./stress-test.sh scheduler-scale --baseline dcfc8a48 --candidate 67c18d6e
+```
+
+The suite and each provisioned case record `etcd_storage`. Each completed pytest session records `etcd_metrics_delta` across gateway startup, workload and shutdown. It includes Range and applied Txn counts and cumulative seconds, slow apply count, and WAL fsync count and cumulative seconds. Divide cumulative seconds by the matching count to get mean latency. A null delta means a metrics scrape was unavailable.

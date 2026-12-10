@@ -1,8 +1,10 @@
+import json
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID
 
@@ -99,6 +101,9 @@ def test_terminating_service_wrapper_stops_workers_and_cleans_its_resources(
     tmp_path: Path,
 ) -> None:
     env = fake_docker(tmp_path)
+    storage = tmp_path / "storage"
+    storage.mkdir()
+    env["MARIE_SCHEDULER_TEST_ETCD_STORAGE_DIR"] = str(storage)
     worker = tmp_path / "worker.py"
     worker.write_text(
         """import signal
@@ -132,6 +137,7 @@ signal.pause()
             while not (tmp_path / "ready").exists() and time.monotonic() < deadline:
                 time.sleep(0.02)
             assert (tmp_path / "ready").is_file()
+            assert len(list(storage.iterdir())) == 1
         finally:
             process.terminate()
             assert process.wait(timeout=15) == 143
@@ -139,3 +145,77 @@ signal.pause()
     calls = (tmp_path / "docker.log").read_text()
     assert "rm --force --volumes owned-container" in calls
     assert "network rm owned-network" in calls
+    assert not list(storage.iterdir())
+
+
+def test_etcd_bind_mount_cleans_only_the_owned_directory(tmp_path: Path) -> None:
+    storage = tmp_path / "storage with spaces"
+    storage.mkdir()
+    sentinel = storage / "keep"
+    sentinel.touch()
+    env = {
+        **fake_docker(tmp_path),
+        "MARIE_SCHEDULER_TEST_ETCD_STORAGE_DIR": str(storage),
+    }
+    for status in (0, 2):
+        probe = """
+import os, sys
+from pathlib import Path
+owned, = Path(os.environ['MARIE_SCHEDULER_TEST_ETCD_STORAGE_DIR']).glob('marie-etcd-*')
+assert owned.stat().st_mode & 0o777 == 0o700
+(owned / 'member').mkdir()
+(owned / 'member' / 'data').touch()
+sys.exit(int(sys.argv[1]))
+"""
+        result = subprocess.run(
+            [
+                scheduler_scale.TOOL_DIR / "with_scheduler_test_services.sh",
+                sys.executable,
+                "-c",
+                probe,
+                str(status),
+            ],
+            env=env,
+        )
+        assert result.returncode == status
+        assert list(storage.iterdir()) == [sentinel]
+    calls = (tmp_path / "docker.log").read_text()
+    assert f"--user {os.getuid()}:{os.getgid()}" in calls
+    assert "--unsafe-no-fsync" not in calls
+
+
+def test_scale_plugin_records_only_counter_deltas(tmp_path: Path, monkeypatch) -> None:
+    class Response(list):
+        status = 200
+
+    def snapshot(count: int) -> Response:
+        return Response(
+            [
+                f'etcd_server_range_duration_seconds_count{{success="true"}} {count}\n'.encode(),
+                f'etcd_server_apply_duration_seconds_sum{{op="Txn",success="true",version="v3"}} {count / 2}\n'.encode(),
+                b'etcd_server_apply_duration_seconds_count{op="Alarm",success="true"} 100\n',
+                f'etcd_disk_wal_fsync_duration_seconds_count {count * 2}\n'.encode(),
+                b'etcd_unrelated_private_label{detail="hidden"} 100\n',
+            ]
+        )
+
+    connection = Mock()
+    connection.getresponse.side_effect = [snapshot(2), snapshot(5)]
+    monkeypatch.setattr(
+        scheduler_scale.http.client, "HTTPConnection", Mock(return_value=connection)
+    )
+    destination = tmp_path / "metrics.json"
+    monkeypatch.setenv("MARIE_SCHEDULER_SCALE_ETCD_METRICS", str(destination))
+    monkeypatch.setenv("MARIE_SUSPENSION_HA_ETCD_PORT", "13079")
+    session = SimpleNamespace()
+    scheduler_scale.pytest_sessionstart(session)
+    scheduler_scale.pytest_sessionfinish(session, 0)
+    assert json.loads(destination.read_text()) == {
+        "range_count": 3,
+        "range_seconds": 0,
+        "txn_apply_count": 0,
+        "txn_apply_seconds": 1.5,
+        "slow_apply_count": 0,
+        "wal_fsync_count": 6,
+        "wal_fsync_seconds": 0,
+    }

@@ -13,12 +13,13 @@ network="marie-scheduler-$run_id"
 postgres="$network-postgres"
 etcd="$network-etcd"
 command_pid=
+etcd_data_dir=
 if [[ -n ${MARIE_SCHEDULER_SCALE_SERVICE_RECEIPT:-} ]]; then
     printf '%s\n' "$run_id" > "$MARIE_SCHEDULER_SCALE_SERVICE_RECEIPT"
 fi
 
 cleanup() {
-    local status=$? containers networks
+    local status=$? containers networks containers_removed=0
     trap - EXIT
     trap '' INT TERM HUP
     if [[ -n $command_pid ]]; then
@@ -29,9 +30,18 @@ cleanup() {
         done
         kill -KILL -- "-$command_pid" 2>/dev/null || true
     fi
-    containers=$(docker ps -aq --filter "label=$label")
-    if [[ -n $containers ]]; then
-        docker rm --force --volumes $containers >/dev/null || status=1
+    if containers=$(docker ps -aq --filter "label=$label") &&
+        { [[ -z $containers ]] || docker rm --force --volumes $containers >/dev/null; }; then
+        containers_removed=1
+    else
+        status=1
+    fi
+    if [[ -n $etcd_data_dir ]]; then
+        if (( containers_removed )); then
+            rm -rf -- "$etcd_data_dir" || status=1
+        else
+            printf 'Retained etcd data after container cleanup failed: %s\n' "$etcd_data_dir" >&2
+        fi
     fi
     networks=$(docker network ls -q --filter "label=$label")
     if [[ -n $networks ]]; then
@@ -46,6 +56,12 @@ trap 'exit 143' TERM
 
 docker network create --label "$label" "$network" >/dev/null
 common=(--detach --network "$network" --label "$label")
+etcd_storage=()
+if [[ -n ${MARIE_SCHEDULER_TEST_ETCD_STORAGE_DIR:-} ]]; then
+    storage_parent=$(realpath -e -- "$MARIE_SCHEDULER_TEST_ETCD_STORAGE_DIR")
+    etcd_data_dir=$(mktemp -d -- "$storage_parent/marie-etcd-$run_id-XXXXXXXX")
+    etcd_storage=(--user "$(id -u):$(id -g)" --volume "$etcd_data_dir:/var/lib/etcd/data")
+fi
 pg_preload=pg_cron
 pg_options=()
 if [[ ${MARIE_SCHEDULER_SCALE_PROFILE_SQL:-} == 1 ]]; then
@@ -63,7 +79,7 @@ docker run "${common[@]}" --name "$postgres" --publish 127.0.0.1::5432 \
 
 # etcd advertises its published port so membership discovery also reaches this run.
 etcd_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-docker run "${common[@]}" --name "$etcd" --publish "127.0.0.1:$etcd_port:2379" \
+docker run "${common[@]}" "${etcd_storage[@]}" --name "$etcd" --publish "127.0.0.1:$etcd_port:2379" \
     quay.io/coreos/etcd:v3.6.1 /usr/local/bin/etcd \
     --data-dir=/var/lib/etcd/data --listen-client-urls=http://0.0.0.0:2379 \
     --advertise-client-urls="http://127.0.0.1:$etcd_port" >/dev/null

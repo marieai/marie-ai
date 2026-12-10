@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -65,6 +66,73 @@ def pytest_collection_modifyitems(items: list) -> None:
             item.module.run_gateway = run_gateway
 
 
+def etcd_counters(port: int) -> dict[str, float]:
+    names = {
+        "etcd_server_range_duration_seconds_count": "range_count",
+        "etcd_server_range_duration_seconds_sum": "range_seconds",
+        "etcd_server_apply_duration_seconds_count": "txn_apply_count",
+        "etcd_server_apply_duration_seconds_sum": "txn_apply_seconds",
+        "etcd_server_slow_apply_total": "slow_apply_count",
+        "etcd_disk_wal_fsync_duration_seconds_count": "wal_fsync_count",
+        "etcd_disk_wal_fsync_duration_seconds_sum": "wal_fsync_seconds",
+    }
+    values = dict.fromkeys(names.values(), 0.0)
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        connection.request("GET", "/metrics")
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError("etcd metrics unavailable")
+        saw_wal = False
+        for line in response:
+            if not line.startswith(b"etcd_"):
+                continue
+            series, value = line.decode().split(maxsplit=1)
+            name, _, labels = series.partition("{")
+            key = names.get(name)
+            if key is None or (key.startswith("txn_") and 'op="Txn"' not in labels):
+                continue
+            values[key] += float(value)
+            if key == "wal_fsync_count":
+                saw_wal = True
+        if not saw_wal:
+            raise ValueError("etcd WAL metrics unavailable")
+        return values
+    finally:
+        connection.close()
+
+
+def sample_etcd() -> dict[str, float] | None:
+    try:
+        return etcd_counters(int(os.environ["MARIE_SUSPENSION_HA_ETCD_PORT"]))
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+
+
+def etcd_storage_location() -> dict[str, str]:
+    parent = os.environ.get("MARIE_SCHEDULER_TEST_ETCD_STORAGE_DIR")
+    if parent:
+        return {"mode": "host_bind", "parent": str(Path(parent).resolve())}
+    return {"mode": "docker_default"}
+
+
+def pytest_sessionstart(session) -> None:
+    if os.environ.get("MARIE_SCHEDULER_SCALE_ETCD_METRICS"):
+        session.scale_etcd_before = sample_etcd()
+
+
+def pytest_sessionfinish(session, exitstatus: int) -> None:
+    if destination := os.environ.get("MARIE_SCHEDULER_SCALE_ETCD_METRICS"):
+        before = session.scale_etcd_before
+        after = sample_etcd()
+        deltas = (
+            {key: value - before[key] for key, value in after.items()}
+            if before is not None and after is not None
+            else None
+        )
+        Path(destination).write_text(json.dumps(deltas))
+
+
 def stop_process_group(process: subprocess.Popen) -> None:
     """Reap the run's gateways even if pytest was interrupted during startup."""
     try:
@@ -116,6 +184,7 @@ def run_case(
     case_dir.mkdir()
     report = case_dir / "ha-report.json"
     service_receipt = case_dir / "service-id"
+    metrics = case_dir / "etcd-metrics.json"
     parent = roots[0]
     env = dict(
         os.environ,
@@ -126,6 +195,7 @@ def run_case(
         OMP_NUM_THREADS="1",
         MKL_NUM_THREADS="1",
         MARIE_SCHEDULER_SCALE_SERVICE_RECEIPT=str(service_receipt),
+        MARIE_SCHEDULER_SCALE_ETCD_METRICS=str(metrics),
         MARIE_SCALE_CHECKOUTS=json.dumps([str(root) for root in roots]),
         MARIE_PSQL_DIR=str(parent / "config/psql"),
         MARIE_SCHEMA_DIR=str(parent / "config/psql/schema"),
@@ -136,6 +206,9 @@ def run_case(
         MARIE_SUSPENSION_HA_REPORT=str(report),
         MARIE_SUSPENSION_HA_RUN_ID=case_id,
     )
+    storage = etcd_storage_location()
+    if "parent" in storage:
+        env["MARIE_SCHEDULER_TEST_ETCD_STORAGE_DIR"] = storage["parent"]
     command = [
         str(TOOL_DIR / "with_scheduler_test_services.sh"),
         sys.executable,
@@ -168,6 +241,9 @@ def run_case(
     result = {"exit_code": code, "passed": False}
     if service_receipt.is_file():
         result["service_instance_id"] = UUID(service_receipt.read_text().strip()).hex
+        result["etcd_storage"] = storage
+    if metrics.is_file():
+        result["etcd_metrics_delta"] = json.loads(metrics.read_text())
     if code or not report.is_file():
         return {**result, **failure_details(case_dir / "pytest.log")}
     if "service_instance_id" not in result:
@@ -321,6 +397,7 @@ def main() -> int:
         "gateway_count": args.gateways,
         "capacity": args.capacity,
         "service_isolation": "fresh_postgres_and_etcd_per_case",
+        "etcd_storage": etcd_storage_location(),
         "sql_profiling": os.environ.get("MARIE_SCHEDULER_SCALE_PROFILE_SQL") == "1",
         "stages": args.jobs,
         "layouts": args.layouts,
