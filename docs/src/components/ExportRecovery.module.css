@@ -1,0 +1,160 @@
+.demo {
+  --ink: #173c37;
+  --subtle: #48615e;
+  --accent: #116958;
+  --surface: #f8fcfa;
+  --panel: #eaf4ef;
+  --line: #b7d0c6;
+  --warn: #97452e;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  color: var(--ink);
+  margin: 1.5rem 0 2rem;
+  overflow: hidden;
+}
+:global([data-theme='dark']) .demo {
+  --ink: #e4f6ef;
+  --subtle: #acc9bf;
+  --accent: #8fe1bd;
+  --surface: #172621;
+  --panel: #20342d;
+  --line: #435e52;
+  --warn: #ffb39b;
+}
+.heading, .controls, .record {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+}
+.heading, .controls, .caption {
+  padding: 1rem clamp(.85rem, 4%, 1.5rem);
+}
+.heading strong { font-size: 1.15rem; }
+.heading span, .record, .node span {
+  font: 500 .78rem/1.5 ui-monospace, monospace;
+  color: var(--subtle);
+}
+.progress { display: flex; gap: 3px; }
+.progress i {
+  height: 3px;
+  flex: 1;
+  background: var(--line);
+  transition: background .25s ease;
+}
+.progress i[data-filled='true'] { background: var(--accent); }
+.option {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  padding: .85rem clamp(.85rem, 4%, 1.5rem);
+  font-size: .9rem;
+  cursor: pointer;
+}
+.option input { accent-color: var(--accent); }
+.diagram {
+  padding: 1.5rem clamp(.85rem, 4%, 1.5rem) 1rem;
+  background-color: var(--panel);
+  background-image: radial-gradient(var(--line) 1px, transparent 1px);
+  background-size: 12px 12px;
+}
+.lanes {
+  --gap: 1.25rem;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--gap);
+}
+.node {
+  position: relative;
+  display: grid;
+  align-content: center;
+  gap: .25rem;
+  padding: .8rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  transition: border-color .35s, box-shadow .35s;
+}
+.node + .node::before {
+  content: '';
+  position: absolute;
+  right: 100%;
+  top: 50%;
+  width: var(--gap);
+  border-top: 2px dotted var(--subtle);
+}
+.node[data-transfer='true']::after {
+  content: '';
+  position: absolute;
+  right: 100%;
+  top: calc(50% - 3px);
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: transfer .85s ease-in-out 2 both;
+}
+@keyframes transfer {
+  0% { transform: translateX(calc(0px - var(--gap))); opacity: 0; }
+  20%, 75% { opacity: 1; }
+  100% { transform: translateX(0); opacity: 0; }
+}
+.node strong { font-size: .92rem; line-height: 1.3; }
+.node span { animation: arrive .4s ease-out; }
+.node[data-state='Completed'], .node[data-state='Written'] {
+  border-color: var(--accent);
+  box-shadow: inset 0 -3px var(--accent);
+}
+.node[data-state='Retry'] {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+.record {
+  margin-top: .9rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: .5rem .8rem;
+}
+.record strong { color: var(--accent); text-align: right; }
+.caption { min-height: 6rem; }
+.caption p { margin: .25rem 0 0; font-size: .94rem; line-height: 1.5; color: var(--subtle); }
+.controls { border-top: 1px solid var(--line); padding-block: .72rem; }
+.controls button {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: .35rem .7rem;
+  min-height: 2.3rem;
+  color: var(--ink);
+  background: var(--surface);
+  font: inherit;
+  font-size: .875rem;
+  cursor: pointer;
+}
+.controls .play {
+  display: inline-flex;
+  gap: .45rem;
+  align-items: center;
+  margin-right: auto;
+  color: var(--surface);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.controls button:focus-visible, .demo input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.controls button:enabled:hover { border-color: var(--accent); }
+.controls button:disabled { opacity: .45; cursor: default; }
+@keyframes arrive {
+  from { opacity: .3; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@media (max-width: 600px) {
+  .lanes { --gap: .6rem; }
+  .node { padding: .55rem .4rem; }
+  .node strong { font-size: .8rem; }
+  .caption { min-height: 7.25rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .node, .node span, .progress i { animation: none; transition: none; }
+  .node[data-transfer='true']::after { display: none; }
+}

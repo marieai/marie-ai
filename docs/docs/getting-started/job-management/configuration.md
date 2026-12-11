@@ -42,11 +42,11 @@ gateway:
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `queue_names` | Required | List of queue names to monitor |
+| `queue_names` | All queues when omitted | Nonempty list of queues this scheduler consumes. [Queue subscriptions and executor capacity](./queue-capacity.md) |
 | `job_event_worker_count` | `8` | Keyed publisher workers; events for one job always use one worker |
 | `job_event_queue_size` | `1024` | Total bounded publisher capacity; job-event producers block when it is full |
 | `lease_ttl_seconds` | `5` | Job lease timeout |
-| `run_ttl_seconds` | `60` | Active job execution timeout |
+| `run_ttl_seconds` | `60` | Active run lease duration in seconds between renewals |
 | `maintenance_interval` | `60` | Maintenance task frequency (seconds) |
 
 The submission call returns only after the DAG and its jobs commit to
@@ -90,7 +90,7 @@ supported.
 Queues organize jobs and can have custom policies. Create queues via SQL:
 
 ```sql
-INSERT INTO marie_scheduler.queue (name, retry_limit, expire_in_seconds)
+INSERT INTO marie_scheduler.queue (name, retry_limit, expire_seconds)
 VALUES ('high-priority', 5, 7200);
 ```
 
@@ -98,7 +98,7 @@ VALUES ('high-priority', 5, 7200);
 |--------|------|-------------|
 | `name` | `text` | Unique queue name |
 | `retry_limit` | `integer` | Default retry limit for jobs |
-| `expire_in_seconds` | `integer` | Default TTL for jobs |
+| `expire_seconds` | `integer` | Fallback job expiry interval in seconds. [Retry budgets and deadlines](./scheduling.md#retry-budgets-and-deadlines) |
 
 ## Database setup
 

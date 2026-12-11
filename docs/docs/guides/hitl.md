@@ -92,11 +92,11 @@ Here the switch has one parent and selects `human_review`. A missing confidence 
 
 Approval and correction use the scheduler PostgreSQL database. Set `db_config` on each worker with `host`, `port`, `database`, `user`, and `password` from deployment configuration. Workers also accept `DATABASE_URL` or the gateway deployment settings `DATABASE_HOST`, `DATABASE_PORT`, `DATABASE_NAME`, `DATABASE_USER` and `DATABASE_PASSWORD`.
 
-The gateway binds an organization at admission. Each poll checks the active scheduler job and attempt, the lease owner, mapped route and organization. The inbox uses `marie_runtime.hitl_request` and `marie_runtime.hitl_response` installed by the scheduler. The request ID is stable across retries of the same job generation. Cancellation, failure, expiry or deletion closes its pending inbox item. An operator reset starts a new generation and requires a new decision, while earlier responses remain in the audit trail. A stale attempt cannot consume a decision. Pending reviews occupy a worker slot, with no database connection held during the polling interval.
+The gateway binds an organization at admission. Each poll checks the active scheduler job and attempt, the lease owner, mapped route and organization. The inbox uses `marie_runtime.hitl_request` and `marie_runtime.hitl_response` installed by the scheduler. The request ID is stable across retries of the same job generation. Cancellation, failure, expiry or deletion closes its pending inbox item. An operator reset starts a new generation and requires a new decision, while earlier responses remain in the audit trail. A stale attempt cannot consume a decision. Pending reviews occupy a worker slot, with no database connection held during the polling interval. The invoice agent can release its slot for review by persisting its interrupted tool call. [Suspend and resume an executor](../getting-started/job-management/checkpointed-waits.md) · [Run a reviewed invoice agent in Firecracker](./invoice-sandbox.md)
 
 A CloudEvents `human_review` target uses the same runtime review queue. It accepts an authorized event for a completed producing job and returns a review receipt asynchronously. A typed workflow gate stays active until its own review has a valid outcome.
 
-For signed waitpoint links, configure `HITL_WAITPOINT_SECRET` or `JWT_ACCESS_SECRET` on Studio. The signed-in panel and waitpoint both submit through the same completion service. Configure `organization_id` on the gateway credential for ordinary scheduled reviews. [Gateway authentication](../../gateway-authentication.md)
+For signed waitpoint links, configure `HITL_WAITPOINT_SECRET` or `JWT_ACCESS_SECRET` on Studio. The signed-in panel and waitpoint both submit through the same completion service. Configure `organization_id` on the gateway credential for ordinary scheduled reviews. [Gateway authentication](https://github.com/marieai/marie-ai/blob/375fd37722a28083dd104b0ec0bc3dca34d61eeb/docs/gateway-authentication.md)
 
 ## Observe reviews
 
@@ -114,4 +114,4 @@ To send final decisions from a CloudEvents `human_review` target to OTLP logs, r
 }
 ```
 
-Set `binding` to the registered destination's alias. The resulting log has `event.type=ai.marie.review.completed.v1` and `payload.decision=approve` or `reject`. [Messaging destination setup](../../event-bus-targets.md#messaging-destinations)
+Set `binding` to the registered destination's alias. The resulting log has `event.type=ai.marie.review.completed.v1` and `payload.decision=approve` or `reject`. [Messaging destination setup](https://github.com/marieai/marie-ai/blob/375fd37722a28083dd104b0ec0bc3dca34d61eeb/docs/event-bus-targets.md#messaging-destinations)

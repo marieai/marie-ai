@@ -21,6 +21,9 @@ That guide covers exact function signatures, stale external SQL mounts, and
 Docker exports before an upgrade. A schema-only dump is useful for comparing
 definitions; preserve data with a separate full database backup.
 
+For a stuck run, trace its prerequisites, wait and lease from a single ID in
+[Qualify gateway failover](./gateway-failover.md). The same guide includes a disposable two-gateway recovery test.
+
 ## Query safety
 
 Use a read-only transaction and a statement timeout while investigating:

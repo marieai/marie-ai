@@ -4,138 +4,84 @@ sidebar_position: 4
 
 # Scheduling
 
-The Marie-AI scheduler uses a priority-based system to determine which jobs execute first, combined with SLA tracking and intelligent retry policies.
+The scheduler selects eligible jobs by executor availability, priority and SLA urgency. Each active attempt has a renewable lease. When an attempt loses its lease, the job's retry budget determines whether another worker can take over.
 
 ## Priority system
 
-Jobs are scheduled based on multiple factors, ranked in order of importance:
+The global execution planner ranks jobs with a free executor slot first. Among equally runnable jobs it compares these fields in order.
 
-| Factor | Description |
-|--------|-------------|
-| 1. Runnable | Jobs with available executor slots rank higher |
-| 2. Existing DAGs | Continuing existing DAGs before starting new ones |
-| 3. Job level | Deeper jobs (critical path) execute first |
-| 4. Priority | User-defined priority value |
-| 5. Available slots | Executors with more free slots preferred |
-| 6. Estimated runtime | Shorter jobs preferred (tie-breaker) |
-| 7. FIFO | Original submission order |
+| Factor | Preferred value |
+| --- | --- |
+| Manual priority | Higher numeric `priority` |
+| SLA urgency | Higher computed urgency |
+| DAG progress | Active DAG first, then fewer remaining jobs when that count is available |
+| Job level | Deeper node |
+| Executor capacity | More free slots |
+| Estimated runtime | Shorter duration |
+| Input order | Earlier position in the batch |
 
-### Setting priority
-
-Higher priority values mean more important jobs:
-
-```python
-from marie.scheduler.models import WorkInfo
-from marie.scheduler.state import WorkState
-
-# High priority job
-urgent_job = WorkInfo(
-    name="extract",
-    priority=100,  # High priority
-    # ... other fields
-)
-
-# Normal priority job
-normal_job = WorkInfo(
-    name="extract",
-    priority=0,  # Default priority
-    # ... other fields
-)
-```
-
-### Priority guidelines
-
-| Priority | Use case |
-|----------|----------|
-| 100+ | Critical, time-sensitive processing |
-| 50-99 | Important, expedited processing |
-| 1-49 | Normal priority |
-| 0 | Default, lowest priority |
+An eligible job at priority 100 precedes one at priority 0 on the same executor. If all its slots are occupied, a job requiring an idle executor can dispatch first. [Queue subscriptions and executor capacity](./queue-capacity.md)
 
 ## SLA handling
 
-SLAs (Service Level Agreements) define target and deadline times for job completion.
+Set `soft_sla` and `hard_sla` to completion targets with a timezone. As a soft target approaches, urgency increases. A soft miss ranks above an approaching target, and a hard miss ranks above a soft miss at the same manual priority. A job can still complete after its hard SLA. An operator with runtime observability access can inspect the SLA counts and urgent jobs in the frontier summary of `GET /api/debug?fabric_group_id=<fabric>`.
 
-### SLA types
+## Retry budgets and deadlines
 
-| Type | Description |
-|------|-------------|
-| `soft_sla` | Target completion time; missing triggers alerts but doesn't fail the job |
-| `hard_sla` | Hard deadline; missing typically fails the job or triggers escalation |
+| Setting or clock | When it applies | What happens |
+| --- | --- | --- |
+| `start_after` | Before activation | The job becomes eligible at or after this instant, subject to dependencies, queue subscription and capacity. |
+| `lease_ttl_seconds` | A scheduler has reserved a job and has yet to activate it | An expired acquisition marker can be released or reclaimed without spending a retry. |
+| `run_ttl_seconds` | An active attempt has a renewable lease | An eligible scheduler can recover the expired lease. A job can run longer than one TTL while the owner renews it. |
+| `retry_limit` | Recovery of a lost attempt or a retryable failure | If `retry_count < retry_limit`, the job enters `retry`. Its next ordinary activation increments the count. Exhaustion results in `failed`. |
+| `expire_in_seconds` | Job metadata stored as the interval `job.expire_in` | The active-job timeout query tests `started_on + expire_in`. Periodic scheduler maintenance runs lease and suspension recovery only. Use an executor-enforced timeout when a task must stop after a fixed duration. |
+| `soft_sla`, `hard_sla` | Ordering and diagnostics | A miss changes the urgency bucket and leaves the retry budget intact. |
+| `job_suspension.expires_at` | The executor has checkpointed a job and released its run lease | An overdue suspended job becomes `expired` on the maintenance pass for its queue. A new wake cannot revive it. |
 
-### Setting SLAs
+The ordinary gateway submission handler starts with two retries, a two-second delay and exponential backoff enabled. For an existing job, read its stored retry settings. Sensor and custom submissions can supply different values.
+
+### Follow a lost worker
+
+Consider a job with `retry_count=0`, `retry_delay=5` seconds and `retry_backoff=false`. Worker A stops reporting and its run lease expires. Recovery records `RUN_LEASE_EXPIRED` on A's attempt.
+
+| Point in time | One retry available (`retry_limit=1`) | No retries available (`retry_limit=0`) |
+| --- | --- | --- |
+| Recovery wins the database update | The job enters `retry`. Its earliest next start is five seconds after recovery. | The job enters `failed`. A's attempt records `recovered_failed`. |
+| The scheduler next has an eligible slot | B activates the same job with a fresh attempt ID. `retry_count` becomes 1. | No successor is scheduled. |
+| A reports success late | A's owner and attempt ID cannot complete B's active job. B can record its own result. | A's completion cannot change the failed job. |
+
+If B also loses its lease, the budget is exhausted and the job fails. With `retry_backoff=true`, recovery adds jitter to the exponential delay. With fixed delay, the example's five-second minimum is reproducible. Side effects already committed by A can be visible to B's receiver. [Make an effect safe to repeat](./durable-execution.mdx#make-an-effect-safe-to-repeat)
+
+Set the psql variable `job_id` to the job UUID. Read the current job and each attempt's recovery and terminal decision.
+
+```sql
+SELECT id, state, retry_count, retry_limit, start_after, run_attempt_id
+FROM marie_scheduler.job
+WHERE id = :'job_id'::uuid;
+
+SELECT run_attempt_id, run_owner, activated_at, recovery_state, recovery_reason,
+       terminal_status, terminal_accepted
+FROM marie_scheduler.job_attempt
+WHERE job_id = :'job_id'::uuid
+ORDER BY activated_at, run_attempt_id;
+```
+
+### Cancel a job
+
+With an initialized PostgreSQL scheduler, cancel by job ID and its stored queue. The method returns the number of updated rows. A result of `1` means the scheduler changed the job to `cancelled`. Inspect its stored state with the SQL above.
 
 ```python
-from datetime import datetime, timedelta, timezone
-
-now = datetime.now(timezone.utc)
-
-job = WorkInfo(
-    name="extract",
-    soft_sla=now + timedelta(hours=1),   # Target: 1 hour
-    hard_sla=now + timedelta(hours=4),   # Deadline: 4 hours
-    # ... other fields
-)
+work = await scheduler.get_job(job_id)
+if work is not None:
+    changed = await scheduler.cancel_job(job_id, work)
+    print(changed)
 ```
 
-### SLA monitoring
+Cancellation closes a durable wait. On the worker event path a `STOPPED` report must match the active owner and attempt ID. A late stop from A cannot cancel B. [Suspend and resume an executor](./checkpointed-waits.md)
 
-The scheduler incorporates SLA urgency into frontier ordering and exposes the
-current SLA summary through `GET /api/debug`:
+### Delay a single job
 
-- Jobs approaching `soft_sla` may be prioritized
-- Hard-SLA misses are reported through scheduler diagnostics and traces
-- SLA counts and urgent jobs are available in the frontier summary
-
-## Retry policies
-
-When jobs fail, the scheduler can automatically retry them based on configured policies.
-
-### Retry configuration
-
-```python
-from marie.scheduler.models import WorkInfo, RetryPolicy
-
-job = WorkInfo(
-    name="extract",
-    retry_limit=3,       # Maximum retry attempts
-    retry_delay=5,       # Initial delay in seconds
-    retry_backoff=True,  # Enable exponential backoff
-    # ... other fields
-)
-```
-
-### Default values
-
-| Setting | Default | Description |
-|---------|---------|-------------|
-| `retry_limit` | 2 | Maximum retry attempts |
-| `retry_delay` | 2 | Initial delay between retries (seconds) |
-| `retry_backoff` | true | Enable exponential backoff |
-| `timeout_retry_limit` | 3 | Additional retries for timeout failures |
-
-### Backoff calculation
-
-With exponential backoff enabled, retry delays increase:
-
-```text
-Attempt 1: retry_delay seconds
-Attempt 2: retry_delay * 2 seconds
-Attempt 3: retry_delay * 4 seconds
-...
-```
-
-Example with `retry_delay=5`:
-- Retry 1: 5 seconds
-- Retry 2: 10 seconds
-- Retry 3: 20 seconds
-
-### Backoff types
-
-| Type | Description |
-|------|-------------|
-| `EXPONENTIAL_BACKOFF` | Delay doubles each attempt |
-| `FIXED_BACKOFF` | Constant delay between attempts |
+Set `start_after` when submitting a job, or check that field on a job in `retry` to see when it can next activate. For recurring work, a schedule sensor submits jobs at cron occurrences in the chosen timezone. [Run a cron sensor](./cron-sensors.md)
 
 ## Slot and capacity management
 
@@ -211,7 +157,7 @@ The scheduler uses database-level leases:
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `lease_ttl_seconds` | 5 | How long a scheduler holds a job lease |
-| `run_ttl_seconds` | 60 | Maximum execution time before lease expires |
+| `run_ttl_seconds` | 60 | Active run lease duration between renewals |
 
 ### How distributed scheduling works
 
@@ -242,22 +188,6 @@ The scheduler dynamically adjusts its polling frequency based on activity:
 | Maximum | 8.0s | Idle or repeated failures |
 
 This adaptive polling reduces database load during idle periods while maintaining responsiveness when jobs are available.
-
-## Execution planner
-
-The `GlobalPriorityExecutionPlanner` ranks jobs for execution using a composite sort key:
-
-```python
-sort_key = (
-    is_blocked,           # False < True (runnable first)
-    is_new_dag,           # False < True (existing DAGs first)
-    -job_level,           # Descending (deeper jobs first)
-    -priority,            # Descending (higher priority first)
-    -free_slots,          # Descending (more slots preferred)
-    estimated_runtime,    # Ascending (shorter jobs first)
-    fifo_index            # Ascending (older jobs first)
-)
-```
 
 ## Best practices
 

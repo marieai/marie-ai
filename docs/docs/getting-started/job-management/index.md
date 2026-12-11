@@ -11,7 +11,7 @@ Marie-AI includes a production-grade job scheduler for managing document process
 Job management in Marie-AI provides:
 
 - **Job queuing**: Submit jobs to named queues for ordered processing
-- **Priority scheduling**: Higher-priority jobs execute before lower-priority ones
+- **Priority scheduling**: Higher-priority jobs rank first among equally runnable jobs
 - **Retry handling**: Automatic retries with configurable backoff policies
 - **SLA tracking**: Soft and hard deadlines for job completion
 - **DAG workflows**: Group related jobs with dependencies
@@ -40,9 +40,10 @@ Jobs transition through states during their lifecycle:
 | `CREATED` | Job submitted, waiting to be scheduled | No |
 | `RETRY` | Scheduled for retry after failure | No |
 | `ACTIVE` | Currently executing | No |
+| `SUSPENDED` | Checkpoint saved while waiting for a wake and cleanup | No |
 | `COMPLETED` | Finished successfully | Yes |
 | `SKIPPED` | Intentionally skipped (branch not taken) | Yes |
-| `EXPIRED` | Exceeded time-to-live | Yes |
+| `EXPIRED` | Expired, for example after a pending suspension passed its deadline | Yes |
 | `CANCELLED` | User cancelled | Yes |
 | `FAILED` | Execution failed | Yes |
 
@@ -149,8 +150,12 @@ The scheduler:
 ## Next steps
 
 - [Job lifecycle](./job-lifecycle.md) - States, transitions, and error handling
+- [Durable execution](./durable-execution.mdx) - Worker recovery, checkpointed waits, and retry-safe writes
 - [DAG workflows](./dags.md) - Batch processing with dependencies
 - [Scheduling](./scheduling.md) - Priority, SLAs, and retry policies
+- [Checkpointed waits](./checkpointed-waits.md) - Release a slot and resume the same job after a decision or timer
+- [Queue subscriptions and executor capacity](./queue-capacity.md) - Diagnose a ready job waiting for dispatch
+- [Run a cron sensor](./cron-sensors.md) - Trace an occurrence across downtime and a clock change
 - [Configuration](./configuration.md) - Scheduler setup and tuning
 - [API reference](./api.md) - REST and Python APIs
 - [Maintenance](./maintenance.md) - Database operations and cleanup

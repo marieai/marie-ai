@@ -67,6 +67,46 @@ ORDER BY count DESC;
 
 ## Cleanup operations
 
+### Retain history while purging terminal DAGs
+
+Use `marie_scheduler.purge_dags_older_than(hours, planner)` to remove terminal DAGs and their live records. The cutoff uses the DAG's `completed_on` timestamp and requires a positive number of hours. Eligible DAG states are `completed`, `failed`, `cancelled` and `expired`. Every remaining child must be `completed`, `skipped`, `expired`, `cancelled` or `failed`. An active or suspended child excludes the entire DAG. The function skips locked candidate DAG rows, which can qualify on a later run.
+
+| Record | After a qualifying purge |
+| --- | --- |
+| `dag`, `job`, `job_attempt` | The live plan, its nodes and every attempt for that DAG are deleted. The function returns the number of DAGs and live jobs removed. It does not return an attempt count. |
+| `job_suspension` | Foreign-key deletion removes the wait, checkpoint bytes, cleanup state and accepted wake receipt. An old suspension ID can no longer supply a checkpoint. |
+| Job dependencies and projections | Rows referencing the purged jobs in `job_dependencies`, `job_search_document` and `llm_job_route` are removed. The DAG's `dag_asset_map` rows also cascade. |
+| `dag_history`, `job_history` | Existing state-change history remains available under the original IDs. The purge suppresses the DAG delete-history trigger and DAG deletion notification. These tables have a separate retention boundary. |
+| Optional invoice example | The `marie_workflow_examples.invoice_note` publication and its receipt cascade with the job when the example is installed. External destinations apply their own retention policies. |
+
+Rehearse in a disposable database or a restored copy. In `psql` choose a planner containing a terminal DAG more than 24 hours old. The call works on **every eligible DAG for that planner**. Omitting the planner, passing `NULL`, or passing a blank name includes all planners. This example always ends with `ROLLBACK`.
+
+```sql
+\prompt 'Fixture planner name: ' planner
+\prompt 'Terminal DAG UUID for this planner: ' dag_id
+BEGIN;
+CREATE TEMP VIEW retention_sample AS
+SELECT
+  (SELECT count(*) FROM marie_scheduler.dag WHERE id = :'dag_id'::uuid) AS dags,
+  (SELECT count(*) FROM marie_scheduler.job WHERE dag_id = :'dag_id'::uuid) AS jobs,
+  (SELECT count(*) FROM marie_scheduler.job_attempt WHERE dag_id = :'dag_id'::uuid) AS attempts,
+  (SELECT count(*) FROM marie_scheduler.job_suspension WHERE dag_id = :'dag_id'::uuid) AS waits,
+  (SELECT count(*) FROM marie_scheduler.dag_history WHERE id = :'dag_id'::uuid) AS dag_history,
+  (SELECT count(*) FROM marie_scheduler.job_history WHERE dag_id = :'dag_id'::uuid) AS job_history;
+SELECT * FROM retention_sample;
+SELECT * FROM marie_scheduler.purge_dags_older_than(24, :'planner');
+SELECT * FROM retention_sample;
+ROLLBACK;
+```
+
+In a rehearsal with one completed DAG, two jobs, two attempts and one prior wait, the purge returned one DAG and two jobs. All four live counts fell to zero. Four DAG history rows and eight job history rows remained. Capture any required attempt or wait evidence before committing a real purge. To exercise a fixture that already has a terminal wait and two jobs, run the following command from the repository root with Docker and the project Python test environment.
+
+```bash
+tools/stress/with_scheduler_test_services.sh .venv/bin/python -m pytest -q \
+  tests/integration/scheduler/test_suspension_upgrade.py::test_purge_removes_terminal_suspension_history \
+  tests/unit/scheduler/test_dag_retention_sql.py
+```
+
 ### Purge all jobs
 
 Remove all job data (use with caution):

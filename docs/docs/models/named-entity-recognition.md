@@ -393,7 +393,7 @@ Run all conversion phases[convert,decorate,augment,rescale] using most defaults.
 model and make sure that everything is configured correctly.
 
 **usage**
-[181312401_2.json](../../../../../../datasets/private/corr-indexer/output/dataset/test/annotations_tmp/181312401_2.json)
+`181312401_2.json`
 ```shell
 PYTHONPATH="$PWD" python ./tools/coco_funsd_augmenter.py convert-all --mode test  --strip_file_name_path true --aug-count 2 --dir ~/datasets/private/corr-indexer  --config ~/datasets/private/corr-indexer/config.json
 ```

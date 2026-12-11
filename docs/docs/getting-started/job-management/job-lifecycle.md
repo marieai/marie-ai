@@ -19,6 +19,7 @@ Jobs in these states are still being processed:
 | `CREATED` | Job has been submitted and is waiting to be scheduled |
 | `RETRY` | Job failed and is scheduled for another attempt |
 | `ACTIVE` | Job is currently being executed by an Executor |
+| `SUSPENDED` | Work is paused. A checkpointed executor can wait for an event with its previous attempt closed. |
 
 ### Terminal states
 
@@ -28,7 +29,7 @@ Jobs in these states have finished processing:
 |-------|-------------|---------|
 | `COMPLETED` | Job executed successfully | Yes |
 | `SKIPPED` | Job intentionally not executed (branch condition not met) | Yes |
-| `EXPIRED` | Job exceeded its time-to-live before completion | No |
+| `EXPIRED` | A durable suspension reached its expiry deadline | No |
 | `CANCELLED` | Job was cancelled by user request | No |
 | `FAILED` | Job execution failed after all retry attempts | No |
 
@@ -39,31 +40,11 @@ Both `COMPLETED` and `SKIPPED` are considered successful outcomes. A skipped job
 ## State transitions
 
 ```text
-                                    ┌──────────────────────────────────────────┐
-                                    │                                          │
-                                    ▼                                          │
-┌─────────┐     ┌─────────┐     ┌─────────┐     ┌───────────┐                  │
-│ CREATED │────▶│ ACTIVE  │────▶│COMPLETED│     │  SKIPPED  │                  │
-└─────────┘     └─────────┘     └─────────┘     └───────────┘                  │
-    │               │                               ▲                          │
-    │               │                               │ (branch not taken)       │
-    │               ▼                               │                          │
-    │           ┌─────────┐                    ┌─────────┐                     │
-    │           │ FAILED  │◀───────────────────│  RETRY  │─────────────────────┘
-    │           └─────────┘  (retry exhausted) └─────────┘
-    │               ▲                               ▲
-    │               │                               │ (failure + retries left)
-    │               │                               │
-    ▼               │                               │
-┌─────────┐         │           ┌─────────┐         │
-│ EXPIRED │         └───────────│ ACTIVE  │─────────┘
-└─────────┘         (no retries)└─────────┘
-    ▲
-    │ (TTL exceeded)
-    │
-┌─────────┐
-│CANCELLED│◀─────── (user request from any non-terminal state)
-└─────────┘
+created → active → completed
+           ├─ retry → active (new attempt)
+           ├─ suspended ─┬─ created (continuation ready)
+           │             └─ expired (wait deadline passed)
+           └─ failed when retries are exhausted
 ```
 
 ### Valid transitions
@@ -71,15 +52,18 @@ Both `COMPLETED` and `SKIPPED` are considered successful outcomes. A skipped job
 | From | To | Trigger |
 |------|----|---------|
 | `CREATED` | `ACTIVE` | Job scheduled and dispatched |
-| `CREATED` | `EXPIRED` | TTL exceeded before scheduling |
 | `CREATED` | `CANCELLED` | User cancellation |
 | `ACTIVE` | `COMPLETED` | Successful execution |
 | `ACTIVE` | `SKIPPED` | Branch condition not met |
 | `ACTIVE` | `RETRY` | Execution failed, retries remaining |
 | `ACTIVE` | `FAILED` | Execution failed, no retries left |
 | `RETRY` | `ACTIVE` | Retry scheduled and dispatched |
-| `RETRY` | `EXPIRED` | TTL exceeded during retry wait |
 | `RETRY` | `CANCELLED` | User cancellation |
+| `ACTIVE` | `CANCELLED` | Cancellation accepted for the job or a stop accepted for its current attempt |
+| `ACTIVE` | `SUSPENDED` | Executor persists a checkpoint and wait |
+| `SUSPENDED` | `CREATED` | Matching wake and confirmed cleanup make a checkpointed job eligible |
+| `SUSPENDED` | `EXPIRED` | Maintenance finds the wait past its deadline |
+| `SUSPENDED` | `CANCELLED` | Cancellation invalidates the wait |
 
 ## Job submission
 
@@ -119,17 +103,11 @@ job = WorkInfo(
 )
 ```
 
+For a recurring job, configure a [cron sensor](./cron-sensors.md).
+
 ### Expiration
 
-Jobs that are not completed within `expire_in_seconds` transition to `EXPIRED`:
-
-```python
-job = WorkInfo(
-    name="extract",
-    expire_in_seconds=3600,  # 1 hour TTL
-    # ... other fields
-)
-```
+A checkpointed job has a wait deadline in `job_suspension.expires_at`. Maintenance expires overdue waits for the queues this scheduler consumes. The ordinary job field `expire_in_seconds` stores a separate interval. [Retry budgets and deadlines](./scheduling.md#retry-budgets-and-deadlines)
 
 ## Job execution
 
@@ -143,7 +121,7 @@ Once scheduled, a job transitions to `ACTIVE` and is dispatched to an Executor:
 
 ### Execution timeout
 
-Active jobs have a run timeout (`run_ttl_seconds`, default 60s). If execution exceeds this time, the lease expires and the job may be rescheduled.
+Active attempts renew their run lease (`run_ttl_seconds`, default 60s). When renewal stops, an eligible scheduler can recover the expired lease using the job’s retry budget.
 
 ## Job completion
 
@@ -189,10 +167,7 @@ job = WorkInfo(
 )
 ```
 
-With exponential backoff enabled, retry delays increase:
-- Attempt 1: 5 seconds
-- Attempt 2: 10 seconds
-- Attempt 3: 20 seconds
+Recovery adds jitter to exponential retry delays. With fixed backoff each retry waits at least `retry_delay` seconds. [Follow a lost worker](./scheduling.md#follow-a-lost-worker)
 
 ### Failure
 
@@ -209,23 +184,7 @@ await scheduler.fail(
 
 ### Cancellation
 
-Users can cancel jobs that are not yet in a terminal state:
-
-```bash
-# Via REST API
-curl http://localhost:54322/api/jobs/{job_id}/stop
-```
-
-```python
-# Via Python API
-await scheduler.cancel_job(job_id, work_item)
-```
-
-Cancelled jobs can be resumed:
-
-```python
-await scheduler.resume_job(job_id)
-```
+Calling `await scheduler.cancel_job(job_id, work_item)` cancels a job in `created`, `retry`, `active` or `suspended`. A stopped worker event is accepted only for its matching active attempt. [Cancel a job](./scheduling.md#cancel-a-job)
 
 ## Checking job state
 
@@ -277,7 +236,7 @@ WorkState.terminal_states()  # [COMPLETED, SKIPPED, EXPIRED, CANCELLED, FAILED]
 
 ## Best practices
 
-1. **Set appropriate TTLs**: Use `expire_in_seconds` to prevent jobs from staying in the queue indefinitely
+1. **Set wait deadlines.** Give checkpointed waits an expiry that matches the business deadline
 
 2. **Configure retries thoughtfully**: Balance between giving jobs enough chances and not wasting resources on consistently failing jobs
 

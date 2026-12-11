@@ -103,24 +103,7 @@ curl http://localhost:54322/api/jobs/FAILED
 
 ### Stop a job
 
-Stop a running or pending job.
-
-**Endpoint:** `GET /api/jobs/{job_id}/stop`
-
-**Response:**
-
-```json
-{
-  "status": "OK",
-  "result": "Job stopped"
-}
-```
-
-**Example:**
-
-```bash
-curl http://localhost:54322/api/jobs/01234567-89ab-cdef-0123-456789abcdef/stop
-```
+The gateway handler for `GET /api/jobs/{job_id}/stop` returns a static acknowledgement. To change durable scheduler state, use the Python scheduler's `cancel_job` method and verify the stored state. [Cancel a job](./scheduling.md#cancel-a-job)
 
 ### Delete a job
 
@@ -317,7 +300,7 @@ if job:
 
 #### cancel_job
 
-Cancel a pending or active job.
+Cancel a pending, active or suspended job. A successful cancellation returns the number of updated rows.
 
 ```python
 await scheduler.cancel_job(job_id, work_item)
@@ -326,17 +309,6 @@ await scheduler.cancel_job(job_id, work_item)
 **Parameters:**
 - `job_id` (str): Job identifier
 - `work_item` (WorkInfo): Current job state
-
-#### resume_job
-
-Resume a cancelled job.
-
-```python
-await scheduler.resume_job(job_id)
-```
-
-**Parameters:**
-- `job_id` (str): Job identifier
 
 #### complete
 
@@ -420,12 +392,12 @@ job = WorkInfo(
 | `retry_delay` | int | Yes | Retry delay (seconds) |
 | `retry_backoff` | bool | Yes | Enable exponential backoff |
 | `start_after` | datetime | Yes | Earliest execution time |
-| `expire_in_seconds` | int | Yes | Time-to-live |
+| `expire_in_seconds` | int | Yes | Stored job expiry interval. [Retry budgets and deadlines](./scheduling.md#retry-budgets-and-deadlines) |
 | `keep_until` | datetime | Yes | Record retention |
 | `dependencies` | list[str] | No | Dependent job IDs |
 | `job_level` | int | No | DAG depth (default: 0) |
 | `soft_sla` | datetime | No | Target completion |
-| `hard_sla` | datetime | No | Hard deadline |
+| `hard_sla` | datetime | No | Completion target used to compute hard-SLA urgency |
 | `policy` | str | No | Queue policy name |
 
 ### WorkState enum

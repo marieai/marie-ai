@@ -12,6 +12,7 @@ Step-by-step tutorials for building document processing solutions with Marie-AI.
 | -------- | ----------- | ---- |
 | [Invoice processing](./invoice-processing.md) | Extract data from invoices: line items, totals, vendor info | 30 min |
 | [Form extraction](./form-extraction.md) | Extract fields, checkboxes, and tables from forms | 30 min |
+| [Receive a document from S3](./s3-document-intake.md) | Upload a PDF to a disposable bucket and trace a repeated sensor observation | 10 min |
 
 ## What you'll learn
 

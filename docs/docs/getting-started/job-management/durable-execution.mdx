@@ -1,0 +1,106 @@
+---
+title: Durable execution
+description: Trace worker recovery, checkpointed waits, and the boundary between a committed job and an external write.
+sidebar_position: 3.5
+---
+
+import ExportRecovery from '@site/src/components/ExportRecovery';
+
+A completed [DAG](./dags.md) node survives a worker restart. The PostgreSQL scheduler stores the node’s state and output, so a successor can run the remaining jobs. An executor that implements checkpoint restoration can resume from its last saved checkpoint. An ordinary executor can run again from the start of the job.
+
+## Follow a worker failure
+
+In this example, classification has completed and an export job sends its result to a receiver. Worker A exits after the receiver commits the write, before Marie records job completion. Play the sequence, then switch on receiver deduplication to compare the final write count.
+
+<ExportRecovery />
+
+## What a run lease protects
+
+Each activation has a `run_owner`, a `run_attempt_id`, and a lease deadline. After the run lease expires, recovery checks the retry budget. With a retry available, Marie queues the same job and a new attempt gets authority to complete it. An exhausted job transitions to `failed`. The scheduler accepts completion only for the current active attempt on the normal worker path.
+
+This gives ordinary executors **at-least-once execution under retry**. In the example, both workers legitimately ran the export, and only the successor could record its completion. The receiver had already committed the first write before the scheduler could know its outcome.
+
+## Resume a checkpointed wait
+
+For a timer, external event, or human approval, the executor can explicitly suspend the active job. Marie closes that attempt, stores the checkpoint, and marks the job `suspended` in one PostgreSQL transaction.
+
+A matching wake event and confirmed cleanup of the previous execution make the job eligible to continue. They can arrive in either order. The continuation gets a fresh attempt ID, keeps the job and session identity, and restores the checkpoint in the participating executor. Resuming a wait consumes no retry. Repeating an accepted wake returns the original receipt. A different event for that same resolved wait is rejected.
+
+The durable invoice agent uses this suspension path. Standard [human review gates](../../guides/hitl.md) poll for their decision while the executor holds a worker slot.
+
+## Decide what a repeated submission means
+
+A job submission, an approval and a receiver call each have their own identity. Use the identity at the point where the repeat occurs.
+
+| Repeated action | Identity to keep | Result |
+| --- | --- | --- |
+| Submit a job with the same business reference | Gateway submission metadata `ref_type` and `ref_id` | The scheduler applies the submission’s `metadata.policy` when admitting the job. |
+| Deliver an accepted wake again | Suspension ID and the same wake event | The store returns the original wake receipt. The continuation keeps its job and session identity. |
+| Retry an approved invoice note | Job ID, session ID and approved tool-call ID | The active attempt recovers the existing publication receipt. |
+| Redeliver an HTTPS target | `X-Marie-Delivery-Id` | A receiver that commits the ID alongside its update can return its saved receipt. |
+
+For a gateway job submission, set `metadata.policy` according to what should happen if the scheduler finds a stored job with that reference pair. The lookup selects the most recently created matching job. For example, use `ref_type: "invoice"` and `ref_id: "invoice-7.v3"` for revision 3.
+
+| Policy | Admission check |
+| --- | --- |
+| `reject_duplicate` (default) | Admit when the lookup finds no matching job. A matching job in a terminal state still counts. |
+| `replace` | Admit if there is no match or the latest match has reached a terminal state. An active match blocks admission. |
+| `allow_duplicate`, `allow_all` | Allow the submission through the reference check. |
+| `reject_all` | Reject the submission. |
+
+This check runs before persistence. The submission ID also identifies the DAG in storage. Once an executor starts, its own retries can repeat a receiver call under any admission policy.
+
+## Make an effect safe to repeat
+
+Choose an operation key that stays the same across attempts. The Marie invoice example uses the job ID, session ID, and tool-call ID to identify one approved note. The database enforces uniqueness on that combination. On a retry, the tool reads the existing publication and returns its receipt.
+
+For an HTTP webhook, use `X-Marie-Delivery-Id` at the receiver. Commit the delivery ID, the business change, and its result in the same transaction. When the ID already exists, return the saved result. If the receiver delegates the write to another service, that service also needs a way to recognize the operation. A run-attempt ID changes on retry and would identify the second call as new work.
+
+### Test a receiver after a lost reply
+
+Save the [example receiver](/examples/export_receiver.py) as `export_receiver.py` in a fresh directory. It uses Python 3.9+ and SQLite. In the first terminal, create a local signing secret and start the receiver.
+
+```bash
+umask 077
+python3 -c 'import secrets; print(secrets.token_hex(32))' > receiver-signing-secret
+python3 export_receiver.py --database exports.sqlite --signing-key-file receiver-signing-secret
+```
+
+In a second terminal in the same directory, send the same signed body and delivery ID twice. Close the first response without reading its receipt to simulate a caller that lost the reply.
+
+```bash
+python3 - <<'PY'
+import hmac
+import json
+import sqlite3
+from pathlib import Path
+from urllib.request import Request, urlopen
+from uuid import uuid4
+
+delivery_id = str(uuid4())
+body = b'{"document_id":"invoice-7","revision":3}'
+key = Path("receiver-signing-secret").read_bytes().rstrip(b"\n")
+signature = hmac.digest(key, body, "sha256").hex()
+request = Request("http://127.0.0.1:8099/exports", data=body, headers={
+    "Content-Type": "application/json",
+    "X-Marie-Delivery-Id": delivery_id,
+    "X-Marie-Signature": "sha256=" + signature,
+})
+
+urlopen(request).close()
+with urlopen(request) as response:
+    second_reply = response.read()
+
+with sqlite3.connect("exports.sqlite") as db:
+    saved, = db.execute("SELECT receipt FROM receipts WHERE delivery_id = ?", (delivery_id,)).fetchone()
+    assert second_reply == saved
+    assert db.execute("SELECT count(*) FROM exports").fetchone() == (1,)
+print(json.loads(second_reply))
+PY
+```
+
+On an empty database, the printed receipt contains `export_id: 1`. Inside the receiver, `BEGIN IMMEDIATE` gives one request the write lock before it checks the delivery ID. A first request inserts the export and saves its receipt in one transaction. A repeat reads the saved bytes. Reusing the ID for a different valid export gets HTTP 409. Keep the database when restarting the receiver to keep those receipts.
+
+To repeat this through a Marie subscription, including a failed attempt and operator redrive, follow [Register a target and recover a delivery](../../guides/event-delivery.md).
+
+For the full state model, see [Job lifecycle](./job-lifecycle.md).
