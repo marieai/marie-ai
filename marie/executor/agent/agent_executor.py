@@ -70,6 +70,7 @@ class AgentResponseDoc(TextDoc):
     """Agent output and execution metadata serialized by DocArray."""
 
     tags: dict[str, Any]
+    job_output: dict[str, Any] | None = None
 
 
 class AgentExecutor(MarieExecutor):
@@ -587,7 +588,28 @@ class AgentExecutor(MarieExecutor):
         **kwargs: Any,
     ) -> DocList[AgentResponseDoc]:
         """Execute one stateless agent task for a workflow node."""
-        return await self._execute_task(docs, parameters or {})
+        parameters = parameters or {}
+        payload = parameters.get('payload')
+        op_params = payload.get('op_params') if isinstance(payload, dict) else None
+        if not (
+            parameters.get('job_id')
+            and isinstance(op_params, dict)
+            and 'store_response' in op_params
+        ):
+            return await self._execute_task(docs, parameters)
+
+        # Job history is a host concern. The backend receives its usual task.
+        task_params = op_params.copy()
+        store_response = task_params.pop('store_response')
+        if not isinstance(store_response, bool):
+            raise ValueError('store_response must be a boolean')
+        result = await self._execute_task(
+            docs, {**parameters, 'payload': {**payload, 'op_params': task_params}}
+        )
+        if store_response and isinstance(result, DocList):
+            (answer,) = result
+            answer.job_output = {'text': answer.text}
+        return result
 
     async def _execute_local_task(
         self, docs: DocList[TextDoc], parameters: dict[str, Any]

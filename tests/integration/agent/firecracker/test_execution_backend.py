@@ -198,7 +198,12 @@ async def test_native_guest_uses_scheduler_task_and_host_pinned_model(
                 status=JobStatus.PENDING,
                 entrypoint='agent_executor://agent/execute',
                 metadata={
-                    'metadata': {'op_params': {'task': 'Which day follows Tuesday?'}},
+                    'metadata': {
+                        'op_params': {
+                            'task': 'Which day follows Tuesday?',
+                            'store_response': True,
+                        }
+                    },
                     'node_task_id': job_id,
                     'run_owner': 'scheduler',
                     'run_attempt_id': attempt,
@@ -212,6 +217,9 @@ async def test_native_guest_uses_scheduler_task_and_host_pinned_model(
                 {'text': 'Which day follows Tuesday?'}
             ]
             assert local_docs[0].text == docs[0].text
+            assert (
+                local_docs[0].job_output == docs[0].job_output == {'text': 'Wednesday'}
+            )
             assert local_docs[0].tags['execution_id'] == docs[0].tags['execution_id']
             node.join(5)
             assert not node.is_alive()
