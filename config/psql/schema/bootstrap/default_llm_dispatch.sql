@@ -1,7 +1,11 @@
 -- Initial installation only. insert_version commits in the same transaction.
--- Leave externally provisioned fabrics and their pools under operator control.
+-- Earlier SQL bundles inserted an empty FIFO row in migration 070. A partial
+-- first install can retain it even after the mounted bundle is corrected.
+SELECT fabric_group_id FROM {schema}.llm_queue_fabric_config
+WHERE fabric_group_id = 'default' FOR UPDATE;
+
 WITH seeded AS (
-    INSERT INTO {schema}.llm_queue_fabric_config
+    INSERT INTO {schema}.llm_queue_fabric_config AS fabric
         (fabric_group_id, policy, total_concurrent_dispatch, metadata)
     VALUES ('default', 'drr', 4, '{
         "llm_dispatch": {
@@ -16,7 +20,19 @@ WITH seeded AS (
             "limits": {"max_execution_items": 4, "max_execution_bytes": 67108864}
         }
     }'::jsonb)
-    ON CONFLICT (fabric_group_id) DO NOTHING
+    ON CONFLICT (fabric_group_id) DO UPDATE SET
+        policy = EXCLUDED.policy,
+        total_concurrent_dispatch = EXCLUDED.total_concurrent_dispatch,
+        metadata = EXCLUDED.metadata
+    WHERE fabric.enabled AND fabric.policy = 'fifo' AND fabric.total_concurrent_dispatch = 0
+      AND fabric.metadata = '{}'::jsonb AND fabric.active_policy_generation IS NULL
+      AND fabric.created_on = fabric.updated_on
+      AND NOT EXISTS (
+          SELECT 1 FROM {schema}.llm_queue_pool WHERE fabric_group_id = fabric.fabric_group_id
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM {schema}.llm_queue_policy_generation WHERE fabric_group_id = fabric.fabric_group_id
+      )
     RETURNING fabric_group_id
 )
 INSERT INTO {schema}.llm_queue_pool (

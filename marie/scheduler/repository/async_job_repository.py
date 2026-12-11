@@ -4304,6 +4304,21 @@ class AsyncJobRepository:
                         "Scheduler schema installation lock is already held"
                     )
                 try:
+                    source = "schema version"
+                    async with conn.transaction():
+                        has_version_table = await conn.fetchval(
+                            "SELECT to_regclass(%s) IS NOT NULL", f"{schema}.version"
+                        )
+                        installed = has_version_table and await conn.fetchval(
+                            f"SELECT EXISTS (SELECT 1 FROM {schema}.version)"
+                        )
+                    seed_source = "bootstrap/default_llm_dispatch.sql"
+                    seed_sql = None
+                    if not installed:
+                        source = seed_source
+                        seed_sql = create_sql_from_file(
+                            schema, os.path.join(schema_dir, seed_source)
+                        )
                     for source, command in migrations:
                         async with conn.transaction():
                             await conn.execute("SET LOCAL statement_timeout = '30s'")
@@ -4311,15 +4326,9 @@ class AsyncJobRepository:
                     source = "schema version"
                     async with conn.transaction():
                         await conn.execute("SET LOCAL statement_timeout = '30s'")
-                        if not await conn.fetchval(
-                            f"SELECT EXISTS (SELECT 1 FROM {schema}.version)"
-                        ):
-                            source = "bootstrap/default_llm_dispatch.sql"
-                            await conn.execute(
-                                create_sql_from_file(
-                                    schema, os.path.join(schema_dir, source)
-                                )
-                            )
+                        if seed_sql is not None:
+                            source = seed_source
+                            await conn.execute(seed_sql)
                         source = "schema version"
                         await conn.execute(
                             ";\n".join(
@@ -4330,6 +4339,11 @@ class AsyncJobRepository:
                 finally:
                     async with conn.transaction():
                         await conn.fetchval("SELECT pg_advisory_unlock(1)")
+        except FileNotFoundError as error:
+            raise RuntimeFailToStart(
+                f"First scheduler installation requires '{source}' in '{schema_dir}'. "
+                "Deploy the SQL bundle from the same gateway revision and retry."
+            ) from error
         except (OSError, psycopg.Error) as error:
             raise RuntimeFailToStart(
                 f"Failed to apply scheduler schema file '{source}' "

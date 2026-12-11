@@ -1,10 +1,13 @@
 import asyncio
 import os
+from pathlib import Path
 
 import pytest
 from marie.engine.llm_queue.config import LlmQueueRuntimeConfig
 from marie.engine.llm_queue.scheduler_config import DatabaseSchedulerConfigSource
 
+from marie.excepts import RuntimeFailToStart
+from marie.scheduler.fixtures import create_sql_from_file
 from marie.serve.runtimes.gateway.marie.llm_dispatch_runtime import (
     GatewayLlmDispatchRuntime,
 )
@@ -12,6 +15,62 @@ from marie.serve.runtimes.gateway.marie.llm_scheduler_config import (
     PostgresSchedulerConfigRepository,
 )
 from tests.integration.scheduler._queue_consumer_harness import owned_database
+
+SCHEMA_DIR = Path(__file__).resolve().parents[3] / "config/psql/schema"
+LEGACY_DEFAULT_ROW = (
+    "INSERT INTO {schema}.llm_queue_fabric_config (fabric_group_id) "
+    "VALUES ('default') ON CONFLICT (fabric_group_id) DO NOTHING;"
+)
+
+
+@pytest.fixture
+def legacy_mount(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    for entry in SCHEMA_DIR.iterdir():
+        if entry.name != "bootstrap":
+            (tmp_path / entry.name).symlink_to(entry)
+    (tmp_path / "070_llm_queue_default_fabric_seed.sql").write_text(LEGACY_DEFAULT_ROW)
+    monkeypatch.setenv("MARIE_SCHEMA_DIR", str(tmp_path))
+    return tmp_path
+
+
+async def test_missing_first_install_seed_fails_before_schema_changes(
+    legacy_mount: Path,
+) -> None:
+    async with owned_database(install_schema=False) as (repo, conn, _config):
+        with pytest.raises(
+            RuntimeFailToStart, match=r"bootstrap/default_llm_dispatch\.sql"
+        ):
+            await repo.create_tables()
+        assert (
+            await conn.fetchval("SELECT to_regclass('marie_scheduler.version')") is None
+        )
+
+
+@pytest.mark.parametrize("with_operator_pool", [False, True])
+async def test_first_install_with_legacy_fabric_row(
+    legacy_mount: Path, with_operator_pool: bool
+) -> None:
+    (legacy_mount / "bootstrap").symlink_to(SCHEMA_DIR / "bootstrap")
+    if with_operator_pool:
+        (legacy_mount / "071_operator_pool_test.sql").write_text(
+            "INSERT INTO {schema}.llm_queue_pool (fabric_group_id, pool_id) "
+            "VALUES ('default', 'operator-pool');"
+        )
+    async with owned_database() as (repo, conn, _config):
+        assert await repo.is_installed()
+        pool_ids = await conn.fetchval(
+            "SELECT array_agg(pool_id ORDER BY pool_id) FROM marie_scheduler.llm_queue_pool "
+            "WHERE fabric_group_id='default'"
+        )
+        assert pool_ids == (
+            ['operator-pool']
+            if with_operator_pool
+            else ['default', 'document-large', 'document-medium', 'document-small']
+        )
+        assert await conn.fetchval(
+            "SELECT metadata ? 'llm_dispatch' FROM marie_scheduler.llm_queue_fabric_config "
+            "WHERE fabric_group_id='default'"
+        ) is (not with_operator_pool)
 
 
 async def test_schema_replay_preserves_an_installed_fabric_without_pools() -> None:
@@ -82,8 +141,10 @@ async def test_interrupted_first_install_rolls_back_seed_and_retries(
         )
 
 
+@pytest.mark.parametrize("legacy_partial", [False, True], ids=["fresh", "interrupted"])
 async def test_first_schema_install_starts_the_documented_local_dispatch_policy(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_partial: bool,
 ) -> None:
     queue_url = os.getenv('MARIE_LLM_DISPATCH_FRESH_TEST_VALKEY_URL')
     if not queue_url:
@@ -91,7 +152,22 @@ async def test_first_schema_install_starts_the_documented_local_dispatch_policy(
             'Requires a dedicated disposable Valkey instance for the default fabric'
         )
     monkeypatch.setenv('LLM_QUEUE_FABRIC_GROUP_ID', 'default')
-    async with owned_database() as (_repo, conn, config):
+    async with owned_database(install_schema=False) as (repo, conn, config):
+        if legacy_partial:
+            # These files had already committed when the older installer failed
+            # to open its first-install seed. Its version table was still empty.
+            for name in (
+                "001_schema.sql",
+                "003_version.sql",
+                "066_llm_queue_scheduler.sql",
+            ):
+                await conn.execute(
+                    create_sql_from_file("marie_scheduler", str(SCHEMA_DIR / name))
+                )
+            await conn.execute(
+                LEGACY_DEFAULT_ROW.replace("{schema}", "marie_scheduler")
+            )
+        await repo.create_tables()
         repository = PostgresSchedulerConfigRepository(config)
         runtime = GatewayLlmDispatchRuntime(
             config={'llm_dispatch': {'policy_source': 'database'}},

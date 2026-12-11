@@ -632,7 +632,7 @@ async def test_create_tables_commits_enum_before_dependent_seed() -> None:
     assert "INSERT INTO marie_scheduler.version" in migration_queries[-1]
     assert "default_llm_dispatch.sql" in migration_queries[-2]
     # The seed and the version markers share the final installation transaction.
-    assert len(connection.transactions) == len(migration_queries) + 1
+    assert len(connection.transactions) == len(migration_queries) + 2
 
 
 @pytest.mark.asyncio

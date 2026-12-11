@@ -361,6 +361,14 @@ slots, the `primary` endpoint group at revision `r1`, and a local OpenAI-compati
 replica at `http://127.0.0.1:4010/v1`. The pools are `default` (catch-all),
 `document-small`, `document-medium`, and `document-large`.
 
+The installer reads `schema/bootstrap/default_llm_dispatch.sql` from the deployed
+SQL bundle before applying migrations to a fresh database. If that file is
+missing, synchronize the mount with the gateway revision and retry.
+An interrupted first install may already contain the empty FIFO row from the
+older `070_llm_queue_default_fabric_seed.sql`. With no recorded schema version,
+the installer can complete that placeholder if it still has its original values,
+no pools, and no policy history.
+
 Schema installation provisions these rows even when `LLM_QUEUE_ENABLED=false`.
 With queued dispatch enabled and the database policy source selected, the first
 gateway activates the policy using the configured Valkey store. Before sending
