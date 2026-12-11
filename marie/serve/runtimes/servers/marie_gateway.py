@@ -1446,7 +1446,7 @@ class MarieServerGateway(CompositeServer):
                 plan: Dict[str, Any],
                 description: Optional[str] = None,
                 version: str = "1.0.0",
-                tags: Optional[list] = None,
+                tags: list[str] | None = None,
                 category: Optional[str] = None,
                 response: Response = None,
             ):

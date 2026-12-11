@@ -930,8 +930,8 @@ def test_runtime_fingerprint_ignores_age_but_retains_state():
     assert fingerprint(first) != fingerprint(second)
 
 
-@pytest.mark.asyncio
-async def test_mounted_gateway_operator_auth_envelope_and_challenge(monkeypatch):
+@pytest.fixture
+def mounted_gateway_app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
     from types import CodeType, FunctionType
 
     from marie.serve.runtimes.servers import marie_gateway
@@ -957,7 +957,56 @@ async def test_mounted_gateway_operator_auth_envelope_and_challenge(monkeypatch)
         'register_kb_routes',
     ):
         monkeypatch.setattr(marie_gateway, name, lambda *args: None)
-    app = install_routes(FastAPI())
+    return install_routes(FastAPI())
+
+
+@pytest.mark.parametrize('tags', [None, ['review', 'delivery']])
+async def test_mounted_gateway_registers_planner_from_json(
+    mounted_gateway_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    tags: list[str] | None,
+) -> None:
+    from marie.query_planner.base import QueryPlanRegistry
+
+    for attr in ('_plans', '_metadata', '_id_to_name'):
+        monkeypatch.setattr(QueryPlanRegistry, attr, {})
+    monkeypatch.setattr(QueryPlanRegistry, '_storage_path', None)
+    plan = {
+        'nodes': [
+            {
+                'task_id': '01930d8c-0000-7000-8000-000000000000',
+                'query_str': 'Start',
+                'dependencies': [],
+                'node_type': 'COMPUTE',
+                'definition': {'method': 'NOOP', 'endpoint': 'noop'},
+            }
+        ]
+    }
+    body = {'plan': plan}
+    if tags is not None:
+        body['tags'] = tags
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=mounted_gateway_app), base_url='http://test'
+    ) as client:
+        response = await client.post(
+            '/api/planners',
+            params={'name': 'studio-review', 'version': '1.2.0'},
+            json=body,
+        )
+        assert response.status_code == 201, response.text
+        stored = await client.get('/api/planners/studio-review')
+    assert stored.status_code == 200
+    planner = stored.json()
+    assert planner['plan_definition'] == plan
+    assert planner['version'] == '1.2.0'
+    assert planner['tags'] == (tags or [])
+
+
+@pytest.mark.asyncio
+async def test_mounted_gateway_operator_auth_envelope_and_challenge(
+    monkeypatch, mounted_gateway_app
+):
+    app = mounted_gateway_app
     monkeypatch.setattr(APIKeyManager, '_keys', {})
     APIKeyManager.add_key(dict(name='inference', api_key='mas_' + 'i' * 54))
 
