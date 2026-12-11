@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import marie.scheduler.psql as scheduler_psql
+import marie.scheduler.services.executor_group_dispatch as group_dispatch
 from marie.scheduler.in_memory_scheduling_engine import InMemorySelection
 from marie.scheduler.memory_frontier import MemoryFrontier
 from marie.scheduler.psql import (
@@ -254,11 +255,7 @@ async def test_dispatch_cycle_plans_leases_activates_and_dispatches_once(
         work_item.id: SemaphoreReservationStatus.RESERVED
     }
     scheduler._activate_from_lease_db.return_value = {work_item.id: "attempt-1"}
-    monkeypatch.setattr(
-        scheduler_psql,
-        "_uuid",
-        SimpleNamespace(uuid4=lambda: "attempt-1"),
-    )
+    monkeypatch.setattr(group_dispatch, "uuid4", lambda: "attempt-1")
     monkeypatch.setattr(
         scheduler_psql,
         "available_slots_by_executor",
@@ -330,11 +327,7 @@ async def test_dispatch_cycle_does_not_wait_for_confirmation(
         work_item.id: SemaphoreReservationStatus.RESERVED
     }
     scheduler._activate_from_lease_db.return_value = {work_item.id: "attempt-1"}
-    monkeypatch.setattr(
-        scheduler_psql,
-        "_uuid",
-        SimpleNamespace(uuid4=lambda: "attempt-1"),
-    )
+    monkeypatch.setattr(group_dispatch, "uuid4", lambda: "attempt-1")
     monkeypatch.setattr(
         scheduler_psql,
         "available_slots_by_executor",
@@ -392,11 +385,7 @@ async def test_dispatch_cycle_applies_confirmation_backpressure(
         work_item.id: SemaphoreReservationStatus.RESERVED
     }
     scheduler._activate_from_lease_db.return_value = {work_item.id: "attempt-1"}
-    monkeypatch.setattr(
-        scheduler_psql,
-        "_uuid",
-        SimpleNamespace(uuid4=lambda: "attempt-1"),
-    )
+    monkeypatch.setattr(group_dispatch, "uuid4", lambda: "attempt-1")
     monkeypatch.setattr(
         scheduler_psql,
         "available_slots_by_executor",
@@ -476,11 +465,7 @@ async def test_dispatch_cycle_reconciles_partial_database_lease(
         leased.id: SemaphoreReservationStatus.RESERVED
     }
     scheduler._activate_from_lease_db.return_value = {leased.id: "attempt-1"}
-    monkeypatch.setattr(
-        scheduler_psql,
-        "_uuid",
-        SimpleNamespace(uuid4=lambda: "attempt-1"),
-    )
+    monkeypatch.setattr(group_dispatch, "uuid4", lambda: "attempt-1")
     monkeypatch.setattr(
         scheduler_psql,
         "available_slots_by_executor",
@@ -533,11 +518,7 @@ async def test_dispatch_cycle_releases_resources_when_database_activation_fails(
         work_item.id: SemaphoreReservationStatus.RESERVED
     }
     scheduler._activate_from_lease_db.side_effect = RuntimeError("activation failed")
-    monkeypatch.setattr(
-        scheduler_psql,
-        "_uuid",
-        SimpleNamespace(uuid4=lambda: "attempt-1"),
-    )
+    monkeypatch.setattr(group_dispatch, "uuid4", lambda: "attempt-1")
     monkeypatch.setattr(
         scheduler_psql,
         "available_slots_by_executor",
@@ -879,7 +860,7 @@ async def test_ticket_collision_delay_backs_off_and_is_bounded(
         lambda _sem: {"extract": 1},
     )
     monkeypatch.setattr(scheduler_psql, "debug_candidates_and_plan", AsyncMock())
-    monkeypatch.setattr(scheduler_psql.random, "uniform", lambda _low, _high: 1.2)
+    monkeypatch.setattr(group_dispatch.random, "uniform", lambda _low, _high: 1.2)
 
     await scheduler.run_dispatch_cycle(cycle_index=1)
 
@@ -1293,6 +1274,48 @@ async def test_activated_attempt_is_registered_before_next_group_cleanup(fault) 
     scheduler._activate_and_enqueue_job.assert_awaited_once_with(
         jobs[0], run_owner=scheduler.lease_owner, run_attempt_id="attempt-first"
     )
+
+
+@pytest.mark.parametrize("fault", [RuntimeError, asyncio.CancelledError])
+async def test_partial_activation_registers_whole_group_before_cleanup(fault) -> None:
+    scheduler = build_scheduler()
+    jobs = [
+        SimpleNamespace(
+            id=job_id,
+            dag_id="dag",
+            name="extract",
+            data={"metadata": {"on": "extract://default"}},
+            state=WorkState.CREATED,
+        )
+        for job_id in ("miss", "first", "second")
+    ]
+    scheduler.active_dags["dag"] = object()
+    scheduler._semaphore_store.available_count_all.return_value = {"extract": 3}
+    scheduler.scheduling_engine.select_ready.return_value = selection_result(
+        jobs, slots={"extract": 3}
+    )
+    scheduler._lease_jobs_db.return_value = {job.id for job in jobs}
+    scheduler._reserve_semaphore_slots.return_value = {
+        job.id: SemaphoreReservationStatus.RESERVED for job in jobs
+    }
+    attempts = {"first": "attempt-first", "second": "attempt-second"}
+    scheduler._activate_from_lease_db.return_value = attempts
+
+    async def interrupt_cleanup(job_id: str) -> None:
+        assert job_id == "miss"
+        assert set(scheduler._pending_dispatches) == set(attempts.values())
+        raise fault()
+
+    scheduler.frontier.release_lease_local.side_effect = interrupt_cleanup
+    with pytest.raises(fault):
+        await scheduler.run_dispatch_cycle(1)
+    await settle_dispatches(scheduler)
+
+    scheduler._release_lease_db.assert_awaited_once_with(["miss"])
+    assert [
+        (call.args[0].id, call.kwargs["run_attempt_id"])
+        for call in scheduler._activate_and_enqueue_job.await_args_list
+    ] == list(attempts.items())
 
 
 async def test_slow_capacity_read_allows_gateway_loop_to_run() -> None:

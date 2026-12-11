@@ -1,6 +1,5 @@
 import asyncio
 import os
-import random
 import time
 import traceback
 import uuid as _uuid
@@ -8,7 +7,7 @@ from asyncio import Queue
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from math import ceil
 from typing import Any, Dict, List, Optional
 
@@ -55,6 +54,7 @@ from marie.scheduler.services import (
     SchedulerDiagnostics,
     SchedulerRuntime,
 )
+from marie.scheduler.services.executor_group_dispatch import ExecutorGroupDispatcher
 from marie.scheduler.services.executor_slot_reservation import (
     SemaphoreReservationStatus,
     reserve_executor_slots,
@@ -1459,7 +1459,6 @@ class PostgreSQLJobScheduler(JobScheduler):
                 leased_jobs: list[tuple[str, WorkInfo]] = ordered_leased_jobs(
                     planned, leased_ids
                 )
-                jobs_scheduled_this_cycle = defaultdict(int)
                 reservable_jobs_by_executor: dict[str, list[WorkInfo]] = defaultdict(
                     list
                 )
@@ -1519,184 +1518,27 @@ class PostgreSQLJobScheduler(JobScheduler):
                     slots_by_executor[exe] = max(0, slots_by_executor.get(exe, 0) - 1)
                     reservable_jobs_by_executor[exe].append(wi)
 
-                for slot_type, jobs in reservable_jobs_by_executor.items():
-                    run_attempt_ids = {wi.id: str(_uuid.uuid4()) for wi in jobs}
-                    reservation_results = await self._reserve_semaphore_slots(
-                        slot_type, jobs, run_attempt_ids
+                dispatcher = ExecutorGroupDispatcher(
+                    repository=self.repository,
+                    frontier=self.frontier,
+                    semaphore_store=self._semaphore_store,
+                    logger=self.logger,
+                    lease_owner=self.lease_owner,
+                    ticket_ttl=self._sem_default_ttl,
+                    collision_counts=self._ticket_collision_counts,
+                    reserve_slots=self._reserve_semaphore_slots,
+                    release_lease=self._release_lease_db,
+                    activate=self._activate_from_lease_db,
+                    register_handoffs=self._register_dispatch_handoffs,
+                )
+                jobs_scheduled_this_cycle = {}
+                for executor, jobs in reservable_jobs_by_executor.items():
+                    launched = await dispatcher.dispatch(
+                        executor, jobs, slots_by_executor, slots_before_by_job
                     )
-                    rejected_ids = [
-                        wi.id
-                        for wi in jobs
-                        if reservation_results.get(wi.id)
-                        not in (
-                            SemaphoreReservationStatus.RESERVED,
-                            SemaphoreReservationStatus.TICKET_EXISTS,
-                        )
-                    ]
-                    if rejected_ids:
-                        await self._release_lease_db(rejected_ids)
-                        for job_id in rejected_ids:
-                            await self.frontier.release_lease_local(job_id)
-                    reserved_jobs: list[WorkInfo] = []
-                    for wi in jobs:
-                        owner = wi.id
-                        reservation_status = reservation_results.get(
-                            wi.id, SemaphoreReservationStatus.CONTENTION
-                        )
-                        if (
-                            reservation_status
-                            != SemaphoreReservationStatus.TICKET_EXISTS
-                        ):
-                            self._ticket_collision_counts.pop(wi.id, None)
-                        if reservation_status != SemaphoreReservationStatus.RESERVED:
-                            scheduler_trace(
-                                "slot_unavailable",
-                                job_id=wi.id,
-                                dag_id=wi.dag_id,
-                                executor=slot_type,
-                                reason=reservation_status.value,
-                                slots_by_executor=dict(slots_by_executor),
-                            )
-                            self.logger.warning(
-                                f"[WORK_DIST] Semaphore reservation rejected for "
-                                f"executor={slot_type}, job={wi.id}, "
-                                f"reason={reservation_status.value}; "
-                                f"slots_by_executor={slots_by_executor}"
-                            )
-                            if (
-                                reservation_status
-                                == SemaphoreReservationStatus.TICKET_EXISTS
-                            ):
-                                collision_count = (
-                                    self._ticket_collision_counts.get(wi.id, 0) + 1
-                                )
-                                self._ticket_collision_counts[wi.id] = collision_count
-                                base_delay = min(
-                                    30.0, 2.0 ** min(collision_count - 1, 5)
-                                )
-                                delay_seconds = min(
-                                    30.0, base_delay * random.uniform(0.8, 1.2)
-                                )
-
-                                deferred = await self.repository.defer_leased_job(
-                                    job_id=wi.id,
-                                    owner=self.lease_owner,
-                                    delay_seconds=delay_seconds,
-                                )
-                                if deferred:
-                                    wi.start_after = datetime.now(
-                                        timezone.utc
-                                    ) + timedelta(seconds=delay_seconds)
-                                    scheduler_trace(
-                                        "slot_ticket_conflict_deferred",
-                                        job_id=wi.id,
-                                        dag_id=wi.dag_id,
-                                        executor=slot_type,
-                                        delay_seconds=delay_seconds,
-                                        collision_count=collision_count,
-                                    )
-                                else:
-                                    await self._release_lease_db([wi.id])
-                                await self.frontier.release_lease_local(wi.id)
-                            continue
-
-                        scheduler_trace(
-                            "slot_reserved",
-                            job_id=wi.id,
-                            dag_id=wi.dag_id,
-                            executor=slot_type,
-                            owner=owner,
-                            slots_before=slots_before_by_job.get(wi.id),
-                            ttl_seconds=self._sem_default_ttl,
-                        )
-                        reserved_jobs.append(wi)
-
-                    if not reserved_jobs:
-                        continue
-
-                    try:
-                        reserved_attempt_ids = {
-                            wi.id: run_attempt_ids[wi.id] for wi in reserved_jobs
-                        }
-                        attempts = await self._activate_from_lease_db(
-                            [wi.id for wi in reserved_jobs],
-                            reserved_attempt_ids,
-                        )
-                    except Exception as error:
-                        attempts = {}
-                        self.logger.error(
-                            f"[WORK_DIST] DB activation failed for executor={slot_type}: {error}",
-                            exc_info=True,
-                        )
-
-                    # Register the whole activated subset before cleanup can suspend or fail.
-                    if attempts:
-                        scheduler_trace(
-                            "dispatch_batch_start",
-                            count=len(attempts),
-                            job_ids=list(attempts),
-                        )
-                    for wi in reserved_jobs:
-                        run_attempt_id = attempts.get(wi.id)
-                        if run_attempt_id is None:
-                            continue
-                        scheduler_trace(
-                            "job_run_attempt_started",
-                            job_id=wi.id,
-                            dag_id=wi.dag_id,
-                            executor=slot_type,
-                            run_owner=self.lease_owner,
-                            run_attempt_id=run_attempt_id,
-                            **self._ha_trace_fields(),
-                        )
-                        self._start_pending_dispatch(
-                            _PendingDispatch(
-                                work_info=wi,
-                                executor=slot_type,
-                                semaphore_owner=wi.id,
-                                run_owner=self.lease_owner,
-                                run_attempt_id=run_attempt_id,
-                            )
-                        )
-                        jobs_scheduled_this_cycle[slot_type] += 1
+                    if launched:
+                        jobs_scheduled_this_cycle[executor] = launched
                         scheduled_any = True
-                    if attempts:
-                        scheduler_trace(
-                            "dispatch_batch_launched",
-                            count=len(attempts),
-                            pending=len(self._pending_dispatches),
-                            limit=self.dispatch_confirmation_max_in_flight,
-                        )
-
-                    for wi in reserved_jobs:
-                        if wi.id in attempts:
-                            continue
-                        scheduler_trace(
-                            "job_db_activate_failed",
-                            job_id=wi.id,
-                            dag_id=wi.dag_id,
-                            executor=slot_type,
-                            run_owner=self.lease_owner,
-                        )
-                        try:
-                            await self._release_lease_db([wi.id])
-                        except Exception:
-                            self.logger.exception(
-                                "Failed to release acquisition lease for %s", wi.id
-                            )
-                        await self.frontier.release_lease_local(wi.id)
-                        try:
-                            await asyncio.to_thread(
-                                self._semaphore_store.release,
-                                slot_type,
-                                wi.id,
-                                owner=wi.id,
-                                run_attempt_id=run_attempt_ids[wi.id],
-                            )
-                        except Exception:
-                            self.logger.exception(
-                                "Failed to release reservation for %s", wi.id
-                            )
 
                 if jobs_scheduled_this_cycle:
                     self.logger.debug("Scheduling summary for this cycle:")
@@ -1711,6 +1553,46 @@ class PostgreSQLJobScheduler(JobScheduler):
                         self.logger.debug(f"Frontier heap compacted: removed={removed}")
 
         return DispatchCycleResult(scheduled=False)
+
+    def _register_dispatch_handoffs(
+        self, executor: str, jobs: list[WorkInfo], attempts: dict[str, str]
+    ) -> int:
+        if not attempts:
+            return 0
+        scheduler_trace(
+            "dispatch_batch_start", count=len(attempts), job_ids=list(attempts)
+        )
+        launched = 0
+        for job in jobs:
+            attempt_id = attempts.get(job.id)
+            if attempt_id is None:
+                continue
+            scheduler_trace(
+                "job_run_attempt_started",
+                job_id=job.id,
+                dag_id=job.dag_id,
+                executor=executor,
+                run_owner=self.lease_owner,
+                run_attempt_id=attempt_id,
+                **self._ha_trace_fields(),
+            )
+            self._start_pending_dispatch(
+                _PendingDispatch(
+                    work_info=job,
+                    executor=executor,
+                    semaphore_owner=job.id,
+                    run_owner=self.lease_owner,
+                    run_attempt_id=attempt_id,
+                )
+            )
+            launched += 1
+        scheduler_trace(
+            "dispatch_batch_launched",
+            count=len(attempts),
+            pending=len(self._pending_dispatches),
+            limit=self.dispatch_confirmation_max_in_flight,
+        )
+        return launched
 
     def _start_pending_dispatch(self, pending: _PendingDispatch) -> None:
         if len(self._pending_dispatches) >= self.dispatch_confirmation_max_in_flight:
