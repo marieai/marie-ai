@@ -567,17 +567,16 @@ class QueryPlanRegistry:
             if name in cls._plans:
                 raise ValueError(f"Planner '{name}' is already registered")
 
-            # Validate plan definition by attempting to parse it
-            from marie.query_planner.base import QueryPlan
+            from marie.query_planner.template import instantiate_query_plan
 
-            query_plan = QueryPlan(**plan_definition)
+            template = QueryPlan.model_validate(plan_definition).model_dump(mode='json')
 
-            # Create a function that returns this plan
             def json_planner_function(
                 planner_info: 'PlannerInfo', **kwargs
             ) -> 'QueryPlan':
-                """Dynamically created planner from JSON definition"""
-                return query_plan
+                return instantiate_query_plan(
+                    template, planner_info.base_id, root_is_submission=True
+                )
 
             cls._plans[name] = json_planner_function
 
