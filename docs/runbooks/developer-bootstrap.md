@@ -7,11 +7,13 @@ On a Linux AMD64 Docker host, open the M3 Forge AppImage once to install its bun
 From the Marie AI checkout, inspect local capacity and start a workspace.
 
 ```bash
-./deploy/bootstrap/dev.sh --check
-./deploy/bootstrap/dev.sh
+./dev.sh --check
+./dev.sh
 ```
 
-The second command creates or reconciles the `dev` workspace through the controller and reports the Studio URL. Running it again uses the same state and release selection. Supply a workspace name to choose another instance. Controller options follow the name. For example, `./deploy/bootstrap/dev.sh research --state-dir /data/m3-forge` uses a separate state directory. Use the same directory for subsequent commands. Release selection, migrations and generated credentials belong to the controller.
+The second command creates or reconciles the `dev` workspace through the controller and reports the Studio URL. Running it again uses the same state and release selection. Supply a workspace name to choose another instance. Controller options follow the name. For example, `./dev.sh research --state-dir /data/m3-forge` uses a separate state directory. Use the same directory for subsequent commands. Release selection, migrations and generated credentials belong to the controller.
+
+To try the workflow editor, import the [delivery review examples](../../examples/workflows/delivery-review/README.md). They include two runnable DAGs and an agent step you can reuse as a prefab.
 
 The December 2026 pilot reached Studio login after the recovery steps for its pinned bundle. That release still needs those steps on an empty disk. Consult the compatibility manifest before replaying it. [Pilot versions and recovery](../../deploy/pilots/firecracker/README.md)
 

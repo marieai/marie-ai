@@ -6,6 +6,7 @@ on:
       - '.github/workflows/ci-platform-bootstrap.yml'
       - 'infrastructure/**'
       - 'bootstrap-marie.sh'
+      - 'dev.sh'
       - 'deploy/bootstrap/**'
       - 'deploy/pilots/firecracker/**'
   pull_request:
@@ -29,7 +30,9 @@ jobs:
         run: |
           for script in bootstrap-marie.sh deploy/bootstrap/*.sh; do bash -n "$script"; done
           ./bootstrap-marie.sh --help
-          ./deploy/bootstrap/dev.sh --help
+          test -L dev.sh
+          test dev.sh -ef deploy/bootstrap/dev.sh
+          ./dev.sh --help
       - name: Validate pilot inputs
         run: python deploy/pilots/firecracker/scripts/verify-inputs.py
       - name: Check Firecracker host directory configuration

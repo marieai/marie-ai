@@ -1,0 +1,42 @@
+manifestVersion: 1
+id: bp.marie.delivery-review
+name: Delivery review with agents
+version: 1.0.0
+description: Summarize a delivery notice and review its quantity and arrival date in parallel.
+metadata:
+  author: Marie AI
+  category: document-processing
+  tags: [example, agent]
+requirements: {}
+artifacts:
+  - kind: query_plan
+    ref: query-plan/delivery-summary
+    path: delivery-summary.json
+    create:
+      name: delivery-summary
+      description: Ask a scheduled agent for a one-sentence delivery summary.
+      version: 1.0.0
+      category: document-processing
+      tags: [example, agent]
+      planDefinitionPath: delivery-summary.json
+  - kind: query_plan
+    ref: query-plan/parallel-delivery-review
+    path: parallel-delivery-review.json
+    create:
+      name: parallel-delivery-review
+      description: Run independent quantity and timing checks, then wait for both agents.
+      version: 1.0.0
+      category: document-processing
+      tags: [example, agent, parallel]
+      planDefinitionPath: parallel-delivery-review.json
+entrypoints:
+  - key: summary
+    kind: query_plan
+    label: Summarize the delivery
+    artifactRef: query-plan/delivery-summary
+  - key: review
+    kind: query_plan
+    label: Review quantity and timing
+    artifactRef: query-plan/parallel-delivery-review
+install:
+  conflictPolicy: skip

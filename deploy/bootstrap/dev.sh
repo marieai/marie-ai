@@ -4,8 +4,8 @@ set -euo pipefail
 case ${1:-} in
     -h|--help)
         cat <<'USAGE'
-Usage: deploy/bootstrap/dev.sh [workspace] [m3ctl instance create options]
-       deploy/bootstrap/dev.sh --check [m3ctl system capacity options]
+Usage: ./dev.sh [workspace] [m3ctl instance create options]
+       ./dev.sh --check [m3ctl system capacity options]
 
 Start Studio and the Marie runtime on local Kubernetes using a chart-bearing
 M3 Forge runtime bundle. The default workspace is dev. Use --check to inspect
