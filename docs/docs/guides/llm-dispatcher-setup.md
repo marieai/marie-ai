@@ -9,16 +9,20 @@ Test fixtures and a fixture manifest are not required for installation.
 
 For a fresh application database, start with
 [LLM dispatch provisioning](../getting-started/deployment/scheduler-database-upgrades.md#provision-llm-dispatch-on-a-fresh-database).
-Ordinary schema installation creates a baseline fabric row, but provider endpoints,
-dispatch pools, and routing rules require deployment configuration.
+The installer provisions the four pools below with the local provider address during
+initial schema creation, including when queued dispatch is disabled. On the first
+enabled startup, the gateway activates the stored policy. The provider must be
+running when the gateway sends inference requests.
 
 ## Provision a database policy with SQL
 
-Use this example for an initial `default` fabric configuration after installing
-the matching scheduler schema. Keep queued producers and submissions stopped.
-If the database contains existing application data, take the backups described in
-the provisioning guide first. The transaction below refuses to overwrite an
-active policy, registered dispatch metadata, or existing pools.
+Use this transaction for an older installation with an empty `default` fabric,
+or when provisioning an empty fabric manually. A freshly installed schema already
+contains these settings. For a provisioned fabric, use Studio to edit the active
+configuration. Keep queued producers and submissions stopped during manual provisioning.
+For an existing application database, take the backups described in the provisioning
+guide first. The transaction refuses to overwrite an active policy, registered dispatch
+metadata, or existing pools.
 
 The example provisions four pools in the `default` fabric with the document-size
 routing and DRR settings used by the previous installation:

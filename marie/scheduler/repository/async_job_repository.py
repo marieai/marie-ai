@@ -4291,15 +4291,6 @@ class AsyncJobRepository:
                 ),
             )
         )
-        migrations.append(
-            (
-                "schema version",
-                ";\n".join(
-                    insert_version(schema, str(version))
-                    for version in _SCHEMA_VERSION_MARKERS
-                ),
-            )
-        )
         self.logger.info(
             f"Applying {len(numbered)} scheduler schema files from {schema_dir}"
         )
@@ -4317,10 +4308,29 @@ class AsyncJobRepository:
                         async with conn.transaction():
                             await conn.execute("SET LOCAL statement_timeout = '30s'")
                             await conn.execute(command)
+                    source = "schema version"
+                    async with conn.transaction():
+                        await conn.execute("SET LOCAL statement_timeout = '30s'")
+                        if not await conn.fetchval(
+                            f"SELECT EXISTS (SELECT 1 FROM {schema}.version)"
+                        ):
+                            source = "bootstrap/default_llm_dispatch.sql"
+                            await conn.execute(
+                                create_sql_from_file(
+                                    schema, os.path.join(schema_dir, source)
+                                )
+                            )
+                        source = "schema version"
+                        await conn.execute(
+                            ";\n".join(
+                                insert_version(schema, str(version))
+                                for version in _SCHEMA_VERSION_MARKERS
+                            )
+                        )
                 finally:
                     async with conn.transaction():
                         await conn.fetchval("SELECT pg_advisory_unlock(1)")
-        except psycopg.Error as error:
+        except (OSError, psycopg.Error) as error:
             raise RuntimeFailToStart(
                 f"Failed to apply scheduler schema file '{source}' "
                 f"from '{schema_dir}': {error}"

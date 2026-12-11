@@ -320,7 +320,7 @@ async def test_release_expired_leases_uses_bounded_batch() -> None:
 
 @pytest.mark.asyncio
 async def test_create_tables_includes_gateway_runtime_tables() -> None:
-    connection = FakeConnection(fetchval=[True, True])
+    connection = FakeConnection(fetchval=[True, False, True])
     repository = build_repository(connection)
 
     await repository.create_tables()
@@ -346,7 +346,7 @@ async def test_create_tables_includes_gateway_runtime_tables() -> None:
         "CREATE OR REPLACE FUNCTION marie_scheduler.purge_dags_older_than("
         in schema_query
     )
-    assert "VALUES ('default')" in schema_query
+    assert "VALUES ('default', 'drr', 4," in schema_query
     assert f"VALUES ('{SCHEDULER_SCHEMA_VERSION}')" in schema_query
     assert (
         "CREATE OR REPLACE FUNCTION marie_scheduler.monitor_system_throughput("
@@ -403,18 +403,25 @@ async def test_create_tables_includes_gateway_runtime_tables() -> None:
     assert "PRIMARY KEY (id)" in schema_query
     assert "UNIQUE (name, id)" in schema_query
     assert "FOR UPDATE OF j SKIP LOCKED" in schema_query
-    assert "CREATE OR REPLACE FUNCTION marie_scheduler.event_bus_archive(" in schema_query
-    assert "CREATE OR REPLACE FUNCTION marie_scheduler.event_bus_publish(" in schema_query
+    assert (
+        "CREATE OR REPLACE FUNCTION marie_scheduler.event_bus_archive(" in schema_query
+    )
+    assert (
+        "CREATE OR REPLACE FUNCTION marie_scheduler.event_bus_publish(" in schema_query
+    )
     # Scheduling runs against the pg_cron coordinator after schema provisioning.
     assert "cron.schedule_in_database(" not in schema_query
     assert "CREATE TABLE IF NOT EXISTS marie_scheduler.invoice_" not in schema_query
-    assert "CREATE OR REPLACE FUNCTION marie_scheduler.cancel_external_workflow" not in schema_query
+    assert (
+        "CREATE OR REPLACE FUNCTION marie_scheduler.cancel_external_workflow"
+        not in schema_query
+    )
     assert "cron.schedule(" not in schema_query
 
 
 @pytest.mark.asyncio
 async def test_create_tables_bounds_each_operational_event_source() -> None:
-    connection = FakeConnection(fetchval=[True, True])
+    connection = FakeConnection(fetchval=[True, False, True])
     repository = build_repository(connection)
 
     await repository.create_tables()
@@ -450,7 +457,7 @@ async def test_create_tables_bounds_each_operational_event_source() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("schema", ["marie_scheduler", "scheduler_test"])
 async def test_create_tables_installs_single_pass_task_throughput(schema: str) -> None:
-    connection = FakeConnection(fetchval=[True, True])
+    connection = FakeConnection(fetchval=[True, False, True])
     repository = build_repository(connection)
 
     await repository.create_tables(schema)
@@ -493,7 +500,7 @@ async def test_create_tables_installs_single_pass_task_throughput(schema: str) -
 async def test_create_tables_installs_operational_attempt_event_indexes(
     schema: str,
 ) -> None:
-    connection = FakeConnection(fetchval=[True, True])
+    connection = FakeConnection(fetchval=[True, False, True])
     repository = build_repository(connection)
 
     await repository.create_tables(schema)
@@ -576,7 +583,7 @@ def test_operational_attention_index_uses_only_static_categories() -> None:
 
 @pytest.mark.asyncio
 async def test_create_tables_installs_logical_queue_deletion() -> None:
-    connection = FakeConnection(fetchval=[True, True])
+    connection = FakeConnection(fetchval=[True, False, True])
     repository = build_repository(connection)
 
     await repository.create_tables()
@@ -600,7 +607,7 @@ async def test_create_tables_installs_logical_queue_deletion() -> None:
 
 @pytest.mark.asyncio
 async def test_create_tables_commits_enum_before_dependent_seed() -> None:
-    connection = FakeConnection(fetchval=[True, True])
+    connection = FakeConnection(fetchval=[True, False, True])
     repository = build_repository(connection)
 
     await repository.create_tables()
@@ -622,7 +629,10 @@ async def test_create_tables_commits_enum_before_dependent_seed() -> None:
     )
 
     assert enum_index < seed_index
-    assert len(connection.transactions) == len(migration_queries) + 2
+    assert "INSERT INTO marie_scheduler.version" in migration_queries[-1]
+    assert "default_llm_dispatch.sql" in migration_queries[-2]
+    # The seed and the version markers share the final installation transaction.
+    assert len(connection.transactions) == len(migration_queries) + 1
 
 
 @pytest.mark.asyncio

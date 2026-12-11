@@ -92,10 +92,8 @@ _POLICY_FAILURES = {
         'again and restart the gateway.'
     ),
     'dispatch_policy_not_configured': (
-        'No registered dispatch policy is configured. The default fabric seed '
-        'does not provide endpoints or pools. Provision the selected policy source with '
-        'registered endpoints, pools, and positive dispatch capacity. For bootstrap '
-        'only, set LLM_QUEUE_ENABLED=false and keep queued producers stopped.'
+        'No registered dispatch policy is configured. Provision the selected policy '
+        'source with registered endpoints, pools, and positive dispatch capacity.'
     ),
     'dispatch_policy_invalid': (
         'The registered policy is invalid. Validate metadata.llm_dispatch, '

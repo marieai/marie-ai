@@ -346,6 +346,10 @@ def test_postgres_startup_does_not_disclose_connection_configuration(monkeypatch
 
     messages = []
     pool = SimpleNamespace(wait=lambda **kwargs: None)
+    # Keep both the database existence check and pool construction off the network.
+    monkeypatch.setattr(
+        PostgresSchedulerConfigRepository, '_ensure_database_exists', lambda *_: None
+    )
     monkeypatch.setattr(postgres, 'ConnectionPool', lambda *args, **kwargs: pool)
     repository = PostgresSchedulerConfigRepository(
         {

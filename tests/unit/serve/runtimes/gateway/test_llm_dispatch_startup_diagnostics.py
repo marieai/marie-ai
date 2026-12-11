@@ -41,7 +41,7 @@ def startup(monkeypatch):
 @pytest.mark.parametrize(
     'failure,code,action',
     [
-        ('seed', 'dispatch_policy_not_configured', 'LLM_QUEUE_ENABLED=false'),
+        ('missing_policy', 'dispatch_policy_not_configured', 'registered endpoints'),
         ('capacity', 'dispatch_capacity_invalid', 'total_concurrent_dispatch'),
         ('pools', 'dispatch_pools_missing', 'llm_queue_pool'),
         ('policy', 'dispatch_policy_invalid', 'metadata.llm_dispatch'),
@@ -58,7 +58,7 @@ async def test_startup_failure_reports_prerequisite_and_action(
     startup, monkeypatch, failure, code, action
 ) -> None:
     database, runtime, logger = startup
-    if failure == 'seed':
+    if failure == 'missing_policy':
         database.data.update(
             policy='fifo', total_concurrent_dispatch=0, metadata={}, lanes=[]
         )

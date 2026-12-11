@@ -44,7 +44,8 @@ before updating the mount. This compares the whole directory, including manual
 diagnostic SQL. The installer loads numbered SQL files directly under `schema/`,
 then all `schema/lease/*.sql` files, followed by
 `schema/monitoring/throughput_analysis.sql` and `cron_job_init.sql`. A count of
-top-level schema files alone does not prove that the bundle is complete.
+top-level schema files alone does not prove that the bundle is complete. First
+installation also requires `schema/bootstrap/default_llm_dispatch.sql` from the same revision.
 
 ## Prepare the current KB indexing path
 
@@ -353,22 +354,20 @@ can reproduce the original startup failure.
 
 ## Provision LLM dispatch on a fresh database
 
-Successful scheduler schema installation does not provision an LLM provider.
-SQL file `070_llm_queue_default_fabric_seed.sql` creates a `default` fabric row
-using baseline defaults: FIFO scheduling, zero dispatch capacity, and empty
-metadata. It does not create dispatch pools, registered inference endpoints, or
-an active routing policy generation.
+On the first successful schema installation, the scheduler provisions the `default` fabric
+and four dispatch pools after creating its tables and functions. It commits the seed
+and the first schema version markers together. The policy uses DRR with four shared
+slots, the `primary` endpoint group at revision `r1`, and a local OpenAI-compatible
+replica at `http://127.0.0.1:4010/v1`. The pools are `default` (catch-all),
+`document-small`, `document-medium`, and `document-large`.
 
-`LLM_QUEUE_ENABLED` defaults to `false`. Setting it to `true` requires a valid
-queued-dispatch configuration. A launch profile that enables it while using
-`llm_queue.llm_dispatch.policy_source: database` cannot start against only the
-baseline seed. It can fail with:
+Schema installation provisions these rows even when `LLM_QUEUE_ENABLED=false`.
+With queued dispatch enabled and the database policy source selected, the first
+gateway activates the policy using the configured Valkey store. Before sending
+inference requests, run an OpenAI-compatible provider on port 4010 in the
+gateway's network namespace or configure a different endpoint in Studio.
 
-```text
-LLM dispatch policy, credentials, fabric, or store is unavailable
-```
-
-Inspect configuration metadata without exporting provider URLs or credentials:
+Inspect the desired policy and active generation:
 
 ```sql
 SELECT
@@ -386,38 +385,12 @@ WHERE fabric_group_id = 'default'
 ORDER BY pool_id;
 ```
 
-For installation without queued dispatch, explicitly set `LLM_QUEUE_ENABLED=false`
-in the gateway launch environment. This selects direct-batch LLM execution and
-leaves the ordinary job scheduler enabled. Keep queued producers and workload
-submission stopped while provisioning or changing execution mode.
-
-For initial provisioning through SQL, use the
-[complete fabric, endpoint, pool, and admission-rule inserts](../../guides/llm-dispatcher-setup.md#provision-a-database-policy-with-sql).
-The example stores a desired policy; enabled gateway startup automatically
-activates its first immutable revision after validation and drain checks.
-
-Before enabling queued dispatch:
-
-1. Provision a validated desired database policy for the gateway's fabric,
-   including registered endpoints or endpoint groups, pools, positive dispatch
-   capacity, limits, and admission rules. A fabric row or pool URL alone is not
-   a complete dispatch policy. Use deployment-specific provider settings rather
-   than a mock endpoint or embedded credentials.
-2. Supply any named credential bindings in the gateway environment, configure
-   reachable Valkey storage through `LLM_QUEUE_URL`, and align fabric identity
-   across the gateway and producers.
-3. Restart the gateway with `LLM_QUEUE_ENABLED=true` after the desired policy is
-   valid. With no active generation, startup activates the validated SQL policy
-   under fenced ownership before starting dispatch. No separate UI save or
-   activation request is needed for initial provisioning.
-4. Verify dispatch readiness and policy generation, then enable matching queued
-   producers and resume submissions.
-
-The disabled runtime does not initialize its database policy repository, so its
-gateway policy-activation endpoint is unavailable during that bootstrap phase.
-Provision the desired configuration first, then start enabled dispatch to
-initialize the first policy. Enabled startup deliberately fails when policy, credentials, fabric,
-or storage is unavailable; it does not switch execution modes automatically.
+Restarts and upgrades preserve the installed configuration. An older database can
+still contain the original empty FIFO fabric. To provision that database explicitly,
+use the [one-time SQL transaction](../../guides/llm-dispatcher-setup.md#provision-a-database-policy-with-sql).
+A gateway configured for database-backed queued dispatch needs `LLM_QUEUE_ENABLED=true`,
+a reachable `LLM_QUEUE_URL`, and matching fabric identity across producers and
+gateways. A null active generation before the first enabled startup is expected.
 
 For later edits, including repairs while the gateway is offline, use Studio's
 **Save**. It writes the settings to PostgreSQL immediately; changes take effect
