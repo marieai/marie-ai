@@ -41,6 +41,10 @@ The digest establishes same-disk persistence for the listed identities and Git r
 3. Treat CPU bootstrap and real document processing as separate acceptance checks. Run the same installer on a second fresh guest with the selected executor's hardware and model bundle. Sign into Studio, submit a known document, verify its result, then rerun the installer and repeat the check after reboot and restore.
 4. Let OpenTofu create the next VM and its disk. Give cloud-init or Ansible the guest prerequisites, then invoke the same packaged Compose installer developers run locally. Keep `m3ctl` on the Kubernetes path. [Two-target design](opentofu-full-stack-bootstrap.md)
 
+## Fresh ClickHouse volume check
+
+Marie AI revision `81359122` initialized the pinned ClickHouse container with empty data and log volumes on a private Compose network. The `clickhouse-query-schema` job succeeded twice. The deployment account could read `telemetry.spans`, and the catalog contained the expected log, span and gauge tables. Both ClickHouse and HyperDX validation also returned success from the running Studio setup API. The empty-volume check covered the ClickHouse service. [Telemetry setup](../../docs/getting-started/deployment/docker.md#clickhouse)
+
 ## Use this pilot from the workstation
 
 Open [Marie Studio](http://localhost:3300) on the machine running the VM. The SSH forward binds only to host loopback. The guest account and application credentials are separate. To retrieve the disposable Studio email and password locally, run the following on that workstation.

@@ -34,6 +34,10 @@ The tightened schema fixture was exercised independently on a new `template0` da
 | Marie Studio and m3ctl | Pin a matching Studio image, generate runtime keys once, provision the dedicated DB and ordered SQL, authenticate the first-run seed procedures and tolerate provider/backend startup and Studio rollout on the first unattended attempt. |
 | Infrastructure qualification | Run a corrected published bundle against a second blank VM, repeat the install, and restore to another disk. Keep local Kubernetes, existing-cluster Helm and Compose configurations independently testable. |
 
+## Platform launcher verification
+
+The launcher in Marie AI revision `81359122` completed all six stages on the retained workspace with the qualified runtime bundle. It reported `ready`, `active` and `created=false`. A controller built from Studio revision `c56e8b31` also returned `ready` from `instance setup` against those same running services. Its fresh-install and interrupted-install tests cover publishing the HyperDX key before Studio checks alert access and signing in before seeding. The full-platform empty-disk check still requires a new chart-bearing release. [Developer bootstrap](../../runbooks/developer-bootstrap.md)
+
 ## Access the running pilot
 
 Open [Kubernetes Studio](http://kube-pilot.m3.localhost:3310) or [Kubernetes Gitea](http://git-kube-pilot.m3.localhost:3310) in a browser on the workstation that hosts the VM. [Compose Studio](http://localhost:3300) remains on its original port. The workstation directory for the Kubernetes VM, private SSH configuration, build inputs and recovered runtime bundles is `/data/marie-kubernetes-vm.egnhwxEp`.
