@@ -1,0 +1,16 @@
+--- a/packages/m3ctl/runtime/bootstrap-image-catalog.yaml
++++ b/packages/m3ctl/runtime/bootstrap-image-catalog.yaml
+@@ -21,11 +21,11 @@
+ images:
+   - name: application
+     scope: cluster
+-    reference: docker.io/marieai/m3-forge:0.5.0-20260914-blueprint-chat
++    reference: docker.io/marieai/m3-forge:sha-6fae70d
+     license: Apache-2.0
+     source: https://github.com/marieai/marie-studio
+     digests:
+-      linux-amd64: sha256:78b34046ce54df067204cbde551d10a3dfe50967e0fad5bc6068139fdad67db8
++      linux-amd64: sha256:09317e95f915dd2000c080edc65691f2f22dec8ae72b59c5859c18bc96c4a3ca
+   - name: k3s
+     scope: host
+     reference: docker.io/rancher/k3s:v1.36.2-k3s1

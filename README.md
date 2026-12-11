@@ -19,7 +19,7 @@ Marie-AI is an **Agentic Document Intelligence Platform**. It orchestrates a net
 
 ## 🚀 Quick Start
 
-For the fastest way to try Marie-AI, see our [Quick Start Guide](./bootstrap.md).
+Start Studio and the Marie runtime on a development host with `./deploy/bootstrap/dev.sh` using the [platform bootstrap runbook](docs/runbooks/developer-bootstrap.md). For the Marie gateway and executors, see the [Marie AI quick start](bootstrap.md).
 
 ---
 

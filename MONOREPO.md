@@ -1,6 +1,6 @@
 # Marie AI Monorepo Guide
 
-This repository uses a monorepo structure to manage multiple related packages.
+This repository owns the shared platform infrastructure and deployment entry points. The Marie engine and its Python packages release independently. Deployments consume Studio's separately versioned chart, application image and controller bundle. Studio's future source location is `apps/studio/`.
 
 ## Structure
 
@@ -19,10 +19,17 @@ marie-ai/
 │       ├── examples/
 │       └── pyproject.toml
 │
-├── .github/workflows/              # Shared CI/CD
+├── infrastructure/                 # Host provisioning, Ansible, Terraform and Packer
+├── deploy/bootstrap/               # Platform and Marie application entry points
+├── deploy/pilots/firecracker/      # Cross-component experiments and their exact revisions
+├── docs/runbooks/                  # Operational procedures
+├── docs/analysis/                  # Architecture decisions and pilot findings
+├── .github/workflows/              # Path-scoped validation and component releases
 ├── pyproject.toml                  # Root config, uv groups, and main package metadata
 └── MONOREPO.md                     # This file
 ```
+
+Platform maintainers own host configuration in [infrastructure](infrastructure/README.md) and shared installation recipes in [deploy/bootstrap](docs/runbooks/developer-bootstrap.md). Engine and Studio maintainers own their application code, migrations, charts and releases. The compatibility manifest in a pilot identifies the exact inputs used together. Promote an input to the shared installation path after qualification.
 
 ## Why Monorepo?
 
@@ -32,7 +39,7 @@ marie-ai/
 ✅ **Simplified development** - Clone once, work on everything
 ✅ **Atomic changes** - Update API contract across packages in one PR
 ✅ **Better testing** - Integration tests between packages
-✅ **Unified CI/CD** - One pipeline for all packages
+✅ **Independent delivery** - Platform changes run path-scoped checks. Each component owns its release pipeline.
 
 ### Package Independence
 ✅ **Separate PyPI packages** - Install only what you need

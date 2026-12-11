@@ -65,6 +65,8 @@ nvidia-smi
 
 ## Quick Start
 
+For a local Studio workspace with the Marie runtime, use the [developer bootstrap](docs/runbooks/developer-bootstrap.md). The commands below install the Marie services directly.
+
 ### 1. Clone the Repository
 First, clone the Marie-AI repository from the `develop` branch:
 

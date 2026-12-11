@@ -1,5 +1,7 @@
 # Marie-AI Kubernetes Deployment Test
 
+Start with the [developer bootstrap](../docs/runbooks/developer-bootstrap.md) for Studio and the Marie runtime. The [VM pilot archive](pilots/firecracker/README.md) contains the pinned recovery recipes.
+
 This guide tests the Marie-AI backend and its bootstrap dependencies on a local Kubernetes cluster. It uses the official Marie runtime images:
 
 - Gateway: `marieai/marie-gateway:5.2.5-cpu`
@@ -23,7 +25,6 @@ The local test is valid when:
 From the repo root:
 
 ```bash
-cd /home/gbugaj/dev/marieai/marie-assistant/projects/marie-ai
 ./bootstrap-marie.sh --k8s
 ```
 
@@ -82,7 +83,6 @@ Skip this when using `deploy/bootstrap.sh`. These commands are only for debuggin
 From the repo root:
 
 ```bash
-cd /home/gbugaj/dev/marieai/marie-assistant/projects/marie-ai
 CLUSTER_NAME=marie-helm-smoke K3D_AGENTS=2 deploy/setup-local-k8s.sh k3d
 kubectl cluster-info
 kubectl get nodes

@@ -1,0 +1,38 @@
+--- a/packages/m3ctl/internal/instance/values.go
++++ b/packages/m3ctl/internal/instance/values.go
+@@ -67,7 +67,7 @@
+ 			"marie": map[string]any{
+ 				"image": executorImage,
+ 			},
+-			"postgresql": map[string]any{"enabled": true, "auth": map[string]any{"username": "postgres", "database": "postgres"}},
++			"postgresql": map[string]any{"enabled": true, "auth": map[string]any{"username": "postgres", "database": "marie_platform"}},
+ 			"rabbitmq":   map[string]any{"enabled": true, "auth": map[string]any{"username": "marie"}},
+ 			"etcd":       map[string]any{"enabled": true},
+ 			"valkey":     map[string]any{"enabled": true, "auth": map[string]any{"enabled": true}},
+@@ -108,7 +108,7 @@
+ 		"postgresql": map[string]any{
+ 			"enabled": true, "image": postgresImage,
+ 			"primary":      map[string]any{"persistence": map[string]any{"storageClass": "local-path"}},
+-			"databaseInit": map[string]any{"enabled": true, "databases": []any{"postgres"}},
++			"databaseInit": map[string]any{"enabled": true, "databases": []any{"marie_platform"}},
+ 		},
+ 		"rabbitmq": map[string]any{
+ 			"enabled": true, "image": rabbitImage,
+@@ -157,7 +157,7 @@
+ 	return map[string]any{
+ 		"global": map[string]any{
+ 			"postgresql": map[string]any{"auth": map[string]any{
+-				"username": "postgres", "database": "postgres", "password": values.PostgresPassword, "postgresPassword": values.PostgresPassword,
++				"username": "postgres", "database": "marie_platform", "password": values.PostgresPassword, "postgresPassword": values.PostgresPassword,
+ 			}},
+ 			"rabbitmq": map[string]any{"auth": map[string]any{"username": "marie"}},
+ 			"valkey":   map[string]any{"auth": map[string]any{"enabled": true}},
+@@ -247,7 +247,7 @@
+ func generatedM3Secrets(state instanceState, values credentials) map[string]any {
+ 	return map[string]any{"secrets": map[string]any{
+ 		"create":          true,
+-		"databaseUrl":     "postgresql://postgres:" + values.PostgresPassword + "@" + state.Release + "-postgresql:5432/postgres",
++		"databaseUrl":     "postgresql://postgres:" + values.PostgresPassword + "@" + state.Release + "-postgresql:5432/marie_platform",
+ 		"jwtAccessSecret": values.JWTAccessSecret, "jwtRefreshSecret": values.JWTRefreshSecret,
+ 		"clickhousePassword": values.ClickhousePassword, "runnerApiKey": values.RunnerAPIKey,
+ 		"s3": map[string]any{"accessKeyId": values.MinioRootUser, "secretAccessKey": values.MinioRootPassword},

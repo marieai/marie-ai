@@ -56,7 +56,7 @@ The generic image accepts up to 64 KiB of UTF-8 task text and an optional deploy
 
 ## Operate the supervisor
 
-Provision Linux KVM, a cgroup-v2 subtree with cpu, memory and pids enabled, a root-owned private state directory and a protected Unix socket directory accessible to the worker group. Reserve a distinct non-root UID/GID per VM slot. See the [Firecracker jailer](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/jailer.md) and [production host setup](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/prod-host-setup.md).
+Use the [host configuration](../../infrastructure/firecracker/README.md) for the runtime and state directories. Provision Linux KVM, a cgroup-v2 subtree with cpu, memory and pids enabled, a root-owned private state directory and a protected Unix socket directory accessible to the worker group. Reserve a distinct non-root UID/GID per VM slot. See the [Firecracker jailer](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/jailer.md) and [production host setup](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/prod-host-setup.md).
 
 Configure the service manager with the following settings.
 

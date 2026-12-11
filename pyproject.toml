@@ -366,6 +366,8 @@ legacy-gradio = [
 [tool.ruff]
 line-length = 88
 target-version = "py312"
+# Preserve the exact recovery input recorded in the VM pilot.
+extend-exclude = ["deploy/pilots/firecracker/scripts/create-runtime-keys.py"]
 
 [tool.ruff.lint]
 select = ["E9", "F63", "F7", "F82", "I"]

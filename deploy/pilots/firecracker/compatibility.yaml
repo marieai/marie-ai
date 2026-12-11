@@ -1,0 +1,34 @@
+host:
+  architecture: amd64
+  hypervisor: qemu-kvm
+  guest: Ubuntu 24.04
+  cloud_image_sha256: 04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
+
+components:
+  marie-ai: 4633574fa7b18474d45b6545e61e96de2957aec0
+  studio: 6fae70dd385f4c0cba54f98184dbf70fe7ba8e83
+
+targets:
+  compose:
+    runbook: recovery/compose/README.md
+    gateway_image: recovery/compose/gateway.Dockerfile
+    services: recovery/compose/studio-compose.yaml
+    patches:
+      marie-ai:
+        - patches/compose/marie-ai.patch
+  kubernetes:
+    runbook: recovery/kubernetes/README.md
+    gateway_image: recovery/kubernetes/gateway.Dockerfile
+    runtime_bundle_version: 0.5.0
+    guest_config: recovery/kubernetes/pilot.conf
+    recovery_config: recovery/kubernetes/recovery.conf
+    schema_job: recovery/kubernetes/runtime-schema-job.yaml
+    runtime_keys: scripts/create-runtime-keys.py
+    patches:
+      marie-ai:
+        - patches/kubernetes/gateway-image.patch
+        - patches/kubernetes/runtime-auth.patch
+        - patches/kubernetes/workload-database.patch
+      studio:
+        - patches/kubernetes/controller-database.patch
+        - patches/kubernetes/studio-image.patch

@@ -4,7 +4,7 @@ model_zoo/
 torch_compile_debug/
 torch_extensions/
 # Environments
-ansible/*.env
+**/ansible/*.env
 .env
 .venv
 env/
@@ -210,11 +210,11 @@ playbook/*.retry
 # End of https://www.gitignore.io/api/ansible(base)!
 
 # Ansible Vault
-/ansible/vault.txt
-/ansible/password.yml
+**/ansible/vault.txt
+**/ansible/password.yml
 
-/ansible/inventories/hosts.prod.yml
-ansible/inventories/hosts.dev.yml
+**/ansible/inventories/hosts.prod.yml
+**/ansible/inventories/hosts.dev.yml
 /examples/config.prod.json
 
 .gradle

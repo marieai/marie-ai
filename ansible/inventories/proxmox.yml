@@ -1,6 +1,1 @@
-pve:
-  hosts:
-    proxmox-local:
-      ansible_host: "pve.marieai.lab"
-      ansibel_user: "root"
-
+../../infrastructure/ansible/inventories/proxmox.yml

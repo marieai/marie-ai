@@ -1,0 +1,52 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pilot-platform-runtime-schema
+  namespace: m3-kube-pilot
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      containers:
+        - name: schema
+          image: docker.io/marieai/postgres-documentdb@sha256:e6d41884e1b091dd56546ead502027c660f5c90cdfa8d78c5ec253dd6868c106
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              set -o pipefail
+              export LC_ALL=C
+              cd /schema
+              prefix=files__psql__schema__
+              set -- "${prefix}"[0-9][0-9][0-9]_*.sql "${prefix}"lease__*.sql "${prefix}monitoring__throughput_analysis.sql"
+              digest=$(sha256sum "$@" | sha256sum)
+              test "${digest%% *}" = 3f8271c07e1a755f2cd2a35c6dbb4512e8b422928ea33cc28bd95380300bf3b9
+              # Only initialize a fresh template0 database, including after a partial attempt.
+              empty=$(psql -XAtqc "
+                SELECT NOT EXISTS (SELECT FROM pg_namespace
+                  WHERE nspname !~ '^pg_' AND nspname NOT IN ('public', 'information_schema'))
+                AND NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = 'public'::regnamespace)
+                AND NOT EXISTS (SELECT FROM pg_proc WHERE pronamespace = 'public'::regnamespace)
+                AND NOT EXISTS (SELECT FROM pg_type WHERE typnamespace = 'public'::regnamespace)")
+              if [ "$empty" != t ]; then echo 'Refusing a populated database' >&2; exit 1; fi
+              for file do
+                echo "Applying $file"
+                sed -e 's/{schema}/marie_scheduler/g' -e 's/{SCHEMA}/marie_scheduler/g' \
+                    -e 's/$(schema)/marie_scheduler/g' -e 's/__SCHEMA__/marie_scheduler/g' \
+                    "$file" > /tmp/pilot-schema.sql
+                psql -Xq --single-transaction -v ON_ERROR_STOP=1 -f /tmp/pilot-schema.sql
+              done
+              test "$(psql -XAtqc "SELECT to_regclass('marie_runtime.scope') IS NOT NULL")" = t
+          env:
+            - {name: PGHOST, value: m3-kube-pilot-postgresql}
+            - {name: PGUSER, value: postgres}
+            - {name: PGDATABASE, value: marie_platform}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: {name: m3-kube-pilot-postgresql, key: postgres-password}
+          volumeMounts:
+            - {name: sql, mountPath: /schema, readOnly: true}
+      volumes:
+        - name: sql
+          configMap: {name: m3-kube-pilot-server-scheduler-sql}

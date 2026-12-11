@@ -1,0 +1,41 @@
+services:
+  migrate:
+    image: marieai/m3-forge@sha256:3c595acf6c91b0bd58e13d7a7852dc7994a4fa732b4e1087495dc5f4f90fd7fc
+    entrypoint: ["node", "/opt/bootstrap-database.cjs"]
+    env_file: ["/home/tester/lab-settings"]
+    environment:
+      M3_BOOTSTRAP_ID: compose/marie-lab
+    volumes:
+      - /home/tester/marie-studio/deploy/helm/charts/m3forge/files/bootstrap-database.cjs:/opt/bootstrap-database.cjs:ro
+    networks: [backend]
+  studio:
+    restart: unless-stopped
+    image: marieai/m3-forge@sha256:3c595acf6c91b0bd58e13d7a7852dc7994a4fa732b4e1087495dc5f4f90fd7fc
+    env_file: ["/home/tester/lab-settings"]
+    environment:
+      M3_RUN_MIGRATIONS: "false"
+      FRONTEND_URL: http://localhost:3300
+      API_URL: http://localhost:3300
+      APP_URL: http://localhost:3300
+      MARIE_GATEWAY_URL: http://guest-host:51000
+      GITEA_INTERNAL_URL: http://gitea:3000
+      S3_BUCKET_NAME: marie
+      S3_REGION: us-east-1
+      CLICKHOUSE_DB: telemetry
+    extra_hosts:
+      - "guest-host:host-gateway"
+    ports:
+      - "127.0.0.1:3300:3000"
+    volumes:
+      - workspace:/data
+      - /home/tester/studio-workspace:/mnt/data/marie-ai
+    networks: [backend]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+volumes:
+  workspace:
+networks:
+  backend:
+    external: true
+    name: marie_default

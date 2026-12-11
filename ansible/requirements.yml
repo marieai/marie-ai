@@ -1,4 +1,1 @@
----
-collections:
-  - name: community.docker
-    version: 5.4.0
+../infrastructure/ansible/requirements.yml

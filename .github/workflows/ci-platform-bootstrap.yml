@@ -1,0 +1,46 @@
+name: Platform infrastructure and bootstrap
+
+on:
+  push:
+    paths: &platform_paths
+      - '.github/workflows/ci-platform-bootstrap.yml'
+      - 'infrastructure/**'
+      - 'bootstrap-marie.sh'
+      - 'deploy/bootstrap/**'
+      - 'deploy/pilots/firecracker/**'
+  pull_request:
+    paths: *platform_paths
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.3
+      - name: Check bootstrap entry points
+        run: |
+          for script in bootstrap-marie.sh deploy/bootstrap/*.sh; do bash -n "$script"; done
+          ./bootstrap-marie.sh --help
+          ./deploy/bootstrap/dev.sh --help
+      - name: Validate pilot inputs
+        run: python deploy/pilots/firecracker/scripts/verify-inputs.py
+      - name: Check Firecracker host directory configuration
+        run: |
+          root=$(mktemp -d)
+          mkdir "$root/etc"
+          printf 'root:x:0:0:root:/root:/bin/sh\n' > "$root/etc/passwd"
+          printf 'root:x:0:\n' > "$root/etc/group"
+          sudo systemd-sysusers --root="$root" "$PWD/infrastructure/firecracker/sysusers.d/marie-firecracker.conf"
+          sudo systemd-tmpfiles --root="$root" --create "$PWD/infrastructure/firecracker/tmpfiles.d/marie-firecracker.conf"
+          gid=$(awk -F: '$1 == "marie-firecracker" {print $3}' "$root/etc/group")
+          test -n "$gid"
+          test "$(stat -c '%a:%u:%g' "$root/run/marie-firecracker")" = "750:0:$gid"
+          test "$(stat -c '%a:%u:%g' "$root/var/lib/marie-firecracker")" = "700:0:0"

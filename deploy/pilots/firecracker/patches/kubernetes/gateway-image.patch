@@ -1,0 +1,24 @@
+--- a/deploy/helm/charts/marie/values-appimage.yaml
++++ b/deploy/helm/charts/marie/values-appimage.yaml
+@@ -20,8 +20,8 @@
+   replicas: 1
+   progressDeadlineSeconds: 1800
+   image:
+-    repository: docker.io/marieai/marie-gateway
+-    tag: "5.2.5-cpu"
++    repository: k3d-m3-forge-registry:5000/pilot/gateway
++    tag: "matched"
+     pullPolicy: IfNotPresent
+   llmTracking:
+     enabled: false
+--- a/deploy/helm/charts/marie/values-appimage-amd64.yaml
++++ b/deploy/helm/charts/marie/values-appimage-amd64.yaml
+@@ -7,7 +7,7 @@
+ 
+ server:
+   image:
+-    digest: sha256:e65a1a3b2b7f3e2999229f2b1c898d0b83fa2a1f61d19af642daf4c9d21fa997
++    digest: sha256:3c765aed291f57683daff83c46c84bf1a1a2b72a2bfd3e9474cc0d5da4978eac
+ 
+ executor:
+   pools:

@@ -434,12 +434,12 @@ def test_bootstrap_hides_queue_connection_contents() -> None:
             'bash',
             '-c',
             (
-                "source <(sed '/^main \"\\$@\"$/d' \"$1\"); "
+                'source "$1"; '
                 "DEPLOY_INFRASTRUCTURE=true; LLM_QUEUE_URL=\"$2\"; "
                 'show_service_endpoints'
             ),
             'bash',
-            str(_ROOT / 'bootstrap-marie.sh'),
+            str(_ROOT / 'deploy' / 'bootstrap' / 'bootstrap-marie.sh'),
             queue_url,
         ],
         capture_output=True,

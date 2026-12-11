@@ -1,7 +1,7 @@
 # SGLang deployment profiles
 
 For inventory-based deployment across GPU hosts, use the
-[SGLang Ansible role and playbook](../../ansible/README.sglang.md).
+[SGLang Ansible role and playbook](../../infrastructure/ansible/README.sglang.md).
 The shell and Compose profiles below remain available for local testing.
 
 ## Qwen3.8-27B NVFP4 on one RTX 5090

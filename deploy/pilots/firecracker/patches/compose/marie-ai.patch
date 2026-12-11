@@ -1,0 +1,126 @@
+--- a/Dockerfiles/docker-compose.s3.yml
++++ b/Dockerfiles/docker-compose.s3.yml
+@@ -16,7 +16,7 @@
+ 
+ services:
+   s3server:
+-    image: minio/minio:latest
++    image: coollabsio/minio:RELEASE.2025-10-15T17-29-55Z@sha256:4f75fd76598afa23919555d1363e1fb13c632d9bcd4ce8edcf21d3cca2ed0579
+     container_name: marie-s3-server
+     init: true
+     restart: unless-stopped
+@@ -36,13 +36,13 @@
+     networks:
+       - marie_default
+     healthcheck:
+-      test: ["CMD", "curl", "-f", "http://localhost:8000/minio/health/live"]
++      test: ["CMD-SHELL", 'mc alias set labhealth http://127.0.0.1:8000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" >/dev/null && mc ready labhealth >/dev/null']
+       interval: 10s
+       timeout: 20s
+       retries: 3
+ 
+   mc-setup:
+-    image: minio/mc:latest
++    image: coollabsio/minio:RELEASE.2025-10-15T17-29-55Z@sha256:4f75fd76598afa23919555d1363e1fb13c632d9bcd4ce8edcf21d3cca2ed0579
+     container_name: marie-mc-setup
+     depends_on:
+       s3server:
+@@ -74,7 +74,7 @@
+       "
+ 
+   mc-client:
+-    image: minio/mc:latest
++    image: coollabsio/minio:RELEASE.2025-10-15T17-29-55Z@sha256:4f75fd76598afa23919555d1363e1fb13c632d9bcd4ce8edcf21d3cca2ed0579
+     container_name: marie-mc-client
+     depends_on:
+       - mc-setup
+--- a/Dockerfiles/docker-compose.storage.yml
++++ b/Dockerfiles/docker-compose.storage.yml
+@@ -19,10 +19,7 @@
+     container_name: marie-psql-server
+     init: true
+     shm_size: 1gb
+-    image: marieai/postgres-documentdb:17-1.2.0
+-    build:
+-      context: ./Dockerfiles/postgres
+-    pull_policy: build
++    image: marieai/postgres-documentdb:17-1.2.0@sha256:e6d41884e1b091dd56546ead502027c660f5c90cdfa8d78c5ec253dd6868c106
+     restart: on-failure
+     ports:
+       - "5432:5432"
+--- a/Dockerfiles/docker-compose.gateway.yml
++++ b/Dockerfiles/docker-compose.gateway.yml
+@@ -5,7 +5,7 @@
+ 
+ services:
+   marie-gateway:
+-    image: marieai/marie-gateway:${GATEWAY_IMAGE_TAG:-5.2.5-cpu}
++    image: compose-lab/gateway:runtime
+     restart: unless-stopped
+     container_name: 'marieai-gateway'
+     init: true
+@@ -26,6 +26,7 @@
+       --traces-exporter-host localhost
+       --traces-exporter-port 4317
+ 
++    env_file: /home/tester/gateway-settings
+     environment:
+       - MARIE_GATEWAY_API_KEY
+       - MARIE_GATEWAY_USER_API_KEY
+--- a/bootstrap-marie.sh
++++ b/bootstrap-marie.sh
+@@ -919,7 +919,7 @@
+             "ghcr.io/ferretdb/postgres-documentdb:17-0.103.0"
+             "rabbitmq:3-management-alpine"
+             "minio/minio:latest"
+-            "minio/mc:latest"
++            "coollabsio/minio@sha256:4f75fd76598afa23919555d1363e1fb13c632d9bcd4ce8edcf21d3cca2ed0579"
+             "quay.io/coreos/etcd:v3.7.0"
+             "gitea/gitea:latest"
+             "clickhouse/clickhouse-server:latest"
+@@ -1478,7 +1478,7 @@
+         --entrypoint /bin/sh \
+         -e MINIO_ROOT_USER="$minio_user" \
+         -e MINIO_ROOT_PASSWORD="$minio_password" \
+-        minio/mc:latest \
++        coollabsio/minio@sha256:4f75fd76598afa23919555d1363e1fb13c632d9bcd4ce8edcf21d3cca2ed0579 \
+         -c 'mc alias set local http://marie-s3-server:8000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null && mc ls local/marie >/dev/null'
+ }
+ 
+--- a/config/service/marie-gateway-4.0.0.yml
++++ b/config/service/marie-gateway-4.0.0.yml
+@@ -24,7 +24,7 @@
+     port: 5432
+     username: ${{ ENV.POSTGRES_USER }}
+     password: ${{ ENV.POSTGRES_PASSWORD }}
+-    database: postgres
++    database: marie_platform
+ 
+   storage: &storage
+     psql: &psql_conf_shared
+@@ -116,21 +116,10 @@
+     # Planners are auto-discovered by scanning packages for @register_query_plan decorator
+     # MARIE_DEFAULT_MOUNT: /mnt/data/marie-ai (local) or /etc/marie (docker)
+     query_planners:
+-      watch_wheels: True
+-      wheel_directories:
+-        - ${{ ENV.MARIE_DEFAULT_MOUNT }}/config/wheels
+-      # Auto-discover planners from packages
+-      discover_packages:
+-        - package: project_a.extract.providers
+-          pattern: "tid_*"
+-        - package: project_b.extract.providers.gen
+-          pattern: "tid_*"
+-      # Explicit planners (mock planners for testing)
+-      planners:
+-        - name: mock_planners
+-          py_module: marie.query_planner.mock_query_plans
+-        - name: longextract_bench
+-          py_module: marie_longextract.planners.longextract_bench
++      watch_wheels: False
++      wheel_directories: []
++      discover_packages: []
++      planners: []
+ 
+   # Delivery worker transports and live gRPC stream settings
+   toast:

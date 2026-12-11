@@ -1,0 +1,11 @@
+--- a/deploy/helm/charts/marie/values.yaml
++++ b/deploy/helm/charts/marie/values.yaml
+@@ -5,7 +5,7 @@
+ global:
+   # Dedicated Secret with MARIE_GATEWAY_API_KEY and MARIE_GATEWAY_USER_API_KEY.
+   gatewayAuth:
+-    existingSecret: ""
++    existingSecret: "pilot-runtime-keys"
+   lifecycle:
+     managed: false
+     phase: active
