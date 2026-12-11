@@ -34,13 +34,16 @@ jobs:
         run: python deploy/pilots/firecracker/scripts/verify-inputs.py
       - name: Check Firecracker host directory configuration
         run: |
+          sudo bash -e <<'HOST_CHECK'
           root=$(mktemp -d)
+          trap 'rm -rf -- "$root"' EXIT
           mkdir "$root/etc"
           printf 'root:x:0:0:root:/root:/bin/sh\n' > "$root/etc/passwd"
           printf 'root:x:0:\n' > "$root/etc/group"
-          sudo systemd-sysusers --root="$root" "$PWD/infrastructure/firecracker/sysusers.d/marie-firecracker.conf"
-          sudo systemd-tmpfiles --root="$root" --create "$PWD/infrastructure/firecracker/tmpfiles.d/marie-firecracker.conf"
+          systemd-sysusers --root="$root" "$PWD/infrastructure/firecracker/sysusers.d/marie-firecracker.conf"
+          systemd-tmpfiles --root="$root" --create "$PWD/infrastructure/firecracker/tmpfiles.d/marie-firecracker.conf"
           gid=$(awk -F: '$1 == "marie-firecracker" {print $3}' "$root/etc/group")
           test -n "$gid"
           test "$(stat -c '%a:%u:%g' "$root/run/marie-firecracker")" = "750:0:$gid"
           test "$(stat -c '%a:%u:%g' "$root/var/lib/marie-firecracker")" = "700:0:0"
+          HOST_CHECK
