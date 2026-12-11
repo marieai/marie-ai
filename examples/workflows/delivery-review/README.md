@@ -52,3 +52,39 @@ To try the plans in a Marie development checkout before connecting a model, run 
 .venv/bin/python -m pytest -q --confcutdir=tests/integration \
   tests/integration/agent/test_delivery_review_examples.py -k receive_their_scheduled_prompts
 ```
+
+## Resume checkpoint — December 11, 2026
+
+**Resume by running the examples from Studio on the target development fabric with its configured text model.** Deploy a gateway and an agent worker built with the Marie AI changes below. Use a runtime bundle that includes the Studio chart fix. [Developer bootstrap runbook](../../../docs/runbooks/developer-bootstrap.md)
+
+| Repository and branch | Commit | What it supplies |
+| --- | --- | --- |
+| `marie-ai` · `design/strands-agent-migration` | `67b74601` | Separate job IDs for each submission of a published JSON plan, with stable IDs on a retry. |
+| Same branch | `aca64394` | The agent worker saves the final reply to job history when the step requests `store_response`. |
+| Same branch | `e5568de6` | Root `./dev.sh` symlink, both example DAGs, the prefab, and their integration tests. |
+| `marie-studio` · `main` | `50100e45` | The Helm chart directs blueprint uploads to the writable Studio data volume at `/data/blueprints/uploaded`. |
+
+Studio imported the blueprint twice in an isolated Kubernetes workspace and kept the same two plan IDs. The prefab appeared in the palette, and a canvas save preserved the agent prompts and dependencies. On disposable PostgreSQL, two submissions of the parallel plan completed eight distinct jobs and retained all four agent answers. All four example prompts also returned answers through the local mock model. The targeted suites passed 43 tests.
+
+### Continue on another machine
+
+These commits were local to the development host at the checkpoint. For fresh checkouts, set `MARIE_DEV_HOST` to that host’s SSH alias and run the following from the directory that will contain both repositories. For an existing checkout, switch to its branch listed above, fetch that branch from the same SSH URL, and run `git merge --ff-only FETCH_HEAD`. The two ancestry checks succeed when both checkouts contain the required changes.
+
+```sh
+git clone --branch design/strands-agent-migration \
+  "${MARIE_DEV_HOST}:/home/greg/dev/marieai/marie-ai" marie-ai
+git clone --branch main "${MARIE_DEV_HOST}:/home/greg/dev/marieai/marie-studio" marie-studio
+git -C marie-ai merge-base --is-ancestor e5568de6 HEAD
+git -C marie-studio merge-base --is-ancestor 50100e45 HEAD
+```
+
+1. From `marie-ai`, run `./dev.sh --check`, then `./dev.sh`. Use the Studio URL it reports and select a fabric with a model-backed worker. [Register a development agent worker](#register-a-development-agent-worker)
+2. Build the blueprint from the tracked JSON and YAML on this machine. Import it, publish both plans to the fabric, and run `delivery-summary` once and `parallel-delivery-review` twice. [Import and run in Studio](#import-and-run-in-studio)
+3. Open **Jobs → Data → Output** for each agent job. The parallel runs should have different job IDs, two saved findings per run, and a completed join. Check that the findings report one missing carton and a one-day delay. Import the prefab, drag it onto a new plan, publish it, and run it to see the carrier question. [Reuse the prefab](#reuse-the-agent-as-a-prefab)
+
+To repeat the PostgreSQL check independently, set `MARIE_SCHEDULER_SQL_TEST_POSTGRES_PORT` to the loopback port of a disposable PostgreSQL 17 server with pgvector. Run the following test from `marie-ai`. The fixture connects as `postgres` and creates its own database.
+
+```sh
+.venv/bin/python -m pytest -q --confcutdir=tests/integration \
+  tests/integration/agent/test_delivery_review_examples.py::test_second_submission_preserves_both_runs_and_their_answers
+```
