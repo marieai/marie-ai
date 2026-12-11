@@ -210,6 +210,7 @@ def build_scheduler(
         subscribed_queues=None,
     )
     scheduler.dag_service.hydrate_single_dag = hydrate_single_dag_from_db
+    scheduler.lease_reconciler = scheduler._build_lease_reconciler()
     scheduler.control_flow_service = ControlFlowExecutionService(
         repository=repository,
         frontier=frontier,
@@ -1187,7 +1188,9 @@ async def test_control_flow_lease_miss_evicts_missing_db_job_without_requeue():
 
     frontier.release_lease_local = release_lease_local
 
-    reconciled = await scheduler._reconcile_control_flow_lease_miss(work_item, None)
+    reconciled = await scheduler.lease_reconciler.reconcile_observed(
+        work_item, None, context="control_flow"
+    )
 
     assert reconciled is True
     assert released_local == []
@@ -1198,7 +1201,10 @@ async def test_control_flow_lease_miss_evicts_missing_db_job_without_requeue():
 
 
 @pytest.mark.asyncio
-async def test_dispatch_lease_shortfall_evicts_missing_db_job_without_requeue():
+@pytest.mark.parametrize("release_fails", [False, True])
+async def test_dispatch_lease_shortfall_evicts_missing_db_job_without_requeue(
+    release_fails: bool,
+) -> None:
     dag_id = "dag-missing-dispatch"
     frontier = RecordingFrontier()
 
@@ -1226,16 +1232,19 @@ async def test_dispatch_lease_shortfall_evicts_missing_db_job_without_requeue():
     async def release_lease_local(job_id: str) -> None:
         released_local.append(job_id)
 
-    async def release_lease_db(job_ids: list[str]) -> set[str]:
+    async def release_lease_db(job_ids: list[str], owner: str) -> set[str]:
+        assert owner == scheduler.lease_owner
         released_db.append(job_ids)
+        if release_fails:
+            raise OSError("release failed")
         return set(job_ids)
 
     frontier.release_lease_local = release_lease_local
-    scheduler._release_lease_db = release_lease_db
+    repository.release_lease = release_lease_db
 
     leased_ids = {leased_item.id}
 
-    reconciled = await scheduler._reconcile_db_lease_shortfall(
+    reconciled = await scheduler.lease_reconciler.reconcile_shortfall(
         [work_item, leased_item], leased_ids
     )
 

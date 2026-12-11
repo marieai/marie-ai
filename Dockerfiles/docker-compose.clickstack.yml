@@ -105,14 +105,9 @@ services:
   # Uses the native DocumentDB gateway on marie-psql-server for state storage
   hyperdx:
     image: docker.hyperdx.io/hyperdx/hyperdx:latest
-    entrypoint: ["/bin/sh", "-ec"]
-    command:
-      - |
-        DEFAULT_SOURCES="$$(cat /etc/hyperdx/default-sources.json)"
-        DEFAULT_CONNECTIONS="$$(node -p 'JSON.stringify([{name: "Default", host: "http://marie-clickhouse:8123", username: process.env.CLICKHOUSE_USER, password: process.env.CLICKHOUSE_PASSWORD}])')"
-        export DEFAULT_SOURCES DEFAULT_CONNECTIONS
-        exec /bin/sh /etc/local/entry.sh
+    entrypoint: ["/bin/sh", "/etc/hyperdx/start-hyperdx.sh"]
     volumes:
+      - ./config/clickstack/start-hyperdx.sh:/etc/hyperdx/start-hyperdx.sh:ro
       - ./deploy/helm/charts/marie/charts/hyperdx/files/default-sources.json:/etc/hyperdx/default-sources.json:ro
     container_name: marie-hyperdx
     restart: unless-stopped
@@ -131,13 +126,13 @@ services:
       - HYPERDX_APP_PORT=${HYPERDX_APP_PORT:-8080}
       - FRONTEND_URL=${FRONTEND_URL:-http://localhost:${HYPERDX_UI_PORT:-8080}}
     ports:
-      - "${HYPERDX_UI_PORT:-8080}:8080"       # HyperDX Web UI
+      - "${HYPERDX_UI_PORT:-8080}:${HYPERDX_APP_PORT:-8080}"  # HyperDX Web UI
       - "${HYPERDX_OTEL_PORT:-4327}:4317"     # HyperDX OTLP gRPC (separate from main collector)
       - "${HYPERDX_OTEL_HTTP_PORT:-4328}:4318" # HyperDX OTLP HTTP
     networks:
       - marie_default
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/"]
+      test: ["CMD", "wget", "-q", "-T", "5", "-O", "/dev/null", "http://127.0.0.1:${HYPERDX_APP_PORT:-8080}/api/installation"]
       interval: 30s
       timeout: 10s
       retries: 5
@@ -148,6 +143,26 @@ services:
           memory: ${HYPERDX_MEMORY_LIMIT:-2G}
         reservations:
           memory: ${HYPERDX_MEMORY_RESERVATION:-512M}
+
+  hyperdx-init:
+    image: docker.hyperdx.io/hyperdx/hyperdx:latest
+    user: "0:0"
+    depends_on:
+      hyperdx:
+        condition: service_healthy
+    entrypoint: ["node", "/etc/hyperdx/register-team.mjs"]
+    environment:
+      HYPERDX_ADMIN_EMAIL: ${HYPERDX_ADMIN_EMAIL:-}
+      HYPERDX_ADMIN_PASSWORD: ${HYPERDX_ADMIN_PASSWORD:-}
+      HYPERDX_APP_PORT: ${HYPERDX_APP_PORT:-8080}
+      HYPERDX_UI_PORT: ${HYPERDX_UI_PORT:-8080}
+      HYPERDX_API_URL: ${HYPERDX_API_URL:-}
+      HYPERDX_STUDIO_UID: ${HYPERDX_STUDIO_UID:-}
+    volumes:
+      - ./config/clickstack/register-team.mjs:/etc/hyperdx/register-team.mjs:ro
+      - ${HYPERDX_SECURITY_DIR:-${DATA_DIR:-/mnt/data/marie-ai}/security/hyperdx}/studio:/var/lib/marie-hyperdx
+    networks:
+      - marie_default
 
 networks:
   marie_default:
@@ -164,11 +179,12 @@ networks:
 # 3. Start ClickStack after the PostgreSQL DocumentDB gateway is healthy:
 #    docker compose --env-file ./config/.env.dev -f ./Dockerfiles/docker-compose.clickstack.yml --project-directory . up -d
 #
-# 4. Register the first team in the HyperDX UI. Registration creates its ClickHouse
-#    connection and the Logs, Traces and Metrics sources on the telemetry database.
+# 4. Set HYPERDX_ADMIN_EMAIL and HYPERDX_ADMIN_PASSWORD before startup to register
+#    the first team automatically, or register in the UI. Registration provisions
+#    the ClickHouse connection and the Logs, Traces and Metrics sources.
 #
-# 5. Set HYPERDX_API_URL and HYPERDX_API_KEY (a personal API access key) in
-#    the Studio API environment and restart the API.
+# 5. With admin credentials, hyperdx-init publishes the personal key and URL
+#    in the HyperDX security directory for Studio. See config/clickstack/README.md.
 #
 # 6. Configure Gateway to send metrics:
 #    marie gateway --uses config/service/gateway.yml \

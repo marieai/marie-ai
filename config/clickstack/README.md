@@ -102,8 +102,19 @@ docker exec -it marie-clickhouse clickhouse-client --user marie --database telem
 | Setting | Value |
 |---------|-------|
 | URL | http://localhost:8080 |
-| Email | `marie@marie.local` |
-| Password | Existing deployment credential |
+| First administrator | `HYPERDX_ADMIN_EMAIL` and `HYPERDX_ADMIN_PASSWORD` in the Marie-AI deployment environment |
+
+Compose registers the first team with these credentials, or signs in to the existing account. It verifies the account’s personal key against the alerts and sources APIs and publishes it with the API URL to `/mnt/data/marie-ai/security/hyperdx/studio/.env`. Studio reads this file on the next connection check. Rerunning the job also picks up a rotated personal key. If both admin settings are empty, register in the UI and supply the personal key in Studio’s environment.
+
+Set `HYPERDX_SECURITY_DIR` to a separate absolute directory for each deployment that shares a host. The default is `${DATA_DIR:-/mnt/data/marie-ai}/security/hyperdx`. Its `studio/` directory is private (0700) and the file inside is mode 0600. For a host API running under a different UID, pre-create `studio/` as that user or set `HYPERDX_STUDIO_UID`. On a remote Studio host, deliver the file to the equivalent private directory using your deployment’s secret distribution and set `HYPERDX_API_URL` to the same reachable endpoint on both sides.
+
+To publish from an existing local deployment, run this from the checkout root using its Marie-AI environment file. The command reuses the running HyperDX container’s Compose project.
+
+```bash
+docker compose --project-directory . --env-file /mnt/data/marie-ai/config/.env \
+  -p "$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' marie-hyperdx)" \
+  -f ./Dockerfiles/docker-compose.clickstack.yml run --rm --no-deps hyperdx-init
+```
 
 ## OTel Tables
 

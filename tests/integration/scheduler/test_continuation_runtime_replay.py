@@ -8,10 +8,10 @@ import pytest
 
 from marie.job.common import JobInfo, JobStatus
 from marie.job.job_manager import JobManager
+from marie.scheduler.repository import JobRepository
 from marie.scheduler.suspension import SuspensionStore
 from tests.integration.scheduler._queue_consumer_harness import owned_database
 from tests.integration.scheduler.test_durable_suspension import (
-    activate,
     request,
     seed_active,
     wake,
@@ -28,8 +28,9 @@ from tests.unit.scheduler.test_dispatch_confirmation_race import (
 async def test_admitted_continuation_replaces_only_proven_closed_runtime(
     case, monkeypatch
 ):
-    async with owned_database() as (repo, conn, _):
-        job, _, _, origin, scope = await seed_active(repo, conn)
+    async with owned_database() as (seed, conn, config):
+        job, dag, _, origin, scope = await seed_active(seed, conn)
+        repo = JobRepository(config, pool=seed._pool, dag_owner="owner")
         await conn.execute(
             "UPDATE marie_scheduler.job SET retry_limit=0 WHERE id=%s", job
         )
@@ -37,7 +38,9 @@ async def test_admitted_continuation_replaces_only_proven_closed_runtime(
         wait = await store.suspend(**request(job, origin))
         await store.confirm_cleanup(wait["id"], run_attempt_id=str(origin))
         await store.resume(wait["id"], event=wake(), **scope)
-        attempt = str(await activate(conn, job))
+        assert await repo.mark_dag_as_active(dag, subscribed_queues=frozenset({"agent"}))
+        assert await repo.lease_jobs([job], "owner", 60, "agent") == {job}
+        attempt = (await repo.activate_from_lease([job], "owner", 60, "gw"))[job]
         client = client_with_storage()
         old_attempt = (
             attempt

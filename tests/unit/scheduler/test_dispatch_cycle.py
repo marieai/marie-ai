@@ -96,13 +96,14 @@ def build_scheduler() -> PostgreSQLJobScheduler:
     scheduler.dag_service = SimpleNamespace(admit_dag=AsyncMock(return_value=True))
     scheduler._lease_jobs_db = AsyncMock(return_value=set())
     scheduler._release_lease_db = AsyncMock()
-    scheduler._reconcile_db_lease_shortfall = AsyncMock(return_value=0)
     scheduler._reserve_semaphore_slots = AsyncMock(return_value={})
     scheduler._activate_from_lease_db = AsyncMock(return_value={})
     scheduler._activate_and_enqueue_job = AsyncMock(return_value=True)
     scheduler._handle_dispatch_failure = AsyncMock()
     scheduler.get_dag_by_id = AsyncMock(return_value=None)
     scheduler.notify_event = AsyncMock(return_value=True)
+    scheduler._job_cache = {}
+    scheduler.lease_reconciler = scheduler._build_lease_reconciler()
     return scheduler
 
 
@@ -460,7 +461,9 @@ async def test_dispatch_cycle_reconciles_partial_database_lease(
         selected, slots={"extract": 2}
     )
     scheduler._lease_jobs_db.return_value = {leased.id}
-    scheduler._reconcile_db_lease_shortfall.return_value = 1
+    scheduler.lease_reconciler = SimpleNamespace(
+        reconcile_shortfall=AsyncMock(return_value=1)
+    )
     scheduler._reserve_semaphore_slots.return_value = {
         leased.id: SemaphoreReservationStatus.RESERVED
     }
@@ -480,7 +483,7 @@ async def test_dispatch_cycle_reconciles_partial_database_lease(
     scheduler._lease_jobs_db.assert_awaited_once_with(
         "extract", [leased.id, missing.id]
     )
-    scheduler._reconcile_db_lease_shortfall.assert_awaited_once_with(
+    scheduler.lease_reconciler.reconcile_shortfall.assert_awaited_once_with(
         selected, {leased.id}
     )
     scheduler._reserve_semaphore_slots.assert_awaited_once_with(
@@ -929,12 +932,10 @@ async def test_control_flow_batch_separates_outcomes_from_reconciliation() -> No
             ]
         )
     )
-    scheduler.repository = SimpleNamespace(
-        get_jobs_by_ids=AsyncMock(
-            return_value={"reconciled": SimpleNamespace(state=WorkState.COMPLETED)}
-        )
+    scheduler.repository.get_jobs_by_ids = AsyncMock(
+        return_value={"reconciled": SimpleNamespace(state=WorkState.COMPLETED)}
     )
-    scheduler._reconcile_control_flow_lease_miss = AsyncMock(return_value=True)
+    scheduler.frontier.on_job_completed = AsyncMock()
 
     result = await scheduler._process_control_flow_candidates(jobs, lease_ttl=5)
 
@@ -954,6 +955,64 @@ async def test_control_flow_batch_separates_outcomes_from_reconciliation() -> No
     scheduler._lease_jobs_db.assert_awaited_once_with(
         "extract", ["completed", "refused", "failed", "reconciled"]
     )
+
+
+@pytest.mark.asyncio
+async def test_control_flow_partial_lease_lookup_failure_runs_granted_job() -> None:
+    scheduler = build_scheduler()
+    missed, granted = [
+        SimpleNamespace(id=job_id, dag_id="dag", name="extract", state=WorkState.CREATED)
+        for job_id in ("missed", "granted")
+    ]
+    scheduler.frontier.take.return_value = [missed, granted]
+    scheduler._lease_jobs_db.return_value = {granted.id}
+    scheduler.repository.get_jobs_by_ids = AsyncMock(side_effect=OSError("read failed"))
+    scheduler.dag_service.evict_dag = AsyncMock()
+    scheduler.control_flow_service = SimpleNamespace(
+        process_nodes=AsyncMock(return_value=[ControlFlowExecutionOutcome.COMPLETED])
+    )
+
+    result = await scheduler._process_control_flow_candidates([missed, granted], 5)
+
+    assert result.completed == 1 and result.reconciled == 0
+    scheduler.repository.get_jobs_by_ids.assert_awaited_once_with([missed.id])
+    scheduler.frontier.release_lease_local.assert_awaited_once_with(missed.id)
+    scheduler.dag_service.evict_dag.assert_not_awaited()
+    scheduler.control_flow_service.process_nodes.assert_awaited_once_with([granted])
+
+
+@pytest.mark.asyncio
+async def test_control_flow_partial_lease_resumes_only_the_local_active_attempt() -> None:
+    scheduler = build_scheduler()
+    jobs = [
+        SimpleNamespace(id=job_id, dag_id="dag", name="extract", state=WorkState.CREATED)
+        for job_id in ("owned", "foreign")
+    ]
+    local, peer = jobs
+    observed = {
+        wi.id: SimpleNamespace(
+            id=wi.id,
+            state=WorkState.ACTIVE,
+            run_owner=owner,
+            run_attempt_id=f"attempt-{wi.id}",
+        )
+        for wi, owner in ((local, scheduler.lease_owner), (peer, "peer"))
+    }
+    scheduler.frontier.take.return_value = jobs
+    scheduler.frontier.update_job_state = AsyncMock(return_value=True)
+    scheduler.repository.get_jobs_by_ids = AsyncMock(return_value=observed)
+    scheduler.control_flow_service = SimpleNamespace(
+        process_nodes=AsyncMock(return_value=[ControlFlowExecutionOutcome.COMPLETED])
+    )
+
+    result = await scheduler._process_control_flow_candidates(jobs, lease_ttl=5)
+
+    assert result.completed == result.reconciled == 1
+    scheduler.repository.get_jobs_by_ids.assert_awaited_once_with([local.id, peer.id])
+    scheduler.control_flow_service.process_nodes.assert_awaited_once_with(
+        [observed[local.id]]
+    )
+    scheduler.frontier.release_lease_local.assert_awaited_once_with(peer.id)
 
 
 @pytest.mark.asyncio
@@ -1340,7 +1399,6 @@ async def test_shortfall_refreshes_deferred_candidates_in_one_read() -> None:
     from tests.unit.scheduler.test_memory_frontier_deferred import job
 
     scheduler = build_scheduler()
-    del scheduler._reconcile_db_lease_shortfall
     scheduler.frontier = MemoryFrontier()
     scheduler._job_cache = {}
     now = datetime.now(timezone.utc)
@@ -1353,7 +1411,7 @@ async def test_shortfall_refreshes_deferred_candidates_in_one_read() -> None:
             wi.id: wi.model_copy(update={"start_after": later}) for wi in jobs
         }
     )
-    await scheduler._reconcile_db_lease_shortfall(jobs, set())
+    await scheduler._build_lease_reconciler().reconcile_shortfall(jobs, set())
     scheduler.repository.get_jobs_by_ids.assert_awaited_once_with(
         [wi.id for wi in jobs]
     )
@@ -1392,7 +1450,9 @@ async def test_peer_acquisition_observation_yields_to_job_notice(
 
     if notice_first:
         await notify()
-    await scheduler._reconcile_db_lease_miss(wi, observed, context="test")
+    await scheduler._build_lease_reconciler().reconcile_observed(
+        wi, observed, context="test"
+    )
     if not notice_first:
         await notify()
     assert scheduler._job_cache[wi.id] is wi
@@ -1402,22 +1462,23 @@ async def test_peer_acquisition_observation_yields_to_job_notice(
 
 async def test_shortfall_read_failure_preserves_dag_and_releases_local_claims() -> None:
     scheduler = build_scheduler()
-    del scheduler._reconcile_db_lease_shortfall
     missed = [SimpleNamespace(id=i, dag_id="dag") for i in ("miss-1", "miss-2")]
     leased = SimpleNamespace(id="leased", dag_id="dag")
     scheduler.repository.get_jobs_by_ids = AsyncMock(side_effect=OSError("read failed"))
+    scheduler.repository.release_lease = AsyncMock()
     scheduler.dag_service.evict_dag = AsyncMock()
     claimed = {leased.id}
 
-    assert (
-        await scheduler._reconcile_db_lease_shortfall([leased, *missed], claimed) == 0
+    reconciled = await scheduler.lease_reconciler.reconcile_shortfall(
+        [leased, *missed], claimed
     )
+    assert reconciled == 0
     assert claimed == {leased.id}
     assert [
         c.args[0] for c in scheduler.frontier.release_lease_local.await_args_list
     ] == [w.id for w in missed]
     scheduler.dag_service.evict_dag.assert_not_awaited()
-    scheduler._release_lease_db.assert_not_awaited()
+    scheduler.repository.release_lease.assert_not_awaited()
 
 
 @pytest.mark.asyncio

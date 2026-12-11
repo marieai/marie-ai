@@ -8,7 +8,11 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from marie.job.common import DuplicateJobSubmissionError, JobStatus
-from marie.job.dispatch_confirmation import DispatchRejected
+from marie.job.dispatch_confirmation import (
+    DispatchConfirmation,
+    DispatchRejected,
+    DispatchUnresolved,
+)
 from marie.job.job_manager import JobManager
 from marie.scheduler.models import WorkInfo
 from marie.scheduler.psql import PostgreSQLJobScheduler, _PendingDispatch
@@ -99,6 +103,55 @@ async def test_enqueue_keeps_duplicate_protection_for_running_job() -> None:
 
     assert enqueued is False
     assert job_manager.retry_flags == [False]
+
+
+async def test_enqueue_rechecks_ownership_before_terminal_replay() -> None:
+    job = build_work_item()
+    manager = MagicMock()
+    manager.submit_job = AsyncMock(side_effect=DuplicateJobSubmissionError(job.id))
+    manager.job_info_client().get_info = AsyncMock(
+        return_value=SimpleNamespace(
+            run_owner='previous', run_attempt_id='old', status=JobStatus.SUCCEEDED
+        )
+    )
+    scheduler = build_scheduler_for_enqueue(manager)
+    scheduler.repository.dispatch_attempt_is_current.side_effect = [True, False]
+
+    with pytest.raises(DispatchUnresolved, match='dag_or_attempt_lease_lost'):
+        await scheduler._enqueue_attempt(job, run_owner='owner', run_attempt_id='new')
+
+    assert scheduler.repository.dispatch_attempt_is_current.await_count == 2
+    manager.submit_job.assert_awaited_once()
+
+
+@pytest.mark.parametrize('handed_off', [False, True])
+async def test_cancelled_submission_marks_only_a_handed_off_attempt_unknown(
+    handed_off: bool,
+) -> None:
+    submitting = asyncio.Event()
+
+    async def submit(*, confirmation_event: DispatchConfirmation, **_fields: Any) -> None:
+        confirmation_event.handed_off = handed_off
+        submitting.set()
+        await asyncio.Future()
+
+    manager = MagicMock()
+    manager.submit_job = submit
+    mark_unknown = AsyncMock()
+    manager.job_info_client().mark_dispatch_unknown = mark_unknown
+    scheduler = build_scheduler_for_enqueue(manager)
+    job = build_work_item()
+    task = asyncio.create_task(
+        scheduler._enqueue_attempt(job, run_owner='owner', run_attempt_id='attempt')
+    )
+    await asyncio.wait_for(submitting.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    if handed_off:
+        mark_unknown.assert_awaited_once_with(job.id, ('owner', 'attempt'))
+    else:
+        mark_unknown.assert_not_awaited()
 
 
 def managed_scheduler(send):
@@ -334,10 +387,10 @@ async def test_unknown_marker_write_outage_cannot_renew_or_leak_recovered_identi
         yield owned
 
     scheduler.repository = SimpleNamespace(run_lease_renewal_pages=pages)
-    scheduler._extend_run_lease_db = AsyncMock()
+    scheduler.repository.extend_run_lease = AsyncMock()
     scheduler._semaphore_store = MagicMock()
     await scheduler._renew_active_run_leases()
-    scheduler._extend_run_lease_db.assert_not_awaited()
+    scheduler.repository.extend_run_lease.assert_not_awaited()
     scheduler._semaphore_store.renew.assert_not_called()
     assert client.unconfirmed_attempts == {job.run_attempt_id}
     owned.clear()

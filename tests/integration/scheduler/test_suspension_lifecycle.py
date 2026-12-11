@@ -1,7 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from psycopg.rows import tuple_row
@@ -300,7 +300,10 @@ async def test_hydrated_candidate_keeps_observed_attempt_for_lost_marker_recover
         scheduler.repository = repo
         scheduler.subscribed_queues = frozenset({"agent"})
         observed = await repo.get_job_by_id(job)
-        await scheduler._reconcile_db_lease_miss(
+        scheduler.lease_owner = "owner"
+        scheduler.logger = Mock()
+        scheduler.dag_service = Mock()
+        await scheduler._build_lease_reconciler().reconcile_observed(
             resident, observed, context="test_hydration_race"
         )
         assert resident.run_attempt_id == str(attempt)

@@ -346,14 +346,15 @@ async def test_pending_job_renews_matching_run_lease() -> None:
     scheduler.job_manager = SimpleNamespace(
         job_info_client=MagicMock(return_value=SimpleNamespace(get_info=get_info))
     )
-    scheduler._extend_run_lease_db = AsyncMock(return_value={JOB_ID})
+    scheduler.repository.extend_run_lease = AsyncMock(return_value={JOB_ID})
 
     await scheduler._renew_active_run_leases()
 
-    scheduler._extend_run_lease_db.assert_awaited_once_with(
-        [JOB_ID],
-        run_owner=work_item.run_owner,
+    scheduler.repository.extend_run_lease.assert_awaited_once_with(
+        job_ids=[JOB_ID],
+        owner=work_item.run_owner,
         run_attempt_id=work_item.run_attempt_id,
+        extend_seconds=60,
     )
     scheduler._semaphore_store.renew.assert_called_once_with(
         "extract",
@@ -383,11 +384,11 @@ async def test_terminal_job_does_not_renew_run_lease() -> None:
             )
         )
     )
-    scheduler._extend_run_lease_db = AsyncMock(return_value={JOB_ID})
+    scheduler.repository.extend_run_lease = AsyncMock(return_value={JOB_ID})
 
     await scheduler._renew_active_run_leases()
 
-    scheduler._extend_run_lease_db.assert_not_awaited()
+    scheduler.repository.extend_run_lease.assert_not_awaited()
 
 
 @pytest.mark.asyncio

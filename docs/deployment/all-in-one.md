@@ -107,13 +107,13 @@ Named volumes store all persistent data:
 
 | Volume | Contents | Notes |
 |--------|----------|-------|
-| `documentdb_data` | PostgreSQL databases and DocumentDB collections | Marie-AI, HyperDX, Gitea, LiteLLM, Mem0 |
+| `documentdb_data` | PostgreSQL databases and DocumentDB collections | Includes HyperDX users, teams, dashboards, and saved searches |
 | `/mnt/data/s3` (bind mount) | MinIO object storage | Documents, artifacts |
 | `etcd_data` | etcd key-value store | Cluster coordination |
 | `rabbitmq_data` | RabbitMQ queues | In-flight messages |
 | `clickhouse_data` | ClickHouse tables | Analytics, observability |
 | `gitea_data` | Git repositories | Source code, configs |
-| `hyperdx_data` | HyperDX state | Dashboards, saved searches |
+| `hyperdx_data` | HyperDX container files | Mounted at `/var/lib/hyperdx` |
 
 ### Backup
 
@@ -196,12 +196,7 @@ HyperDX provides a unified observability UI for logs, traces, and metrics.
 
 The log collector automatically ingests Docker container logs (JSON format) from all running containers, parses Marie-AI log fields (job_id, status, duration, component), and forwards them to HyperDX.
 
-Default HyperDX credentials (set in `.env`):
-
-```
-HYPERDX_ADMIN_EMAIL=marie@marie.local
-HYPERDX_ADMIN_PASSWORD=MarieAI@2026!
-```
+Set `HYPERDX_ADMIN_EMAIL` and `HYPERDX_ADMIN_PASSWORD` in the deployment environment before starting the observability profile. The installer registers the first team, provisions its telemetry sources, and signs in to publish the personal key to `/mnt/data/marie-ai/security/hyperdx/studio/.env` for the Studio API. Subsequent runs sign in to the existing account. Leave both empty for manual registration and key configuration.
 
 See the [Log Collector guide](log-collector.md) for details on collected fields and search examples.
 
@@ -288,8 +283,8 @@ The collector must run as root (UID 0) to read Docker container log files from `
 | `HYPERDX_LOG_LEVEL` | `info` | HyperDX log level |
 | `HYPERDX_MEMORY_LIMIT` | `4G` | HyperDX Docker memory limit |
 | `HYPERDX_MEMORY_RESERVATION` | `1G` | HyperDX Docker memory reservation |
-| `HYPERDX_ADMIN_EMAIL` | `marie@marie.local` | HyperDX admin email |
-| `HYPERDX_ADMIN_PASSWORD` | *(required)* | HyperDX admin password (12+ chars, mixed case, number, special) |
+| `HYPERDX_ADMIN_EMAIL` | *(empty)* | Email for automatic first-team registration |
+| `HYPERDX_ADMIN_PASSWORD` | *(empty)* | Password for automatic first-team registration (12–72 characters with mixed case, a number, and a special character) |
 | `OTEL_GRPC_PORT` | `4317` | OTLP gRPC port |
 | `OTEL_HTTP_PORT` | `4318` | OTLP HTTP port |
 | `LOG_COLLECTOR_MEMORY_LIMIT` | `512M` | Log collector memory limit |
@@ -389,10 +384,11 @@ CLICKHOUSE_MAX_MEMORY=2000000000
 
 ### HyperDX slow to start
 
-HyperDX includes embedded ClickHouse and MongoDB. Allow up to 2 minutes for initial startup:
+HyperDX reads account and team state from the DocumentDB gateway on `marie-psql-server:27017`. If the browser stays on the loading screen, check the installation endpoint and the container logs.
 
 ```bash
-docker logs -f marie-hyperdx
+curl --max-time 5 --fail http://127.0.0.1:8080/api/installation
+docker logs --tail 50 marie-hyperdx
 ```
 
 The health check has a `start_period` of 120 seconds.

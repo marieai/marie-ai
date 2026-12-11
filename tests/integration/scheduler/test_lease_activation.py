@@ -1,4 +1,5 @@
 import asyncio
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import psycopg
@@ -7,8 +8,10 @@ import pytest
 from marie.excepts import RuntimeFailToStart
 from marie.scheduler.memory_frontier import MemoryFrontier
 from marie.scheduler.psql import PostgreSQLJobScheduler
-from marie.scheduler.repository import async_job_repository
+from marie.scheduler.repository import JobRepository, async_job_repository
 from marie.scheduler.repository.plans import cancel_jobs
+from marie.scheduler.services.dag_management_service import DAGManagementService
+from marie.scheduler.services.job_lease_reconciler import JobLeaseReconciler
 from marie.storage.database.postgres_pool import AsyncPostgresConnection
 from tests.integration.scheduler._queue_consumer_harness import owned_database, seed_dag
 
@@ -29,6 +32,9 @@ async def test_peer_lease_collapses_claims_and_allows_early_takeover() -> None:
         peer.subscribed_queues = None
         peer._job_cache = {}
         peer.frontier = MemoryFrontier()
+        peer.logger = Mock()
+        peer.dag_service = Mock()
+        peer.lease_reconciler = peer._build_lease_reconciler()
         now = 1000.0
         peer.frontier._now = lambda: now
         jobs = await repo.get_jobs_by_ids([held, sibling, other])
@@ -40,7 +46,7 @@ async def test_peer_lease_collapses_claims_and_allows_early_takeover() -> None:
             if taken:
                 claims += 1
                 assert await peer._lease_jobs_db("extract", [held]) == set()
-                await peer._reconcile_db_lease_shortfall(taken, set())
+                await peer.lease_reconciler.reconcile_shortfall(taken, set())
         assert claims == 1
         assert {wi.id for wi in await peer.frontier.peek_ready(3)} == {sibling, other}
         assert (
@@ -56,6 +62,55 @@ async def test_peer_lease_collapses_claims_and_allows_early_takeover() -> None:
         await peer.frontier.reap_expired_soft_leases()
         assert await peer.frontier.take([held]) == [jobs[held]]
         assert await peer._lease_jobs_db("extract", [held]) == {held}
+
+
+async def test_missing_job_releases_only_its_dags_leased_sibling() -> None:
+    async with owned_database() as (seed, conn, config):
+        queue = frozenset({"extract"})
+        owner = "gateway-a"
+        repo = JobRepository(config, pool=seed._pool, dag_owner=owner)
+        evicted, (missing, sibling) = await seed_dag(seed, conn, "extract", children=2)
+        retained, (other,) = await seed_dag(seed, conn, "extract")
+        for dag_id in (evicted, retained):
+            assert await repo.mark_dag_as_active(dag_id, subscribed_queues=queue)
+
+        ids = [missing, sibling, other]
+        cache = await repo.get_jobs_by_ids(ids)
+        frontier = MemoryFrontier()
+        await frontier.add_dag(None, list(cache.values()))
+        selected = await frontier.take(ids)
+        assert {wi.id for wi in selected} == set(ids)
+        dag_service = DAGManagementService(
+            repo,
+            frontier,
+            active_dags={},
+            job_cache=cache,
+            subscribed_queues=queue,
+            owned_admission=True,
+        )
+        reconciler = JobLeaseReconciler(
+            repository=repo,
+            frontier=frontier,
+            job_cache=cache,
+            dag_service=dag_service,
+            lease_owner=owner,
+            notify=AsyncMock(return_value=True),
+            logger=dag_service.logger,
+        )
+
+        await conn.execute("DELETE FROM marie_scheduler.job WHERE id=%s", missing)
+        granted = await repo.lease_jobs(ids, owner, 60, "extract")
+        assert granted == {sibling, other}
+        assert await reconciler.reconcile_shortfall(selected, granted) == 1
+
+        leases = await conn.fetch(
+            "SELECT id::text, lease_owner FROM marie_scheduler.job"
+        )
+        assert dict(leases) == {sibling: None, other: owner}
+        assert granted == {other}
+        assert set(cache) == {other}
+        assert set(repo.dag_epochs) == {retained}
+        assert await frontier.get_jobs_by_dag_id(evicted) == []
 
 
 @pytest.mark.parametrize("executor", [True, False], ids=["executor", "control_flow"])

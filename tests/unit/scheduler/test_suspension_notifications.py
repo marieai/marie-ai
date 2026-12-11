@@ -62,7 +62,9 @@ async def test_lease_miss_removes_suspended_job_from_dispatch() -> None:
     frontier.jobs_by_id[JOB_ID] = item
     frontier.leased_until[JOB_ID] = float("inf")
     db_item = SimpleNamespace(state=WorkState.SUSPENDED)
-    assert await scheduler._reconcile_db_lease_miss(item, db_item, context="test")
+    assert await scheduler._build_lease_reconciler().reconcile_observed(
+        item, db_item, context="test"
+    )
     assert item.state == WorkState.SUSPENDED
     assert JOB_ID not in frontier.leased_until
 

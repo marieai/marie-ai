@@ -1458,6 +1458,10 @@ verify_http() {
         "$url"
 }
 
+verify_hyperdx() {
+    verify_http "HyperDX installation API" "http://127.0.0.1:${HYPERDX_UI_PORT:-8080}/api/installation"
+}
+
 verify_http_basic() {
     local label="$1"
     local url="$2"
@@ -1538,7 +1542,7 @@ verify_stack() {
         if [ "$DEPLOY_CLICKSTACK" = "true" ]; then
             verify_container_running "OTel collector" "marie-otel-collector" || failed=1
             verify_container_running "Log collector" "marie-log-collector" || failed=1
-            verify_http "HyperDX UI" "http://localhost:${HYPERDX_UI_PORT:-8080}/" || failed=1
+            verify_hyperdx || failed=1
         else
             verify_skip "ClickStack"
         fi
@@ -1701,63 +1705,6 @@ setup_gitea_repos() {
             echo -e "${YELLOW}  ⚠️  Could not create repository '$repo_name' (may already exist)${NC}"
         fi
     done
-}
-
-setup_hyperdx_admin() {
-    local admin_email="${HYPERDX_ADMIN_EMAIL:-marie@marie.local}"
-    local admin_password="${HYPERDX_ADMIN_PASSWORD:-MarieAI@2026!}"
-    local hyperdx_url="http://localhost:${HYPERDX_UI_PORT:-8080}"
-
-    echo -e "${BLUE}👤 Setting up HyperDX admin user...${NC}"
-
-    # Check if HyperDX is accessible
-    if ! curl -sf "$hyperdx_url/" -o /dev/null 2>&1; then
-        echo -e "${YELLOW}  ⚠️  HyperDX not ready, skipping user setup${NC}"
-        return 1
-    fi
-
-    # Try to register user via API
-    # HyperDX uses /api/register endpoint for user registration
-    local register_response
-    register_response=$(curl -s -w "\n%{http_code}" \
-        -X POST \
-        -H "Content-Type: application/json" \
-        -d "{\"email\": \"$admin_email\", \"password\": \"$admin_password\"}" \
-        "$hyperdx_url/api/register" 2>/dev/null)
-
-    local http_code
-    http_code=$(echo "$register_response" | tail -n1)
-    local response_body
-    response_body=$(echo "$register_response" | head -n -1)
-
-    if [ "$http_code" = "200" ] || [ "$http_code" = "201" ]; then
-        echo -e "${GREEN}  ✅ HyperDX admin user created${NC}"
-        echo -e "${YELLOW}     Email: $admin_email${NC}"
-        echo -e "${YELLOW}     Password: $admin_password${NC}"
-    elif echo "$response_body" | grep -qi "already exists\|already registered\|email.*taken"; then
-        echo -e "${GREEN}  ✅ HyperDX admin user already exists${NC}"
-    else
-        # Try alternative endpoint (some versions use different paths)
-        register_response=$(curl -s -w "\n%{http_code}" \
-            -X POST \
-            -H "Content-Type: application/json" \
-            -d "{\"email\": \"$admin_email\", \"password\": \"$admin_password\", \"confirmPassword\": \"$admin_password\"}" \
-            "$hyperdx_url/register" 2>/dev/null)
-
-        http_code=$(echo "$register_response" | tail -n1)
-
-        if [ "$http_code" = "200" ] || [ "$http_code" = "201" ]; then
-            echo -e "${GREEN}  ✅ HyperDX admin user created${NC}"
-            echo -e "${YELLOW}     Email: $admin_email${NC}"
-            echo -e "${YELLOW}     Password: $admin_password${NC}"
-        else
-            echo -e "${YELLOW}  ⚠️  Could not auto-create HyperDX user${NC}"
-            echo -e "${YELLOW}     Please create manually at: $hyperdx_url${NC}"
-            echo -e "${YELLOW}     Suggested credentials:${NC}"
-            echo -e "${YELLOW}       Email: $admin_email${NC}"
-            echo -e "${YELLOW}       Password: $admin_password${NC}"
-        fi
-    fi
 }
 
 initialize_databases() {
@@ -1991,37 +1938,16 @@ bootstrap_system() {
             # Start ClickStack services
             eval "$clickstack_cmd up -d hyperdx log-collector"
 
-            # Wait for HyperDX to be healthy (check container health status)
             echo -e "${YELLOW}⏳ Waiting for HyperDX to be healthy...${NC}"
-            local hdx_attempts=30
-            local hdx_attempt=1
-            while [ $hdx_attempt -le $hdx_attempts ]; do
-                # Check container health status
-                local hdx_health
-                hdx_health=$(docker inspect marie-hyperdx --format='{{.State.Health.Status}}' 2>/dev/null || echo "unknown")
-                if [ "$hdx_health" = "healthy" ]; then
-                    break
-                fi
-                # Also try checking if the UI responds (fallback)
-                if curl -sf http://localhost:${HYPERDX_UI_PORT:-8080}/ -o /dev/null 2>&1; then
-                    break
-                fi
-                echo "  Waiting for HyperDX (attempt $hdx_attempt/$hdx_attempts, status: $hdx_health)..."
-                sleep 3
-                ((hdx_attempt++))
-            done
-
-            if [ $hdx_attempt -gt $hdx_attempts ]; then
-                echo -e "${YELLOW}⚠️  HyperDX may still be starting up (check: docker logs marie-hyperdx)${NC}"
-            else
-                echo -e "${GREEN}✅ ClickStack is ready${NC}"
-            fi
+            verify_hyperdx || return 1
+            eval "$clickstack_cmd run --rm --no-deps hyperdx-init" || return 1
+            echo -e "${GREEN}✅ ClickStack is ready${NC}"
 
             echo ""
             echo -e "${BLUE}========================================${NC}"
             echo -e "${BLUE}    ClickStack Configuration${NC}"
             echo -e "${BLUE}========================================${NC}"
-            echo -e "${GREEN}  Register the first HyperDX team and set HYPERDX_API_KEY in the Studio API environment.${NC}"
+            echo -e "${GREEN}  Use the HyperDX connection test in Studio setup to verify alert access.${NC}"
             echo -e "${YELLOW}     UI: http://localhost:${HYPERDX_UI_PORT:-8080}${NC}"
             echo -e "${YELLOW}     OTLP HTTP: http://localhost:${OTEL_HTTP_PORT:-4318}${NC}"
             echo -e "${YELLOW}     OTLP gRPC: localhost:${OTEL_GRPC_PORT:-4317}${NC}"

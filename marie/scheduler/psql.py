@@ -16,12 +16,8 @@ import psycopg
 from marie.constants import JOB_STATUS_NOTIFICATION_CHANNEL
 from marie.excepts import BadConfigSource, RuntimeFailToStart
 from marie.helper import get_internal_ip
-from marie.job.common import DuplicateJobSubmissionError, JobInfo, JobStatus
-from marie.job.dispatch_confirmation import (
-    DispatchConfirmation,
-    DispatchRejected,
-    DispatchUnresolved,
-)
+from marie.job.common import JobInfo, JobStatus
+from marie.job.dispatch_confirmation import DispatchRejected, DispatchUnresolved
 from marie.job.job_manager import JobManager
 from marie.logging_core.logger import MarieLogger
 from marie.logging_core.predefined import default_logger as logger
@@ -34,7 +30,6 @@ from marie.scheduler.job_scheduler import JobScheduler
 from marie.scheduler.memory_frontier import MemoryFrontier
 from marie.scheduler.models import (
     ExistingWorkPolicy,
-    OwnedRunLease,
     RecoveredRunLease,
     WorkInfo,
 )
@@ -54,16 +49,23 @@ from marie.scheduler.services import (
     SchedulerDiagnostics,
     SchedulerRuntime,
 )
+from marie.scheduler.services.attempt_handoff import AttemptHandoff
 from marie.scheduler.services.executor_group_dispatch import ExecutorGroupDispatcher
 from marie.scheduler.services.executor_slot_reservation import (
     SemaphoreReservationStatus,
     reserve_executor_slots,
 )
+from marie.scheduler.services.job_lease_reconciler import JobLeaseReconciler
 from marie.scheduler.services.priority_refresh_worker import (
     PriorityRefreshResult as PriorityRefreshResult,
 )
 from marie.scheduler.services.priority_refresh_worker import (
     PriorityRefreshWorker,
+)
+from marie.scheduler.services.run_lease_renewal import (
+    RUN_LEASE_EXTEND_STALE_ATTEMPT_TOTAL,
+    RunLeaseRenewal,
+    run_lease_renewal_loop,
 )
 from marie.scheduler.state import WorkState
 from marie.scheduler.suspension import SuspensionStore
@@ -90,7 +92,6 @@ from marie.utils.scheduler_trace import scheduler_trace, scheduler_trace_enabled
 INIT_POLL_PERIOD = 0.5  # initial idle wait before the first scheduler wake
 SHORT_POLL_INTERVAL = 0.250  # fallback wait when a wake is missed or no work is visible
 SLOT_POLL_INTERVAL = 0.100  # busy wait while executor work is blocked only by slots
-PEER_LEASE_RECHECK_SECONDS = 0.025  # bound the delay if the peer releases early
 
 MIN_POLL_PERIOD = 0.250
 MAX_POLL_PERIOD = 8
@@ -109,7 +110,6 @@ _DYNAMIC_TASK_NAME_PREFIXES = (
 
 DEFAULT_SCHEMA = "marie_scheduler"
 DEFAULT_JOB_TABLE = "job"
-RUN_LEASE_EXTEND_STALE_ATTEMPT_TOTAL = "run_lease_extend_stale_attempt_total"
 RUN_LEASE_RECOVERED_RETRY_TOTAL = "run_lease_recovered_retry_total"
 RUN_LEASE_RECOVERED_FAILED_TOTAL = "run_lease_recovered_failed_total"
 
@@ -339,6 +339,7 @@ class PostgreSQLJobScheduler(JobScheduler):
         self.run_lease_renewal_interval_seconds = (
             scheduler_config.run_lease_renewal_interval_seconds
         )
+        self.lease_reconciler = self._build_lease_reconciler()
         self.control_flow_service = self._build_control_flow_service()
         self.attempt_lifecycle_service = self._build_attempt_lifecycle_service()
         self.logger.info(
@@ -425,6 +426,17 @@ class PostgreSQLJobScheduler(JobScheduler):
         self.runtime.create_task(
             service.run_forever(),
             name="scheduler-llm-routing-projection",
+        )
+
+    def _build_lease_reconciler(self) -> JobLeaseReconciler:
+        return JobLeaseReconciler(
+            repository=self.repository,
+            frontier=self.frontier,
+            dag_service=self.dag_service,
+            job_cache=self._job_cache,
+            lease_owner=self.lease_owner,
+            notify=self.notify_event,
+            logger=self.logger,
         )
 
     def _build_control_flow_service(self) -> ControlFlowExecutionService:
@@ -579,151 +591,6 @@ class PostgreSQLJobScheduler(JobScheduler):
         else:
             self.logger.error(f"Unhandled job status: {status}")
 
-    async def _reconcile_control_flow_lease_miss(
-        self, wi: WorkInfo, db_wi: WorkInfo | None
-    ) -> bool:
-        return await self._reconcile_db_lease_miss(wi, db_wi, context="control_flow")
-
-    async def _reconcile_db_lease_miss(
-        self, wi: WorkInfo, db_wi: WorkInfo | None, *, context: str
-    ) -> bool:
-        if db_wi is None:
-            await self._evict_missing_db_work_item(wi, context=context)
-            return True
-
-        state = db_wi.state
-        trace_name = (
-            "control_flow_db_lease_miss_reconciled"
-            if context == "control_flow"
-            else "db_lease_miss_reconciled"
-        )
-        scheduler_trace(
-            trace_name,
-            job_id=wi.id,
-            dag_id=wi.dag_id,
-            db_state=state.value if isinstance(state, WorkState) else str(state),
-            context=context,
-        )
-
-        if state == WorkState.ACTIVE:
-            if await self.frontier.update_job_state(
-                wi.id,
-                state,
-                run_owner=db_wi.run_owner,
-                run_attempt_id=db_wi.run_attempt_id,
-            ):
-                self._job_cache[wi.id] = db_wi
-                await self.frontier.release_lease_local(wi.id)
-            return True
-        if state in (WorkState.CREATED, WorkState.RETRY):
-            observed = db_wi._observed_acquisition_lease
-            if observed and observed[0] != self.lease_owner:
-                delay = min(PEER_LEASE_RECHECK_SECONDS, observed[1] - time.monotonic())
-                if delay > 0:
-                    if await self.frontier.defer_peer_lease_recheck(wi, delay):
-                        wi.start_after = db_wi.start_after
-                        self._job_cache[wi.id] = db_wi
-                    return False
-            wi.start_after = db_wi.start_after
-        self._job_cache[wi.id] = db_wi
-
-        if state == WorkState.COMPLETED:
-            await self.frontier.on_job_completed(wi.id)
-            return True
-        if state == WorkState.SKIPPED:
-            await self.frontier.on_job_skipped(wi.id)
-            return True
-        if state in (WorkState.FAILED, WorkState.EXPIRED):
-            await self.frontier.on_job_failed(wi.id)
-            return True
-        if state == WorkState.CANCELLED:
-            await self.frontier.on_job_cancelled(wi.id)
-            return True
-        if state == WorkState.SUSPENDED:
-            await self.frontier.update_job_state(wi.id, state)
-            await self.frontier.release_lease_local(wi.id)
-            return True
-
-        await self.frontier.release_lease_local(wi.id)
-        return False
-
-    async def _evict_missing_db_work_item(self, wi: WorkInfo, *, context: str) -> bool:
-        self._job_cache.pop(wi.id, None)
-        reason = f"{context}: work item {wi.id} missing from database"
-        self.logger.warning(
-            f"[WORK_DIST] Evicting stale in-memory work item {wi.id} "
-            f"(dag_id={wi.dag_id}, context={context}); database row is missing"
-        )
-        scheduler_trace(
-            "db_missing_work_item_evicted",
-            job_id=wi.id,
-            dag_id=wi.dag_id,
-            context=context,
-        )
-
-        if wi.dag_id:
-            removed = await self.dag_service.evict_dag(wi.dag_id, reason)
-        else:
-            await self.frontier.on_job_cancelled(wi.id)
-            removed = True
-
-        await self.notify_event()
-        return removed
-
-    async def _read_lease_misses(
-        self, missed: list[WorkInfo]
-    ) -> dict[str, WorkInfo] | None:
-        if not missed:
-            return {}
-        try:
-            return await self.repository.get_jobs_by_ids([wi.id for wi in missed])
-        except Exception:
-            self.logger.exception(
-                "Could not read %d jobs after a partial lease", len(missed)
-            )
-            for wi in missed:
-                await self.frontier.release_lease_local(wi.id)
-            return None
-
-    async def _reconcile_db_lease_shortfall(
-        self, selected_wis: list[WorkInfo], leased_ids: set[str]
-    ) -> int:
-        reconciled = 0
-        evicted_dag_ids: set[str] = set()
-        missed = [wi for wi in selected_wis if wi.id not in leased_ids]
-        rows = await self._read_lease_misses(missed)
-        if rows is None:
-            return 0
-
-        for wi in missed:
-            db_wi = rows.get(wi.id)
-            reconciled += int(
-                await self._reconcile_db_lease_miss(
-                    wi, db_wi, context="dispatch_shortfall"
-                )
-            )
-            if db_wi is None and wi.dag_id:
-                evicted_dag_ids.add(wi.dag_id)
-
-        if evicted_dag_ids and leased_ids:
-            stale_leased_ids = [
-                wi.id
-                for wi in selected_wis
-                if wi.id in leased_ids and wi.dag_id in evicted_dag_ids
-            ]
-            if stale_leased_ids:
-                try:
-                    await self._release_lease_db(stale_leased_ids)
-                except Exception as exc:
-                    self.logger.error(
-                        f"[WORK_DIST] Failed to release leased jobs from evicted DAGs "
-                        f"{sorted(evicted_dag_ids)}: {exc}",
-                        exc_info=True,
-                    )
-                leased_ids.difference_update(stale_leased_ids)
-
-        return reconciled
-
     async def _process_control_flow_candidates(
         self, control_flow_jobs: list[WorkInfo], lease_ttl: float
     ) -> ControlFlowBatchResult:
@@ -782,7 +649,7 @@ class PostgreSQLJobScheduler(JobScheduler):
                 continue
 
             missed = [wi for wi in jobs if wi.id not in leased_ids]
-            rows = await self._read_lease_misses(missed)
+            rows = await self.lease_reconciler.read_misses(missed)
             for wi in jobs:
                 if wi.id in leased_ids:
                     processable_jobs.append(wi)
@@ -811,7 +678,9 @@ class PostgreSQLJobScheduler(JobScheduler):
                         processable_jobs.append(db_wi)
                     continue
 
-                reconciled = await self._reconcile_control_flow_lease_miss(wi, db_wi)
+                reconciled = await self.lease_reconciler.reconcile_observed(
+                    wi, db_wi, context="control_flow"
+                )
                 reconciled_count += int(reconciled)
 
         if not processable_jobs:
@@ -1437,8 +1306,10 @@ class PostgreSQLJobScheduler(JobScheduler):
                     wi for wi in selected_wis if wi.id not in rejected_lease_ids
                 ]
                 if len(leased_ids) < len(selected_wis):
-                    reconciled_shortfall = await self._reconcile_db_lease_shortfall(
-                        selected_wis, leased_ids
+                    reconciled_shortfall = (
+                        await self.lease_reconciler.reconcile_shortfall(
+                            selected_wis, leased_ids
+                        )
                     )
                     if reconciled_shortfall:
                         self.logger.info(
@@ -1965,6 +1836,7 @@ class PostgreSQLJobScheduler(JobScheduler):
             maintenance_interval=self._maintenance_interval,
             subscribed_queues=self.subscribed_queues,
         )
+        self.lease_reconciler = self._build_lease_reconciler()
         self.control_flow_service = self._build_control_flow_service()
         self.attempt_lifecycle_service = self._build_attempt_lifecycle_service()
         self.submission_service = self._build_submission_service(
@@ -1991,33 +1863,6 @@ class PostgreSQLJobScheduler(JobScheduler):
             "counters": dict(sorted(self._scheduler_counters.items())),
         }
         return snapshot
-
-    async def _suspended_runtime_predecessor(
-        self, job_id: str, run_owner: str | None, run_attempt_id: str | None
-    ) -> tuple[str, str] | None:
-        if not run_owner or not run_attempt_id:
-            return None
-        previous = await self.job_manager.job_info_client().get_info(job_id)
-        if previous is None or not previous.run_owner or not previous.run_attempt_id:
-            return None
-        predecessor = (previous.run_owner, previous.run_attempt_id)
-        if predecessor == (run_owner, run_attempt_id):
-            return None
-        async with self.repository._pool.acquire() as conn:
-            current = await conn.fetchval(
-                """SELECT EXISTS(SELECT FROM marie_scheduler.job
-                WHERE id=%s AND state='active' AND run_owner=%s AND run_attempt_id=%s
-                AND run_lease_expires_at > clock_timestamp())""",
-                job_id,
-                run_owner,
-                run_attempt_id,
-            )
-        if not current:
-            return None
-        receipt = await SuspensionStore(self.repository._pool).receipt(
-            job_id, run_owner=predecessor[0], run_attempt_id=predecessor[1]
-        )
-        return predecessor if receipt is not None else None
 
     async def enqueue(
         self,
@@ -2046,230 +1891,17 @@ class PostgreSQLJobScheduler(JobScheduler):
         run_owner: str | None = None,
         run_attempt_id: str | None = None,
     ) -> bool:
-        self.logger.debug(f"Attempting to dispatch work item: {work_info.id}")
-        confirmation_event = DispatchConfirmation()
-        submission_id = work_info.id
-        entrypoint = work_info.data.get("metadata", {}).get("on")
-
-        if not entrypoint:
-            scheduler_trace(
-                "gateway_dispatch_rejected",
-                job_id=submission_id,
-                dag_id=work_info.dag_id,
-                reason="missing_entrypoint",
-                run_owner=run_owner,
-                run_attempt_id=run_attempt_id,
-                **self._ha_trace_fields(),
-            )
-            self.logger.error(
-                f"The entrypoint 'on' is not defined in metadata for job {submission_id}"
-            )
-            raise DispatchRejected("missing_entrypoint")
-
-        try:
-            dispatch_started = time.perf_counter()
-            scheduler_trace(
-                "gateway_dispatch_start",
-                job_id=submission_id,
-                dag_id=work_info.dag_id,
-                entrypoint=entrypoint,
-                is_retry=is_retry,
-                run_owner=run_owner,
-                run_attempt_id=run_attempt_id,
-                **self._ha_trace_fields(),
-            )
-            # Inject DAG tracking parameters into metadata for asset tracking
-            # These are needed by executors to record asset materializations
-            job_metadata = work_info.data.copy()
-            if work_info.dag_id:
-                job_metadata["dag_id"] = work_info.dag_id
-                job_metadata["node_task_id"] = (
-                    work_info.id
-                )  # job ID serves as node task ID
-            if run_owner:
-                job_metadata["run_owner"] = run_owner
-            if run_attempt_id:
-                job_metadata["run_attempt_id"] = run_attempt_id
-                job_metadata["run_lease_seconds"] = self.run_ttl_seconds
-
-            # Detect if this is a retry (job was previously run and failed)
-            if is_retry is None:
-                is_retry = (
-                    work_info.state == WorkState.RETRY
-                    or work_info.state == WorkState.RETRY.value
-                )
-
-            async def _submit_and_confirm() -> None:
-                async def submit(
-                    retry: bool, predecessor: tuple[str, str] | None = None
-                ) -> None:
-                    if (
-                        run_owner
-                        and run_attempt_id
-                        and not await self.repository.dispatch_attempt_is_current(
-                            submission_id, run_owner, run_attempt_id
-                        )
-                    ):
-                        raise DispatchUnresolved("dag_or_attempt_lease_lost")
-                    conditional = (
-                        {"expected_previous_attempt": predecessor}
-                        if predecessor is not None
-                        else {}
-                    )
-                    await self.job_manager.submit_job(
-                        entrypoint=entrypoint,
-                        submission_id=submission_id,
-                        metadata=job_metadata,
-                        confirmation_event=confirmation_event,
-                        is_retry=retry,
-                        run_owner=run_owner,
-                        run_attempt_id=run_attempt_id,
-                        **conditional,
-                    )
-
-                try:
-                    await submit(bool(is_retry))
-                except DuplicateJobSubmissionError:
-                    if run_owner and run_attempt_id:
-                        existing = await self.job_manager.job_info_client().get_info(
-                            submission_id
-                        )
-                        if existing and (
-                            existing.run_owner,
-                            existing.run_attempt_id,
-                        ) == (run_owner, run_attempt_id):
-                            raise DispatchUnresolved("attempt_already_submitted")
-                        existing_status = existing.status if existing else None
-                    else:
-                        existing_status = await self.job_manager.get_job_status(
-                            submission_id
-                        )
-                    if existing_status is None:
-                        raise
-                    predecessor = None
-                    if not existing_status.is_attempt_terminal():
-                        predecessor = await self._suspended_runtime_predecessor(
-                            submission_id, run_owner, run_attempt_id
-                        )
-                        if predecessor is None:
-                            raise
-                    self.logger.info(
-                        "Replaying admitted job %s over previous runtime status %s",
-                        submission_id,
-                        existing_status.value,
-                    )
-                    scheduler_trace(
-                        "gateway_dispatch_terminal_replay",
-                        job_id=submission_id,
-                        dag_id=work_info.dag_id,
-                        entrypoint=entrypoint,
-                        previous_status=existing_status.value,
-                        run_owner=run_owner,
-                        run_attempt_id=run_attempt_id,
-                        **self._ha_trace_fields(),
-                    )
-                    await submit(True, predecessor)
-                confirmation_event.handed_off = True
-                scheduler_trace(
-                    "gateway_dispatch_submitted",
-                    job_id=submission_id,
-                    dag_id=work_info.dag_id,
-                    entrypoint=entrypoint,
-                    run_owner=run_owner,
-                    run_attempt_id=run_attempt_id,
-                    **self._ha_trace_fields(),
-                )
-
-                # Wait for the supervisor's pre-send admission signal. Executor receipt and
-                # worker acknowledgement are traced independently by the supervisor/runtime.
-                # The timeout covers submit + admission and must stay inside the run lease TTL.
-                await confirmation_event.admitted()
-                scheduler_trace(
-                    "gateway_dispatch_confirmed",
-                    job_id=submission_id,
-                    dag_id=work_info.dag_id,
-                    entrypoint=entrypoint,
-                    elapsed_ms=(time.perf_counter() - dispatch_started) * 1000.0,
-                    run_owner=run_owner,
-                    run_attempt_id=run_attempt_id,
-                    **self._ha_trace_fields(),
-                )
-
-            dispatch_timeout = max(0.1, float(self.run_ttl_seconds) - 1.0)
-            await asyncio.wait_for(_submit_and_confirm(), timeout=dispatch_timeout)
-            self.logger.debug(f"Dispatch confirmed for job: {submission_id}")
-            return True
-
-        except asyncio.TimeoutError as error:
-            scheduler_trace(
-                "gateway_dispatch_timeout",
-                job_id=submission_id,
-                dag_id=work_info.dag_id,
-                entrypoint=entrypoint,
-                timeout_seconds=max(0.1, float(self.run_ttl_seconds) - 1.0),
-                run_owner=run_owner,
-                run_attempt_id=run_attempt_id,
-                **self._ha_trace_fields(),
-            )
-            self.logger.error(
-                f"Timeout waiting for dispatch confirmation for job {submission_id}"
-            )
-            if not confirmation_event.handed_off:
-                raise DispatchRejected("dispatch_timeout") from error
-            if not confirmation_event.is_set() and run_owner and run_attempt_id:
-                status = await self.job_manager.job_info_client().mark_dispatch_unknown(
-                    submission_id, (run_owner, run_attempt_id)
-                )
-                if confirmation_event.is_set():
-                    await confirmation_event.admitted()
-                    return True
-                if status == JobStatus.RUNNING or (
-                    status and status.is_attempt_terminal()
-                ):
-                    return True
-                if status is None:
-                    raise DispatchUnresolved("attempt_replaced") from error
-            try:
-                await asyncio.wait_for(
-                    confirmation_event.admitted(), timeout=self.run_ttl_seconds
-                )
-            except asyncio.TimeoutError as late_error:
-                raise DispatchUnresolved("dispatch_timeout") from late_error
-            return True
-        except DispatchUnresolved:
-            raise
-        except asyncio.CancelledError:
-            if (
-                confirmation_event.handed_off
-                and not confirmation_event.is_set()
-                and run_owner
-                and run_attempt_id
-            ):
-                await self.job_manager.job_info_client().mark_dispatch_unknown(
-                    submission_id, (run_owner, run_attempt_id)
-                )
-            raise
-        except Exception as e:
-            scheduler_trace(
-                "gateway_dispatch_failed",
-                job_id=submission_id,
-                dag_id=work_info.dag_id,
-                entrypoint=entrypoint,
-                error=repr(e),
-                run_owner=run_owner,
-                run_attempt_id=run_attempt_id,
-                **self._ha_trace_fields(),
-            )
-            self.logger.error(
-                f"Failed to dispatch job {submission_id}: {e}", exc_info=True
-            )
-            if confirmation_event.handed_off and not isinstance(e, DispatchRejected):
-                if run_owner and run_attempt_id:
-                    await self.job_manager.job_info_client().mark_dispatch_unknown(
-                        submission_id, (run_owner, run_attempt_id)
-                    )
-                raise DispatchUnresolved(str(e)) from e
-            raise DispatchRejected(str(e)) from e
+        handoff = AttemptHandoff(
+            job=work_info,
+            job_manager=self.job_manager,
+            repository=self.repository,
+            logger=self.logger,
+            run_ttl_seconds=self.run_ttl_seconds,
+            run_owner=run_owner,
+            run_attempt_id=run_attempt_id,
+            ha_trace_fields=self._ha_trace_fields(),
+        )
+        return await handoff.enqueue(is_retry=is_retry)
 
     async def get_job(self, job_id: str) -> Optional[WorkInfo]:
         """Get a job from the active projection or PostgreSQL."""
@@ -2672,168 +2304,26 @@ class PostgreSQLJobScheduler(JobScheduler):
                 self.logger.error(traceback.format_exc())
 
     async def _renew_run_leases(self) -> None:
-        while self.running:
-            started = time.monotonic()
-            try:
-                await self.dag_service.renew_ownership()
-                await self._renew_active_run_leases()
-            except Exception as error:
-                self.logger.error(
-                    f"Error renewing active run leases: {error}", exc_info=True
-                )
-            elapsed = time.monotonic() - started
-            await asyncio.sleep(
-                max(0.0, self.run_lease_renewal_interval_seconds - elapsed)
-            )
+        await run_lease_renewal_loop(
+            is_running=lambda: self.running,
+            interval_seconds=self.run_lease_renewal_interval_seconds,
+            renew_dag_ownership=self.dag_service.renew_ownership,
+            renew_attempts=self._renew_active_run_leases,
+            logger=self.logger,
+        )
 
     async def _renew_active_run_leases(self) -> None:
-        started = time.perf_counter()
-        job_info_client = self.job_manager.job_info_client()
-
-        unconfirmed = getattr(job_info_client, "unconfirmed_attempts", set())
-        unseen = unconfirmed.copy()
-
-        async def renew(work_item: OwnedRunLease) -> str:
-            job_id = work_item.id
-            run_owner = work_item.run_owner
-            run_attempt_id = work_item.run_attempt_id
-            if not run_owner or not run_attempt_id:
-                return "missing_identity"
-            if run_owner != self.lease_owner:
-                scheduler_trace(
-                    "run_lease_extend_rejected",
-                    job_id=job_id,
-                    dag_id=work_item.dag_id,
-                    run_owner=run_owner,
-                    run_attempt_id=run_attempt_id,
-                    reason="foreign_owner",
-                    **self._ha_trace_fields(),
-                )
-                return "foreign_owner"
-
-            unseen.discard(run_attempt_id)
-            job_info = await job_info_client.get_info(job_id)
-            if job_info is None:
-                return "missing_job_info"
-            if job_info.status not in (JobStatus.PENDING, JobStatus.RUNNING):
-                return "not_running"
-            if (
-                job_info.run_owner != run_owner
-                or job_info.run_attempt_id != run_attempt_id
-            ):
-                scheduler_trace(
-                    "run_lease_extend_rejected",
-                    job_id=job_id,
-                    dag_id=work_item.dag_id,
-                    status=job_info.status.value,
-                    run_owner=job_info.run_owner,
-                    run_attempt_id=job_info.run_attempt_id,
-                    reason="renewal_attempt_mismatch",
-                    **self._ha_trace_fields(),
-                )
-                return "attempt_mismatch"
-
-            if job_info.status == JobStatus.PENDING:
-                if run_attempt_id in unconfirmed:
-                    await job_info_client.mark_dispatch_unknown(
-                        job_id, (run_owner, run_attempt_id)
-                    )
-                    return "dispatch_unknown"
-                if (getattr(job_info, 'runtime_env', None) or {}).get(
-                    "dispatch_unknown"
-                ) is True:
-                    return "dispatch_unknown"
-                entrypoint = work_item.entrypoint
-                if not entrypoint:
-                    return "missing_entrypoint"
-                semaphore_renewed = await asyncio.to_thread(
-                    self._semaphore_store.renew,
-                    executor_name(entrypoint),
-                    job_id,
-                    owner=job_id,
-                    run_attempt_id=run_attempt_id,
-                )
-                if not semaphore_renewed:
-                    scheduler_trace(
-                        "scheduler_semaphore_renew_rejected",
-                        job_id=job_id,
-                        dag_id=work_item.dag_id,
-                        status=job_info.status.value,
-                        run_owner=run_owner,
-                        run_attempt_id=run_attempt_id,
-                        reason="pending_ticket_missing_or_stale",
-                        **self._ha_trace_fields(),
-                    )
-                    return "semaphore_rejected"
-
-            extended = await self._extend_run_lease_db(
-                [job_id],
-                run_owner=run_owner,
-                run_attempt_id=run_attempt_id,
-            )
-            if job_id in extended:
-                scheduler_trace(
-                    "run_lease_extended",
-                    job_id=job_id,
-                    dag_id=work_item.dag_id,
-                    run_owner=run_owner,
-                    run_attempt_id=run_attempt_id,
-                    source="renewal_loop",
-                    **self._ha_trace_fields(),
-                )
-                return "extended"
-
-            self._scheduler_counter(
-                RUN_LEASE_EXTEND_STALE_ATTEMPT_TOTAL,
-                job_id=job_id,
-                dag_id=work_item.dag_id,
-                status=job_info.status.value,
-                run_owner=run_owner,
-                run_attempt_id=run_attempt_id,
-                source="renewal_loop",
-            )
-            return "rejected"
-
-        outcomes: Counter[str] = Counter()
-        async for page in self.repository.run_lease_renewal_pages(
-            self.lease_owner, self.run_ttl_seconds
-        ):
-            results = await asyncio.gather(
-                *(renew(row) for row in page), return_exceptions=True
-            )
-            for result in results:
-                if isinstance(result, BaseException):
-                    outcomes["error"] += 1
-                    self.logger.error(
-                        f"Run lease renewal failed for one active job: {result}"
-                    )
-                else:
-                    outcomes[result] += 1
-        # A completed scan excludes attempts that have already been recovered or replaced.
-        unconfirmed.difference_update(unseen)
-        if not outcomes:
-            return
-        scheduler_trace(
-            "run_lease_renewal_pass",
-            active=sum(outcomes.values()),
-            attempted=(
-                outcomes["extended"]
-                + outcomes["rejected"]
-                + outcomes["attempt_mismatch"]
-            ),
-            extended=outcomes["extended"],
-            rejected=outcomes["rejected"] + outcomes["attempt_mismatch"],
-            missing_identity=outcomes["missing_identity"],
-            missing_job_info=outcomes["missing_job_info"],
-            not_running=outcomes["not_running"],
-            missing_entrypoint=outcomes["missing_entrypoint"],
-            semaphore_rejected=outcomes["semaphore_rejected"],
-            foreign_owner=outcomes["foreign_owner"],
-            dispatch_unknown=outcomes["dispatch_unknown"],
-            errors=outcomes["error"],
-            elapsed_ms=(time.perf_counter() - started) * 1000.0,
-            **self._ha_trace_fields(),
+        renewal = RunLeaseRenewal(
+            repository=self.repository,
+            job_info_client=self.job_manager.job_info_client(),
+            semaphore_store=self._semaphore_store,
+            owner=self.lease_owner,
+            ttl_seconds=self.run_ttl_seconds,
+            count_event=self._scheduler_counter,
+            logger=self.logger,
+            ha_trace_fields=self._ha_trace_fields(),
         )
+        await renewal.renew_once()
 
     async def _sync_terminal_job_state(
         self,
