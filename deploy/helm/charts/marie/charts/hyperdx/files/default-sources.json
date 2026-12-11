@@ -1,0 +1,71 @@
+[
+  {
+    "bodyExpression": "Body",
+    "connection": "Default",
+    "defaultTableSelectExpression": "Timestamp, ServiceName as service, SeverityText as level, Body",
+    "displayedTimestampValueExpression": "Timestamp",
+    "eventAttributesExpression": "LogAttributes",
+    "from": {
+      "databaseName": "telemetry",
+      "tableName": "logs"
+    },
+    "implicitColumnExpression": "Body",
+    "kind": "log",
+    "metricSourceId": "Metrics",
+    "name": "Logs",
+    "resourceAttributesExpression": "ResourceAttributes",
+    "serviceNameExpression": "ServiceName",
+    "severityTextExpression": "SeverityText",
+    "spanIdExpression": "SpanId",
+    "timestampValueExpression": "Timestamp",
+    "traceIdExpression": "TraceId",
+    "traceSourceId": "Traces"
+  },
+  {
+    "connection": "Default",
+    "defaultTableSelectExpression": "Timestamp, ServiceName as service, StatusCode as level, round(Duration / 1e6) as duration, SpanName",
+    "displayedTimestampValueExpression": "Timestamp",
+    "durationExpression": "Duration",
+    "durationPrecision": 9,
+    "eventAttributesExpression": "SpanAttributes",
+    "from": {
+      "databaseName": "telemetry",
+      "tableName": "spans"
+    },
+    "implicitColumnExpression": "SpanName",
+    "kind": "trace",
+    "logSourceId": "Logs",
+    "metricSourceId": "Metrics",
+    "name": "Traces",
+    "parentSpanIdExpression": "ParentSpanId",
+    "resourceAttributesExpression": "ResourceAttributes",
+    "serviceNameExpression": "ServiceName",
+    "spanEventsValueExpression": "Events",
+    "spanIdExpression": "SpanId",
+    "spanKindExpression": "SpanKind",
+    "spanLinksValueExpression": "Links",
+    "spanNameExpression": "SpanName",
+    "statusCodeExpression": "StatusCode",
+    "statusMessageExpression": "StatusMessage",
+    "timestampValueExpression": "Timestamp",
+    "traceIdExpression": "TraceId"
+  },
+  {
+    "connection": "Default",
+    "from": {
+      "databaseName": "telemetry",
+      "tableName": ""
+    },
+    "kind": "metric",
+    "metricTables": {
+      "exponential histogram": "metrics_exponential_histogram",
+      "gauge": "metrics_gauge",
+      "histogram": "metrics_histogram",
+      "sum": "metrics_sum",
+      "summary": "metrics_summary"
+    },
+    "name": "Metrics",
+    "resourceAttributesExpression": "ResourceAttributes",
+    "timestampValueExpression": "TimeUnix"
+  }
+]

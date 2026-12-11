@@ -52,49 +52,9 @@ Log, trace and metric sources over the "telemetry" tables (DEFAULT_SOURCES). Sou
 to the connection and to each other by name; HyperDX resolves the names to ids.
 */}}
 {{- define "hyperdx.defaultSources" -}}
-{{- $db := .Values.clickhouse.database -}}
-{{- $logs := dict
-  "name" "Logs" "kind" "log" "connection" "Default"
-  "from" (dict "databaseName" $db "tableName" "logs")
-  "timestampValueExpression" "Timestamp"
-  "displayedTimestampValueExpression" "Timestamp"
-  "implicitColumnExpression" "Body"
-  "bodyExpression" "Body"
-  "severityTextExpression" "SeverityText"
-  "serviceNameExpression" "ServiceName"
-  "eventAttributesExpression" "LogAttributes"
-  "resourceAttributesExpression" "ResourceAttributes"
-  "traceIdExpression" "TraceId"
-  "spanIdExpression" "SpanId"
-  "defaultTableSelectExpression" "Timestamp, ServiceName as service, SeverityText as level, Body"
-  "traceSourceId" "Traces" "metricSourceId" "Metrics" -}}
-{{- $traces := dict
-  "name" "Traces" "kind" "trace" "connection" "Default"
-  "from" (dict "databaseName" $db "tableName" "spans")
-  "timestampValueExpression" "Timestamp"
-  "displayedTimestampValueExpression" "Timestamp"
-  "implicitColumnExpression" "SpanName"
-  "spanNameExpression" "SpanName"
-  "spanKindExpression" "SpanKind"
-  "serviceNameExpression" "ServiceName"
-  "durationExpression" "Duration"
-  "durationPrecision" 9
-  "statusCodeExpression" "StatusCode"
-  "statusMessageExpression" "StatusMessage"
-  "traceIdExpression" "TraceId"
-  "spanIdExpression" "SpanId"
-  "parentSpanIdExpression" "ParentSpanId"
-  "eventAttributesExpression" "SpanAttributes"
-  "resourceAttributesExpression" "ResourceAttributes"
-  "spanEventsValueExpression" "Events"
-  "spanLinksValueExpression" "Links"
-  "defaultTableSelectExpression" "Timestamp, ServiceName as service, StatusCode as level, round(Duration / 1e6) as duration, SpanName"
-  "logSourceId" "Logs" "metricSourceId" "Metrics" -}}
-{{- $metrics := dict
-  "name" "Metrics" "kind" "metric" "connection" "Default"
-  "from" (dict "databaseName" $db "tableName" "")
-  "timestampValueExpression" "TimeUnix"
-  "resourceAttributesExpression" "ResourceAttributes"
-  "metricTables" (dict "gauge" "metrics_gauge" "histogram" "metrics_histogram" "sum" "metrics_sum" "summary" "metrics_summary" "exponential histogram" "metrics_exponential_histogram") -}}
-{{- list $logs $traces $metrics | toJson -}}
+{{- $sources := .Files.Get "files/default-sources.json" | mustFromJson -}}
+{{- range $sources -}}
+{{- $_ := set .from "databaseName" $.Values.clickhouse.database -}}
+{{- end -}}
+{{- $sources | toJson -}}
 {{- end }}

@@ -2021,7 +2021,7 @@ bootstrap_system() {
             echo -e "${BLUE}========================================${NC}"
             echo -e "${BLUE}    ClickStack Configuration${NC}"
             echo -e "${BLUE}========================================${NC}"
-            echo -e "${GREEN}  Configure a telemetry source in HyperDX and set HYPERDX_API_KEY in the Studio API environment.${NC}"
+            echo -e "${GREEN}  Register the first HyperDX team and set HYPERDX_API_KEY in the Studio API environment.${NC}"
             echo -e "${YELLOW}     UI: http://localhost:${HYPERDX_UI_PORT:-8080}${NC}"
             echo -e "${YELLOW}     OTLP HTTP: http://localhost:${OTEL_HTTP_PORT:-4318}${NC}"
             echo -e "${YELLOW}     OTLP gRPC: localhost:${OTEL_GRPC_PORT:-4317}${NC}"

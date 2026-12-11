@@ -370,7 +370,7 @@ docker compose --env-file ./config/.env \
 
 ### ClickHouse
 
-The Compose bootstrap starts ClickHouse, applies the telemetry schema, then starts HyperDX and the collectors. Studio setup verifies the schema and HyperDX alert access. Create a HyperDX source for the telemetry database and supply a personal API access key in the Studio API environment.
+The Compose bootstrap starts ClickHouse, applies the telemetry schema, then starts HyperDX and the collectors. Studio setup verifies the schema and HyperDX alert access. Register the first team in HyperDX to create its ClickHouse connection and Logs, Traces, and Metrics sources. Set the team member’s personal API access key in the Studio API environment.
 
 For a standalone ClickHouse install, use the same project name and environment file as the infrastructure deployment. For the default local bootstrap, run these commands from the Marie-AI checkout.
 

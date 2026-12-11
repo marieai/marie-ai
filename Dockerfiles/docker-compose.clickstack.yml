@@ -105,6 +105,15 @@ services:
   # Uses the native DocumentDB gateway on marie-psql-server for state storage
   hyperdx:
     image: docker.hyperdx.io/hyperdx/hyperdx:latest
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        DEFAULT_SOURCES="$$(cat /etc/hyperdx/default-sources.json)"
+        DEFAULT_CONNECTIONS="$$(node -p 'JSON.stringify([{name: "Default", host: "http://marie-clickhouse:8123", username: process.env.CLICKHOUSE_USER, password: process.env.CLICKHOUSE_PASSWORD}])')"
+        export DEFAULT_SOURCES DEFAULT_CONNECTIONS
+        exec /bin/sh /etc/local/entry.sh
+    volumes:
+      - ./deploy/helm/charts/marie/charts/hyperdx/files/default-sources.json:/etc/hyperdx/default-sources.json:ro
     container_name: marie-hyperdx
     restart: unless-stopped
     # Lets HyperDX reach the M3 Forge API on the Docker host as "marie-studio", so alert webhooks
@@ -114,6 +123,8 @@ services:
     extra_hosts:
       - "marie-studio:host-gateway"
     environment:
+      - CLICKHOUSE_USER=${CLICKHOUSE_USER:-marie}
+      - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD:?Supply the existing marie system password}
       # Native DocumentDB gateway credentials are separate from the SQL administrator.
       - MONGO_URI=mongodb://${DOCUMENTDB_USERNAME:-marie}:${DOCUMENTDB_PASSWORD:-${POSTGRES_PASSWORD}}@marie-psql-server:27017/hyperdx?authMechanism=SCRAM-SHA-256
       - HYPERDX_LOG_LEVEL=${HYPERDX_LOG_LEVEL:-info}
@@ -153,18 +164,11 @@ networks:
 # 3. Start ClickStack after the PostgreSQL DocumentDB gateway is healthy:
 #    docker compose --env-file ./config/.env.dev -f ./Dockerfiles/docker-compose.clickstack.yml --project-directory . up -d
 #
-# 4. (First-time only) Initialize HyperDX admin user:
-#    ./scripts/hyperdx-init-user.sh
-#    Or with custom credentials:
-#    HYPERDX_ADMIN_EMAIL=you@example.com HYPERDX_ADMIN_PASSWORD=secret ./scripts/hyperdx-init-user.sh
+# 4. Register the first team in the HyperDX UI. Registration creates its ClickHouse
+#    connection and the Logs, Traces and Metrics sources on the telemetry database.
 #
-# 5. (First-time only) Configure HyperDX → ClickHouse connection:
-#    Open http://localhost:8080, go to Team Settings → Connections, add ClickHouse:
-#      Host: marie-clickhouse    Port: 8123
-#      Use the deployment ClickHouse username and password.
-#      Database: telemetry
-#    Add a source for telemetry.logs or telemetry.spans and set HYPERDX_API_URL and
-#    HYPERDX_API_KEY (a personal API access key) in the Studio API environment.
+# 5. Set HYPERDX_API_URL and HYPERDX_API_KEY (a personal API access key) in
+#    the Studio API environment and restart the API.
 #
 # 6. Configure Gateway to send metrics:
 #    marie gateway --uses config/service/gateway.yml \
