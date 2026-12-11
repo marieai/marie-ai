@@ -11,6 +11,7 @@ from marie.scheduler.job_lock import AsyncJobLock
 from marie.scheduler.psql import PostgreSQLJobScheduler, _PendingDispatch
 from marie.scheduler.repository import JobRepository
 from marie.scheduler.services import SchedulerRuntime
+from marie.scheduler.services.priority_refresh_worker import PriorityRefreshWorker
 from marie.scheduler.state import WorkState
 from marie.serve.runtimes.servers.cluster_state import ClusterState
 
@@ -56,7 +57,6 @@ def _scheduler_for_start() -> PostgreSQLJobScheduler:
     scheduler.running = False
     scheduler._resources_closed = False
     scheduler._lifecycle_lock = asyncio.Lock()
-    scheduler._priority_refresh_event = asyncio.Event()
     scheduler.priority_refresh_enabled = False
     scheduler.known_queues = set()
     scheduler.repository = SimpleNamespace(
@@ -102,7 +102,10 @@ def _scheduler_for_start() -> PostgreSQLJobScheduler:
 
 
 @pytest.mark.asyncio
-async def test_start_tasks_observe_running_after_suspending_dependency_start() -> None:
+@pytest.mark.parametrize("refresh_enabled", [False, True])
+async def test_start_tasks_observe_running_after_suspending_dependency_start(
+    refresh_enabled: bool,
+) -> None:
     scheduler = _scheduler_for_start()
     observed_running: list[bool] = []
 
@@ -112,10 +115,21 @@ async def test_start_tasks_observe_running_after_suspending_dependency_start() -
     async def observe_running() -> None:
         observed_running.append(scheduler.running)
 
+    scheduler.priority_refresh_enabled = refresh_enabled
+    scheduler.priority_refresh_interval_seconds = 5
+    scheduler.priority_refresh = PriorityRefreshWorker(
+        scheduler, MagicMock(), scheduler.logger
+    )
+
+    async def observe_refresh(dags, submissions, is_running) -> None:
+        assert dags is scheduler.dag_service
+        assert submissions is scheduler.submission_service
+        observed_running.append(is_running())
+
+    scheduler.priority_refresh.run = observe_refresh
     scheduler.maintenance_service.start = AsyncMock(
         side_effect=suspending_maintenance_start
     )
-    scheduler._priority_refresh_loop = observe_running
     scheduler._sync = observe_running
     scheduler._renew_run_leases = observe_running
     scheduler._poll = observe_running
@@ -124,7 +138,7 @@ async def test_start_tasks_observe_running_after_suspending_dependency_start() -
     await asyncio.sleep(0)
 
     scheduler.repository.initialize_cron.assert_awaited_once_with()
-    assert observed_running == [True] * 4
+    assert observed_running == [True] * (5 if refresh_enabled else 4)
     scheduler._semaphore_store.reconcile_all.assert_called_once_with(
         delete_orphan_holders=True,
         fix_counters=True,
@@ -194,7 +208,6 @@ async def test_start_rolls_back_partial_startup(failure_stage: str) -> None:
     async def wait_forever() -> None:
         await asyncio.Event().wait()
 
-    scheduler._priority_refresh_loop = wait_forever
     scheduler._sync = wait_forever
     scheduler._renew_run_leases = wait_forever
     scheduler._poll = wait_forever

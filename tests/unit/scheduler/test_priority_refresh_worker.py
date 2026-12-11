@@ -8,31 +8,27 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import marie.scheduler.memory_frontier as frontier_module
-import marie.scheduler.psql as scheduler_psql
+import marie.scheduler.services.priority_refresh_worker as priority_module
 from marie.scheduler.memory_frontier import MemoryFrontier
 from marie.scheduler.models import WorkInfo
-from marie.scheduler.psql import PostgreSQLJobScheduler, PriorityRefreshResult
+from marie.scheduler.services.priority_refresh_worker import (
+    PriorityRefreshResult,
+    PriorityRefreshWorker,
+)
+from marie.scheduler.services.scheduler_runtime import SchedulerRuntime
 from marie.scheduler.state import WorkState
 
 
-def build_scheduler() -> PostgreSQLJobScheduler:
-    scheduler = PostgreSQLJobScheduler.__new__(PostgreSQLJobScheduler)
-    scheduler.subscribed_queues = None
-    scheduler.running = True
-    scheduler.priority_refresh_enabled = True
-    scheduler._priority_refresh_event = asyncio.Event()
-    scheduler._priority_refresh_source = "startup"
-    scheduler._priority_refresh_running = False
-    scheduler.priority_refresh_interval_seconds = 5.0
-    scheduler.priority_refresh_timeout_seconds = 1.0
-    scheduler._next_priority_refresh_at = 0.0
-    scheduler.submission_service = SimpleNamespace(
-        submission_count=0,
-        queue_size=0,
-        pending_count=0,
+def build_worker(*, timeout: float = 1.0) -> PriorityRefreshWorker:
+    settings = SimpleNamespace(
+        priority_refresh_enabled=True,
+        priority_refresh_interval=10,
+        priority_refresh_interval_seconds=5.0,
+        priority_refresh_timeout_seconds=timeout,
+        priority_refresh_hydrate_limit=100,
+        sla_warning_top_n=5,
     )
-    scheduler.logger = MagicMock()
-    return scheduler
+    return PriorityRefreshWorker(settings, MagicMock(spec=MemoryFrontier), MagicMock())
 
 
 def build_frontier(job_count: int = 600) -> MemoryFrontier:
@@ -71,52 +67,53 @@ async def wait_until(predicate, timeout: float = 1.0) -> None:
 
 @pytest.mark.asyncio
 async def test_priority_refresh_worker_coalesces_pending_requests() -> None:
-    scheduler = build_scheduler()
+    refresher = build_worker()
     first_refresh_release = asyncio.Event()
     sources: list[str] = []
 
-    async def refresh(source: str) -> PriorityRefreshResult:
+    async def refresh(_dags, _submissions, *, source: str) -> PriorityRefreshResult:
         sources.append(source)
         if len(sources) == 1:
             await first_refresh_release.wait()
         return PriorityRefreshResult(refresh_id=len(sources))
 
-    scheduler._refresh_job_priorities = refresh
-    worker = asyncio.create_task(scheduler._priority_refresh_loop())
+    refresher.refresh = refresh
+    worker = asyncio.create_task(
+        refresher.run(MagicMock(), SimpleNamespace(submission_count=0), lambda: True)
+    )
 
-    scheduler._request_priority_refresh("first")
+    refresher.request("first", submission_count=0)
     await wait_until(lambda: sources == ["first"])
-    scheduler._request_priority_refresh("second")
-    scheduler._request_priority_refresh("latest")
+    refresher.request("second", submission_count=0)
+    refresher.request("latest", submission_count=0)
     first_refresh_release.set()
     await wait_until(lambda: len(sources) == 2)
 
     assert sources == ["first", "latest"]
 
-    scheduler.running = False
     worker.cancel()
     await worker
 
 
 @pytest.mark.asyncio
 async def test_priority_refresh_worker_enforces_timeout() -> None:
-    scheduler = build_scheduler()
-    scheduler.priority_refresh_timeout_seconds = 0.01
+    refresher = build_worker(timeout=0.01)
 
-    async def refresh(source: str) -> PriorityRefreshResult:
+    async def refresh(_dags, _submissions, *, source: str) -> PriorityRefreshResult:
         await asyncio.Event().wait()
         return PriorityRefreshResult(refresh_id=1)
 
-    scheduler._refresh_job_priorities = refresh
-    worker = asyncio.create_task(scheduler._priority_refresh_loop())
+    refresher.refresh = refresh
+    worker = asyncio.create_task(
+        refresher.run(MagicMock(), SimpleNamespace(submission_count=0), lambda: True)
+    )
 
-    scheduler._request_priority_refresh("timeout-test")
-    await wait_until(lambda: scheduler.logger.warning.called)
+    refresher.request("timeout-test", submission_count=0)
+    await wait_until(lambda: refresher.logger.warning.called)
 
-    scheduler.logger.warning.assert_called_once()
-    assert scheduler._priority_refresh_running is False
+    refresher.logger.warning.assert_called_once()
+    assert refresher._refreshing is False
 
-    scheduler.running = False
     worker.cancel()
     await worker
 
@@ -125,19 +122,21 @@ async def test_priority_refresh_worker_enforces_timeout() -> None:
 async def test_priority_refresh_worker_emits_only_failure_for_failed_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    scheduler = build_scheduler()
+    refresher = build_worker()
     trace_events: list[str] = []
     monkeypatch.setattr(
-        scheduler_psql,
+        priority_module,
         "scheduler_trace",
         lambda event, **_fields: trace_events.append(event),
     )
-    scheduler._refresh_job_priorities = AsyncMock(
+    refresher.refresh = AsyncMock(
         return_value=PriorityRefreshResult(refresh_id=7, error="database failed")
     )
-    worker = asyncio.create_task(scheduler._priority_refresh_loop())
+    worker = asyncio.create_task(
+        refresher.run(MagicMock(), SimpleNamespace(submission_count=0), lambda: True)
+    )
 
-    scheduler._request_priority_refresh("failure-test")
+    refresher.request("failure-test", submission_count=0)
     await wait_until(lambda: "scheduler_priority_refresh_failed" in trace_events)
 
     assert trace_events.count("scheduler_priority_refresh_failed") == 1
@@ -145,7 +144,6 @@ async def test_priority_refresh_worker_emits_only_failure_for_failed_result(
     assert "scheduler_priority_refresh_done" not in trace_events
     assert "scheduler_priority_refresh_returned" not in trace_events
 
-    scheduler.running = False
     worker.cancel()
     await worker
 
@@ -154,19 +152,19 @@ async def test_priority_refresh_worker_emits_only_failure_for_failed_result(
 async def test_priority_refresh_worker_emits_only_completed_for_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    scheduler = build_scheduler()
+    refresher = build_worker()
     trace_events: list[str] = []
     monkeypatch.setattr(
-        scheduler_psql,
+        priority_module,
         "scheduler_trace",
         lambda event, **_fields: trace_events.append(event),
     )
-    scheduler._refresh_job_priorities = AsyncMock(
-        return_value=PriorityRefreshResult(refresh_id=8)
+    refresher.refresh = AsyncMock(return_value=PriorityRefreshResult(refresh_id=8))
+    worker = asyncio.create_task(
+        refresher.run(MagicMock(), SimpleNamespace(submission_count=0), lambda: True)
     )
-    worker = asyncio.create_task(scheduler._priority_refresh_loop())
 
-    scheduler._request_priority_refresh("success-test")
+    refresher.request("success-test", submission_count=0)
     await wait_until(lambda: "scheduler_priority_refresh_completed" in trace_events)
 
     assert trace_events.count("scheduler_priority_refresh_completed") == 1
@@ -174,39 +172,35 @@ async def test_priority_refresh_worker_emits_only_completed_for_success(
     assert "scheduler_priority_refresh_done" not in trace_events
     assert "scheduler_priority_refresh_returned" not in trace_events
 
-    scheduler.running = False
     worker.cancel()
     await worker
 
 
 @pytest.mark.asyncio
 async def test_refresh_job_priorities_returns_typed_failure() -> None:
-    scheduler = build_scheduler()
-    scheduler._priority_refresh_seq = 0
-    scheduler.priority_refresh_hydrate_limit = 100
-    scheduler.dag_service = SimpleNamespace(
+    refresher = build_worker()
+    dags = SimpleNamespace(
         refresh_frontier_priorities=AsyncMock(
             side_effect=RuntimeError("database failed")
         )
     )
 
-    result = await scheduler._refresh_job_priorities(source="test")
+    result = await refresher.refresh(
+        dags, SimpleNamespace(submission_count=0), source="test"
+    )
 
     assert result == PriorityRefreshResult(refresh_id=1, error="database failed")
 
 
 @pytest.mark.asyncio
 async def test_priority_refresh_reports_hard_sla_misses() -> None:
-    scheduler = build_scheduler()
-    scheduler._priority_refresh_seq = 0
-    scheduler.priority_refresh_hydrate_limit = 100
-    scheduler.sla_warning_top_n = 5
-    scheduler.dag_service = SimpleNamespace(
+    refresher = build_worker()
+    dags = SimpleNamespace(
         refresh_frontier_priorities=AsyncMock(
             return_value={"tracked": 1, "fetched": 1, "changed": 0}
         )
     )
-    scheduler.frontier = SimpleNamespace(
+    refresher.frontier = SimpleNamespace(
         refresh_ready_ordering=AsyncMock(),
         priority_refresh_summary=AsyncMock(
             return_value={
@@ -216,12 +210,44 @@ async def test_priority_refresh_reports_hard_sla_misses() -> None:
         ),
     )
 
-    result = await scheduler._refresh_job_priorities(source="test")
+    result = await refresher.refresh(
+        dags, SimpleNamespace(submission_count=0), source="test"
+    )
 
     assert result == PriorityRefreshResult(refresh_id=1)
-    scheduler.logger.warning.assert_called_once_with(
+    refresher.logger.warning.assert_called_once_with(
         "[SLA] 1 jobs have missed hard SLA; planner ranking continues to prefer them"
     )
+
+
+@pytest.mark.asyncio
+async def test_restart_refreshes_the_reopened_dag_service() -> None:
+    refresher = build_worker()
+    runtime = SchedulerRuntime(refresher.logger)
+    refresher.frontier.priority_refresh_summary.return_value = {"totals": {}}
+    for generation in (1, 2):
+        dags = SimpleNamespace(refresh_frontier_priorities=AsyncMock(return_value={}))
+        submissions = SimpleNamespace(submission_count=generation * 10)
+        refresher.request("before_start", submission_count=0)
+        refresher.start(runtime, dags, submissions, lambda: True)
+        try:
+            await asyncio.sleep(0)
+            dags.refresh_frontier_priorities.assert_not_awaited()
+            refresher._next_refresh_at = 0
+            refresher.request_if_due(submissions.submission_count)
+            await wait_until(
+                lambda: (
+                    not refresher._refreshing
+                    and dags.refresh_frontier_priorities.await_count == 1
+                )
+            )
+            dags.refresh_frontier_priorities.assert_awaited_once_with(
+                hydrate_missing_limit=100,
+                refresh_id=generation,
+                source="scheduler_loop",
+            )
+        finally:
+            await runtime.stop({}, timeout=1)
 
 
 @pytest.mark.asyncio
@@ -300,9 +326,9 @@ async def test_frontier_summary_keeps_loop_responsive_and_snapshots_jobs(
     summarize = frontier_module.summarize_sla_work_items
 
     def blocking_summary(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        assert (
-            threading.get_ident() != main_thread
-        ), 'SLA computation blocks the event loop'
+        assert threading.get_ident() != main_thread, (
+            'SLA computation blocks the event loop'
+        )
         started.set()
         assert release.wait(2), 'Frontier mutations blocked behind summary computation'
         return summarize(*args, **kwargs)

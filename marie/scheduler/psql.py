@@ -59,6 +59,12 @@ from marie.scheduler.services.executor_slot_reservation import (
     SemaphoreReservationStatus,
     reserve_executor_slots,
 )
+from marie.scheduler.services.priority_refresh_worker import (
+    PriorityRefreshResult as PriorityRefreshResult,
+)
+from marie.scheduler.services.priority_refresh_worker import (
+    PriorityRefreshWorker,
+)
 from marie.scheduler.state import WorkState
 from marie.scheduler.suspension import SuspensionStore
 from marie.scheduler.util import (
@@ -159,16 +165,6 @@ class ControlFlowBatchResult:
     @property
     def made_progress(self) -> bool:
         return self.completed > 0 or self.reconciled > 0
-
-
-@dataclass(frozen=True, slots=True)
-class PriorityRefreshResult:
-    refresh_id: int
-    error: str | None = None
-
-    @property
-    def succeeded(self) -> bool:
-        return self.error is None
 
 
 # FIXME : Today we are tracking at the executor level, however that might not be the best
@@ -335,15 +331,7 @@ class PostgreSQLJobScheduler(JobScheduler):
         self.priority_refresh_hydrate_limit = (
             scheduler_config.priority_refresh_hydrate_limit
         )
-        self._priority_refresh_seq = 0
-        self._priority_refresh_event = asyncio.Event()
-        self._priority_refresh_source = "startup"
-        self._priority_refresh_running = False
-        self._next_priority_refresh_at = (
-            time.monotonic() + self.priority_refresh_interval_seconds
-            if self.priority_refresh_enabled
-            else float("inf")
-        )
+        self.priority_refresh = PriorityRefreshWorker(self, self.frontier, self.logger)
 
         self.frontier_batch_size = scheduler_config.frontier_batch_size
         self.lease_ttl_seconds = scheduler_config.lease_ttl_seconds
@@ -392,7 +380,9 @@ class PostgreSQLJobScheduler(JobScheduler):
             notify_callback=self.notify_event,
             is_running=lambda: self.running,
             submission_processed_callback=(
-                self._handle_priority_refresh if self.priority_refresh_enabled else None
+                self.priority_refresh.on_submission
+                if self.priority_refresh_enabled
+                else None
             ),
             logger=self.logger,
             initial_submission_count=initial_submission_count,
@@ -959,13 +949,13 @@ class PostgreSQLJobScheduler(JobScheduler):
         )
         await self.dag_service.start_sync()
 
-        if self.priority_refresh_enabled:
-            self._priority_refresh_event.clear()
         self.running = True
         if self.priority_refresh_enabled:
-            self.runtime.create_task(
-                self._priority_refresh_loop(),
-                name="scheduler-priority-refresh",
+            self.priority_refresh.start(
+                self.runtime,
+                self.dag_service,
+                self.submission_service,
+                lambda: self.running,
             )
         self.runtime.create_task(self._sync(), name="scheduler-sync")
         self.runtime.create_task(
@@ -1021,17 +1011,10 @@ class PostgreSQLJobScheduler(JobScheduler):
 
         if self.running:
             try:
-                if (
-                    self.priority_refresh_enabled
-                    and time.monotonic() >= self._next_priority_refresh_at
-                ):
-                    scheduler_trace(
-                        "scheduler_priority_refresh_due",
-                        source="scheduler_loop",
-                        submission_count=self.submission_service.submission_count,
-                        refresh_interval_seconds=self.priority_refresh_interval_seconds,
+                if self.priority_refresh_enabled:
+                    self.priority_refresh.request_if_due(
+                        self.submission_service.submission_count
                     )
-                    self._request_priority_refresh(source="scheduler_loop")
 
                 reaped_soft_leases = await self.frontier.reap_expired_soft_leases()
                 if reaped_soft_leases:
@@ -1841,10 +1824,9 @@ class PostgreSQLJobScheduler(JobScheduler):
                 if not drain_ready:
                     effective_wait_time = wait_time
                     if self.priority_refresh_enabled:
-                        priority_due_in = max(
-                            0.0, self._next_priority_refresh_at - time.monotonic()
+                        effective_wait_time = min(
+                            wait_time, self.priority_refresh.due_in
                         )
-                        effective_wait_time = min(wait_time, priority_due_in)
                     self.logger.debug(
                         f"Polling : {effective_wait_time:.2f}s — "
                         f"Queue size: {self._event_queue.qsize()} — "
@@ -2461,215 +2443,6 @@ class PostgreSQLJobScheduler(JobScheduler):
             if await self.repository.get_sensor_job_state(*args) is not None:
                 return work_info.id
             raise
-
-    async def _handle_priority_refresh(self, submission_count: int) -> None:
-        if not self.priority_refresh_enabled:
-            return
-        refresh_interval = self.priority_refresh_interval
-        if submission_count % refresh_interval == 0:
-            now = time.monotonic()
-            due_in = self._next_priority_refresh_at - now
-            if due_in <= 0:
-                self._request_priority_refresh(source="submission")
-            self.logger.info(
-                f"Requested job priority refresh after {submission_count} submissions "
-                f"(interval: {refresh_interval}, due_in={max(0.0, due_in):.3f}s)"
-            )
-
-    def _request_priority_refresh(self, source: str) -> None:
-        """Queue at most one additional priority refresh."""
-        if not self.priority_refresh_enabled:
-            return
-        already_pending = self._priority_refresh_event.is_set()
-        self._priority_refresh_source = source
-        self._priority_refresh_event.set()
-        self._next_priority_refresh_at = (
-            time.monotonic() + self.priority_refresh_interval_seconds
-        )
-        scheduler_trace(
-            "scheduler_priority_refresh_requested",
-            source=source,
-            coalesced=already_pending,
-            refresh_running=self._priority_refresh_running,
-            submission_count=self.submission_service.submission_count,
-        )
-
-    async def _priority_refresh_loop(self) -> None:
-        """Run bounded priority refreshes outside the dispatch loop."""
-        while self.running:
-            try:
-                await self._priority_refresh_event.wait()
-                self._priority_refresh_event.clear()
-                source = self._priority_refresh_source
-                refresh_started = time.perf_counter()
-                self._priority_refresh_running = True
-                try:
-                    result = await asyncio.wait_for(
-                        self._refresh_job_priorities(source=source),
-                        timeout=self.priority_refresh_timeout_seconds,
-                    )
-                    if result.succeeded:
-                        scheduler_trace(
-                            "scheduler_priority_refresh_completed",
-                            source=source,
-                            refresh_id=result.refresh_id,
-                            submission_count=self.submission_service.submission_count,
-                            refresh_interval_seconds=self.priority_refresh_interval_seconds,
-                            elapsed_ms=(time.perf_counter() - refresh_started) * 1000.0,
-                        )
-                    else:
-                        scheduler_trace(
-                            "scheduler_priority_refresh_failed",
-                            source=source,
-                            refresh_id=result.refresh_id,
-                            submission_count=self.submission_service.submission_count,
-                            elapsed_ms=(time.perf_counter() - refresh_started) * 1000.0,
-                            error=result.error,
-                        )
-                        self.logger.error(
-                            f"Failed to refresh job priorities: {result.error}"
-                        )
-                except asyncio.TimeoutError:
-                    scheduler_trace(
-                        "scheduler_priority_refresh_failed",
-                        source=source,
-                        submission_count=self.submission_service.submission_count,
-                        elapsed_ms=(time.perf_counter() - refresh_started) * 1000.0,
-                        error="timeout",
-                        timeout_seconds=self.priority_refresh_timeout_seconds,
-                    )
-                    self.logger.warning(
-                        "Priority refresh timed out after %.1fs",
-                        self.priority_refresh_timeout_seconds,
-                    )
-                finally:
-                    self._priority_refresh_running = False
-            except asyncio.CancelledError:
-                break
-
-    async def _refresh_job_priorities(
-        self, source: str = "unknown"
-    ) -> PriorityRefreshResult:
-        """Sync DB priority edits into memory and log current SLA pressure."""
-        self._priority_refresh_seq += 1
-        refresh_id = self._priority_refresh_seq
-        refresh_started = time.perf_counter()
-        scheduler_trace(
-            "scheduler_priority_refresh_start",
-            source=source,
-            refresh_id=refresh_id,
-            submission_count=self.submission_service.submission_count,
-            hydrate_missing_limit=self.priority_refresh_hydrate_limit,
-        )
-        try:
-            phase_started = time.perf_counter()
-            scheduler_trace(
-                "scheduler_priority_refresh_frontier_start",
-                source=source,
-                refresh_id=refresh_id,
-                submission_count=self.submission_service.submission_count,
-                hydrate_missing_limit=self.priority_refresh_hydrate_limit,
-            )
-            refresh_stats = await self.dag_service.refresh_frontier_priorities(
-                hydrate_missing_limit=self.priority_refresh_hydrate_limit,
-                refresh_id=refresh_id,
-                source=source,
-            )
-            scheduler_trace(
-                "scheduler_priority_refresh_frontier_done",
-                source=source,
-                refresh_id=refresh_id,
-                submission_count=self.submission_service.submission_count,
-                elapsed_ms=(time.perf_counter() - phase_started) * 1000.0,
-                tracked=refresh_stats.get("tracked", 0),
-                fetched=refresh_stats.get("fetched", 0),
-                changed=refresh_stats.get("changed", 0),
-                hydrated_missing=refresh_stats.get("hydrated_missing", 0),
-            )
-
-            phase_started = time.perf_counter()
-            scheduler_trace(
-                "scheduler_priority_refresh_ready_ordering_start",
-                source=source,
-                refresh_id=refresh_id,
-                submission_count=self.submission_service.submission_count,
-            )
-            await self.frontier.refresh_ready_ordering()
-            scheduler_trace(
-                "scheduler_priority_refresh_ready_ordering_done",
-                source=source,
-                refresh_id=refresh_id,
-                submission_count=self.submission_service.submission_count,
-                elapsed_ms=(time.perf_counter() - phase_started) * 1000.0,
-            )
-            self._next_priority_refresh_at = (
-                time.monotonic() + self.priority_refresh_interval_seconds
-            )
-
-            phase_started = time.perf_counter()
-            scheduler_trace(
-                "scheduler_priority_refresh_summary_start",
-                source=source,
-                refresh_id=refresh_id,
-                submission_count=self.submission_service.submission_count,
-                top_n=self.sla_warning_top_n,
-            )
-            frontier_summary = await self.frontier.priority_refresh_summary(
-                top_n=self.sla_warning_top_n
-            )
-            sla_summary = frontier_summary.get("sla", {})
-            scheduler_trace(
-                "scheduler_priority_refresh_summary_done",
-                source=source,
-                refresh_id=refresh_id,
-                submission_count=self.submission_service.submission_count,
-                elapsed_ms=(time.perf_counter() - phase_started) * 1000.0,
-                frontier_jobs=frontier_summary.get("totals", {}).get("jobs", 0),
-                frontier_dags=frontier_summary.get("totals", {}).get("dags", 0),
-                ready=frontier_summary.get("totals", {}).get("ready", 0),
-                blocked=frontier_summary.get("totals", {}).get("blocked", 0),
-                soft_missed=sla_summary.get("soft_missed", 0),
-                hard_missed=sla_summary.get("hard_missed", 0),
-                highest_bucket=sla_summary.get("highest_bucket", 0),
-            )
-            if not sla_summary:
-                self.logger.info(
-                    "[SLA] Refresh checkpoint: "
-                    f"db_tracked={refresh_stats.get('tracked', 0)}, "
-                    f"db_fetched={refresh_stats.get('fetched', 0)}, "
-                    f"changed={refresh_stats.get('changed', 0)}, "
-                    f"hydrated_missing={refresh_stats.get('hydrated_missing', 0)}, "
-                    "no frontier-tracked jobs"
-                )
-                return PriorityRefreshResult(refresh_id=refresh_id)
-
-            self.logger.info(
-                "[SLA] Refresh checkpoint: "
-                f"db_tracked={refresh_stats.get('tracked', 0)}, "
-                f"db_fetched={refresh_stats.get('fetched', 0)}, "
-                f"changed={refresh_stats.get('changed', 0)}, "
-                f"hydrated_missing={refresh_stats.get('hydrated_missing', 0)}, "
-                f"frontier_tracked={sla_summary.get('tracked', 0)}, "
-                f"approaching={sla_summary.get('approaching_soft', 0)}, "
-                f"soft_missed={sla_summary.get('soft_missed', 0)}, "
-                f"hard_missed={sla_summary.get('hard_missed', 0)}, "
-                f"highest_bucket={sla_summary.get('highest_bucket', 0)}"
-            )
-            top_urgent = sla_summary.get("top_urgent", [])
-            if top_urgent:
-                self.logger.warning(f"[SLA] Top urgent jobs: {top_urgent}")
-            hard_missed = int(sla_summary.get("hard_missed", 0))
-            if hard_missed > 0:
-                self.logger.warning(
-                    f"[SLA] {hard_missed} jobs have missed hard SLA; "
-                    "planner ranking continues to prefer them"
-                )
-            return PriorityRefreshResult(refresh_id=refresh_id)
-        except Exception as e:
-            return PriorityRefreshResult(
-                refresh_id=refresh_id,
-                error=str(e),
-            )
 
     async def mark_as_active(self, work_info: WorkInfo) -> bool:
         if not queue_is_subscribed(work_info.name, self.subscribed_queues):

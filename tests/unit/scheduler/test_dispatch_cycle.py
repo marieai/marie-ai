@@ -62,7 +62,6 @@ def build_scheduler() -> PostgreSQLJobScheduler:
     scheduler.runtime = SchedulerRuntime(scheduler.logger)
     scheduler.active_dags = {}
     scheduler.priority_refresh_enabled = False
-    scheduler._next_priority_refresh_at = float("inf")
     scheduler.submission_service = SimpleNamespace(
         submission_count=0,
         queue_size=0,
@@ -79,7 +78,6 @@ def build_scheduler() -> PostgreSQLJobScheduler:
     scheduler.lease_owner = "scheduler-1"
     scheduler.gateway_instance_id = "gateway-1"
     scheduler.cycle_log_interval_seconds = 10.0
-    scheduler._request_priority_refresh = MagicMock()
     scheduler._wait_for_dispatch_wake = AsyncMock(return_value=False)
     frontier = SimpleNamespace(
         has_ready_candidates=AsyncMock(return_value=True),

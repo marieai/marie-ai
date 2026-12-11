@@ -24,6 +24,7 @@ from marie.scheduler.services.control_flow_execution_service import (
     ControlFlowExecutionService,
 )
 from marie.scheduler.services.dag_management_service import DAGManagementService
+from marie.scheduler.services.priority_refresh_worker import PriorityRefreshWorker
 from marie.scheduler.services.scheduler_runtime import SchedulerRuntime
 from marie.scheduler.state import WorkState
 
@@ -174,10 +175,10 @@ def build_scheduler(
     scheduler.gateway_instance_id = "test-gateway"
     scheduler.run_ttl_seconds = 60
     scheduler.priority_refresh_enabled = True
-    scheduler._priority_refresh_event = asyncio.Event()
-    scheduler._priority_refresh_source = "test"
-    scheduler._priority_refresh_running = False
     scheduler.priority_refresh_interval_seconds = 5.0
+    scheduler.priority_refresh = PriorityRefreshWorker(
+        scheduler, frontier, scheduler.logger
+    )
     scheduler.submission_service = SimpleNamespace(
         submission_count=0,
         queue_size=0,
@@ -1110,7 +1111,6 @@ async def test_scheduler_start_initializes_notifications_before_admission(
     scheduler._lifecycle_lock = asyncio.Lock()
     scheduler.running = False
     scheduler._resources_closed = False
-    scheduler._priority_refresh_event = asyncio.Event()
     scheduler.priority_refresh_enabled = False
     scheduler._setup_event_subscriptions = lambda: None
     scheduler.runtime = SchedulerRuntime(scheduler.logger)
@@ -1289,20 +1289,14 @@ async def test_submission_priority_refresh_request_does_not_refresh_inline():
     frontier = RecordingFrontier()
     scheduler = build_scheduler(repository, frontier)
     scheduler.priority_refresh_interval = 10
-    scheduler._next_priority_refresh_at = time.monotonic() + 60.0
+    scheduler.priority_refresh._next_refresh_at = time.monotonic() + 60.0
 
-    refresh_calls: list[str] = []
+    scheduler.priority_refresh.refresh = AsyncMock()
 
-    async def refresh_job_priorities(source: str = "unknown") -> int:
-        refresh_calls.append(source)
-        return 1
+    await scheduler.priority_refresh.on_submission(10)
 
-    scheduler._refresh_job_priorities = refresh_job_priorities
-
-    await scheduler._handle_priority_refresh(10)
-
-    assert refresh_calls == []
-    assert scheduler._next_priority_refresh_at > time.monotonic()
+    scheduler.priority_refresh.refresh.assert_not_awaited()
+    assert scheduler.priority_refresh._next_refresh_at > time.monotonic()
     assert scheduler.notify_calls == []
 
 
@@ -1312,20 +1306,14 @@ async def test_submission_priority_refresh_request_wakes_when_due():
     frontier = RecordingFrontier()
     scheduler = build_scheduler(repository, frontier)
     scheduler.priority_refresh_interval = 10
-    scheduler._next_priority_refresh_at = time.monotonic() - 1.0
+    scheduler.priority_refresh._next_refresh_at = time.monotonic() - 1.0
 
-    refresh_calls: list[str] = []
+    scheduler.priority_refresh.refresh = AsyncMock()
 
-    async def refresh_job_priorities(source: str = "unknown") -> int:
-        refresh_calls.append(source)
-        return 1
+    await scheduler.priority_refresh.on_submission(10)
 
-    scheduler._refresh_job_priorities = refresh_job_priorities
-
-    await scheduler._handle_priority_refresh(10)
-
-    assert refresh_calls == []
-    assert scheduler._priority_refresh_event.is_set()
+    scheduler.priority_refresh.refresh.assert_not_awaited()
+    assert scheduler.priority_refresh._pending.is_set()
     assert scheduler.notify_calls == []
 
 
