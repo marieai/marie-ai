@@ -1008,7 +1008,10 @@ def test_reservation_availability_matches_point_decoding(
 async def test_oversized_miss_snapshot_falls_back_to_individual_tickets(
     sema: SemaphoreStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from marie.scheduler.psql import PostgreSQLJobScheduler, SemaphoreReservationStatus
+    from marie.scheduler.services.executor_slot_reservation import (
+        SemaphoreReservationStatus,
+        classify_reservation_misses,
+    )
 
     value = json.dumps({"owner": "x" * (600 * 1024)})
     sema.set_capacity("slot", 5)
@@ -1022,10 +1025,8 @@ async def test_oversized_miss_snapshot_falls_back_to_individual_tickets(
         return get_holder(slot, ticket)
 
     monkeypatch.setattr(sema, "get_holder", record)
-    scheduler = object.__new__(PostgreSQLJobScheduler)
-    scheduler._semaphore_store = sema
-    assert await scheduler._classify_reservation_misses(
-        "slot", ["a", "b", "absent"]
+    assert await classify_reservation_misses(
+        sema, "slot", ["a", "b", "absent"]
     ) == {
         "a": SemaphoreReservationStatus.TICKET_EXISTS,
         "b": SemaphoreReservationStatus.TICKET_EXISTS,

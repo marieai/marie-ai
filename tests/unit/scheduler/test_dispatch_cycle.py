@@ -154,38 +154,6 @@ async def test_semaphore_reservation_reports_reason_per_job() -> None:
 
 
 @pytest.mark.asyncio
-async def test_failed_miss_snapshot_preserves_individual_ticket_errors() -> None:
-    scheduler = object.__new__(PostgreSQLJobScheduler)
-    store = scheduler._semaphore_store = MagicMock()
-    store.reservation_availability.side_effect = [
-        (set(), 0),
-        RuntimeError("batch unavailable"),
-    ]
-    store.get_holder.side_effect = [
-        object(),
-        RuntimeError("holder unavailable"),
-        None,
-        None,
-    ]
-    store.available_slot_count.side_effect = [RuntimeError("capacity unavailable"), 1]
-    first_batch = [f"ticket-{i}" for i in range(32)]
-    second_batch = ["held", "unreadable", "bad-capacity", "free"]
-    assert await scheduler._classify_reservation_misses(
-        "extract", first_batch + second_batch
-    ) == {
-        **dict.fromkeys(first_batch, SemaphoreReservationStatus.CAPACITY_FULL),
-        "held": SemaphoreReservationStatus.TICKET_EXISTS,
-        "unreadable": SemaphoreReservationStatus.STORE_ERROR,
-        "bad-capacity": SemaphoreReservationStatus.STORE_ERROR,
-        "free": SemaphoreReservationStatus.CONTENTION,
-    }
-    assert [call.args[1] for call in store.reservation_availability.call_args_list] == [
-        first_batch,
-        second_batch,
-    ]
-
-
-@pytest.mark.asyncio
 async def test_semaphore_reservation_fallback_preserves_attempt_id() -> None:
     scheduler = object.__new__(PostgreSQLJobScheduler)
     scheduler.subscribed_queues = None

@@ -9,7 +9,6 @@ from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from enum import Enum
 from math import ceil
 from typing import Any, Dict, List, Optional
 
@@ -56,6 +55,10 @@ from marie.scheduler.services import (
     SchedulerDiagnostics,
     SchedulerRuntime,
 )
+from marie.scheduler.services.executor_slot_reservation import (
+    SemaphoreReservationStatus,
+    reserve_executor_slots,
+)
 from marie.scheduler.state import WorkState
 from marie.scheduler.suspension import SuspensionStore
 from marie.scheduler.util import (
@@ -82,7 +85,6 @@ INIT_POLL_PERIOD = 0.5  # initial idle wait before the first scheduler wake
 SHORT_POLL_INTERVAL = 0.250  # fallback wait when a wake is missed or no work is visible
 SLOT_POLL_INTERVAL = 0.100  # busy wait while executor work is blocked only by slots
 PEER_LEASE_RECHECK_SECONDS = 0.025  # bound the delay if the peer releases early
-RESERVATION_STATUS_BATCH_SIZE = 32
 
 MIN_POLL_PERIOD = 0.250
 MAX_POLL_PERIOD = 8
@@ -143,14 +145,6 @@ class _PendingDispatch:
     semaphore_owner: str
     run_owner: str
     run_attempt_id: str
-
-
-class SemaphoreReservationStatus(str, Enum):
-    RESERVED = "reserved"
-    CAPACITY_FULL = "capacity_full"
-    TICKET_EXISTS = "ticket_exists"
-    CONTENTION = "contention"
-    STORE_ERROR = "store_error"
 
 
 @dataclass(frozen=True, slots=True)
@@ -3422,160 +3416,20 @@ class PostgreSQLJobScheduler(JobScheduler):
 
         return await self.repository.release_lease(job_ids=ids, owner=self.lease_owner)
 
-    async def _reserve_semaphore_slots_serial(
-        self,
-        executor: str,
-        jobs: list[WorkInfo],
-        run_attempt_ids: dict[str, str],
-    ) -> dict[str, SemaphoreReservationStatus]:
-        results: dict[str, SemaphoreReservationStatus] = {}
-        for wi in jobs:
-            try:
-                ok = await asyncio.to_thread(
-                    self._semaphore_store.reserve,
-                    executor,
-                    wi.id,
-                    node="",
-                    ttl=self._sem_default_ttl,
-                    owner=wi.id,
-                    run_attempt_id=run_attempt_ids[wi.id],
-                )
-            except Exception as error:
-                scheduler_trace(
-                    "slot_reserve_failed",
-                    job_id=wi.id,
-                    dag_id=wi.dag_id,
-                    executor=executor,
-                    owner=wi.id,
-                    error=repr(error),
-                )
-                self.logger.error(
-                    f"[WORK_DIST] Semaphore reserve ERROR for job={wi.id}, executor={executor}: {error}",
-                    exc_info=True,
-                )
-                results[wi.id] = SemaphoreReservationStatus.STORE_ERROR
-                continue
-            if ok:
-                results[wi.id] = SemaphoreReservationStatus.RESERVED
-            else:
-                results.update(
-                    await self._classify_reservation_misses(executor, [wi.id])
-                )
-        return results
-
-    async def _classify_reservation_misses(
-        self, executor: str, job_ids: list[str]
-    ) -> dict[str, SemaphoreReservationStatus]:
-        results = {}
-        for start in range(0, len(job_ids), RESERVATION_STATUS_BATCH_SIZE):
-            batch = job_ids[start : start + RESERVATION_STATUS_BATCH_SIZE]
-            try:
-                occupied, available = await asyncio.to_thread(
-                    self._semaphore_store.reservation_availability, executor, batch
-                )
-            except Exception:
-                # A combined response can exceed the receive limit, or a key can
-                # be unreadable while the other tickets still have a valid status.
-                for job_id in batch:
-                    results[job_id] = await self._classify_reservation_miss(
-                        executor, job_id
-                    )
-                continue
-            absent = (
-                SemaphoreReservationStatus.CONTENTION
-                if available > 0
-                else SemaphoreReservationStatus.CAPACITY_FULL
-            )
-            results.update(
-                {
-                    job_id: (
-                        SemaphoreReservationStatus.TICKET_EXISTS
-                        if job_id in occupied
-                        else absent
-                    )
-                    for job_id in batch
-                }
-            )
-        return results
-
-    async def _classify_reservation_miss(
-        self, executor: str, job_id: str
-    ) -> SemaphoreReservationStatus:
-        try:
-            holder = await asyncio.to_thread(
-                self._semaphore_store.get_holder, executor, job_id
-            )
-            if holder is not None:
-                return SemaphoreReservationStatus.TICKET_EXISTS
-            available = await asyncio.to_thread(
-                self._semaphore_store.available_slot_count, executor
-            )
-        except Exception:
-            return SemaphoreReservationStatus.STORE_ERROR
-        if available <= 0:
-            return SemaphoreReservationStatus.CAPACITY_FULL
-        return SemaphoreReservationStatus.CONTENTION
-
     async def _reserve_semaphore_slots(
         self,
         executor: str,
         jobs: list[WorkInfo],
         run_attempt_ids: dict[str, str],
     ) -> dict[str, SemaphoreReservationStatus]:
-        if not jobs:
-            return {}
-
-        job_ids = [wi.id for wi in jobs]
-        started = time.perf_counter()
-        fallback_used = False
-        error: str | None = None
-        scheduler_trace(
-            "semaphore_reserve_batch_start",
-            executor=executor,
-            requested=len(job_ids),
-            job_ids=job_ids,
+        return await reserve_executor_slots(
+            self._semaphore_store,
+            executor,
+            jobs,
+            run_attempt_ids,
+            ttl=self._sem_default_ttl,
+            logger=self.logger,
         )
-        try:
-            reserved = await asyncio.to_thread(
-                self._semaphore_store.reserve_many,
-                executor,
-                job_ids,
-                node="",
-                ttl=self._sem_default_ttl,
-                owner_by_ticket={wi.id: wi.id for wi in jobs},
-                run_attempt_id_by_ticket=run_attempt_ids,
-            )
-        except Exception as exc:
-            fallback_used = True
-            error = repr(exc)
-            self.logger.error(
-                f"[WORK_DIST] Batch semaphore reserve failed for executor={executor}; falling back to serial reserve: {exc}",
-                exc_info=True,
-            )
-            results = await self._reserve_semaphore_slots_serial(
-                executor, jobs, run_attempt_ids
-            )
-        else:
-            results = {
-                job_id: SemaphoreReservationStatus.RESERVED for job_id in reserved
-            }
-            misses = [job_id for job_id in job_ids if job_id not in reserved]
-            results.update(await self._classify_reservation_misses(executor, misses))
-
-        scheduler_trace(
-            "semaphore_reserve_batch_done",
-            executor=executor,
-            requested=len(job_ids),
-            reserved=sum(
-                status == SemaphoreReservationStatus.RESERVED
-                for status in results.values()
-            ),
-            fallback_used=fallback_used,
-            error=error,
-            elapsed_ms=(time.perf_counter() - started) * 1000.0,
-            outcomes={job_id: status.value for job_id, status in results.items()},
-        )
-        return results
 
     async def hydrate_single_dag_from_db(self, dag_id: str) -> bool:
         """
