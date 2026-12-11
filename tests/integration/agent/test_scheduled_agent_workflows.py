@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import json
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 import pytest
 from docarray import DocList
@@ -12,7 +10,13 @@ from marie.executor.agent import AgentExecutor
 from marie.job.common import JobInfo, JobStatus
 from marie.job.gateway_job_distributor import GatewayJobDistributor
 from marie.job.job_manager import generate_job_id
-from marie.query_planner.base import QueryPlanRegistry
+from marie.query_planner.base import (
+    ExecutorEndpointQueryDefinition,
+    NoopQueryDefinition,
+    Query,
+    QueryPlan,
+    QueryPlanRegistry,
+)
 from marie.scheduler.models import WorkInfo
 from marie.scheduler.planner_util import query_plan_work_items
 from marie.scheduler.state import WorkState
@@ -20,8 +24,8 @@ from marie.serve.runtimes.worker.request_handling import WorkerRequestHandler
 from tests.agent.reply_model import ReplyModel
 from tests.integration.scheduler._queue_consumer_harness import owned_database
 
-EXAMPLES = Path(__file__).resolve().parents[3] / 'examples/workflows/delivery-review'
 AGENT = 'agent_executor://agent/execute'
+PROMPTS = ('Return the first label.', 'Return the second label.')
 
 
 @pytest.fixture(autouse=True)
@@ -31,10 +35,33 @@ def isolated_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(QueryPlanRegistry, '_storage_path', None)
 
 
-def register_example(name: str) -> dict:
-    template = json.loads((EXAMPLES / f'{name}.json').read_text())
-    assert QueryPlanRegistry.register_from_json(name, template)
-    return template
+def publish_workflow(name: str, prompts: tuple[str, ...]) -> None:
+    parallel = len(prompts) > 1
+    agents = [
+        Query(
+            task_id=f'agent-{index}',
+            query_str=prompt,
+            dependencies=['start'] if parallel else [],
+            definition=ExecutorEndpointQueryDefinition(
+                endpoint=AGENT, params={'task': prompt, 'store_response': True}
+            ),
+        )
+        for index, prompt in enumerate(prompts)
+    ]
+    nodes = agents
+    if parallel:
+        nodes = [
+            Query(task_id='start', query_str='Start', definition=NoopQueryDefinition()),
+            *agents,
+            Query(
+                task_id='join',
+                query_str='Wait for both agents',
+                dependencies=[agent.task_id for agent in agents],
+                definition=NoopQueryDefinition(),
+            ),
+        ]
+    definition = QueryPlan(nodes=nodes).model_dump(mode='json')
+    assert QueryPlanRegistry.register_from_json(name, definition)
 
 
 def submission(name: str) -> WorkInfo:
@@ -74,23 +101,12 @@ async def dispatch_agent(job: WorkInfo, prompt: str, reply: str) -> dict:
     return output
 
 
-@pytest.mark.parametrize(
-    ('name', 'replies'),
-    [
-        (
-            'delivery-summary',
-            ['Two of three cartons for DN-104 arrived on March 15, one day late.'],
-        ),
-        (
-            'parallel-delivery-review',
-            ['DN-104 is short one carton.', 'DN-104 arrived one day late.'],
-        ),
-    ],
-)
-async def test_delivery_agents_receive_their_scheduled_prompts(
-    name: str, replies: list[str]
+@pytest.mark.parametrize('prompts', [PROMPTS[:1], PROMPTS], ids=['single', 'parallel'])
+async def test_agents_receive_their_scheduled_prompts(
+    prompts: tuple[str, ...],
 ) -> None:
-    template = register_example(name)
+    name = 'scheduled-agents'
+    publish_workflow(name, prompts)
     submitted = submission(name)
     plan, jobs = query_plan_work_items(submitted)
     assert jobs[0].id == submitted.id
@@ -100,27 +116,17 @@ async def test_delivery_agents_receive_their_scheduled_prompts(
         job.id for job in query_plan_work_items(other_run)[1]
     )
     agent_jobs = [job for job in jobs if job.data['metadata']['on'] == AGENT]
-    if name == 'parallel-delivery-review':
+    if len(prompts) > 1:
         assert len(jobs) == 4
         assert all(job.dependencies == [jobs[0].id] for job in agent_jobs)
         assert set(jobs[-1].dependencies) == {job.id for job in agent_jobs}
-    prompts = [
-        node['definition']['params']['task']
-        for node in template['nodes']
-        if node['definition']['endpoint'] == AGENT
-    ]
-    for job, prompt, reply in zip(agent_jobs, prompts, replies, strict=True):
-        await dispatch_agent(job, prompt, reply)
+    for index, (job, prompt) in enumerate(zip(agent_jobs, prompts, strict=True)):
+        await dispatch_agent(job, prompt, f'Label {index}')
 
 
 async def test_second_submission_preserves_both_runs_and_their_answers() -> None:
-    name = 'parallel-delivery-review'
-    template = register_example(name)
-    prompts = {
-        node['query_str']: node['definition']['params']['task']
-        for node in template['nodes']
-        if node['definition']['endpoint'] == AGENT
-    }
+    name = 'parallel-agents'
+    publish_workflow(name, PROMPTS)
     async with owned_database() as (repo, conn, _):
         await repo.create_queue(name)
         expected = {}
@@ -140,12 +146,10 @@ async def test_second_submission_preserves_both_runs_and_their_answers() -> None
                     [job.id], 'test-worker', 60, 'gateway'
                 )
                 output = {}
-                if node.query_str in prompts:
+                if node.query_str in PROMPTS:
                     reply = f'Run {run_number}: {node.query_str}'
                     stored = await repo.get_job_by_id(job.id)
-                    output = await dispatch_agent(
-                        stored, prompts[node.query_str], reply
-                    )
+                    output = await dispatch_agent(stored, node.query_str, reply)
                     expected[job.id] = (submitted.dag_id, reply)
                 assert (
                     await repo.complete_job(
@@ -172,14 +176,14 @@ async def test_second_submission_preserves_both_runs_and_their_answers() -> None
 async def test_scheduled_answers_are_saved_only_on_request(settings: dict) -> None:
     params = {
         'job_id': generate_job_id(),
-        'payload': {'op_params': {'task': 'Summarize the notice.', **settings}},
+        'payload': {'op_params': {'task': PROMPTS[0], **settings}},
     }
-    with AgentExecutor(model=ReplyModel('Two cartons arrived.'), tools=[]) as executor:
+    with AgentExecutor(model=ReplyModel('First label'), tools=[]) as executor:
         result = await executor.__acall__(
             '/agent/execute',
             docs=DocList[AssetKeyDoc](),
             parameters=params,
             tracing_context=None,
         )
-    assert result[0].text == 'Two cartons arrived.'
+    assert result[0].text == 'First label'
     assert WorkerRequestHandler._job_output(result) is None

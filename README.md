@@ -19,7 +19,7 @@ Marie-AI is an **Agentic Document Intelligence Platform**. It orchestrates a net
 
 ## 🚀 Quick Start
 
-Start Studio and the Marie runtime on a development host with `./dev.sh` using the [platform bootstrap runbook](docs/runbooks/developer-bootstrap.md). Try the [delivery review agent workflows](examples/workflows/delivery-review/README.md) to run a text summary and a parallel review. For the Marie gateway and executors, see the [Marie AI quick start](bootstrap.md).
+Start Studio and the Marie runtime on a development host with `./dev.sh` using the [platform bootstrap runbook](docs/runbooks/developer-bootstrap.md). For the Marie gateway and executors, see the [Marie AI quick start](bootstrap.md).
 
 ---
 
