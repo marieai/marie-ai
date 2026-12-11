@@ -30,7 +30,7 @@ DEPLOY_EXTRACT=${DEPLOY_EXTRACT:-true}
 DEPLOY_INFRASTRUCTURE=${DEPLOY_INFRASTRUCTURE:-true}
 DEPLOY_LITELLM=${DEPLOY_LITELLM:-false}
 DEPLOY_CLICKHOUSE=${DEPLOY_CLICKHOUSE:-true}
-DEPLOY_CLICKSTACK=${DEPLOY_CLICKSTACK:-false}
+DEPLOY_CLICKSTACK=${DEPLOY_CLICKSTACK:-$DEPLOY_CLICKHOUSE}
 DEPLOY_GITEA=${DEPLOY_GITEA:-true}
 RUN_VERIFY=${RUN_VERIFY:-true}
 VERIFY_ONLY=${VERIFY_ONLY:-false}
@@ -1013,6 +1013,8 @@ vagrant_bootstrap() {
     fi
     if [ "$DEPLOY_CLICKSTACK" = "true" ]; then
         vagrant_args="$vagrant_args --with-clickstack"
+    else
+        vagrant_args="$vagrant_args --no-clickstack"
     fi
     if [ "$DEPLOY_GITEA" = "false" ]; then
         vagrant_args="$vagrant_args --no-gitea"
@@ -1512,8 +1514,8 @@ verify_stack() {
 
         if [ "$DEPLOY_CLICKHOUSE" = "true" ]; then
             verify_container_running "ClickHouse" "marie-clickhouse" || failed=1
-            verify_http_basic "ClickHouse login + query" \
-                "http://localhost:${CLICKHOUSE_HTTP_PORT:-8123}/?query=SELECT%201" \
+            verify_http_basic "ClickHouse telemetry schema" \
+                "http://localhost:${CLICKHOUSE_HTTP_PORT:-8123}/?query=SELECT%20TraceId%20FROM%20telemetry.spans%20LIMIT%200" \
                 "${CLICKHOUSE_USER:-marie}" "${CLICKHOUSE_PASSWORD:-}" || failed=1
         fi
 
@@ -2015,12 +2017,11 @@ bootstrap_system() {
                 echo -e "${GREEN}✅ ClickStack is ready${NC}"
             fi
 
-            # ClickStack Setup Section (using hyperdx-local, no auth required)
             echo ""
             echo -e "${BLUE}========================================${NC}"
             echo -e "${BLUE}    ClickStack Configuration${NC}"
             echo -e "${BLUE}========================================${NC}"
-            echo -e "${GREEN}  ✅ HyperDX Local mode - no authentication required${NC}"
+            echo -e "${GREEN}  Configure a telemetry source in HyperDX and set HYPERDX_API_KEY in the Studio API environment.${NC}"
             echo -e "${YELLOW}     UI: http://localhost:${HYPERDX_UI_PORT:-8080}${NC}"
             echo -e "${YELLOW}     OTLP HTTP: http://localhost:${OTEL_HTTP_PORT:-4318}${NC}"
             echo -e "${YELLOW}     OTLP gRPC: localhost:${OTEL_GRPC_PORT:-4317}${NC}"
@@ -2185,7 +2186,7 @@ show_service_endpoints() {
         fi
 
         if [ "$DEPLOY_CLICKSTACK" = "true" ]; then
-            echo "  📊 HyperDX UI: http://localhost:${HYPERDX_UI_PORT:-8080} (no auth required)"
+            echo "  📊 HyperDX UI: http://localhost:${HYPERDX_UI_PORT:-8080}"
             echo "  📊 OTLP gRPC: localhost:${OTEL_GRPC_PORT:-4317}"
             echo "  📊 OTLP HTTP: localhost:${OTEL_HTTP_PORT:-4318}"
         fi
@@ -2399,7 +2400,7 @@ show_help() {
     echo "  --no-litellm          Skip LiteLLM proxy deployment"
     echo "  --no-clickhouse       Skip ClickHouse analytics database deployment"
     echo "  --no-clickstack       Skip ClickStack observability stack (HyperDX + log collector)"
-    echo "  --with-clickstack     Enable ClickStack observability stack (disabled by default)"
+    echo "  --with-clickstack     Enable ClickStack observability stack (default with ClickHouse)"
     echo "  --no-gitea            Skip Gitea Git service deployment"
     echo "  --infrastructure-only Deploy only infrastructure services"
     echo "  --services-only       Deploy only Marie application services (gateway + extract)"
@@ -2430,8 +2431,7 @@ show_help() {
     echo "  Set CHECK_IMAGE_IMPORTS=false to skip the gateway module import preflight."
     echo ""
     echo "Examples:"
-    echo "  $0                              # Deploy everything (ClickStack disabled by default)"
-    echo "  $0 --with-clickstack            # Deploy everything including observability"
+    echo "  $0                              # Deploy everything including observability"
     echo "  $0 --k8s                        # Bootstrap local k3d cluster with Marie Helm chart"
     echo "  $0 --k8s --k8s-provider kind    # Bootstrap local kind cluster with Marie Helm chart"
     echo "  $0 --with-argocd                # Bootstrap local k3d cluster with Marie + Argo CD"

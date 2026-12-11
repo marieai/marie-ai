@@ -21,7 +21,7 @@
 #   CLICKHOUSE_HTTP_PORT       - ClickHouse HTTP port (default: 8123)
 #   CLICKHOUSE_APP_USER        - ClickHouse app user (default: marie)
 #   CLICKHOUSE_APP_PASSWORD    - ClickHouse app password
-#   CLICKHOUSE_APP_DATABASE    - ClickHouse app database (default: otel)
+#   CLICKHOUSE_APP_DATABASE    - ClickHouse app database (default: telemetry)
 #
 # Prerequisites:
 #   - marie-hyperdx container must be running
@@ -113,7 +113,7 @@ CLICKHOUSE_HOST="${CLICKHOUSE_HOST:-marie-clickhouse}"
 CLICKHOUSE_PORT="${CLICKHOUSE_HTTP_PORT:-8123}"
 CLICKHOUSE_USER="${CLICKHOUSE_APP_USER:-marie}"
 CLICKHOUSE_PASSWORD="${CLICKHOUSE_APP_PASSWORD:-}"
-CLICKHOUSE_DATABASE="${CLICKHOUSE_APP_DATABASE:-otel}"
+CLICKHOUSE_DATABASE="${CLICKHOUSE_APP_DATABASE:-telemetry}"
 MAX_RETRIES=30
 RETRY_INTERVAL=2
 

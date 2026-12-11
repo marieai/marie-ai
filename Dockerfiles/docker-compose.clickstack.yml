@@ -8,7 +8,7 @@
 # Components:
 #   - otel-collector: Receives OTLP and exports to ClickHouse
 #   - log-collector: Collects Docker container logs
-#   - hyperdx (optional): Observability UI connected to external ClickHouse (state in marie-psql-server)
+#   - hyperdx: Alert API and observability UI connected to external ClickHouse (state in marie-psql-server)
 #
 # Prerequisites:
 #   - Network: docker network create --driver=bridge marie_default
@@ -17,16 +17,14 @@
 #   - Schema: Bootstrap the ClickHouse telemetry schema before starting ClickStack
 #
 # Usage:
-#   # Core stack (collector only)
+#   # Start the observability stack
 #   docker compose --env-file ./config/.env.dev -f ./Dockerfiles/docker-compose.clickstack.yml --project-directory . up -d
 #
-#   # With HyperDX UI (optional)
-#   docker compose --env-file ./config/.env.dev -f ./Dockerfiles/docker-compose.clickstack.yml --project-directory . --profile ui up -d
 #
 # Access:
 #   - OTLP gRPC: localhost:4317
 #   - OTLP HTTP: localhost:4318
-#   - HyperDX UI (optional): http://localhost:8080
+#   - HyperDX UI: http://localhost:8080
 
 services:
   # ############### OTel Collector - Telemetry Ingestion ###############
@@ -102,16 +100,13 @@ services:
         limits:
           memory: ${LOG_COLLECTOR_MEMORY_LIMIT:-256M}
 
-  # ############### HyperDX (Optional) ###############
+  # ############### HyperDX ###############
   # Observability UI connected to external marie-clickhouse
   # Uses the native DocumentDB gateway on marie-psql-server for state storage
-  # Only starts with --profile ui
   hyperdx:
     image: docker.hyperdx.io/hyperdx/hyperdx:latest
     container_name: marie-hyperdx
     restart: unless-stopped
-    profiles:
-      - ui
     # Lets HyperDX reach the M3 Forge API on the Docker host as "marie-studio", so alert webhooks
     # can be sent back to it (http://marie-studio:3500/api/alert-callbacks). The host resolves the
     # same name through /etc/hosts, so one URL works from both sides. A literal private IP or
@@ -155,24 +150,21 @@ networks:
 # 2. Apply the OTel schema:
 #    docker compose --project-directory . --env-file ./config/.env.dev -f ./Dockerfiles/docker-compose.clickhouse.yml --profile schema run --rm --no-deps clickhouse-query-schema
 #
-# 3. Start ClickStack (core):
-#    docker compose --env-file ./config/.env.dev -f ./Dockerfiles/docker-compose.clickstack.yml up -d
+# 3. Start ClickStack after the PostgreSQL DocumentDB gateway is healthy:
+#    docker compose --env-file ./config/.env.dev -f ./Dockerfiles/docker-compose.clickstack.yml --project-directory . up -d
 #
-# 4. (Optional) Start with HyperDX UI:
-#    Start the fresh PostgreSQL 17 / DocumentDB 1.2 storage service first and wait for it to be healthy.
-#    DOCUMENTDB_USERNAME defaults to marie; DOCUMENTDB_PASSWORD defaults to POSTGRES_PASSWORD.
-#    docker compose --env-file ./config/.env.dev -f ./Dockerfiles/docker-compose.clickstack.yml --profile ui up -d
-#
-# 5. (First-time only) Initialize HyperDX admin user:
+# 4. (First-time only) Initialize HyperDX admin user:
 #    ./scripts/hyperdx-init-user.sh
 #    Or with custom credentials:
 #    HYPERDX_ADMIN_EMAIL=you@example.com HYPERDX_ADMIN_PASSWORD=secret ./scripts/hyperdx-init-user.sh
 #
-# 6. (First-time only) Configure HyperDX → ClickHouse connection:
+# 5. (First-time only) Configure HyperDX → ClickHouse connection:
 #    Open http://localhost:8080, go to Team Settings → Connections, add ClickHouse:
 #      Host: marie-clickhouse    Port: 8123
-#      Username: marie           Password: marie123
+#      Use the deployment ClickHouse username and password.
 #      Database: telemetry
+#    Add a source for telemetry.logs or telemetry.spans and set HYPERDX_API_URL and
+#    HYPERDX_API_KEY (a personal API access key) in the Studio API environment.
 #
 # 6. Configure Gateway to send metrics:
 #    marie gateway --uses config/service/gateway.yml \

@@ -370,26 +370,23 @@ docker compose --env-file ./config/.env \
 
 ### ClickHouse
 
-ClickHouse provides high-performance columnar analytics for marie-ai metrics and job analytics.
+The Compose bootstrap starts ClickHouse, applies the telemetry schema, then starts HyperDX and the collectors. Studio setup verifies the schema and HyperDX alert access. Create a HyperDX source for the telemetry database and supply a personal API access key in the Studio API environment.
+
+For a standalone ClickHouse install, use the same project name and environment file as the infrastructure deployment. For the default local bootstrap, run these commands from the Marie-AI checkout.
 
 ```bash
-# Start ClickHouse
-docker compose --env-file ./config/.env \
-  -f ./Dockerfiles/docker-compose.clickhouse.yml \
-  --project-directory . up -d
+docker compose --project-name marie-infrastructure --project-directory . \
+  --env-file ./config/.env.dev -f ./Dockerfiles/docker-compose.clickhouse.yml \
+  up -d --wait clickhouse
 
-# View logs
-docker logs -f marie-clickhouse
-
-# Connect via CLI
-docker exec -it marie-clickhouse clickhouse-client
-
-# Test HTTP API
-curl 'http://localhost:8123/?query=SELECT%20version()'
-
-# Access Play UI
-# Open http://localhost:8123/play
+docker compose --project-name marie-infrastructure --project-directory . \
+  --env-file ./config/.env.dev -f ./Dockerfiles/docker-compose.clickhouse.yml \
+  --profile schema run --rm --no-deps clickhouse-query-schema
 ```
+
+A volume initialized with the older `otel` layout needs the current container configuration and the schema job. ClickHouse runs its entrypoint SQL when it initializes a volume. Coordinate the container restart and preserve the existing volumes. Existing ingestion and HyperDX sources may also need retargeting. See “Fresh telemetry cutover” in the checkout’s `config/clickstack/README.md`.
+
+Use `docker logs -f marie-clickhouse` to follow startup. The local HTTP interface serves the Play UI at `http://localhost:8123/play`.
 
 | Port | Protocol | Description |
 |------|----------|-------------|
