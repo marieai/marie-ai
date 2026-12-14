@@ -3,7 +3,7 @@ CREATE OR REPLACE FUNCTION {schema}.job_update_trigger_function()
 RETURNS TRIGGER AS $$
 BEGIN
     INSERT INTO {schema}.job_history (
-        id, name, priority, data, state, retry_limit, retry_count, retry_delay,
+        id, name, priority, organization_id, data, state, retry_limit, retry_count, retry_delay,
         retry_backoff, start_after, expire_in, created_on, started_on,
         completed_on, keep_until, output, dead_letter, policy, duration,
         sla_interval, soft_sla, hard_sla, sla_miss_logged,
@@ -11,7 +11,7 @@ BEGIN
         history_created_on
     )
     VALUES (
-        NEW.id, NEW.name, NEW.priority, NEW.data, NEW.state, NEW.retry_limit,
+        NEW.id, NEW.name, NEW.priority, NEW.organization_id, NEW.data, NEW.state, NEW.retry_limit,
         NEW.retry_count, NEW.retry_delay, NEW.retry_backoff, NEW.start_after,
         NEW.expire_in, NEW.created_on, NEW.started_on, NEW.completed_on,
         NEW.keep_until, NEW.output, NEW.dead_letter, NEW.policy, NEW.duration,

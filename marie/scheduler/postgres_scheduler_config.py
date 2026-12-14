@@ -46,6 +46,7 @@ _ALLOWED_CONFIG_KEYS = frozenset(
         'schema',
         'sla_priority_interval_seconds',
         'sla_warning_top_n',
+        'slots_per_node',
         'username',
         "default_table",  # always injected via the <<: *psql_conf_shared
     }
@@ -69,6 +70,7 @@ class PostgreSQLSchedulerConfig:
     """Validated runtime settings for the PostgreSQL scheduler."""
 
     queue_names: frozenset[str] | None
+    slots_per_node: Mapping[str, int]
     job_event_worker_count: int
     job_event_queue_size: int
     dispatch_confirmation_max_in_flight: int
@@ -130,6 +132,20 @@ class PostgreSQLSchedulerConfig:
         query_planners_config = config.get('query_planners', {})
         if not isinstance(query_planners_config, Mapping):
             raise BadConfigSource('query_planners must be a mapping')
+        slots_per_node = config.get('slots_per_node', {})
+        if not isinstance(slots_per_node, Mapping):
+            raise BadConfigSource(
+                'slots_per_node must map executor names to slot counts'
+            )
+        for executor, count in slots_per_node.items():
+            if not isinstance(executor, str) or not executor.strip():
+                raise BadConfigSource(
+                    'slots_per_node requires non-empty executor names'
+                )
+            if type(count) is not int or count < 0:
+                raise BadConfigSource(
+                    f'slots_per_node.{executor} must be a non-negative integer'
+                )
 
         try:
             run_ttl_seconds = int(config.get('run_ttl_seconds', 60))
@@ -139,6 +155,7 @@ class PostgreSQLSchedulerConfig:
 
             settings = cls(
                 queue_names=normalized_queues,
+                slots_per_node=dict(slots_per_node),
                 job_event_worker_count=int(config.get('job_event_worker_count', 8)),
                 job_event_queue_size=int(config.get('job_event_queue_size', 1024)),
                 dispatch_confirmation_max_in_flight=int(

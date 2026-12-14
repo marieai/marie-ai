@@ -1,0 +1,29 @@
+jtype: Flow
+version: '1'
+protocol: grpc
+executors:
+  - name: agent_executor
+    replicas: 4
+    shards: 2
+    uses:
+      jtype: AgentExecutor
+      py_modules: [marie.executor.agent.agent_executor]
+      with:
+        sandbox:
+          release: sandbox-canary
+          workloads: [default, python, echo, wasm]
+  - name: extract_t
+    replicas: 4
+    shards: 2
+    needs: gateway
+    uses:
+      jtype: TextExtractionExecutor
+      py_modules: [marie.executor.text.text_extraction_executor]
+      with:
+        sandbox:
+          release: sandbox-canary
+          timeout_seconds: 120
+        plugins:
+          - package: marie/document-extraction
+            actions: [capabilities, extract]
+            policy: direct

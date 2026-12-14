@@ -99,7 +99,8 @@ def execution(tmp_path, monkeypatch, invoice_notes):
         'id': job_id,
         'session_id': session,
         'current_suspension_id': None,
-        'data': {'hitl_scope': scope, 'metadata': {'op_params': params}},
+        'organization_id': scope['organization_id'],
+        'data': {'metadata': {'op_params': params}},
     }
     phases = []
     store = SimpleNamespace(
@@ -252,7 +253,7 @@ def resumed(execution, approved=True):
 
     worker, store, codec, job, parameters, _, frames, _, wait = execution
     fields = job['data']['metadata']['op_params']
-    scope = job['data']['hitl_scope']
+    scope = {'organization_id': job['organization_id']}
     proposal = codec.freeze(
         pending_snapshot(),
         organization_id=scope['organization_id'],
@@ -331,7 +332,7 @@ async def test_approved_continuation_publishes_exact_call_and_returns_receipt(
         run_attempt_id=parameters['run_attempt_id'],
         tool_use_id=prior['interrupt']['tool_use_id'],
         note=prior['interrupt']['arguments']['note'],
-        organization_id=job['data']['hitl_scope']['organization_id'],
+        organization_id=job['organization_id'],
     )
     assert phases == ['acquire', 'release']
     store.suspend.assert_not_awaited()
@@ -507,7 +508,7 @@ async def test_executor_async_close_always_awaits_base_shutdown(
     pool_close = AsyncMock(
         side_effect=RuntimeError('close failed') if pool_failure else None
     )
-    executor._firecracker = SimpleNamespace(aclose=pool_close)
+    executor._isolated_execution = SimpleNamespace(aclose=pool_close)
     base_close = AsyncMock()
     monkeypatch.setattr(MarieExecutor, 'aclose', base_close)
     if pool_failure:
@@ -676,7 +677,7 @@ async def test_checkpoint_sealed_for_an_integer_generation_is_rejected(execution
         canonical(
             [
                 '1.69.0',
-                job['data']['hitl_scope']['organization_id'],
+                job['organization_id'],
                 f"{job['id']}:{job['session_id']}",
                 2,
                 job['data']['metadata']['op_params']['input_sha256'],

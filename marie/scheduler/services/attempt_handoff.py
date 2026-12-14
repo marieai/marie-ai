@@ -169,14 +169,12 @@ class AttemptHandoff:
         predecessor: tuple[str, str] | None = None,
     ) -> None:
         # Both the initial submission and a duplicate replay must still own the attempt.
-        if (
-            self.run_owner
-            and self.run_attempt_id
-            and not await self.repository.dispatch_attempt_is_current(
+        if self.run_owner and self.run_attempt_id:
+            self.confirmation.admission = await self.repository.dispatch_admission(
                 self.job.id, self.run_owner, self.run_attempt_id
             )
-        ):
-            raise DispatchUnresolved("dag_or_attempt_lease_lost")
+            if self.confirmation.admission is None:
+                raise DispatchUnresolved("dag_or_attempt_lease_lost")
         conditional = (
             {"expected_previous_attempt": predecessor}
             if predecessor is not None

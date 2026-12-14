@@ -361,6 +361,7 @@ class PostgreSQLJobScheduler(JobScheduler):
         self.capacity_manager = SlotCapacityManager(
             semaphore_store=self._semaphore_store,
             logger=self.logger,
+            slots_per_node=scheduler_config.slots_per_node,
             # Optional mapping if slot types differ from executor names:
             # slot_type_resolver=lambda executor: {"extract_executor": "ocr.gpu"}.get(executor, executor),
         )
@@ -2067,6 +2068,12 @@ class PostgreSQLJobScheduler(JobScheduler):
                 **self._ha_trace_fields(),
             )
 
+            if recovery.recovered_state == "completed":
+                await self.frontier.on_job_completed(recovery.id)
+                await self.dag_service.resolve_dag_status_with_retry(
+                    recovery.id, work_item, source="worker_result_recovery"
+                )
+                continue
             if recovery.recovered_state == "retry":
                 self._scheduler_counter(
                     RUN_LEASE_RECOVERED_RETRY_TOTAL,

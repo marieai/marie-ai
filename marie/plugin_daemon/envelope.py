@@ -207,3 +207,20 @@ def build_invocation_envelope(
         "nonce": str(uuid4()),
         "mode": "stub",
     }
+
+
+def sign_attempt_grant(grant: dict[str, Any], signing_key: bytes) -> str:
+    """Sign one organization-only deployment grant with the worker's Ed25519 key."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    if (
+        grant.get('version') != 'plugin_request_v1'
+        or not grant.get('organizationId')
+        or {'workspaceId', 'tenantId'} & grant.keys()
+    ):
+        raise ValueError('Invalid sandbox grant')
+    body = json.dumps(
+        grant, sort_keys=True, separators=(',', ':'), allow_nan=False
+    ).encode()
+    signature = Ed25519PrivateKey.from_private_bytes(signing_key).sign(body)
+    return base64.b64encode(signature).decode()

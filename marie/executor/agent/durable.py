@@ -190,7 +190,7 @@ class DurableFirecrackerExecution(FirecrackerExecution):
             bytes.fromhex(params['input_sha256'])
         except ValueError:
             raise ValueError('Invalid admitted invoice digest') from None
-        organization_id = job['data']['hitl_scope']['organization_id']
+        organization_id = job['organization_id']
         session_binding = f"{job_id}:{job['session_id']}"
         previous = None
         approved = False

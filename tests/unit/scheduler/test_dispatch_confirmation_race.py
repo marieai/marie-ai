@@ -73,7 +73,7 @@ def build_scheduler_for_enqueue(job_manager: Any) -> PostgreSQLJobScheduler:
     scheduler.subscribed_queues = None
     scheduler.logger = MagicMock()
     scheduler.job_manager = job_manager
-    scheduler.repository = SimpleNamespace(dispatch_attempt_is_current=AsyncMock(return_value=True))
+    scheduler.repository = SimpleNamespace(dispatch_admission=AsyncMock(return_value=True))
     scheduler.run_ttl_seconds = 5
     scheduler.lease_owner = 'reset-replay-scheduler'
     scheduler.gateway_instance_id = 'reset-replay-gateway'
@@ -115,12 +115,12 @@ async def test_enqueue_rechecks_ownership_before_terminal_replay() -> None:
         )
     )
     scheduler = build_scheduler_for_enqueue(manager)
-    scheduler.repository.dispatch_attempt_is_current.side_effect = [True, False]
+    scheduler.repository.dispatch_admission.side_effect = [True, None]
 
     with pytest.raises(DispatchUnresolved, match='dag_or_attempt_lease_lost'):
         await scheduler._enqueue_attempt(job, run_owner='owner', run_attempt_id='new')
 
-    assert scheduler.repository.dispatch_attempt_is_current.await_count == 2
+    assert scheduler.repository.dispatch_admission.await_count == 2
     manager.submit_job.assert_awaited_once()
 
 

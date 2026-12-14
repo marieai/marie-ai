@@ -86,7 +86,7 @@ class SuspensionStore:
         self, conn: AsyncPostgresConnection, job_id: str
     ) -> tuple[dict, str, datetime]:
         organization_id = await conn.fetchval(
-            "SELECT data#>>'{hitl_scope,organization_id}' FROM marie_scheduler.job WHERE id=%s",
+            "SELECT organization_id::text FROM marie_scheduler.job WHERE id=%s",
             job_id,
         )
         if not organization_id:
@@ -104,11 +104,7 @@ class SuspensionStore:
             'SELECT to_jsonb(j)::text FROM marie_scheduler.job j WHERE id=%s FOR UPDATE',
             job_id,
         )
-        if (
-            not job
-            or (job['data'].get('hitl_scope') or {}).get('organization_id')
-            != organization_id
-        ):
+        if not job or job['organization_id'] != organization_id:
             raise SuspensionConflict('Job authority changed')
         return job, dag_state, await conn.fetchval('SELECT clock_timestamp()')
 
@@ -130,7 +126,7 @@ class SuspensionStore:
         )
         if record is None:
             raise SuspensionConflict('Suspension unavailable')
-        _owner(record, job['data']['hitl_scope']['organization_id'])
+        _owner(record, job['organization_id'])
         return record, job, dag_state, now
 
     async def suspend(
@@ -187,7 +183,7 @@ class SuspensionStore:
                 run_attempt_id,
             )
             if existing:
-                _owner(existing, job['data']['hitl_scope']['organization_id'])
+                _owner(existing, job['organization_id'])
                 if (
                     existing['job_id'],
                     existing['run_owner'],
@@ -213,7 +209,6 @@ class SuspensionStore:
             )
             if deadline <= now or wake_at and wake_at >= deadline:
                 raise SuspensionConflict('Suspension deadline has elapsed')
-            scope = job['data']['hitl_scope']
             if job['session_id'] is None:
                 job['session_id'] = str(uuid4())
                 await conn.execute(
@@ -223,7 +218,7 @@ class SuspensionStore:
                 )
             if reason == 'timer':
                 wait_pattern = {
-                    'source': [_source('timer', scope)],
+                    'source': [_source('timer', job)],
                     'type': ['ai.marie.timer.elapsed.v1'],
                     'id': [ident],
                     'data': {
@@ -253,7 +248,7 @@ class SuspensionStore:
                 job['session_id'],
                 run_attempt_id,
                 run_owner,
-                scope['organization_id'],
+                job['organization_id'],
                 reason,
                 checkpoint,
                 digest,
@@ -521,7 +516,7 @@ class SuspensionStore:
                     raise SuspensionConflict(
                         'Current suspension unavailable for this job and session'
                     )
-                _owner(record, job['data']['hitl_scope']['organization_id'])
+                _owner(record, job['organization_id'])
                 self._continuation(
                     record, job, dag_state, now, run_owner, run_attempt_id
                 )

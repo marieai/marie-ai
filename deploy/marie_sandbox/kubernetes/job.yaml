@@ -1,0 +1,84 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: marie-box-check-
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 180
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: marie-box-check
+    spec:
+      restartPolicy: Never
+      hostUsers: false
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: ARCHITECTURE
+      securityContext:
+        fsGroup: 1000
+      containers:
+        - name: sandbox
+          image: MARIE_IMAGE
+          workingDir: /app
+          command: ["/opt/runtime/bin/python", "-B", "-c"]
+          args:
+            - |
+              import asyncio
+              import json
+              from pathlib import Path
+
+              from marie_sandbox.protocol import invocation
+              from marie_sandbox.runner import run_workload
+
+              # The controller can read this file. The installed Python profile must not.
+              Path("/app/marie_sandbox/runner.py").read_bytes()
+              task = """
+              try:
+                  open('/app/marie_sandbox/runner.py', 'rb')
+              except (PermissionError, FileNotFoundError):
+                  print(6 * 7, end='')
+              else:
+                  raise RuntimeError('Controller file exposed to workload')
+              """
+              request = invocation(json.dumps({
+                  "workload": "python",
+                  "task": task,
+                  "system_message": "Run the selected workload.",
+              }).encode())
+              result = asyncio.run(run_workload(
+                  Path("/opt/box/box"), Path("/opt/workloads"), request
+              ))
+              if result != "42":
+                  raise RuntimeError("Unexpected Box result")
+              print(json.dumps({"text": result, "controller_file": "inaccessible"}))
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+            # Match the Strands EKS example. Use a dedicated test environment.
+            procMount: Unmasked
+            seccompProfile:
+              type: Unconfined
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          volumeMounts:
+            - name: scratch
+              mountPath: /tmp
+      volumes:
+        - name: scratch
+          emptyDir:
+            sizeLimit: 128Mi

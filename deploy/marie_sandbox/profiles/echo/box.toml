@@ -1,0 +1,6 @@
+name = "echo"
+box_dir = "{{run_dir}}/state"
+
+[agent]
+command = ["/usr/bin/cat"]
+workspace = "{{run_dir}}/workspace"

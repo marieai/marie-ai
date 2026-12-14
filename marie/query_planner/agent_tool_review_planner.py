@@ -2,14 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from marie.job.job_manager import increment_uuid7str
-from marie.query_planner.base import (
-    ExecutorEndpointQueryDefinition,
-    PlannerInfo,
-    Query,
-    QueryPlan,
-    QueryType,
-)
+from marie.query_planner.agent_turn import plan_agent_task
+from marie.query_planner.base import PlannerInfo, QueryPlan
 
 PLAN_ID = 'agent_tool_review'
 ENDPOINT = 'agent_executor://agent/execute-reviewed'
@@ -30,18 +24,6 @@ def query_planner_agent_tool_review(
     override = metadata.get('on') or ''
     if override.startswith('agent_executor://') and override != ENDPOINT:
         raise ValueError(f'agent_tool_review must dispatch to {ENDPOINT}')
-    return QueryPlan(
-        nodes=[
-            Query(
-                task_id=increment_uuid7str(
-                    planner_info.base_id, planner_info.current_id
-                ),
-                query_str='Run agent with tool-call review',
-                node_type=QueryType.COMPUTE,
-                dependencies=[],
-                definition=ExecutorEndpointQueryDefinition(
-                    endpoint=ENDPOINT, params={'task': task}
-                ),
-            )
-        ]
+    return plan_agent_task(
+        planner_info, task, endpoint=ENDPOINT, label='Run agent with tool-call review'
     )

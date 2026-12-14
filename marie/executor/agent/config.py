@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Literal, Optional, Union
 
 import yaml
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -342,6 +343,45 @@ class FirecrackerConfig(BaseModel):
         return path
 
 
+class SelfHostedBox(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    provider: Literal['self_hosted']
+    socket: Path
+
+    @field_validator('socket')
+    @classmethod
+    def absolute_socket(cls, value: Path) -> Path:
+        if not value.is_absolute():
+            raise ValueError('Box runtime socket must be absolute')
+        return value
+
+
+class AgentCoreBox(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    provider: Literal['agentcore']
+    runtime_arn: str = Field(
+        pattern=r'^arn:aws[a-z-]*:bedrock-agentcore:[a-z0-9-]+:[0-9]{12}:runtime/[A-Za-z0-9_-]+$'
+    )
+    qualifier: str = Field(default='DEFAULT', pattern=r'^[a-zA-Z][a-zA-Z0-9_]{0,47}$')
+
+
+class SandboxAuthority(BaseModel):
+    """Deployment-owned scheduler connection and attempt deadline."""
+
+    model_config = ConfigDict(extra='forbid')
+    database_dsn_env: str = Field(pattern=r'^[A-Za-z_][A-Za-z0-9_]*$')
+    schema_name: str = Field(
+        default='marie_scheduler', pattern=r'^[A-Za-z_][A-Za-z0-9_]*$'
+    )
+    timeout_seconds: float = Field(default=60, gt=0, le=300)
+
+
+class SandboxConfig(SandboxAuthority):
+    """Currently runnable Box transports. Attempt bindings require a separate parser."""
+
+    runtime: SelfHostedBox | AgentCoreBox = Field(discriminator='provider')
+
+
 class AgentConfig(BaseModel):
     """Main configuration for an agent.
 
@@ -394,7 +434,17 @@ class AgentConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    sandbox: SandboxConfig | None = Field(
+        default=None, validation_alias=AliasChoices('sandbox', 'strands_box')
+    )
     firecracker: FirecrackerConfig | None = None
+
+    @model_validator(mode='after')
+    def exclusive_sandbox(self) -> 'AgentConfig':
+        if self.firecracker is not None and self.sandbox is not None:
+            raise ValueError('Select one isolated execution backend')
+        return self
+
     name: str = Field(default="agent", description="Agent name")
     description: str = Field(default="", description="Agent description")
     backend: Literal["openai"] = Field(
@@ -575,7 +625,10 @@ class AgentConfig(BaseModel):
             YAML string
         """
         # Convert to dict with serializable types
-        data = {"agent": self.model_dump(mode="json", exclude_none=True)}
+        fields = self.model_dump(mode="json", exclude_none=True)
+        if (self.sandbox or self.firecracker) and 'skills' not in self.model_fields_set:
+            fields.pop('skills', None)
+        data = {"agent": fields}
 
         yaml_str = yaml.dump(data, default_flow_style=False, sort_keys=False)
 

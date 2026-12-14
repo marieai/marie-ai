@@ -235,20 +235,12 @@ class MCPServerRepository:
 def _default_db_config() -> dict[str, Any]:
     return {
         "hostname": os.getenv(
-            "POSTGRES_HOSTNAME", os.getenv("MARIE_STUDIO_DB_HOST", "localhost")
+            "POSTGRES_HOSTNAME", os.getenv("DATABASE_HOST", "localhost")
         ),
-        "port": int(
-            os.getenv("POSTGRES_PORT", os.getenv("MARIE_STUDIO_DB_PORT", "5432"))
-        ),
-        "username": os.getenv(
-            "POSTGRES_USER", os.getenv("MARIE_STUDIO_DB_USER", "postgres")
-        ),
-        "password": os.getenv(
-            "POSTGRES_PASSWORD", os.getenv("MARIE_STUDIO_DB_PASSWORD", "")
-        ),
-        "database": os.getenv(
-            "POSTGRES_DB", os.getenv("MARIE_STUDIO_DB_NAME", "postgres")
-        ),
+        "port": int(os.getenv("POSTGRES_PORT", os.getenv("DATABASE_PORT", "5432"))),
+        "username": os.getenv("POSTGRES_USER", os.getenv("DATABASE_USER", "postgres")),
+        "password": os.getenv("POSTGRES_PASSWORD", os.getenv("DATABASE_PASSWORD", "")),
+        "database": os.getenv("POSTGRES_DB", os.getenv("DATABASE_NAME", "postgres")),
         "min_connections": int(os.getenv("MARIE_MCP_DB_MIN_CONNECTIONS", "1")),
         "max_connections": int(os.getenv("MARIE_MCP_DB_MAX_CONNECTIONS", "10")),
     }

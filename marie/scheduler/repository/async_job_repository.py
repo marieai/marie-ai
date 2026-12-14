@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import psycopg
@@ -20,9 +21,11 @@ from psycopg.types.json import Jsonb
 
 from marie.constants import __default_psql_dir__, __default_schema_dir__
 from marie.excepts import RuntimeFailToStart
+from marie.job.dispatch_confirmation import DispatchAdmission
 from marie.logging_core.logger import MarieLogger
 from marie.messaging.publisher import JobPhase
 from marie.query_planner.base import QueryPlan
+from marie.scheduler.attempt_store import AttemptStore
 from marie.scheduler.fixtures import create_sql_from_file
 from marie.scheduler.llm_routing import PlannedLlmRoute
 from marie.scheduler.models import OwnedRunLease, RecoveredRunLease, WorkInfo
@@ -60,14 +63,14 @@ from marie.utils.scheduler_trace import scheduler_trace
 
 DEFAULT_SCHEMA = "marie_scheduler"
 # A 123 gateway checks its exact marker before deciding to reinstall its lease SQL.
-_SCHEMA_VERSION_MARKERS = (123, 124, 125, 126, 127)
+_SCHEMA_VERSION_MARKERS = (123, 124, 125, 126, 127, 130, 131, 132)
 SCHEDULER_SCHEMA_VERSION = _SCHEMA_VERSION_MARKERS[-1]
 
 _WORK_INFO_COLUMNS = (
     "id, name, priority, state, retry_limit, start_after, "
     "expire_in, data, retry_delay, retry_backoff, keep_until, "
     "dag_id, job_level, soft_sla, hard_sla, "
-    "run_owner, run_attempt_id, branch_metadata"
+    "run_owner, run_attempt_id, branch_metadata, organization_id"
 )
 
 OPERATIONAL_JOB_ATTENTION = {
@@ -1631,12 +1634,40 @@ class AsyncJobRepository:
         current = datetime.now(value.tzinfo or timezone.utc)
         return max(0.0, (current - value).total_seconds())
 
+    def _job_payload(self, node: WorkInfo, owner: WorkInfo) -> dict:
+        payload = node.model_dump(mode="json")
+        organization = owner._organization_id
+        payload['organization_id'] = str(organization) if organization else None
+        return payload
+
+    @staticmethod
+    async def _bind_turn(conn: AsyncPostgresConnection, jobs: list[dict]) -> None:
+        """Bind one reserved message and its authenticated owner at DAG insertion."""
+        (job,) = jobs
+        if not await conn.fetchval(
+            f"""UPDATE marie_runtime.agent_thread t SET pending_job_id=j.id
+               FROM marie_runtime.agent_message m, {DEFAULT_SCHEMA}.job j
+               WHERE j.id=%s AND j.dag_id=%s AND j.organization_id=t.organization_id
+                 AND (j.data->'metadata'->>'ref_id')::uuid=m.id
+                 AND j.data->'metadata'->>'ref_type'='agent_turn'
+                 AND t.pending_job_id IS NULL
+                 AND t.pending_turn_id=m.id AND m.thread_id=t.id
+                 AND m.role='user' AND m.content=j.data#>>'{{metadata,op_params,task}}' AND NOT t.is_archived
+                 AND EXISTS (SELECT FROM marie_runtime.organization_membership member
+                             WHERE member.user_id=t.user_id AND member.organization_id=t.organization_id
+                               AND member.status='active')
+               RETURNING true""",
+            job['id'],
+            job['dag_id'],
+        ):
+            raise PermissionError('Unavailable agent turn')
+
     async def create_job(self, work_info: WorkInfo) -> bool:
         try:
             async with self._pool.acquire() as conn:
                 row = await conn.fetchrow(
                     insert_jobs(DEFAULT_SCHEMA),
-                    Jsonb([work_info.model_dump(mode="json")]),
+                    Jsonb([self._job_payload(work_info, work_info)]),
                 )
         except Exception as error:
             self.logger.error(f"Error creating job: {error}")
@@ -2024,7 +2055,35 @@ class AsyncJobRepository:
                             }
                         }
                     )
-                    if retry_count < retry_limit:
+                    winner = await conn.fetchval(
+                        f"""SELECT output FROM {DEFAULT_SCHEMA}.job
+                            WHERE id=%s AND sandbox->>'published'=%s""",
+                        job_id,
+                        attempt_id,
+                    )
+                    if winner is not None:
+                        start_after = None
+                        updated = await conn.fetchrow(
+                            f"""UPDATE {DEFAULT_SCHEMA}.job SET state='completed',completed_on=now(),
+                                output=%s,lease_owner=NULL,lease_expires_at=NULL,
+                                run_owner=NULL,run_lease_expires_at=NULL
+                                WHERE id=%s AND run_attempt_id=%s AND state='active'
+                                  AND run_owner=%s AND run_lease_expires_at<=now()
+                                RETURNING id, dag_id, CASE WHEN data ?|
+                                    ARRAY['event_binding','event_credential_id'] THEN data END""",
+                            Jsonb(winner),
+                            job_id,
+                            attempt_id,
+                            previous_owner,
+                        )
+                        if updated and self.event_bus_enabled and updated[2]:
+                            from marie.events.emissions import emit_workflow_completion
+
+                            await emit_workflow_completion(
+                                conn, row[1], job_id, updated[1], updated[2], winner
+                            )
+                        recovered_state = "completed"
+                    elif retry_count < retry_limit:
                         start_after = self._recovery_start_after(
                             retry_delay=int(row[6] or 0),
                             retry_backoff=bool(row[7]),
@@ -2301,20 +2360,35 @@ class AsyncJobRepository:
                             )
                         )
 
-    async def dispatch_attempt_is_current(
+    async def dispatch_admission(
         self, job_id: str, owner: str, attempt_id: str
-    ) -> bool:
+    ) -> DispatchAdmission | None:
+        """Check both leases and fence retries against a weaker delivery protocol."""
         async with self._pool.acquire() as conn:
-            return await conn.fetchval(
-                f"""SELECT EXISTS (SELECT FROM {DEFAULT_SCHEMA}.job j JOIN {DEFAULT_SCHEMA}.dag d ON d.id=j.dag_id
+            required = await conn.fetchval(
+                f"""SELECT j.sandbox IS NOT NULL
+                     OR coalesce(j.data->'metadata'->>'ref_type'='agent_turn', false)
+                FROM {DEFAULT_SCHEMA}.job j JOIN {DEFAULT_SCHEMA}.dag d ON d.id=j.dag_id
                 WHERE j.id=%s AND j.run_owner=%s AND j.run_attempt_id=%s AND j.state='active'
                   AND j.run_lease_expires_at > clock_timestamp() AND d.state='active'
                   AND d.run_owner=j.run_owner AND d.owner_epoch=j.dag_owner_epoch
-                  AND d.run_lease_expires_at > clock_timestamp())""",
+                  AND d.run_lease_expires_at > clock_timestamp()""",
                 job_id,
                 owner,
                 attempt_id,
             )
+        if required is None:
+            return None
+        return DispatchAdmission(
+            requires_claim=required,
+            reserve=partial(
+                AttemptStore(DEFAULT_SCHEMA).reserve,
+                self._pool,
+                job_id,
+                attempt_id,
+                owner,
+            ),
+        )
 
     async def lease_jobs(
         self, job_ids: List[str], owner: str, ttl_seconds: int, job_name: str
@@ -2589,12 +2663,15 @@ class AsyncJobRepository:
         emit_events = terminal_status == "SUCCEEDED" and self.event_bus_enabled
         returning_event = (
             ", job.dag_id, CASE WHEN job.data ?| ARRAY['event_binding','event_credential_id'] "
-            "THEN job.data END AS event_input"
+            "THEN job.data END AS event_input, "
+            "CASE WHEN job.sandbox IS NOT NULL "
+            "THEN job.output END AS sandbox_output"
             if emit_events
             else ""
         )
         select_event = (
             ", (SELECT dag_id FROM transitioned), (SELECT event_input FROM transitioned)"
+            ", (SELECT sandbox_output FROM transitioned)"
             if emit_events
             else ""
         )
@@ -2604,12 +2681,13 @@ class AsyncJobRepository:
                     UPDATE {schema}.job AS job
                     SET completed_on = NOW(),
                         state = %s::{schema}.job_state,
-                        output = %s::jsonb,
+                        output = CASE WHEN job.sandbox IS NULL THEN %s::jsonb ELSE job.output END,
                         lease_owner = NULL,
                         lease_expires_at = NULL,
                         run_owner = NULL,
                         run_lease_expires_at = NULL
-                    WHERE job.name = %s
+                    WHERE (job.sandbox IS NULL OR job.sandbox->>'published'=job.run_attempt_id::text)
+                      AND job.name = %s
                       AND job.id = %s::uuid
                       AND job.state = %s::{schema}.job_state
                       AND job.run_owner = %s
@@ -2663,13 +2741,16 @@ class AsyncJobRepository:
                       AND job.state = %s::{schema}.job_state
                       AND job.run_owner = %s
                       AND job.run_attempt_id = %s::uuid
-                    RETURNING job.name, job.data, job.output, job.retry_limit,
+                      AND job.sandbox->>'published' IS NULL
+                    RETURNING job.name, job.dag_id, job.organization_id, job.data, job.output, job.retry_limit,
                               job.keep_until, job.start_after, job.dead_letter,
                               job.state::text AS final_state
                 ),
                 dead_lettered AS (
                     INSERT INTO {schema}.job (
                         name,
+                        dag_id,
+                        organization_id,
                         data,
                         output,
                         retry_limit,
@@ -2677,6 +2758,8 @@ class AsyncJobRepository:
                     )
                     SELECT
                         transitioned.dead_letter,
+                        transitioned.dag_id,
+                        transitioned.organization_id,
                         transitioned.data,
                         transitioned.output,
                         transitioned.retry_limit,
@@ -2721,6 +2804,7 @@ class AsyncJobRepository:
                       AND job.state = %s::{schema}.job_state
                       AND job.run_owner = %s
                       AND job.run_attempt_id = %s::uuid
+                      AND job.sandbox->>'published' IS NULL
                     RETURNING job.state::text AS final_state
                 )
             """
@@ -2873,17 +2957,19 @@ class AsyncJobRepository:
         async with self._pool.acquire() as conn:
             acquired_at = time.perf_counter()
             sql_started = time.perf_counter()
-            if emit_events:
-                from marie.events.emissions import emit_workflow_completion
-
-                async with conn.transaction():
-                    row = await conn.fetchrow(query, *transition_params, *audit_params)
-                    if row[0] and row[3]:
-                        await emit_workflow_completion(
-                            conn, queue_name, job_id, row[2], row[3], output_metadata
-                        )
-            else:
+            async with conn.transaction() if emit_events else nullcontext():
                 row = await conn.fetchrow(query, *transition_params, *audit_params)
+                if emit_events and row[0] and row[3]:
+                    from marie.events.emissions import emit_workflow_completion
+
+                    await emit_workflow_completion(
+                        conn,
+                        queue_name,
+                        job_id,
+                        row[2],
+                        row[3],
+                        row[4] if row[4] is not None else output_metadata,
+                    )
             sql_ms = (time.perf_counter() - sql_started) * 1000.0
 
         accepted = bool(row[0])
@@ -2920,7 +3006,7 @@ class AsyncJobRepository:
             sql_started = time.perf_counter()
             row = await conn.fetchrow(
                 f"""
-                UPDATE {schema}.job
+                UPDATE {schema}.job AS job
                 SET completed_on = NOW(),
                     state = %s::{schema}.job_state,
                     lease_owner = NULL,
@@ -2933,6 +3019,7 @@ class AsyncJobRepository:
                   AND state = %s::{schema}.job_state
                   AND run_owner = %s
                   AND run_attempt_id = %s::uuid
+                  AND job.sandbox->>'published' IS NULL
                 RETURNING id
                 """,
                 WorkState.CANCELLED.value,
@@ -3066,6 +3153,7 @@ class AsyncJobRepository:
                       AND job.state = %s::{schema}.job_state
                       AND job.run_owner = %s
                       AND job.run_attempt_id = requested.run_attempt_id
+                      AND job.sandbox IS NULL
                     RETURNING job.id
                 )
                 SELECT id FROM completed
@@ -3162,6 +3250,7 @@ class AsyncJobRepository:
                         run_lease_expires_at = NULL
                     WHERE name = %s AND id = %s::uuid AND state = 'active'
                       AND run_owner = %s AND run_attempt_id = %s::uuid
+                      AND sandbox IS NULL
                     RETURNING id
                     """,
                     Jsonb({"on_complete": "done"}),
@@ -3360,7 +3449,7 @@ class AsyncJobRepository:
         routed_ids = {record['work_unit_id'] for record in route_records}
         serialized_nodes = []
         for node in dag_nodes:
-            payload = node.model_dump(mode="json")
+            payload = self._job_payload(node, work_info)
             payload['llm_routing_ready'] = node.id not in routed_ids
             serialized_nodes.append(payload)
         async with self._pool.acquire() as conn:
@@ -3391,6 +3480,8 @@ class AsyncJobRepository:
                     insert_job_search_documents(DEFAULT_SCHEMA),
                     Jsonb([asdict(document) for document in search_documents]),
                 )
+                if metadata.get('ref_type') == 'agent_turn':
+                    await self._bind_turn(conn, serialized_nodes)
                 if transaction_callback is not None:
                     await transaction_callback(conn)
                 if self.event_bus_enabled and (scope := work_info._job_event_scope):
@@ -4175,6 +4266,7 @@ class AsyncJobRepository:
                       AND state = 'active'
                       AND run_owner = %s
                       AND run_attempt_id = %s::uuid
+                      AND sandbox IS NULL
                     RETURNING id
                     """,
                     Jsonb({"on_complete": "done"}),
@@ -4266,8 +4358,9 @@ class AsyncJobRepository:
             for path in glob.glob(os.path.join(schema_dir, "*.sql"))
             if re.match(r"^\d{3}_", os.path.basename(path))
         )
-        if not any(
-            name.startswith(f"{SCHEDULER_SCHEMA_VERSION:03}_") for name in numbered
+        if not all(
+            any(name.startswith(f"{revision:03}_") for name in numbered)
+            for revision in _SCHEMA_VERSION_MARKERS
         ):
             raise RuntimeFailToStart(
                 f"Scheduler schema revision {SCHEDULER_SCHEMA_VERSION} is missing from {schema_dir}. "
@@ -4354,6 +4447,15 @@ class AsyncJobRepository:
         self, schema: str = DEFAULT_SCHEMA
     ) -> None:
         checks = (
+            (
+                "SELECT to_regclass(%s) IS NOT NULL "
+                "AND to_regclass('marie_runtime.agent_thread') IS NOT NULL "
+                "AND to_regclass('marie_runtime.agent_message') IS NOT NULL AND EXISTS ("
+                "SELECT FROM information_schema.columns WHERE table_schema=%s "
+                "AND table_name='job' AND column_name IN ('sandbox','organization_id') HAVING count(*)=2)",
+                (f"{schema}.execution_resource", schema),
+                f"{schema} execution resource or runtime agent schema is incomplete",
+            ),
             (
                 "SELECT to_regclass(%s) IS NOT NULL",
                 (f"{schema}.job_suspension",),
@@ -4599,9 +4701,9 @@ class AsyncJobRepository:
             await conn.execute(f"TRUNCATE {schema}.job, {schema}.archive")
 
     def _record_to_work_info(self, record: Any) -> WorkInfo:
-        if len(record) == 17:
-            # Legacy rows omit the trailing branch_metadata column.
-            record = (*record, None)
+        # Older projections omit organization_id and sometimes branch_metadata.
+        if len(record) in (17, 18):
+            record = tuple(record) + (None,) * (19 - len(record))
         (
             id_,
             name,
@@ -4621,8 +4723,9 @@ class AsyncJobRepository:
             run_owner,
             run_attempt_id,
             branch_metadata,
+            organization_id,
         ) = record
-        return WorkInfo(
+        work = WorkInfo(
             id=str(id_),
             name=name,
             priority=priority,
@@ -4642,6 +4745,8 @@ class AsyncJobRepository:
             run_attempt_id=str(run_attempt_id) if run_attempt_id else None,
             branch_metadata=branch_metadata,
         )
+        work._organization_id = organization_id
+        return work
 
     async def close(self) -> None:
         if self._closed:

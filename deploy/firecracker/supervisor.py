@@ -46,9 +46,11 @@ def _send(sock: socket.socket, packet: dict, fd: int | None = None) -> None:
     sock.sendmsg([json.dumps(packet, allow_nan=False).encode()], rights)
 
 
-def _receive(sock: socket.socket) -> tuple[dict, list[int]]:
+def _receive(
+    sock: socket.socket, *, limit: int = CONTROL_LIMIT
+) -> tuple[dict, list[int]]:
     data, ancillary, flags, _ = sock.recvmsg(
-        CONTROL_LIMIT, socket.CMSG_SPACE(16), socket.MSG_CMSG_CLOEXEC
+        limit, socket.CMSG_SPACE(16), socket.MSG_CMSG_CLOEXEC
     )
     fds = []
     for level, kind, value in ancillary:

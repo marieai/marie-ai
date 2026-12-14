@@ -1,0 +1,14 @@
+apiVersion: marie.ai/v1alpha1
+kind: ExtensionPackage
+metadata:
+  id: ext.box.http-wasm
+  name: http-wasm
+  version: 0.1.0
+runtime:
+  type: python_source
+  language: python
+  version: "3.12"
+  entrypoint: marie.wasm.daemon_runner
+  engine: python-wasmtime
+  module: node.wasm
+  permissions: http-request

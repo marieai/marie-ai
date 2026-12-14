@@ -248,7 +248,7 @@ class WorkerBoundary:
                     proposal={'mode': mode},
                     wait_pattern={
                         'source': [
-                            'urn:stress:wake:' + row['data']['hitl_scope']['organization_id']
+                            'urn:stress:wake:' + str(row['organization_id'])
                         ],
                         'type': ['test.stress.resume'],
                     },
@@ -431,7 +431,7 @@ async def test_mixed_gateway_suspension_stress(
 
             dags = await asyncio.gather(*(submit(i) for i in range(count)))
             persisted_scopes = dict(await pool.fetch(
-                "SELECT dag_id::text, min(data->'hitl_scope'->>'organization_id') FROM marie_scheduler.job GROUP BY dag_id"
+                "SELECT dag_id::text, min(organization_id::text) FROM marie_scheduler.job GROUP BY dag_id"
             ))
             assert persisted_scopes == {
                 dag: scopes[index % 2]['organization_id'] for index, dag in enumerate(dags)

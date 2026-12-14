@@ -22,5 +22,7 @@ chown -R 0:0 /opt /assets /state
 chmod 700 /state
 cd /opt
 export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/opt PYTHONUNBUFFERED=1
-/usr/local/bin/python3.12 /opt/jailed_worker.py || echo 'JAILED_WORKER_FAILED'
+python=/usr/local/bin/python3.12
+if ! test -x "$python"; then python=/usr/bin/python3.12; fi
+"$python" /opt/jailed_worker.py || echo 'JAILED_WORKER_FAILED'
 poweroff -f

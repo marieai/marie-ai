@@ -30,8 +30,8 @@ async def seed_active(repo, conn):
     job, child = jobs
     scope = {'organization_id': str(org)}
     await conn.execute(
-        "UPDATE marie_scheduler.job SET data=data || %s WHERE id=%s",
-        Jsonb({'hitl_scope': scope}),
+        "UPDATE marie_scheduler.job SET organization_id=%s WHERE id=%s",
+        org,
         job,
     )
     await conn.execute(

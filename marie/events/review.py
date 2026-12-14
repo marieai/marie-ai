@@ -45,7 +45,7 @@ async def lock_suspension(
             'queue',j.name,'fabric_group_id',j.data#>>'{metadata,fabric_group_id}')
            FROM marie_scheduler.job_suspension s JOIN marie_scheduler.job j ON j.id=s.job_id
            WHERE s.id=%s AND j.dag_id=s.dag_id
-             AND j.data#>>'{hitl_scope,organization_id}'=%s
+             AND j.organization_id=%s
            FOR SHARE OF s''',
         suspension_id,
         str(org),
@@ -161,7 +161,7 @@ async def admit_review(pool, delivery_id, binding, event, payload):
                         """SELECT 1 FROM marie_scheduler.job j
                        WHERE j.id=%s AND j.dag_id=%s AND j.state='completed'
                          AND j.output @> (%s::jsonb - 'job_id' - 'dag_id')
-                         AND j.data#>>'{hitl_scope,organization_id}'=%s
+                         AND j.organization_id=%s
                        FOR SHARE OF j""",
                         job_id,
                         dag_id,

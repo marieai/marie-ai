@@ -22,9 +22,13 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
+
+if TYPE_CHECKING:
+    from wasmtime import Engine
+    from wasmtime.component import Component
 
 from marie.wasm import BUILTIN_NODES_DIR, Permissions
 from marie.wasm.host import DefaultHttpClient, HostImplementations
@@ -139,12 +143,15 @@ def _register_host(root, host: HostImplementations):
         i.add_func("emit", emit)
 
 
-def load_component(cfg: RunnerConfig):
+def load_component(
+    cfg: RunnerConfig, *, memory_init_cow: bool = True
+) -> tuple[Engine, Component]:
     from wasmtime import Config, Engine
     from wasmtime.component import Component
 
     wcfg = Config()
     wcfg.wasm_component_model = True
+    wcfg.memory_init_cow = memory_init_cow
     engine = Engine(wcfg)
     component = Component.from_file(engine, cfg.module_path)
     return engine, component
@@ -152,7 +159,7 @@ def load_component(cfg: RunnerConfig):
 
 def run_execute(engine, component, cfg: RunnerConfig, payload: dict) -> dict:
     """Instantiate + call execute once. Returns {"items": [...]} or {"error": str}."""
-    from wasmtime import Config, Store, WasiConfig
+    from wasmtime import Store, WasiConfig
     from wasmtime.component import Linker, Record
 
     host = _build_host(cfg)
@@ -260,7 +267,7 @@ def main(stdin=None, stdout=None) -> None:
         payload = req.get("data") or {}
         try:
             result = run_execute(engine, component, cfg, payload)
-        except Exception as e:  # noqa: BLE001 — surface any failure as an error frame
+        except Exception as e:  # Surface failures through the daemon session.
             _session(stdout, session_id, "error", {"message": str(e)})
             continue
         if "error" in result:

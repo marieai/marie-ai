@@ -587,7 +587,7 @@ async def test_gateway_agent_native_multicycle_review(
                         )
                         == "suspended"
                     )
-                    await worker._firecracker.aclose()
+                    await worker._isolated_execution.aclose()
                     await scheduler.start()
                     router = EventRouter(pool, dispatch, poll_seconds=0.02)
                     router_task = asyncio.create_task(router.run())
@@ -678,7 +678,7 @@ async def test_gateway_agent_native_multicycle_review(
                 await asyncio.gather(*manager.tasks, return_exceptions=True)
                 await scheduler.stop()
                 await manager.event_publisher.stop()
-                await worker._firecracker.aclose()
+                await worker._isolated_execution.aclose()
                 stop.set()
                 await asyncio.to_thread(node.join, 2)
                 for thread in threads:

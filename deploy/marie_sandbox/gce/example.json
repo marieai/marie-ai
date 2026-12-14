@@ -1,0 +1,10 @@
+{
+  "project": "example",
+  "zone": "us-central1-a",
+  "subnet": "private",
+  "machine_type": "t2a-standard-4",
+  "image": "sandbox",
+  "image_id": "123",
+  "startup_seconds": 45,
+  "network_tag": "sandbox-private"
+}

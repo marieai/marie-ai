@@ -53,10 +53,10 @@ async def load_datasource_binding(
                FROM marie_scheduler.kb_source s
                JOIN marie_scheduler.kb_index k ON k.id=s.index_id
                JOIN marie_runtime.tenant t ON t.id=k.tenant_id
-               JOIN marie_studio.extension_installs i ON i.id=s.extension_install_id
-               JOIN marie_studio.extension_packages p ON p.id=i.package_id
-               JOIN marie_studio.extension_datasources d ON d.package_id=p.id AND d.datasource_ref=s.datasource_ref
-               LEFT JOIN marie_studio.extension_providers provider ON provider.package_id=p.id
+               JOIN marie_runtime.extension_installs i ON i.id=s.extension_install_id
+               JOIN marie_runtime.extension_packages p ON p.id=i.package_id
+               JOIN marie_runtime.extension_datasources d ON d.package_id=p.id AND d.datasource_ref=s.datasource_ref
+               LEFT JOIN marie_runtime.extension_providers provider ON provider.package_id=p.id
                     AND provider.provider_ref=d.declaration->>'providerRef' AND provider.type='datasource'
                WHERE s.id=$1 AND k.id=$2 AND t.id=$3 AND t.organization_id=$4 AND k.workspace_id=$5
                  AND s.source_type='datasource' AND s.status <> 'disabled' AND t.status='active'
@@ -92,8 +92,8 @@ async def load_datasource_binding(
             )
         credentials = await connection.fetch(
             '''SELECT r.name,r.required,b.id AS binding_id,b.secret_ref
-               FROM marie_studio.extension_credential_requirements r
-               LEFT JOIN marie_studio.extension_credential_bindings b ON b.requirement_id=r.id
+               FROM marie_runtime.extension_credential_requirements r
+               LEFT JOIN marie_runtime.extension_credential_bindings b ON b.requirement_id=r.id
                  AND b.organization_id=$2 AND b.install_id=$3 AND b.status='active'
                  AND (b.workspace_id IS NULL OR b.workspace_id=$4)
                  AND (b.owner_type NOT IN ('user','owner','owner_only') OR b.owner_id=$5)

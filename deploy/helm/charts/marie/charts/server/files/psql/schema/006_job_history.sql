@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS {schema}.job_history (
     id UUID NOT NULL,
     name TEXT NOT NULL,
     priority INTEGER NOT NULL DEFAULT 0,
+    organization_id UUID,
     data JSONB,
     state {schema}.job_state NOT NULL,
     retry_limit INTEGER NOT NULL DEFAULT 2,

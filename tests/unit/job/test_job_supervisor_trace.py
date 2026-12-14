@@ -1,6 +1,7 @@
 import asyncio
 import gc
 import weakref
+from collections.abc import Iterator
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -10,6 +11,16 @@ from marie.job.common import JobInfo, JobStatus
 from marie.job.job_supervisor import JobSupervisor
 from marie.proto import jina_pb2
 from marie.types_core.request.data import DataRequest
+
+
+@pytest.fixture(autouse=True)
+def restore_loop_policy() -> Iterator[None]:
+    # Supervisor initialization may install uvloop while pytest owns a standard loop.
+    policy = asyncio.get_event_loop_policy()
+    try:
+        yield
+    finally:
+        asyncio.set_event_loop_policy(policy)
 
 
 @pytest.mark.parametrize("terminal_status", [JobStatus.RUNNING, JobStatus.SUCCEEDED])

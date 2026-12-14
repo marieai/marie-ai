@@ -1,0 +1,16 @@
+jtype: Deployment
+with:
+  name: agent_executor
+  replicas: 1
+  shards: 1
+  include_gateway: false
+  protocol: grpc
+  port: 52000
+  uses:
+    jtype: AgentExecutor
+    py_modules:
+      - marie.executor.agent.agent_executor
+    with:
+      sandbox:
+        release: signed-application-guest
+        workloads: [python]

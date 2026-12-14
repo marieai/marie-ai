@@ -1,0 +1,8 @@
+# TextExtractionExecutor uses.with
+sandbox:
+  release: aws-canary
+  timeout_seconds: 120
+plugins:
+  - package: marie/document-extraction
+    actions: [capabilities, extract]
+    policy: box

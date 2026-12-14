@@ -1,4 +1,3 @@
-import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -411,6 +410,7 @@ async def test_operator_cancellation_uses_separate_job_scoped_path() -> None:
 async def test_repository_cancels_only_matching_active_attempt() -> None:
     class Connection:
         async def fetchrow(self, query, *params):
+            assert "sandbox->>'published' IS NULL" in query
             self.query = query
             self.params = params
             return (JOB_ID,)

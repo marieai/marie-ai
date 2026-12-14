@@ -108,6 +108,11 @@ class PostgreSQLKV(PostgresqlMixin, StorageArea):
             )
             self._async_pool_initialized = True
 
+    async def connection_pool(self) -> AsyncPostgresConnectionPool:
+        """Borrow the worker job-store pool. The store owns its lifetime."""
+        await self._ensure_async_pool()
+        return self._async_pool
+
     async def _run_db_operation(
         self,
         operation: str,

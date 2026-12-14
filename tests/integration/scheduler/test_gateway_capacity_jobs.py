@@ -59,7 +59,7 @@ async def _verify_lifecycle_events(
         """SELECT e.payload->'data'->>'status' AS phase, count(*), count(DISTINCT j.dag_id),
                   bool_and((
                       r.organization_id = g.event_organization_id
-                      AND r.organization_id::text = j.data->'hitl_scope'->>'organization_id'
+                      AND r.organization_id::text = j.organization_id::text
                       AND r.source = 'urn:marie:job:' || r.organization_id::text
                       AND r.source = e.source AND r.source = e.payload->>'source'
                       AND e.organization_id = r.organization_id AND e.event_id = r.event_id
@@ -506,7 +506,7 @@ async def test_healthy_gateways_complete_single_jobs(tmp_path, monkeypatch):
                 AND d.endpoint=a.executor || '://' || split_part(d.endpoint, '://', 2)
                 AND split_part(d.endpoint, '://', 2)=ANY(%s::text[])) AS accepted_effect,
                d.gateway, d.pid, extract(epoch FROM (d.at-j.created_on))::float,
-               j.name, j.data->'hitl_scope'->>'organization_id',
+               j.name, j.organization_id::text,
                (sub.gateway IS NOT NULL AND a.job_name=j.name
                 AND a.gateway_instance_id=d.gateway AND a.run_owner=sub.owner) AS subscribed,
                extract(epoch FROM (a.activated_at-j.created_on))::float,

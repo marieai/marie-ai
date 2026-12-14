@@ -23,6 +23,8 @@ def open_jailed_worker(
     key: str,
     timeout: float,
     logs: Path,
+    *,
+    sandbox_boot: bytes | None = None,
 ) -> Iterator[socket.socket]:
     if not re.fullmatch('[a-f0-9]{64}', key):
         raise ValueError('invalid test attempt')
@@ -65,7 +67,8 @@ def open_jailed_worker(
             '-kernel',
             str(kernel),
             '-append',
-            f'root=/dev/vda rw init=/init console=ttyS0 quiet panic=-1 marie_attempt={key} marie_seconds={math.ceil(timeout)}',
+            f'root=/dev/vda rw init=/init console=ttyS0 quiet panic=-1 marie_attempt={key} marie_seconds={math.ceil(timeout)}'
+            + (' marie_sandbox=1' if sandbox_boot is not None else ''),
             '-device',
             'virtio-serial-pci',
             *ports,
@@ -94,6 +97,10 @@ def open_jailed_worker(
                 listener.settimeout(max(0.001, min(10, deadline - time.monotonic())))
                 connections.append(stack.enter_context(listener.accept()[0]))
             data, release = connections
+            if sandbox_boot is not None:
+                assert len(sandbox_boot) == 65536
+                data.settimeout(timeout)
+                data.sendall(sandbox_boot)
             marker = bytearray()
             while len(marker) < 7:
                 data.settimeout(max(0.001, deadline - time.monotonic()))

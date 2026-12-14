@@ -60,6 +60,7 @@ def insert_jobs(schema: str) -> str:
                 job_level integer,
                 soft_sla timestamptz,
                 hard_sla timestamptz,
+                organization_id uuid,
                 llm_routing_ready boolean
             )
         )
@@ -81,6 +82,7 @@ def insert_jobs(schema: str) -> str:
             job_level,
             soft_sla,
             hard_sla,
+            organization_id,
             llm_routing_ready
         )
         SELECT
@@ -114,6 +116,7 @@ def insert_jobs(schema: str) -> str:
             job.job_level,
             job.soft_sla,
             job.hard_sla,
+            job.organization_id,
             COALESCE(job.llm_routing_ready, true)
         FROM jobs job
         JOIN {schema}.queue queue ON job.name = queue.name
@@ -372,7 +375,7 @@ def cancel_jobs(schema: str, name: str, ids: list):
 
     return f"""
     WITH results AS (
-      UPDATE {schema}.job
+      UPDATE {schema}.job AS job
       SET completed_on = now(),
           state = '{WorkState.CANCELLED.value}',
           lease_owner = NULL,
@@ -383,6 +386,7 @@ def cancel_jobs(schema: str, name: str, ids: list):
       WHERE name = {_literal(name)}
         AND id IN (SELECT UNNEST({ids_string}::uuid[]))
         AND state::text IN ('{nonterminal}')
+        AND job.sandbox->>'published' IS NULL
       RETURNING 1
     )
     SELECT COUNT(*) FROM results
@@ -597,6 +601,7 @@ def _complete_jobs_query(
           run_lease_expires_at = NULL  
       WHERE name = {_literal(name)}
         AND id IN (SELECT UNNEST({ids_string}::uuid[]))
+        AND sandbox IS NULL
         AND {state_condition}
       RETURNING 1
     )
@@ -693,12 +698,14 @@ def fail_jobs(schema: str, where: str, output: dict):
           ELSE run_attempt_id
           END,
         run_lease_expires_at = NULL
-      WHERE {where}
+      WHERE ({where}) AND sandbox->>'published' IS NULL
       RETURNING *
     ), dlq_jobs AS (
-      INSERT INTO {schema}.job (name, data, output, retry_limit, keep_until)
+      INSERT INTO {schema}.job (name, dag_id, organization_id, data, output, retry_limit, keep_until)
       SELECT
         dead_letter,
+        dag_id,
+        organization_id,
         data,
         output,
         retry_limit,

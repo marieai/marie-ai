@@ -676,7 +676,7 @@ async def test_create_job_uses_shared_batch_statement() -> None:
     method, query, params = connection.calls[0]
     assert method == "fetchrow"
     assert "jsonb_to_recordset(%s::jsonb)" in query
-    assert params[0].obj == [job.model_dump(mode="json")]
+    assert params[0].obj == [{**job.model_dump(mode="json"), "organization_id": None}]
 
 
 @pytest.mark.asyncio
@@ -943,7 +943,7 @@ async def test_terminal_database_operations_trace_component_timings(
 @pytest.mark.parametrize(
     ("terminal_status", "final_state", "expected_sql"),
     [
-        ("SUCCEEDED", WorkState.COMPLETED.value, "output = %s::jsonb"),
+        ("SUCCEEDED", WorkState.COMPLETED.value, "output = CASE WHEN job.sandbox IS NULL"),
         ("FAILED", WorkState.RETRY.value, "dead_lettered AS"),
         ("STOPPED", WorkState.CANCELLED.value, "run_attempt_id = NULL"),
     ],
@@ -980,14 +980,14 @@ async def test_terminal_transition_updates_job_and_attempt_in_one_statement(
 
     assert result == (True, final_state)
     assert len(connection.calls) == 1
-    method, query, params = connection.calls[0]
+    method, query, params = connection.calls[-1]
     assert method == "fetchrow"
     assert "UPDATE marie_scheduler.job AS job" in query
     assert "INSERT INTO marie_scheduler.job_attempt AS existing" in query
     assert "ON CONFLICT (run_attempt_id) DO UPDATE" in query
     assert expected_sql in query
     assert query.count("%s") == len(params)
-    assert connection.transactions == []
+    assert not connection.transactions
 
     event = trace.call_args.kwargs
     assert event["operation"] == "job_terminal_transition"
@@ -1326,7 +1326,7 @@ def test_run_lease_renewal_and_recovery_share_attempt_fence() -> None:
 async def test_schema_validation_requires_atomic_activation_contract() -> None:
     connection = FakeConnection(
         fetchval=[
-            *([True] * 22),
+            *([True] * 23),
             (
                 "run_attempt_id lease_owner = _run_owner INSERT INTO "
                 "marie_scheduler.job_attempt _gateway_instance_id "
@@ -1341,8 +1341,12 @@ async def test_schema_validation_requires_atomic_activation_contract() -> None:
 
     await repository.validate_durable_scheduler_schema()
 
-    assert "organization_id" in connection.calls[1][1]
-    validation_calls = connection.calls[4:]
+    assert "marie_runtime.agent_thread" in connection.calls[0][1]
+    assert "marie_runtime.agent_message" in connection.calls[0][1]
+    assert "sandbox" in connection.calls[0][1]
+    assert "organization_id" in connection.calls[0][1]
+    assert "organization_id" in connection.calls[2][1]
+    validation_calls = connection.calls[5:]
 
     _, projection_query, projection_params = validation_calls[3]
     assert "SELECT COUNT(*) = 14" in projection_query
@@ -1589,6 +1593,7 @@ async def test_recover_expired_run_leases_applies_python_policy(monkeypatch) -> 
                 )
             ]
         ],
+        fetchval=[None],
         fetchrow=[(job_id,)],
     )
     repository = build_repository(connection)
@@ -1601,7 +1606,8 @@ async def test_recover_expired_run_leases_applies_python_policy(monkeypatch) -> 
     assert recovered[0].id == job_id
     assert recovered[0].recovered_state == "retry"
     assert connection.transactions[0].error is None
-    _, update_query, _ = connection.calls[1]
+    assert "sandbox->>'published'" in connection.calls[1][1]
+    _, update_query, _ = connection.calls[2]
     assert "state = 'active'" in update_query
     assert "run_owner = %s" in update_query
     assert "run_attempt_id = %s::uuid" in update_query

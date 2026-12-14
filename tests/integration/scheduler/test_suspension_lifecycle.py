@@ -279,7 +279,7 @@ async def test_hydrated_candidate_keeps_observed_attempt_for_lost_marker_recover
     async with owned_database() as (repo, conn, _):
         sibling, dag, job, _, scope = await seed_active(repo, conn)
         await conn.execute(
-            "UPDATE marie_scheduler.job SET dependencies='[]',data=data || jsonb_build_object('hitl_scope',(SELECT data->'hitl_scope' FROM marie_scheduler.job WHERE id=%s)) WHERE id=%s",
+            "UPDATE marie_scheduler.job SET dependencies='[]',organization_id=(SELECT organization_id FROM marie_scheduler.job WHERE id=%s) WHERE id=%s",
             sibling,
             job,
         )

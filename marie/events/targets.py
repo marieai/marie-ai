@@ -366,6 +366,8 @@ class SchedulerTargetDispatcher(TargetRegistry):
         if type(chain) is not int or not 0 <= chain < 16:
             raise TargetRejected('Invalid or exhausted workflow event depth')
         work._job_event_scope = JobEventScope.from_binding(binding)
+        if work._job_event_scope is not None:
+            work._organization_id = work._job_event_scope.organization_id
         work._job_event_depth = chain + 1
         work.data['run_config'] = payload
         work.data['metadata'] = {
@@ -376,7 +378,6 @@ class SchedulerTargetDispatcher(TargetRegistry):
             'planner': planner,
             'event_input': payload,
         }
-        work.data['hitl_scope'] = {'organization_id': binding['organization_id']}
         work.data['event_binding'] = target['binding']
         work.data['event_origin'] = {
             'source': event['source'],

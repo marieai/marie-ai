@@ -17,6 +17,7 @@ def test_scheduler_config_parses_runtime_defaults() -> None:
     config = PostgreSQLSchedulerConfig.from_dict({'queue_names': ['extract']})
 
     assert config.queue_names == frozenset({'extract'})
+    assert config.slots_per_node == {}
     assert config.job_event_worker_count == 8
     assert config.job_event_queue_size == 1024
     assert config.dispatch_confirmation_max_in_flight == 256
@@ -47,6 +48,7 @@ def test_scheduler_config_accepts_consumed_bundle_keys() -> None:
             'desired_state_worker_count': 16,
             'desired_state_max_pending': 128,
             'event_bus_enabled': True,
+            'slots_per_node': {'agent_executor': 4},
             'event_bus_archive': {'active_days': 7, 'batch_size': 1000},
             'dag_manager': {
                 'max_concurrent_dags': 4,
@@ -57,6 +59,15 @@ def test_scheduler_config_accepts_consumed_bundle_keys() -> None:
     )
 
     assert config.max_concurrent_dags == 4
+    assert config.slots_per_node == {'agent_executor': 4}
+
+
+@pytest.mark.parametrize(
+    'value', [4, {'': 1}, {'agent_executor': -1}, {'agent_executor': True}]
+)
+def test_scheduler_config_rejects_invalid_slot_policy(value: object) -> None:
+    with pytest.raises(BadConfigSource, match='slots_per_node'):
+        PostgreSQLSchedulerConfig.from_dict({'slots_per_node': value})
 
 
 @pytest.mark.parametrize(
@@ -277,3 +288,8 @@ def test_scheduler_config_accepts_minimum_runtime_ranges() -> None:
         config.dag_resolution_retry_delay,
         config.dag_resolution_retry_max_delay,
     ) == (1, 0, 1, 1, 1, 0.0, 0.0)
+
+
+def test_scheduler_rejects_executor_configuration() -> None:
+    with pytest.raises(BadConfigSource, match="sandbox_flows"):
+        PostgreSQLSchedulerConfig.from_dict({'sandbox_flows': {}})

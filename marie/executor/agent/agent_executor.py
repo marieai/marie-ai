@@ -36,7 +36,7 @@ from strands.vended_interventions.hitl import HumanInTheLoop
 
 from marie.api import AssetKeyDoc
 from marie.constants import DEFAULT_DAEMON_ADDR
-from marie.executor.agent.config import AgentConfig, FirecrackerConfig
+from marie.executor.agent.config import AgentConfig, FirecrackerConfig, SandboxConfig
 from marie.executor.agent.conversation import (
     ConversationStore,
     Scope,
@@ -130,6 +130,8 @@ class AgentExecutor(MarieExecutor):
         model: Model | None = None,
         review_tool_call: Callable[[str], Awaitable[bool]] | str | None = None,
         firecracker: dict[str, Any] | FirecrackerConfig | None = None,
+        sandbox: dict[str, Any] | SandboxConfig | None = None,
+        strands_box: dict[str, Any] | SandboxConfig | None = None,
         **kwargs: Any,
     ):
         """Initialize the AgentExecutor.
@@ -137,6 +139,8 @@ class AgentExecutor(MarieExecutor):
         Args:
             backend: OpenAI-compatible provider for existing YAML deployments
             backend_config: OpenAI inference and execution limit settings
+            sandbox: Marie Sandbox transport and scheduler database binding
+            strands_box: Previous name for the sandbox setting
             firecracker: Signed image and node supervisor configuration for scheduled text tasks
             model: Optional native Strands model supplied by the deployment
             review_tool_call: Async reviewer callable, or its module:function deployment path
@@ -149,6 +153,10 @@ class AgentExecutor(MarieExecutor):
             plugin_daemon_addr: Host-selected address for the owned plugin daemon
             **kwargs: Additional MarieExecutor arguments
         """
+        if strands_box is not None:
+            if sandbox is not None:
+                raise ValueError('Specify the sandbox setting once')
+            sandbox = strands_box
         super().__init__(**kwargs)
 
         # Load config from file if provided
@@ -162,6 +170,8 @@ class AgentExecutor(MarieExecutor):
             }
             if config.firecracker is not None:
                 firecracker = config.firecracker
+            if config.sandbox is not None:
+                sandbox = config.sandbox
             tools = config.get_tool_list()
             system_message = config.system_message
 
@@ -210,9 +220,13 @@ class AgentExecutor(MarieExecutor):
                 f"Unsupported executor backend_config options: {sorted(unknown)}"
             )
         self._execute_task = self._execute_local_task
-        self._firecracker = None
-        if firecracker is not None:
-            from marie.executor.agent.firecracker import FirecrackerExecution
+        self._isolated_execution = None
+        self._box_worker = sandbox is not None
+        self._invoice_worker = False
+        if self._box_worker and firecracker is not None:
+            raise ValueError('Select one isolated execution backend')
+        if self._box_worker or firecracker is not None:
+            backend_name = 'Marie Sandbox' if self._box_worker else 'Firecracker'
 
             allowed_routes = {'/agent/execute', '/status', __dry_run_endpoint__}
             canonical = AgentExecutor.requests_by_class['AgentExecutor']
@@ -222,7 +236,7 @@ class AgentExecutor(MarieExecutor):
                     or self.requests[route].fn is not canonical[route].fn
                 ):
                     raise ValueError(
-                        'Firecracker execution and health routes cannot be remapped'
+                        f'{backend_name} execution and health routes cannot be remapped'
                     )
             for route in self.requests.keys() - allowed_routes:
                 del self.requests[route]
@@ -234,27 +248,61 @@ class AgentExecutor(MarieExecutor):
                 or review_tool_call is not None
             ):
                 raise ValueError(
-                    'Firecracker text workers require the signed model and cannot host tools or plugin routes'
+                    f'{backend_name} workers cannot host a local model, tools or plugin routes'
                 )
             if getattr(self, 'dynamic_batching', {}):
                 raise ValueError(
-                    'Firecracker workers require one request per scheduler attempt and cannot batch tasks'
+                    f'{backend_name} workers require one request per scheduler attempt and cannot batch tasks'
                 )
             if config is not None:
                 self._validate_isolated_config(config)
+            self._execute_task = self._execute_isolated_task
+
+        if sandbox is not None:
+            from marie.executor.agent.sandbox import SandboxExecution
+
+            unsupported = self._backend_config.keys() - {
+                'system_message',
+                'max_iterations',
+            }
+            if unsupported:
+                raise ValueError(
+                    'Configure Box workload model settings in its deployment profile'
+                )
+            from marie.executor.agent.sandbox_contracts import (
+                AttemptDeployment,
+                parse_deployment,
+            )
+
+            deployment = (
+                parse_deployment(sandbox) if isinstance(sandbox, dict) else sandbox
+            )
+            if isinstance(deployment, AttemptDeployment):
+                from marie.executor.agent.sandbox_worker import AttemptWorker
+
+                self._attempt_worker = AttemptWorker(deployment, 'application')
+                self._isolated_execution = self._attempt_worker
+            else:
+                self._isolated_execution = SandboxExecution(
+                    SandboxConfig.model_validate(deployment)
+                )
+        elif firecracker is not None:
+            from marie.executor.agent.firecracker import FirecrackerExecution
+
             isolation = FirecrackerConfig.model_validate(firecracker)
             execution_type = FirecrackerExecution
-            if isolation.capability == 'invoice':
+            self._invoice_worker = isolation.capability == 'invoice'
+            if self._invoice_worker:
                 from marie.executor.agent.durable import DurableFirecrackerExecution
 
                 execution_type = DurableFirecrackerExecution
-            self._firecracker = execution_type(
+            self._isolated_execution = execution_type(
                 isolation,
                 self._backend_config.get("api_key") or os.getenv("OPENAI_API_KEY"),
                 self._backend_config.get("temperature"),
             )
             fixed = {
-                'model': self._firecracker.profile['model'],
+                'model': self._isolated_execution.profile['model'],
                 'max_tokens': isolation.max_tokens,
                 'timeout_seconds': isolation.timeout_seconds,
                 'max_retries': 0,
@@ -269,12 +317,11 @@ class AgentExecutor(MarieExecutor):
             if (
                 base_url
                 and base_url.rstrip('/') + '/chat/completions'
-                != self._firecracker.profile['model_url']
+                != self._isolated_execution.profile['model_url']
             ):
                 raise ValueError(
                     'Firecracker deployment conflicts with backend_config.base_url'
                 )
-            self._execute_task = self._execute_isolated_task
         self._system_message = system_message
         self._tool_specs = tools or []
 
@@ -328,7 +375,7 @@ class AgentExecutor(MarieExecutor):
             or (config.guardrails and config.guardrails.tool_call)
         ):
             raise ValueError(
-                'Firecracker text workers cannot host local memory, MCP, skills or tool guardrails'
+                'Isolated workers cannot host local memory, MCP, skills or tool guardrails'
             )
 
     def _preflight_plugins(self) -> None:
@@ -353,8 +400,10 @@ class AgentExecutor(MarieExecutor):
 
     async def aclose(self) -> None:
         try:
-            if self._firecracker is not None and hasattr(self._firecracker, 'aclose'):
-                await self._firecracker.aclose()
+            if self._isolated_execution is not None and hasattr(
+                self._isolated_execution, 'aclose'
+            ):
+                await self._isolated_execution.aclose()
         finally:
             await super().aclose()
 
@@ -378,7 +427,7 @@ class AgentExecutor(MarieExecutor):
                     else None
                 )
             skills = self._config.skills
-            if skills.enabled and self._firecracker is None:
+            if skills.enabled and self._isolated_execution is None:
                 from strands.vended_plugins.skills import Skill
 
                 paths = [Path(path) for path in skills.skill_paths]
@@ -631,12 +680,14 @@ class AgentExecutor(MarieExecutor):
     async def _execute_isolated_task(
         self, docs: DocList[TextDoc], parameters: dict[str, Any]
     ) -> DocList[AgentResponseDoc]:
-        from marie.executor.agent.firecracker import bounded_text
+        from deploy.marie_sandbox.protocol import bounded_text
 
         payload = parameters.get('payload')
         op_params = payload.get('op_params') if isinstance(payload, dict) else None
-        invoice = self._firecracker.config.capability == 'invoice'
+        invoice = self._invoice_worker
         allowed_fields = {'task'}
+        if self._box_worker and isinstance(op_params, dict) and 'workload' in op_params:
+            allowed_fields.add('workload')
         if invoice:
             from marie.executor.agent.durable import INVOICE_FIELDS
 
@@ -659,7 +710,7 @@ class AgentExecutor(MarieExecutor):
             )
         ):
             raise ValueError(
-                'Firecracker requires the configured scheduled task capability'
+                'Isolated execution requires the configured scheduled task capability'
             )
         submitted_task = bounded_text(op_params['task'])
         docs = DocList[TextDoc]([TextDoc(text=submitted_task)])
@@ -671,7 +722,7 @@ class AgentExecutor(MarieExecutor):
         if blocked is not None:
             return blocked
         started = time.monotonic()
-        answer = await self._firecracker.execute(
+        answer = await self._isolated_execution.execute(
             '\n'.join(block['text'] for block in prompt),
             self._system_message
             or self._backend_config.get(
@@ -685,8 +736,18 @@ class AgentExecutor(MarieExecutor):
         output = answer['job_output'] if invoice else None
         if output is not None:
             answer = output['text']
+        if self._box_worker:
+            details = {'workload': op_params.get('workload', 'default')}
+            guardrail_context = details
+        else:
+            details = {
+                'iterations': 1,
+                'tool_calls': 0,
+                'structured_output_attempts': 1,
+            }
+            guardrail_context = {'iterations': 1, 'tool_calls_count': 0}
         answer, after, status = await self._run_after_guardrails(
-            answer, execution_id, parameters, {'iterations': 1, 'tool_calls_count': 0}
+            answer, execution_id, parameters, guardrail_context
         )
         if output is not None:
             return {'job_output': {**output, 'text': answer}}
@@ -697,9 +758,7 @@ class AgentExecutor(MarieExecutor):
                     tags={
                         'execution_id': execution_id,
                         'status': status or 'completed',
-                        'iterations': 1,
-                        'tool_calls': 0,
-                        'structured_output_attempts': 1,
+                        **details,
                         'duration_ms': (time.monotonic() - started) * 1000,
                         'guardrails': {'before': before, 'after': after},
                     },
@@ -1419,11 +1478,12 @@ class AgentExecutor(MarieExecutor):
         Returns:
             Configured AgentExecutor
         """
-        if config.firecracker is not None:
+        if config.firecracker is not None or config.sandbox is not None:
             cls._validate_isolated_config(config)
         instance = cls(
             backend=config.backend,
             firecracker=config.firecracker,
+            sandbox=config.sandbox,
             backend_config={
                 **config.llm.model_dump(exclude_none=True),
                 "max_iterations": config.max_iterations,

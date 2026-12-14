@@ -760,7 +760,7 @@ async def test_two_gateway_processes_suspend_wake_failover_and_restart(tmp_path)
                 assert all(0 <= n <= capacity for _, n in ticket_samples)
                 await checkpoint('final_drain')
                 rows = await pool.fetch(
-                    "SELECT dag_id::text,id::text,state::text,retry_count,session_id::text,data->'hitl_scope'->>'organization_id' FROM marie_scheduler.job"
+                    "SELECT dag_id::text,id::text,state::text,retry_count,session_id::text,organization_id::text FROM marie_scheduler.job"
                 )
                 assert len(rows) == 3 * count and len({r[1] for r in rows}) == 3 * count
                 assert {row[1]: row[4] for row in rows} == identity_snapshot

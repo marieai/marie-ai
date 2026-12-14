@@ -1,0 +1,10 @@
+name = "python"
+box_dir = "{{run_dir}}/state"
+
+[agent]
+command = ["/usr/bin/python3", "-IBS", "{{profile_dir}}/run.py"]
+workspace = "{{run_dir}}/workspace"
+
+[agent.filesystem]
+read = ["/usr/lib/python3.12"]
+read_file = ["{{profile_dir}}/run.py"]

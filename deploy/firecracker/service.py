@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import fcntl
 import hashlib
+import json
 import logging
 import os
 import re
@@ -13,6 +14,7 @@ import resource
 import shutil
 import socket
 import stat
+import time
 from collections.abc import Callable, Mapping
 from functools import partial
 from pathlib import Path
@@ -21,6 +23,8 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
+
+from marie.scheduler.agent_attempt import authorize_attempt
 
 from .jailer import JailedRunner
 from .profile import load_profile
@@ -69,6 +73,51 @@ def pin_profile(source: Path, state: Path, digest: str, public_key: str) -> Path
     return destination
 
 
+def sandbox_authority(pool: AsyncPostgresConnectionPool, schema: str) -> Callable:
+    """Check the durable allocation and its original deadline on the DB loop."""
+    from psycopg import Error as DatabaseError
+    from psycopg.types.json import Jsonb
+
+    from marie.executor.agent.sandbox_allocation import SandboxStore
+    from marie.executor.agent.sandbox_contracts import Claim
+
+    if not re.fullmatch(r'[a-zA-Z_][a-zA-Z_0-9]*', schema):
+        raise ValueError('Invalid scheduler schema')
+    store = SandboxStore(schema)
+    loop = asyncio.get_running_loop()
+
+    async def check(claim: Claim, recovery: bool) -> float | None:
+        identity = claim.claim_input
+        async with pool.acquire() as tx, tx.transaction():
+            if not recovery and not await store.revalidate(tx, claim):
+                return None
+            start = time.monotonic()
+            remaining = await tx.fetchval(
+                f"""SELECT EXTRACT(EPOCH FROM deadline - clock_timestamp())
+                    FROM {schema}.execution_resource
+                    WHERE run_attempt_id=%s AND job_id=%s AND claim=%s
+                    AND claim->'handle'->>'provider'='self_hosted'
+                    AND (%s OR (phase IN ('launching','ready','running') AND cleanup='pending'))""",
+                identity.run_attempt_id,
+                identity.job_id,
+                Jsonb(claim.model_dump(mode='json')),
+                recovery,
+            )
+            if remaining is None:
+                return None
+            return 1.0 if recovery else start + float(remaining)
+
+    def authorize(claim: Claim, recovery: bool) -> float | None:
+        future = asyncio.run_coroutine_threadsafe(check(claim, recovery), loop)
+        try:
+            return future.result(timeout=2)
+        except (TimeoutError, DatabaseError):
+            future.cancel()
+            return None
+
+    return authorize
+
+
 async def serve_supervisor(
     args: argparse.Namespace,
     *,
@@ -115,21 +164,50 @@ async def serve_supervisor(
         raise ValueError(
             'CPU, memory and PID controllers must be enabled on the delegated cgroup'
         )
-    service = Supervisor(
-        args.worker_uid,
-        profile,
-        args.capacity,
-        verify,
-        runner.open,
-        cleaned=runner.cleaned,
-        seal=runner.seal_unlaunched,
-        may_seal=may_seal,
-        claim=claim,
-        capability=load_profile(assets, profile, public_key)['capability'],
-    )
+    manifest = load_profile(assets, profile, public_key)
+    sandbox = manifest['capability'] == 'sandbox'
+    if sandbox:
+        from .sandbox_supervisor import SandboxSupervisor
+
+        if (
+            node is None
+            or suspension_pool is None
+            or endpoint != Path('/run/marie/sandbox.sock')
+        ):
+            raise ValueError(
+                'Sandbox requires a dedicated supervisor, node and authority'
+            )
+        service = SandboxSupervisor(
+            args.worker_uid,
+            profile,
+            args.capacity,
+            sandbox_authority(
+                suspension_pool,
+                os.environ.get('MARIE_FIRECRACKER_SCHEMA', 'marie_scheduler'),
+            ),
+            runner,
+            node,
+            manifest,
+        )
+    else:
+        service = Supervisor(
+            args.worker_uid,
+            profile,
+            args.capacity,
+            verify,
+            runner.open,
+            cleaned=runner.cleaned,
+            seal=runner.seal_unlaunched,
+            may_seal=may_seal,
+            claim=claim,
+            capability=manifest['capability'],
+        )
     with (state / 'supervisor.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        runner.reconcile()
+        if sandbox:
+            service.reconcile()
+        else:
+            runner.reconcile()
         if endpoint.exists():
             if not stat.S_ISSOCK(endpoint.lstat().st_mode):
                 raise ValueError('unexpected control endpoint')
@@ -139,13 +217,22 @@ async def serve_supervisor(
             os.chown(endpoint, 0, args.worker_gid)
             endpoint.chmod(0o660)
             listener.listen(2 * args.capacity + 2)
-            reconciliation = (
-                asyncio.create_task(
-                    _reconcile_suspensions(suspension_pool, node, runner.cleaned)
-                )
-                if suspension_pool is not None and node is not None
-                else None
-            )
+            reconciliation = None
+            if suspension_pool is not None and node is not None:
+                if sandbox:
+                    from marie.executor.agent.sandbox_recovery import Lifecycle
+
+                    lifecycle = Lifecycle(
+                        suspension_pool,
+                        os.environ.get('MARIE_FIRECRACKER_SCHEMA', 'marie_scheduler'),
+                    )
+                    reconciliation = asyncio.create_task(
+                        lifecycle.recover(node=node, provider=service)
+                    )
+                else:
+                    reconciliation = asyncio.create_task(
+                        _reconcile_suspensions(suspension_pool, node, runner.cleaned)
+                    )
             try:
                 await asyncio.to_thread(service.serve, listener)
             finally:
@@ -214,46 +301,6 @@ async def _reconcile_suspensions(
         await asyncio.sleep(1)
 
 
-async def authorize_attempt(
-    pool: AsyncPostgresConnectionPool,
-    schema: str,
-    job: str,
-    attempt: str,
-    owner: str,
-    *,
-    task_digest: str,
-    node: str,
-    profile: str,
-    claim: bool,
-) -> bool:
-    """Claim a fresh attempt once across all hosts or revalidate its existing claim."""
-    if not re.fullmatch(r'[a-zA-Z_][a-zA-Z0-9_]*', schema):
-        raise ValueError('Invalid scheduler schema')
-    binding = """a.job_id=j.id AND a.run_attempt_id=j.run_attempt_id AND a.run_owner=j.run_owner
-        AND j.id=%s::uuid AND j.run_attempt_id=%s::uuid AND j.run_owner=%s
-        AND j.state='active' AND j.run_lease_expires_at > clock_timestamp()
-        AND a.terminal_at IS NULL AND a.recovery_at IS NULL AND a.executor='agent_executor'
-        AND j.data->'metadata'->>'on'='agent_executor://agent/execute'
-        AND encode(sha256(convert_to(j.data->'metadata'->'op_params'->>'task', 'UTF8')), 'hex')=%s"""
-    if claim:
-        # UPDATE rechecks the predicate on the locked attempt row when two nodes race.
-        query = f"""UPDATE {schema}.job_attempt a SET metadata=jsonb_set(a.metadata, '{{firecracker}}',
-                    jsonb_build_object('node', %s::text, 'profile', %s::text))
-                FROM {schema}.job j WHERE {binding} AND NOT (a.metadata ? 'firecracker')
-                RETURNING true"""
-        return (
-            await pool.fetchval(query, node, profile, job, attempt, owner, task_digest)
-            is True
-        )
-    query = f"""SELECT EXISTS(SELECT FROM {schema}.job j, {schema}.job_attempt a
-                WHERE {binding} AND a.metadata->'firecracker'->>'node'=%s
-                AND a.metadata->'firecracker'->>'profile'=%s)"""
-    return (
-        await pool.fetchval(query, job, attempt, owner, task_digest, node, profile)
-        is True
-    )
-
-
 async def serve(args: argparse.Namespace) -> None:
     from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 
@@ -263,7 +310,14 @@ async def serve(args: argparse.Namespace) -> None:
     schema = os.environ.get('MARIE_FIRECRACKER_SCHEMA', 'marie_scheduler')
 
     node = os.environ['MARIE_FIRECRACKER_NODE']
-    profile = os.environ['MARIE_FIRECRACKER_PROFILE']
+    assets = Path(os.environ['MARIE_FIRECRACKER_PROFILE_DIR'])
+    profile = os.environ.get('MARIE_FIRECRACKER_PROFILE')
+    if profile is None:
+        # The scheduled worker pins this same signed manifest in its release.
+        manifest = trusted_path(assets / 'profile.json').read_bytes()
+        if json.loads(manifest).get('capability') != 'sandbox':
+            raise ValueError('Expected a pinned profile for legacy Firecracker workers')
+        profile = hashlib.sha256(manifest).hexdigest()
     if not node.strip() or len(node.encode()) > 256:
         raise ValueError('Invalid supervisor node ID')
 
@@ -294,7 +348,7 @@ async def serve(args: argparse.Namespace) -> None:
         await serve_supervisor(
             args,
             endpoint=Path(os.environ['MARIE_FIRECRACKER_SUPERVISOR']),
-            assets=Path(os.environ['MARIE_FIRECRACKER_PROFILE_DIR']),
+            assets=assets,
             profile=profile,
             public_key=os.environ['MARIE_FIRECRACKER_PROFILE_PUBLIC_KEY'],
             verify=partial(authorize, claim=False),

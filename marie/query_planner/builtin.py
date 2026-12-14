@@ -5,6 +5,7 @@ from marie.query_planner.agent_tool_review_planner import (
 from marie.query_planner.agent_tool_review_planner import (
     query_planner_agent_tool_review,
 )
+from marie.query_planner.agent_turn import plan_agent_turn
 from marie.query_planner.base import QueryPlanRegistry
 from marie.query_planner.kb_datasource_sync_planner import (
     query_planner_kb_datasource_sync,
@@ -58,6 +59,7 @@ def register_all_known_planners(query_planners_conf: QueryPlannersConf):
     QueryPlanRegistry.register(
         AGENT_TOOL_REVIEW_PLAN_ID, query_planner_agent_tool_review
     )
+    QueryPlanRegistry.register("agent_turn", plan_agent_turn)
     QueryPlanRegistry.register(EXTRACT_PLAN_ID, query_planner_extract)
     QueryPlanRegistry.register(KB_INDEXING_PLAN_ID, query_planner_kb_indexing)
     QueryPlanRegistry.register('kb_index_content', query_planner_kb_index_content)
@@ -69,7 +71,7 @@ def register_all_known_planners(query_planners_conf: QueryPlannersConf):
     QueryPlanRegistry.register(SCHEMA_EXTRACT_PLAN_ID, query_planner_schema_extract)
     result = QueryPlanRegistry.initialize_from_config(query_planners_conf)
 
-    logger.info(f"Planner initialization results:")
+    logger.info("Planner initialization results:")
     logger.info(f"  Loaded modules: {result['loaded']}")
     if result["failed"]:
         logger.error(f"  Failed modules: {result['failed']}")

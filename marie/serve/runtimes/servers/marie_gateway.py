@@ -20,7 +20,6 @@ from fastapi import FastAPI, Request
 from grpc_health.v1.health_pb2 import HealthCheckResponse
 from marie.engine.llm_queue.config import resolve_fabric_id
 from marie.engine.llm_queue.registry import SnapshotUnavailable
-from marie.instrumentation import set_span_input
 from marie.registry.model_registry import ModelRegistry
 from opentelemetry import trace
 from rich.traceback import install
@@ -38,7 +37,9 @@ from marie.constants import (
 from marie.events.publish import publish_platform
 from marie.excepts import BadConfigSource, RuntimeFailToStart
 from marie.helper import get_or_reuse_loop
+from marie.instrumentation import set_span_input
 from marie.jaml import JAML
+from marie.job.attempt_dispatch import discover_worker
 from marie.job.gateway_job_distributor import GatewayJobDistributor
 from marie.job.job_manager import JobManager
 from marie.kb.catalog_routes import register_kb_catalog_routes
@@ -59,7 +60,7 @@ from marie.messaging.publisher import (
     JobEventScope,
     publish_job_event,
 )
-from marie.proto import jina_pb2, jina_pb2_grpc
+from marie.proto import jina_pb2
 from marie.sandbox.blueprints.gateway_routes import register_blueprint_routes
 from marie.scheduler import PostgreSQLJobScheduler
 from marie.scheduler.llm_routing import (
@@ -79,7 +80,6 @@ from marie.serve.discovery.registry import _is_known_connection_error
 from marie.serve.discovery.resolver import EtcdServiceResolver
 from marie.serve.instrumentation import MetricsTimer
 from marie.serve.networking.balancer.load_balancer import LoadBalancerType
-from marie.serve.networking.utils import get_grpc_channel
 from marie.serve.runtimes.gateway.marie.llm_dispatch_runtime import (
     GatewayLlmDispatchRuntime,
 )
@@ -448,6 +448,7 @@ class MarieServerGateway(CompositeServer):
         self.capacity_manager = SlotCapacityManager(
             semaphore_store=self.semaphore_store,
             logger=self.logger,
+            slots_per_node=job_scheduler_kwargs.get("slots_per_node"),
             # Optional mapping if slot types differ from executor names:
             # slot_type_resolver=lambda executor: {"extract_executor": "ocr.gpu"}.get(executor, executor),
         )
@@ -1923,6 +1924,8 @@ class MarieServerGateway(CompositeServer):
 
         reserved = {
             'hitl_scope',
+            'organization_id',
+            '_organization_id',
             'event_credential_id',
             'event_source_registration_id',
             'event_binding',
@@ -1940,13 +1943,18 @@ class MarieServerGateway(CompositeServer):
             if event_registration
             else APIKeyManager.job_event_scope(credential)
         )
-        if scope is not None:
-            message['hitl_scope'] = {'organization_id': str(scope.organization_id)}
 
         now = datetime.now(timezone.utc)
         submission_model = JobSubmissionModel(**message)
         metadata = submission_model.metadata
+        organization_id = scope.organization_id if scope else None
         if scope is not None:
+            if str(metadata.get('organization_id', organization_id)) != str(
+                organization_id
+            ):
+                return self.error_response(
+                    'Conflicting organization', None, silence_exceptions
+                )
             metadata['organization_id'] = str(scope.organization_id)
             # The credential vouches for its organization only.
             metadata.pop('tenant_id', None)
@@ -2024,6 +2032,7 @@ class MarieServerGateway(CompositeServer):
             routing_override=routing_override,
         )
 
+        work_info._organization_id = organization_id
         work_info._job_event_scope = scope if self.event_router is not None else None
         work_info._publish_accepted_event = publish_accepted_event
 
@@ -3414,16 +3423,7 @@ class MarieServerGateway(CompositeServer):
             return None
 
         self.logger.info(f"Gateway is ready at {ctrl_address}")
-        # discover all executors from the gateway
-        # stub =  jina_pb2_grpc.JinaDiscoverEndpointsRPCStub(GRPCServer.get_channel(ctrl_address))
-        TLS_PROTOCOL_SCHEMES = ["grpcs"]
-
-        parsed_address = urlparse(ctrl_address)
-        address = parsed_address.netloc if parsed_address.netloc else ctrl_address
-        use_tls = parsed_address.scheme in TLS_PROTOCOL_SCHEMES
-        channel_options = None
-        timeout = 1
-
+        # A Flow control address can serve several independent worker pools.
         changed = False
         for executor, deployment_addresses in metadata.items():
             for deployment_address in deployment_addresses:
@@ -3431,22 +3431,9 @@ class MarieServerGateway(CompositeServer):
                 tries = 0
                 while tries < max_tries:
                     try:
-                        async with get_grpc_channel(
-                            address,
-                            tls=use_tls,
-                            root_certificates=None,
-                            options=channel_options,
-                            asyncio=True,
-                        ) as channel:
-                            stub = jina_pb2_grpc.JinaDiscoverEndpointsRPCStub(channel)
-                            response = await stub.endpoint_discovery(
-                                jina_pb2.google_dot_protobuf_dot_empty__pb2.Empty(),
-                                timeout=timeout,
-                                metadata=(),
-                            )
-                            self.logger.info(f"response: {response.endpoints}")
-                            endpoints = response.endpoints
-                            break
+                        endpoints, worker = await discover_worker(deployment_address)
+                        claims = worker is not None
+                        break
                     except grpc.RpcError as e:
                         await asyncio.sleep(1)
                         tries += 1
@@ -3469,17 +3456,23 @@ class MarieServerGateway(CompositeServer):
                         "executor": executor,
                         "gateway": ctrl_address,
                     }
+                    if claims:
+                        deployment_details["requires_claim"] = True
                     # Prevent duplicate entries on reconnection
                     existing = self.deployment_nodes[executor]
-                    is_duplicate = any(
-                        n.get("address") == deployment_address
-                        and n.get("endpoint") == endpoint
-                        for n in existing
+                    previous = next(
+                        (
+                            n
+                            for n in existing
+                            if n.get("address") == deployment_address
+                            and n.get("endpoint") == endpoint
+                        ),
+                        None,
                     )
-                    if is_duplicate:
-                        self.logger.debug(
-                            f"Skipping duplicate endpoint: {executor} : {deployment_details}"
-                        )
+                    if previous is not None:
+                        if bool(previous.get("requires_claim")) != claims:
+                            previous["requires_claim"] = claims
+                            changed = True
                         continue
                     self.deployment_nodes[executor].append(deployment_details)
                     changed = True

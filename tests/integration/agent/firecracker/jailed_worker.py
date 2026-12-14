@@ -79,7 +79,18 @@ def main() -> None:
         open('/dev/vport0p1', 'r+b', buffering=0) as port,
         open('/dev/vport0p2', 'rb', buffering=0) as release,
     ):
-        with runner.open(key, 0, seconds, None) as guest:
+        boot_fd = None
+        if boot.get('marie_sandbox') == '1':
+            boot_fd = os.memfd_create('boot', os.MFD_CLOEXEC)
+            size = 65536
+            while size:
+                part = port.read(size)
+                if not part:
+                    raise EOFError('missing private boot input')
+                size -= os.write(boot_fd, part)
+        with runner.open(key, 0, seconds, boot_fd) as guest:
+            if boot_fd is not None:
+                os.close(boot_fd)
             check_live_vmm(group, jail)
             port.write(b'JAILED\n')
             try:

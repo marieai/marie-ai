@@ -73,6 +73,19 @@ class TextExtractionExecutor(MarieExecutor, StorageMixin):
         dtype: Optional[Union[str, torch.dtype]] = None,
         **kwargs,
     ):
+        sandbox = kwargs.pop('sandbox', None)
+        if kwargs.get('strands_box') is not None:
+            raise ValueError('Expected sandbox attempt configuration')
+        if sandbox is not None:
+            from marie.executor.agent.sandbox_contracts import AttemptDeployment
+            from marie.executor.agent.sandbox_worker import AttemptWorker
+
+            if not plugins or (document_extraction or {}).get('enabled') is False:
+                raise ValueError(
+                    'Scheduled sandbox extraction requires plugin declarations'
+                )
+            deployment = AttemptDeployment.from_config(sandbox, plugins)
+            self._attempt_worker = AttemptWorker(deployment, 'plugin')
         kwargs['storage'] = storage
         super().__init__(**kwargs)
         self.logger = MarieLogger(
@@ -89,13 +102,14 @@ class TextExtractionExecutor(MarieExecutor, StorageMixin):
             logger.warning(f"Device is not specified, using {device} as default device")
 
         logger.info(f"Starting executor : {self.__class__.__name__}")
-        logger.info(f"Runtime args : {kwargs.get('runtime_args')}")
-        logger.info(f"Storage config: {storage}")
-        logger.info(f"Pipeline config: {pipeline}")
-        logger.info(f"Device : {device}")
-        logger.info(f"use_cuda : {use_cuda}")
-        logger.info(f"Num worker preprocess : {num_worker_preprocess}")
-        logger.info(f"Kwargs : {kwargs}")
+        if sandbox is None:
+            logger.info(f"Runtime args : {kwargs.get('runtime_args')}")
+            logger.info(f"Storage config: {storage}")
+            logger.info(f"Pipeline config: {pipeline}")
+            logger.info(f"Device : {device}")
+            logger.info(f"use_cuda : {use_cuda}")
+            logger.info(f"Num worker preprocess : {num_worker_preprocess}")
+            logger.info(f"Kwargs : {kwargs}")
 
         resolved_devices, _ = initialize_device_settings(
             devices=[device], use_cuda=use_cuda, multi_gpu=False
@@ -164,6 +178,12 @@ class TextExtractionExecutor(MarieExecutor, StorageMixin):
 
         self.pipeline = ExtractPipeline(pipeline_config=pipeline, cuda=self.has_cuda)
 
+        if sandbox is not None:
+            if getattr(self, 'dynamic_batching', {}):
+                raise ValueError('Scheduled sandbox extraction cannot be batched')
+            self.embedded_plugins = None
+            return
+
         # Document extraction providers run in an executor-owned daemon child.
         # Construction only parses config; the first capability request starts it.
         logger.info(f"Plugins config: {plugins}")
@@ -182,14 +202,45 @@ class TextExtractionExecutor(MarieExecutor, StorageMixin):
         self._preflight_document_extraction()
 
     def close(self) -> None:
-        self.embedded_plugins.close()
+        if self.embedded_plugins is not None:
+            self.embedded_plugins.close()
         super().close()
+
+    async def aclose(self) -> None:
+        if hasattr(self, '_attempt_worker'):
+            await self._attempt_worker.aclose()
+        await super().aclose()
+
+    async def extract_attempt(
+        self, item: Any, docs: DocList[AssetKeyDoc], parameters: dict
+    ) -> dict:
+        """Dispatch through the admitted guest without host plugin discovery."""
+        from marie.executor.agent.sandbox_extraction import extract
+
+        return await extract(self, item, docs, parameters)
 
     @requests(on="/document/extract")
     # @safely_encoded # BREAKS WITH docarray 0.39 as it turns this into a LegacyDocument which is not supported
     def extract(self, docs: DocList[AssetKeyDoc], parameters: dict, *args, **kwargs):
 
-        job_id, ref_id, ref_type, queue_id, payload = parse_parameters(parameters)
+        if hasattr(self, '_attempt_worker'):
+            raise PermissionError('Sandbox extraction requires scheduled admission')
+        return self._extract(docs, parameters)
+
+    def _extract(
+        self,
+        docs: DocList[AssetKeyDoc],
+        parameters: dict,
+        *,
+        verified: tuple[str, str] | None = None,
+    ) -> dict:
+        if verified is None:
+            job_id, ref_id, ref_type, queue_id, payload = parse_parameters(parameters)
+        else:
+            job_id = parameters['job_id']
+            ref_id, ref_type = parameters['ref_id'], parameters['ref_type']
+            queue_id = parameters.get('queue_id', '0000-0000-0000-0000')
+            payload = parameters['payload']
         strict_result = (payload.get("op_params") or {}).get("strict_result") is True
 
         if len(docs) == 0:
@@ -202,8 +253,9 @@ class TextExtractionExecutor(MarieExecutor, StorageMixin):
         MDC.put("request_id", job_id)
 
         self.logger.info("Starting document extraction request")
-        for key, value in parameters.items():
-            self.logger.info("The value of {} is {}".format(key, value))
+        if verified is None:
+            for key, value in parameters.items():
+                self.logger.info("The value of {} is {}".format(key, value))
 
         include_ocr = value_from_payload_or_args(payload, "return_ocr", default=False)
 
@@ -227,9 +279,11 @@ class TextExtractionExecutor(MarieExecutor, StorageMixin):
             # layer treats as a completed call (letting the DAG proceed and fail
             # confusingly downstream). Only the plugin branch and the OCR
             # pipeline execution convert their failures into {status: "error"}.
-            local_path, file_type = fetch_asset_to_temp(doc.asset_key)
+            local_path, file_type = verified or fetch_asset_to_temp(doc.asset_key)
             parse_mode = self._parse_mode(parameters)
-            route = self._route(local_path, file_type, parse_mode)
+            route = (
+                'ocr' if verified else self._route(local_path, file_type, parse_mode)
+            )
 
             if route == "unsupported":
                 if strict_result:
@@ -355,15 +409,16 @@ class TextExtractionExecutor(MarieExecutor, StorageMixin):
                 del regions
 
                 input_ref = saved_extraction_reference(ref_id, ref_type, metadata)
-                self.persist(
-                    ref_id=ref_id,
-                    ref_type=ref_type,
-                    results=metadata,
-                    job_id=job_id,
-                    dag_id=dag_id,
-                    node_task_id=node_task_id,
-                    partition_key=partition_key,
-                )
+                if verified is None:
+                    self.persist(
+                        ref_id=ref_id,
+                        ref_type=ref_type,
+                        results=metadata,
+                        job_id=job_id,
+                        dag_id=dag_id,
+                        node_task_id=node_task_id,
+                        partition_key=partition_key,
+                    )
 
                 # strip out ocr results from metadata
                 if not include_ocr and "ocr" in metadata:
@@ -562,7 +617,8 @@ class TextExtractionExecutor(MarieExecutor, StorageMixin):
         dag_id: Optional[str] = None,
         node_task_id: Optional[str] = None,
         partition_key: Optional[str] = None,
-    ) -> None:
+        generation: str | None = None,
+    ) -> asyncio.Future | None:
         """Persist results and optionally track assets"""
         stored_uris = results.pop("_stored_asset_uris", None)
 
@@ -587,12 +643,19 @@ class TextExtractionExecutor(MarieExecutor, StorageMixin):
                 ]
             )
 
-            self.store(
-                ref_id=ref_id,
-                ref_type=ref_type,
-                store_mode="content",
-                docs=docs,
-            )
+            if generation is None:
+                self.store(
+                    ref_id=ref_id,
+                    ref_type=ref_type,
+                    store_mode="content",
+                    docs=docs,
+                )
+            else:
+                # The legacy mixin logs write errors. The effect ledger needs
+                # an explicit acknowledgement before confirming this generation.
+                self.storage.add(
+                    docs, "content", {"ref_id": ref_id, "ref_type": ref_type}
+                )
 
         # Asset tracking
         if self.asset_tracking_enabled and job_id:
@@ -602,7 +665,7 @@ class TextExtractionExecutor(MarieExecutor, StorageMixin):
                     {
                         "asset_key": uri,
                         # The uploader returns locations without content versions.
-                        "version": "",
+                        "version": generation or "",
                         "kind": "blob",
                         "uri": uri,
                         "metadata": {
@@ -617,9 +680,7 @@ class TextExtractionExecutor(MarieExecutor, StorageMixin):
                 try:
                     upstream = self._get_upstream_asset_tuples(dag_id, node_task_id)
 
-                    # Note: This is a blocking call that returns a Future
-                    # We're not awaiting it since persist() is not async
-                    self.asset_tracker.record_materializations(
+                    pending = self.asset_tracker.record_materializations(
                         storage_event_id=None,
                         assets=assets,
                         job_id=job_id,
@@ -628,10 +689,14 @@ class TextExtractionExecutor(MarieExecutor, StorageMixin):
                         partition_key=partition_key,
                         upstream_assets=upstream,
                     )
+                    if generation is not None:
+                        return pending
                     self.logger.debug(
                         f"Recorded {len(assets)} asset materializations for job {job_id}"
                     )
                 except Exception as e:
+                    if generation is not None:
+                        raise
                     self.logger.error(
                         f"Failed to record asset materializations: {e}", exc_info=True
                     )

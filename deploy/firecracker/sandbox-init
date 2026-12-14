@@ -1,0 +1,67 @@
+#!/usr/bin/python3 -I
+"""PID 1 for the immutable Marie Sandbox image."""
+
+import ctypes
+import fcntl
+import os
+import resource
+import socket
+import struct
+from pathlib import Path
+
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+def mount(target: bytes, kind: bytes, flags: int, options: bytes = b'') -> None:
+    if libc.mount(kind, target, kind, flags, options):
+        raise OSError(ctypes.get_errno(), 'mount failed')
+
+
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+resource.setrlimit(resource.RLIMIT_NOFILE, (512, 512))
+resource.setrlimit(resource.RLIMIT_NPROC, (128, 128))
+mount(b'/proc', b'proc', 14)
+mount(b'/sys', b'sysfs', 15)
+if not Path('/dev/vdb').exists():
+    mount(b'/dev', b'devtmpfs', 10)
+for name, target in [
+    ('fd', '/proc/self/fd'),
+    ('stdin', 'fd/0'),
+    ('stdout', 'fd/1'),
+    ('stderr', 'fd/2'),
+]:
+    path = Path('/dev') / name
+    if not path.is_symlink():
+        path.symlink_to(target)
+Path('/dev/pts').mkdir(exist_ok=True)
+mount(b'/dev/pts', b'devpts', 10)
+Path('/dev/shm').mkdir(exist_ok=True)
+mount(b'/dev/shm', b'tmpfs', 14, b'size=16m,mode=1777')
+mount(b'/tmp', b'tmpfs', 6, b'size=128m,mode=1777')
+mount(b'/mnt/work', b'tmpfs', 6, b'size=32m,mode=700,uid=1000,gid=1000')
+# Only loopback is present. No TAP, metadata endpoint or host network.
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    fcntl.ioctl(sock, 0x8914, struct.pack('16sh22x', b'lo', 1))  # SIOCSIFFLAGS, IFF_UP
+env = {
+    'HOME': '/mnt/work',
+    'TMPDIR': '/tmp',
+    'PATH': '/usr/local/bin:/usr/bin:/bin',
+    'PYTHONPATH': '/app',
+    'PYTHONDONTWRITEBYTECODE': '1',
+    'PYTHON_DOTENV_DISABLED': '1',
+    'UV_OFFLINE': '1',
+    'OTEL_SDK_DISABLED': 'true',
+    'AWS_EC2_METADATA_DISABLED': 'true',
+}
+verify_key = Path('/opt/marie/plugin-verification.pub')
+if verify_key.is_file():
+    env['MARIE_SANDBOX_PLUGIN_VERIFY_KEY'] = verify_key.read_text().strip()
+drive = os.open('/dev/vdb', os.O_RDONLY)
+os.dup2(drive, 3)
+os.set_inheritable(3, True)
+os.setgroups([])
+os.setgid(1000)
+os.setuid(1000)
+os.chdir('/mnt/work')
+python = '/opt/runtime/bin/python'
+os.execve(python, [python, '-P', '-m', 'deploy.marie_sandbox.guest'], env)

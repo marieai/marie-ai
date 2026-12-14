@@ -287,7 +287,7 @@ async def _serve(settings: dict) -> None:
                         wait_pattern={
                             'source': [
                                 'urn:ha:wake:'
-                                + row['data']['hitl_scope']['organization_id']
+                                + str(row['organization_id'])
                             ],
                             'type': ['test.ha.resume'],
                         },

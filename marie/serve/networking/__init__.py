@@ -613,7 +613,9 @@ class GrpcConnectionPool:
         # the grpc call function is not a coroutine but some _AioCall
 
         pre_send_cb, after_send_cb, on_failure_cb = None, None, None
-        if isinstance(send_callback, tuple) and len(send_callback) == 3:
+        if isinstance(send_callback, DispatchCallbacks):
+            pre_send_cb, after_send_cb, on_failure_cb = send_callback[:3]
+        elif isinstance(send_callback, tuple) and len(send_callback) == 3:
             pre_send_cb, after_send_cb, on_failure_cb = send_callback
 
         # print('send_callback : ', send_callback)

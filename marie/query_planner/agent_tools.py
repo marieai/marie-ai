@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, ValidationError
 from strands import tool
 
+from marie.executor.agent import AGENT_ENDPOINT
 from marie.schemas.query_plan import NodeDefinition, NodeMethod, QueryPlanDefinition
 
 
@@ -73,7 +74,7 @@ NODE_CATALOG: List[NodeTypeInfo] = [
         category="ai",
         node_type="COMPUTE",
         verticals=["all"],
-        default_endpoint="agent_executor://agent/execute",
+        default_endpoint=AGENT_ENDPOINT,
     ),
     # Transform
     NodeTypeInfo(
@@ -637,7 +638,7 @@ def get_node_defaults(method: str) -> str:
             defaults["regex_patterns"] = []
 
     elif method_upper == "AGENT":
-        defaults["endpoint"] = "agent_executor://agent/execute"
+        defaults["endpoint"] = AGENT_ENDPOINT
         defaults["agent_config_override"] = {
             "max_iterations": 10,
             "temperature": 0.7,

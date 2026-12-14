@@ -158,3 +158,16 @@ async def test_discover_tools_normalizes_and_persists_results(monkeypatch: pytes
     assert result.tools[0].slug.startswith("mcp--Docs MCP--search_docs--")
     assert repo.discovered_tools is not None
     assert repo.discovered_tools[0].name == "search_docs"
+
+
+def test_mcp_uses_backend_database_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    from marie.mcp.repository import _default_db_config
+
+    monkeypatch.delenv('POSTGRES_HOSTNAME', raising=False)
+    monkeypatch.delenv('DATABASE_HOST', raising=False)
+    monkeypatch.setenv('MARIE_STUDIO_DB_HOST', 'ui-only.invalid')
+    assert _default_db_config()['hostname'] == 'localhost'
+    monkeypatch.setenv('DATABASE_HOST', 'gateway.invalid')
+    assert _default_db_config()['hostname'] == 'gateway.invalid'
+    monkeypatch.setenv('POSTGRES_HOSTNAME', 'postgres.invalid')
+    assert _default_db_config()['hostname'] == 'postgres.invalid'

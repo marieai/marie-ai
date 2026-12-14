@@ -1,5 +1,7 @@
 # Firecracker execution for scheduled agents
 
+For scheduled code and third-party agents using self-hosted Box or AWS AgentCore Runtime, see the [Marie Sandbox deployment guide](../marie_sandbox/README.md).
+
 A deployment can run `agent_executor://agent/execute` in a fresh x86_64 microVM for every scheduler attempt. The guest runs the native Strands agent. Its only model connection is a private virtio-vsock channel to the executor, which calls the signed profile’s fixed OpenAI-compatible endpoint. The generic image handles one text prompt, one completion, and the existing agent response document. It uses the ordinary scheduler job and attempt tables.
 
 ## Build and sign the text image
@@ -12,18 +14,11 @@ deploy/firecracker/build-image.sh /tmp/marie-text-assets
 
 The build verifies Firecracker and jailer 1.18.0 and kernel 6.1.188, pulls the pinned Python 3.12 runtime and installs the locked standalone Marie wheels and Strands 1.69.0. The VM has one vCPU, 512 MiB of RAM, a read-only root filesystem, 8 MiB of temporary storage and a 16 MiB work directory.
 
-Create `profile.json` with the following fields. Use the corresponding values from the build’s `SHA256SUMS` for the four asset digests. Set `model_url` to the deployment’s complete chat-completions URL. The verifier accepts HTTPS and loopback HTTP.
+Generate `profile.json` from the build output and your model settings. The verifier accepts HTTPS and loopback HTTP.
 
-```json
-{
-  "model": "deployment-model-name",
-  "model_url": "https://model.example.org/v1/chat/completions",
-  "sdk_version": "1.69.0",
-  "firecracker_sha256": "<sha256 of firecracker>",
-  "jailer_sha256": "<sha256 of jailer>",
-  "kernel_sha256": "<sha256 of kernel>",
-  "rootfs_sha256": "<sha256 of rootfs>"
-}
+```bash
+.venv/bin/python -m deploy.firecracker.profile /tmp/marie-text-assets \
+  --model deployment-model-name --model-url https://model.example.org/v1/chat/completions
 ```
 
 Have the deployment signer sign the exact manifest bytes using Ed25519. Store the detached signature as standard base64 in `profile.sig`. Distribute the expected lowercase SHA-256 of `profile.json` and base64 raw 32-byte public key through the deployment’s trusted configuration. Install the four assets and two profile files in a root-owned directory. The supervisor verifies the digests and signature and pins the verified bytes in its private state directory. The worker needs read access to the manifest and signature.
@@ -64,7 +59,7 @@ Configure the service manager with the following settings.
 | --- | --- |
 | `MARIE_FIRECRACKER_SUPERVISOR` | Absolute worker socket path |
 | `MARIE_FIRECRACKER_PROFILE_DIR` | Absolute path to the signed assets |
-| `MARIE_FIRECRACKER_PROFILE` | Trusted manifest SHA-256 |
+| `MARIE_FIRECRACKER_PROFILE` | Optional for scheduled sandbox guests. Required for legacy text and invoice workers. |
 | `MARIE_FIRECRACKER_PROFILE_PUBLIC_KEY` | Trusted base64 raw Ed25519 public key |
 | `MARIE_FIRECRACKER_NODE` | Stable unique execution-node identity |
 | `MARIE_FIRECRACKER_DSN` | Scheduler database connection from the service credential store |
@@ -100,3 +95,59 @@ For reviewed tool calls on the same job across fresh VMs, use the signed invoice
 capability and [durable suspension guide](durable-suspension.md). The earlier
 [invoice workflow guide](invoice-workflow.md) documents the separate producer and
 publication example as well as standalone guest checks.
+
+## Build a scheduled sandbox guest
+
+Use a dedicated node supervisor and a separate persistent inventory for scheduled guests. Build the application or mixed linux/amd64 target in [Marie Sandbox](../marie_sandbox/README.md) and use the backend Python environment. Pass an approved local Docker tag or a pinned registry reference. The builder resolves a local tag once before export.
+
+```bash
+deploy/firecracker/build-image.sh /tmp/marie-sandbox-assets --sandbox marie-sandbox:amd64 signed-application-guest
+```
+
+For mixed images, provide the grant signer's base64 raw Ed25519 **public** key
+in `MARIE_SANDBOX_PLUGIN_VERIFY_KEY` at build time. The private key stays on the
+authorized worker. The resulting guest has no external network interface. It
+can run local workloads and guest-local plugins. Production profiles requiring
+remote model access remain disabled until a scoped egress broker is available.
+
+Sign the generated `profile.json` and install the guest assets and detached signature on the supervisor as above. It derives the manifest identity from the trusted directory and verifies the signature and each asset. An existing explicit pin must still match. Deploy `/tmp/marie-sandbox-assets/releases/signed-application-guest.json` read-only at `/etc/marie/sandbox/releases/signed-application-guest.json` on each worker. Select `release: signed-application-guest` in the [Deployment](../marie_sandbox/worker-deployment.yml). Keep the release file under deployment control.
+
+Set the service's
+`MARIE_FIRECRACKER_SUPERVISOR` to `/run/marie/sandbox.sock` and provision
+matching `MARIE_FIRECRACKER_NODE` on the worker, supervisor, and node recovery
+service. Grant the supervisor access to revalidate the scheduler's existing
+attempt and allocation, including the row locks taken by `SandboxStore`.
+
+The supervisor verifies peer UID and the committed claim, attaches a private
+read-only boot drive and passes one connected vsock descriptor. Each peer
+proves possession of a fresh key bound to the full deployment decision and
+attempt. The guest verifies the installed handler before accepting input.
+The drive contains no task or document. Connection loss, revocation or the
+absolute deadline ends the jail. A failed reaper leaves a slot quarantined.
+Keep the inventory across restarts, drain admission before changing profiles
+and leave cleanup active until all pending allocations have receipts.
+
+### Run a disposable canary
+
+The reserved `sandbox-canary` build profile adds loopback-only synthetic
+HTTP and model endpoints. Never promote that image to a production route.
+Install `releases/sandbox-canary.json` for [the Flow](../marie_sandbox/flow-canary.yml). The extraction pool requires the mixed image with the document extraction plugin. The application-only build below tests the four application profiles.
+
+```bash
+deploy/firecracker/build-image.sh /tmp/marie-canary --sandbox marie-sandbox:amd64 sandbox-canary
+MARIE_SANDBOX_TEST_KVM=/tmp/marie-canary .venv/bin/python -m pytest -q tests/integration/agent/firecracker/test_scheduled_apps.py
+```
+
+Set `MARIE_TEST_WORKER_KERNEL` to a readable Linux kernel matching the host
+modules to exercise the jailer inside a disposable nested KVM worker. Without
+that setting the test boots Firecracker directly. Both modes require KVM and
+exercise an unsigned local build. The node service always verifies the signed
+profile before admission.
+
+For the integrated claim test, also set `MARIE_SANDBOX_TEST_PG_PORT` and
+`MARIE_SUSPENSION_HA_ETCD_PORT` to disposable local instances. Run
+`.venv/bin/python -m pytest -q tests/integration/agent/firecracker/test_claimed_sandbox.py`.
+This test signs the release with a temporary test key, creates four or eight
+loopback workers and verifies one claim, one result and one confirmed disposal.
+Its scheduler callbacks and route membership are test fixtures. Qualify the
+deployed Flow and Gateway failover separately before enabling admission.

@@ -16,7 +16,8 @@ class SlotCapacityManager:
     - Print a compact summary
     - Block new reservations for absent executors (default behavior)
 
-    Env overrides:
+    The scheduler's slots_per_node mapping sets capacity for named executors.
+    Environment settings supply defaults for executors omitted from the mapping:
       MARIE_SLOTS_PER_NODE=<int>                 (default=1)
       MARIE_SLOTS_<EXECUTOR>_PER_NODE=<int>      (per-executor)
       MARIE_CAPACITY_ZERO_ON_ABSENT=true|false   (default=true)
@@ -38,12 +39,14 @@ class SlotCapacityManager:
         logger: Optional[MarieLogger] = None,
         *,
         slot_type_resolver: Optional[Callable[[str], str]] = None,
+        slots_per_node: Mapping[str, int] | None = None,
     ):
         self.sem = semaphore_store
         if logger is None:
             logger = MarieLogger(SlotCapacityManager.__name__)
         self.log = logger
         self.slot_type_resolver = slot_type_resolver or (lambda exec_name: exec_name)
+        self._slots_by_executor = slots_per_node or {}
         self.default_slots_per_node_env = "MARIE_SLOTS_PER_NODE"
         self.zero_absent_env = "MARIE_CAPACITY_ZERO_ON_ABSENT"
 
@@ -182,6 +185,8 @@ class SlotCapacityManager:
 
     def slots_per_node(self, executor: str) -> int:
         """Return configured slots per node for an executor."""
+        if executor in self._slots_by_executor:
+            return self._slots_by_executor[executor]
         # global default
         try:
             base = int(os.environ.get(self.default_slots_per_node_env, "1"))

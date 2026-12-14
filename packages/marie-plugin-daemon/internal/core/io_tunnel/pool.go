@@ -57,9 +57,11 @@ type deployment struct {
 }
 
 type Pool struct {
-	manager *plugin_manager.Manager
-	store   *backwards_invocation.Storage
-	logs    io.Writer
+	organization string
+	launches     map[string]AttemptLaunch
+	manager      *plugin_manager.Manager
+	store        *backwards_invocation.Storage
+	logs         io.Writer
 
 	mu          sync.Mutex
 	deployments map[string]*deployment
@@ -78,14 +80,20 @@ func NewPool(manager *plugin_manager.Manager, store *backwards_invocation.Storag
 }
 
 func (p *Pool) Deploy(ctx context.Context, tenant, packageRef string) (plugin_manager.Install, error) {
+	if p.launches != nil {
+		return plugin_manager.Install{}, ErrNotInstalled
+	}
 	return p.deploy(ctx, tenant, packageRef, nil)
 }
 
 // Install prepares a replacement while the current worker remains available.
 func (p *Pool) Install(ctx context.Context, tenant string, archive []byte) (plugin_manager.Install, error) {
-	packageRef, _, err := plugin_manager.Inspect(archive)
+	packageRef, digest, err := plugin_manager.Inspect(archive)
 	if err != nil {
 		return plugin_manager.Install{}, err
+	}
+	if p.launches != nil && (!p.permitted(tenant, packageRef) || p.launches[packageRef].Digest != digest) {
+		return plugin_manager.Install{}, ErrDigestMismatch
 	}
 	return p.deploy(ctx, tenant, packageRef, archive)
 }
@@ -204,6 +212,14 @@ func (p *Pool) start(ctx context.Context, install plugin_manager.Install) (*loca
 	if err != nil {
 		return nil, err
 	}
+	if p.launches != nil {
+		launch := p.launches[install.PackageRef]
+		if !p.permitted(install.Tenant, install.PackageRef) || launch.Digest != install.Digest || decoded.Checksum != install.Digest ||
+			decoded.Identity.PackageRef != install.PackageRef || decoded.Identity.Author+"/"+decoded.Identity.Name != launch.Package {
+			return nil, ErrDigestMismatch
+		}
+		return launch.start(ctx, install.WorkingDir, decoded.Manifest, p.logs)
+	}
 	runtimeBlock, _ := decoded.Manifest["runtime"].(map[string]any)
 	version, _ := runtimeBlock["version"].(string)
 	entrypoint, _ := runtimeBlock["entrypoint"].(string)
@@ -290,6 +306,14 @@ func (p *Pool) ReadyCount() int {
 }
 
 func (p *Pool) Invoke(ctx context.Context, tenant, packageRef, digest string, payload any, timeout time.Duration) (<-chan Frame, error) {
+	if p.launches != nil {
+		data, ok := payload.(map[string]any)
+		action, _ := data["action"].(string)
+		launch := p.launches[packageRef]
+		if !ok || !p.permitted(tenant, packageRef) || !launch.Actions[action] || digest != launch.Digest {
+			return nil, ErrNotInstalled
+		}
+	}
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
@@ -409,6 +433,10 @@ func (p *Pool) consume(
 				emit(Frame{Type: FrameError, Data: message.Data})
 				return
 			case plugin_entities.SessionMessageInvoke:
+				if p.launches != nil {
+					emit(errorFrame("callback not authorized", false))
+					return
+				}
 				if !emit(p.handleBackwardsInvocation(ctx, instance, sessionID, tenant, packageRef, message.Data)) {
 					return
 				}
@@ -593,6 +621,9 @@ func (p *Pool) Stop(tenant, packageRef string) error {
 
 // Remove fences any pending replacement before deleting its package files.
 func (p *Pool) Remove(tenant, packageRef string) error {
+	if !p.permitted(tenant, packageRef) {
+		return ErrNotInstalled
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.stop(tenant, packageRef); err != nil {

@@ -3,7 +3,7 @@ import os
 import zipfile
 from hashlib import sha256
 from pathlib import Path
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 from docarray import DocList
@@ -34,7 +34,12 @@ async def sync(tmp_path, monkeypatch):
         autocommit=True,
     )
     await pool.execute(
-        'DROP SCHEMA IF EXISTS marie_studio CASCADE; CREATE SCHEMA marie_studio; CREATE SCHEMA IF NOT EXISTS marie_runtime; DROP TABLE IF EXISTS marie_runtime.tenant, marie_runtime."user", marie_runtime.organization_membership; CREATE SCHEMA IF NOT EXISTS marie_scheduler'
+        """CREATE SCHEMA IF NOT EXISTS marie_runtime;
+        DROP TABLE IF EXISTS marie_runtime.extension_installs, marie_runtime.extension_packages,
+          marie_runtime.extension_datasources, marie_runtime.extension_providers,
+          marie_runtime.extension_credential_requirements, marie_runtime.extension_credential_bindings,
+          marie_runtime.tenant, marie_runtime."user", marie_runtime.organization_membership;
+        CREATE SCHEMA IF NOT EXISTS marie_scheduler"""
     )
     await pool.execute(
         'DROP TABLE IF EXISTS marie_scheduler.kb_source,marie_scheduler.kb_index CASCADE; DROP TABLE IF EXISTS marie_scheduler.kb_text_section CASCADE; DROP TABLE IF EXISTS marie_scheduler.kb_item_state CASCADE; DROP TABLE IF EXISTS marie_scheduler.job CASCADE'
@@ -60,14 +65,14 @@ async def sync(tmp_path, monkeypatch):
     CREATE TABLE marie_scheduler.kb_source(id uuid PRIMARY KEY,index_id uuid,source_type text,status text,
       extension_install_id uuid,datasource_ref text,dataset_inputs jsonb,metadata jsonb,created_by uuid,
       error_message text,updated_at timestamptz DEFAULT now());
-    CREATE TABLE marie_studio.extension_installs(id uuid PRIMARY KEY,package_id uuid,organization_id uuid,
+    CREATE TABLE marie_runtime.extension_installs(id uuid PRIMARY KEY,package_id uuid,organization_id uuid,
       workspace_id uuid,enabled boolean,status text);
-    CREATE TABLE marie_studio.extension_packages(id uuid PRIMARY KEY,package_ref text,source_digest text,
+    CREATE TABLE marie_runtime.extension_packages(id uuid PRIMARY KEY,package_ref text,source_digest text,
       trust_level text,manifest_snapshot jsonb);
-    CREATE TABLE marie_studio.extension_datasources(package_id uuid,datasource_ref text,output_schema jsonb,declaration jsonb);
-    CREATE TABLE marie_studio.extension_providers(id uuid,package_id uuid,provider_ref text,type text);
-    CREATE TABLE marie_studio.extension_credential_requirements(id uuid,provider_id uuid,name text,required boolean);
-    CREATE TABLE marie_studio.extension_credential_bindings(id uuid,requirement_id uuid,organization_id uuid,
+    CREATE TABLE marie_runtime.extension_datasources(package_id uuid,datasource_ref text,output_schema jsonb,declaration jsonb);
+    CREATE TABLE marie_runtime.extension_providers(id uuid,package_id uuid,provider_ref text,type text);
+    CREATE TABLE marie_runtime.extension_credential_requirements(id uuid,provider_id uuid,name text,required boolean);
+    CREATE TABLE marie_runtime.extension_credential_bindings(id uuid,requirement_id uuid,organization_id uuid,
       install_id uuid,status text,workspace_id uuid,owner_type text,owner_id uuid,secret_ref text);
     CREATE TABLE marie_scheduler.job(id uuid PRIMARY KEY,dag_id uuid,data jsonb,state text,run_attempt_id uuid,
       run_owner text,run_lease_expires_at timestamptz,created_on timestamptz DEFAULT now());'''
@@ -121,19 +126,19 @@ async def sync(tmp_path, monkeypatch):
         ids['user'],
     )
     await pool.execute(
-        "INSERT INTO marie_studio.extension_installs VALUES ($1,$2,$3,$4,true,'enabled')",
+        "INSERT INTO marie_runtime.extension_installs VALUES ($1,$2,$3,$4,true,'enabled')",
         ids['install'],
         ids['package'],
         ids['organization'],
         ids['workspace'],
     )
     await pool.execute(
-        "INSERT INTO marie_studio.extension_packages VALUES ($1,'ext.test.datasource',$2,'community','{}')",
+        "INSERT INTO marie_runtime.extension_packages VALUES ($1,'ext.test.datasource',$2,'community','{}')",
         ids['package'],
         digest,
     )
     await pool.execute(
-        "INSERT INTO marie_studio.extension_datasources VALUES ($1,'datasources/wiki','{\"type\":\"object\"}','{\"indexingAdapter\":\"document\"}')",
+        "INSERT INTO marie_runtime.extension_datasources VALUES ($1,'datasources/wiki','{\"type\":\"object\"}','{\"indexingAdapter\":\"document\"}')",
         ids['package'],
     )
     metadata = {
@@ -511,7 +516,7 @@ async def test_disabled_schedule_principal_cannot_run(sync):
 async def test_full_sync_uses_the_installed_runtime_timeout(sync):
     pool, _, _, worker, parameters, _, calls = sync
     await pool.execute(
-        '''UPDATE marie_studio.extension_packages SET manifest_snapshot=
+        '''UPDATE marie_runtime.extension_packages SET manifest_snapshot=
       '{"runtimePolicy":{"timeoutMs":1500,"maxConcurrent":1,"maxMemoryBytes":67108864,"networkPolicy":"none"}}' '''
     )
     await worker.invoke_plugin(DocList[TextDoc](), parameters)

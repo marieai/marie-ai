@@ -32,6 +32,7 @@ const (
 )
 
 type InstanceConfig struct {
+	Command           []string // Trusted deployment-built argv for an attempt guest.
 	WorkingDir        string
 	PythonPath        string
 	PythonRuntimePath string
@@ -95,7 +96,11 @@ func StartInstance(ctx context.Context, config InstanceConfig) (*Instance, error
 	}
 	logs := &lockedWriter{w: config.Logs}
 
-	cmd := exec.CommandContext(ctx, config.PythonPath, "-m", config.Entrypoint)
+	argv := config.Command
+	if len(argv) == 0 {
+		argv = []string{config.PythonPath, "-m", config.Entrypoint}
+	}
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = config.WorkingDir
 	cmd.Env = scrubbedEnv(config.PythonRuntimePath)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -133,7 +138,7 @@ func StartInstance(ctx context.Context, config InstanceConfig) (*Instance, error
 	}
 
 	go instance.writeLoop()
-	go instance.readLoop(stdout)
+	go instance.readLoop(stdout, len(config.Command) > 0)
 	go func() {
 		<-instance.readerDone
 		cmd.Wait()
@@ -252,9 +257,15 @@ func (i *Instance) Stop() {
 	})
 }
 
-func (i *Instance) readLoop(stdout io.Reader) {
+func (i *Instance) readLoop(stdout io.Reader, strict bool) {
 	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 64*1024), 5*1024*1024)
+	limit := 5 * 1024 * 1024
+	if strict {
+		// Document bytes travel separately. Only bounded control frames belong here.
+		limit = 128 << 10
+	}
+	scanner.Buffer(make([]byte, 64*1024), limit)
+read:
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
@@ -263,6 +274,9 @@ func (i *Instance) readLoop(stdout io.Reader) {
 		}
 		event, err := plugin_entities.ParsePluginUniversalEvent(line)
 		if err != nil {
+			if strict {
+				break read
+			}
 			// Non-event output on the plugin's stdout (stray prints / framing).
 			// The plugin's real logs arrive as EventLog, so drop this quietly.
 			continue
@@ -278,13 +292,22 @@ func (i *Instance) readLoop(stdout io.Reader) {
 			handler := i.listeners[event.SessionID]
 			i.listenersMu.Unlock()
 			if handler == nil {
+				if strict {
+					break read
+				}
 				fmt.Fprintf(i.logs, "dropped session event: no listener for %q\n", event.SessionID)
 				continue
 			}
 			handler(event)
 		case plugin_entities.EventError, plugin_entities.EventLog:
+			if strict && event.Event == plugin_entities.EventError {
+				break read
+			}
 			fmt.Fprintf(i.logs, "plugin %s: %s\n", event.Event, event.Data)
 		default:
+			if strict {
+				break read
+			}
 			fmt.Fprintf(i.logs, "unhandled plugin event %q\n", event.Event)
 		}
 	}

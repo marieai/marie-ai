@@ -82,12 +82,11 @@ def schedule(conn, org, definition):
     job, dag, attempt = uuid4(), uuid4(), uuid4()
     spec = definition.model_dump(mode="json")
     route = hitl_route(definition.method)
-    scope = {'organization_id': str(org)}
-    data = {'hitl_scope': scope, 'metadata': {'on': route, 'op_params': {'hitl': spec}}}
+    data = {'metadata': {'on': route, 'op_params': {'hitl': spec}}}
     conn.execute(
-        """INSERT INTO marie_scheduler.job(id,name,dag_id,state,run_attempt_id,run_owner,run_lease_expires_at,data)
-                  VALUES(%s,'checks',%s,'active',%s,'owner',now()+interval '5 minutes',%s)""",
-        (job, dag, attempt, Jsonb(data)),
+        """INSERT INTO marie_scheduler.job(id,name,dag_id,state,run_attempt_id,run_owner,run_lease_expires_at,organization_id,data)
+                  VALUES(%s,'checks',%s,'active',%s,'owner',now()+interval '5 minutes',%s,%s)""",
+        (job, dag, attempt, org, Jsonb(data)),
     )
     conn.execute(
         """INSERT INTO marie_scheduler.job_attempt(run_attempt_id,job_id,job_name,dag_id,run_owner,scheduler_lease_owner,executor)
@@ -304,7 +303,7 @@ async def test_no_request_created_from_untrusted_dispatch_data(review_db, invali
             }
             if invalid == 'scope':
                 conn.execute(
-                    "UPDATE marie_scheduler.job SET data=data-'hitl_scope' WHERE id=%s",
+                    "UPDATE marie_scheduler.job SET organization_id=NULL WHERE id=%s",
                     (args['job_id'],),
                 )
             elif invalid in ('organization', 'unknown_organization'):
@@ -313,7 +312,7 @@ async def test_no_request_created_from_untrusted_dispatch_data(review_db, invali
                     foreign_organization(conn) if invalid == 'organization' else uuid4()
                 )
                 conn.execute(
-                    "UPDATE marie_scheduler.job SET data=jsonb_set(data,'{hitl_scope,organization_id}',to_jsonb(%s::text)) WHERE id=%s",
+                    "UPDATE marie_scheduler.job SET organization_id=%s WHERE id=%s",
                     (str(other), args['job_id']),
                 )
             elif invalid == 'route':
@@ -442,12 +441,12 @@ async def test_review_projects_only_declared_input_from_completed_scoped_parent(
                 )
             }
             conn.execute(
-                """INSERT INTO marie_scheduler.job(id,name,dag_id,state,data,output)
+                """INSERT INTO marie_scheduler.job(id,name,dag_id,state,organization_id,output)
                        VALUES(%s,'checks',%s,'completed',%s,%s)""",
                 (
                     parent,
                     args['dag_id'],
-                    Jsonb({'hitl_scope': scope}),
+                    scope['organization_id'],
                     Jsonb({'proposal': {'city': 'Austin'}, 'private': 'omit'}),
                 ),
             )

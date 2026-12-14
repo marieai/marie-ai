@@ -7,16 +7,14 @@ import hashlib
 import json
 import socket
 from contextlib import AbstractContextManager
-from typing import Any
 from uuid import UUID
 
 import httpx
 
 from deploy.firecracker.profile import load_profile
 from deploy.firecracker.transport import Channel, ProtocolError
+from deploy.marie_sandbox.protocol import bounded_text
 from marie.executor.agent.config import FirecrackerConfig
-
-MAX_TEXT_BYTES = 64 * 1024
 
 
 async def _release_lease(
@@ -44,16 +42,6 @@ async def release_lease(
     cleanup.result()
     if cancelled:
         raise asyncio.CancelledError
-
-
-def bounded_text(value: Any) -> str:
-    if (
-        not isinstance(value, str)
-        or not value.strip()
-        or len(value.encode()) > MAX_TEXT_BYTES
-    ):
-        raise ValueError('Firecracker requires nonempty text of at most 64 KiB')
-    return value
 
 
 class FirecrackerExecution:

@@ -128,7 +128,9 @@ class JAML:
     .. code-block:: python
 
         obj = JAML.load(
-            fp, substitute=True, context={'context_var': 3.14, 'context_var2': 'hello-world'}
+            fp,
+            substitute=True,
+            context={'context_var': 3.14, 'context_var2': 'hello-world'},
         )
 
     Internal references point to other variables in the yaml file itself, and can be accessed using the following syntax:
@@ -770,9 +772,8 @@ class JAMLCompatible(metaclass=JAMLCompatibleType):
                 no_tag_yml['with']['extra_search_paths'] = (
                     no_tag_yml['with'].get('extra_search_paths') or []
                 ) + (extra_search_paths or [])
-                no_tag_yml['with']['include_gateway'] = (
-                    no_tag_yml['with'].get('include_gateway') or include_gateway
-                )
+                if no_tag_yml['with'].get('include_gateway') is None:
+                    no_tag_yml['with']['include_gateway'] = include_gateway
                 no_tag_yml['with']['noblock_on_start'] = noblock_on_start
                 no_tag_yml['with']['deployment_role'] = DeploymentRoleType.DEPLOYMENT
 

@@ -1,8 +1,7 @@
 import asyncio
-import inspect
-import time
-from functools import wraps
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple, Union
+from collections import defaultdict
+from itertools import count
+from typing import AsyncIterator, Dict, List, Optional, Tuple, Union
 
 from docarray import DocList
 from marie.instrumentation.context import using_attributes
@@ -31,15 +30,15 @@ class GatewayJobDistributor(JobDistributor):
         :param gateway_streamer: GatewayStreamer instance to be used to send the jobs to executors.
         :param deployment_nodes: Optional dictionary with the nodes that are going to be used in the graph. If not provided, the graph will be built using the executor_addresses.
         :param logger: Optional logger to be used by the GatewayJobDistributor.
-        :param ready_event: Optional asyncio.Event that signals when the gateway is ready to process jobs.
+        :param ready_event: Retained for compatibility with existing callers.
         """
         self.logger = logger or MarieLogger(self.__class__.__name__)
         self.streamer = gateway_streamer
         self.deployment_nodes = deployment_nodes or {}
         self._inflight: dict[tuple[str, str | None], asyncio.Task] = {}
         self._latest_attempt: dict[str, str | None] = {}
-        self._ready_event = ready_event
-        self._readiness_timeout = 60  # seconds to wait for gateway initialization
+        self._probes: dict[str, asyncio.Task] = {}
+        self._worker_order = defaultdict(count)
 
     def _validate_preconditions(
         self, submission_id: str, job_info: JobInfo, send_callback: Optional[SendCb]
@@ -54,40 +53,29 @@ class GatewayJobDistributor(JobDistributor):
             raise RuntimeError("Deployment nodes are not initialized")
         if send_callback is None:
             raise ValueError("send_callback must be provided")
+        if (
+            isinstance(send_callback, DispatchCallbacks)
+            and send_callback.admission is None
+        ):
+            raise DispatchRejected("Missing scheduler admission")
 
-    def _wrap_callback(
-        self, submission_id: str, send_callback: SendCb
-    ) -> Callable[..., Any]:
-        @wraps(send_callback)
-        async def wrapped(*args, **kwargs):
-            start = time.monotonic()
-            try:
-                result = send_callback(*args, **kwargs)
-                if inspect.isawaitable(result):
-                    result = await result
-            except Exception as e:
-                elapsed = time.monotonic() - start
-                self.logger.error(
-                    f"[{submission_id}] send_callback error after {elapsed:.3f}s: {e}"
-                )
-                raise
-            elapsed = time.monotonic() - start
-            self.logger.debug(
-                f"[{submission_id}] send_callback succeeded in {elapsed:.3f}s"
-            )
-            if elapsed > 1:
-                self.logger.warning(
-                    f"[{submission_id}] send_callback took too long: {elapsed:.3f}s"
-                )
-            return result
-
-        return wrapped
-
-    async def _build_payload(self, submission_id: str, job_info: JobInfo):
-        # The parser removes the datasource key; isolate that from retry metadata.
+    async def _build_payload(
+        self, submission_id: str, job_info: JobInfo, *, preserve_reference: bool = False
+    ) -> tuple[dict, AssetKeyDoc | None]:
+        # The parser removes the datasource key. Keep retry metadata independent.
         metadata = dict(job_info.metadata.get("metadata", {}))
         if any(key in metadata for key in ASSET_PAYLOAD_KEYS):
-            asset_parameters, asset_doc = await parse_payload_to_docs(metadata)
+            if preserve_reference:
+                keys = metadata.keys() & set(ASSET_PAYLOAD_KEYS)
+                if keys not in ({"uri"}, {"srcUrl"}):
+                    raise ValueError(
+                        "Claimed delivery requires a single asset reference"
+                    )
+                asset_parameters, asset_doc = await parse_payload_to_docs(
+                    metadata, clear_payload=False
+                )
+            else:
+                asset_parameters, asset_doc = await parse_payload_to_docs(metadata)
         else:
             asset_parameters, asset_doc = {}, None
         parameters = {
@@ -160,9 +148,30 @@ class GatewayJobDistributor(JobDistributor):
         try:
             self._validate_preconditions(submission_id, job_info, send_callback)
 
-            parameters, asset_doc = await self._build_payload(submission_id, job_info)
             target_exec, endpoint = self._resolve_endpoint(
                 submission_id, job_info.entrypoint
+            )
+            nodes = self.deployment_nodes[target_exec]
+            protocols = {bool(n.get("requires_claim")) for n in nodes}
+            if len(protocols) != 1:
+                raise DispatchRejected("Mixed worker admission protocols")
+            claimed = True in protocols
+            admission = (
+                send_callback.admission
+                if isinstance(send_callback, DispatchCallbacks)
+                else None
+            )
+            if claimed:
+                if not isinstance(send_callback, DispatchCallbacks):
+                    raise DispatchRejected("Scheduled worker admission required")
+                if job_info.entrypoint != f"{target_exec}://{endpoint.lstrip('/')}":
+                    raise DispatchRejected(
+                        "Claimed delivery requires an exact endpoint"
+                    )
+            elif admission and admission.requires_claim:
+                raise DispatchRejected("Job requires a claim-capable worker")
+            parameters, asset_doc = await self._build_payload(
+                submission_id, job_info, preserve_reference=claimed
             )
 
             # build the DataRequest
@@ -185,6 +194,17 @@ class GatewayJobDistributor(JobDistributor):
                 raise DispatchRejected(f"prepare_request: {error}") from error
             raise
 
+        if claimed:
+            from marie.job.attempt_dispatch import dispatch
+
+            return await dispatch(
+                request,
+                nodes,
+                send_callback,
+                probes=self._probes,
+                start=next(self._worker_order[target_exec]),
+            )
+
         with using_attributes(session_id=session_id):
             return await self.streamer.process_single_data(
                 request=request,
@@ -199,11 +219,16 @@ class GatewayJobDistributor(JobDistributor):
     ) -> AsyncIterator[Tuple[Union[DocumentArray, "Request"], ExecutorError]]:
         self._validate_preconditions(submission_id, job_info, send_callback)
 
-        wrapped_cb = self._wrap_callback(submission_id, send_callback)  # type: ignore
-        parameters, asset_doc = await self._build_payload(submission_id, job_info)
         target_exec, endpoint = self._resolve_endpoint(
             submission_id, job_info.entrypoint
         )
+        if any(n.get("requires_claim") for n in self.deployment_nodes[target_exec]) or (
+            isinstance(send_callback, DispatchCallbacks)
+            and send_callback.admission
+            and send_callback.admission.requires_claim
+        ):
+            raise DispatchRejected("Claimed delivery requires a single request")
+        parameters, asset_doc = await self._build_payload(submission_id, job_info)
 
         session_id = self._resolve_session_id(submission_id, job_info)
         self.logger.info(
@@ -220,7 +245,6 @@ class GatewayJobDistributor(JobDistributor):
                     target_executor=target_exec,
                     parameters=parameters,
                     request_id=submission_id,
-                    # send_callback=wrapped_cb,
                     send_callback=send_callback,
                 ):
                     self.logger.info(
@@ -229,25 +253,8 @@ class GatewayJobDistributor(JobDistributor):
                     yield item, err
 
             except InternalNetworkError as err:
-                import grpc
-
-                if (
-                    err.code() == grpc.StatusCode.UNAVAILABLE
-                    or err.code() == grpc.StatusCode.NOT_FOUND
-                ):
-                    self.logger.error(
-                        f"Error while getting responses from deployments SERVICE_UNAVAILABLE: {err.details()}"
-                    )
-                elif err.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
-                    self.logger.error(
-                        f"Error while getting responses from deployments DEADLINE_EXCEEDED: {err.details()}"
-                    )
-                else:
-                    self.logger.error(
-                        f"Error while getting responses from deployments: {err.details()}"
-                    )
-
-                raise err
+                self.logger.error(f"Stream send failed ({err.code()}): {err.details()}")
+                raise
 
     async def send_nowait(
         self,
@@ -255,29 +262,22 @@ class GatewayJobDistributor(JobDistributor):
         job_info: JobInfo,
         send_callback: SendCb,
         *,
-        wait_for_ack: float = 0.0,  # seconds to optionally wait for early ACK
-    ) -> asyncio.Task:  # Task that resolves to the final DataRequest
-        """
-        Fire-and-forget submit. Runs the existing `send()` (blocking path)
-        in the background and returns an asyncio.Task you can await/cancel later.
-        If `wait_for_ack` > 0, we wait up to that many seconds for the callback
-        to run (serves as an early ACK).
-        """
-
-        async def _run():
-            # Use the original blocking `send()` (returns final DataRequest)
-            return await self.send(
-                submission_id=submission_id,
-                job_info=job_info,
-                send_callback=send_callback,
-            )
-
+        wait_for_ack: float = 0.0,
+    ) -> asyncio.Task:
+        """Schedule delivery immediately. The callback reports acknowledgement."""
         attempt_id = (job_info.metadata or {}).get("run_attempt_id")
         key = (submission_id, attempt_id)
         existing = self._inflight.get(key)
         if attempt_id is not None and existing is not None and not existing.done():
             return existing
-        task = asyncio.create_task(_run(), name=f"job:{submission_id}")
+        task = asyncio.create_task(
+            self.send(
+                submission_id=submission_id,
+                job_info=job_info,
+                send_callback=send_callback,
+            ),
+            name=f"job:{submission_id}",
+        )
         self._inflight[key] = task
         self._latest_attempt[submission_id] = attempt_id
 
@@ -294,12 +294,6 @@ class GatewayJobDistributor(JobDistributor):
                 self.logger.error("Job task crashed for %s: %s", submission_id, exc)
 
         task.add_done_callback(_done)
-
-        # if ack:
-        #     try:
-        #         await asyncio.wait_for(ack.wait(), timeout=wait_for_ack)
-        #     except asyncio.TimeoutError:
-        #         self.logger.warning("[%s] No ACK within %.2fs (continuing)", submission_id, wait_for_ack)
 
         return task
 

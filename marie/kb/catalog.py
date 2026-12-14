@@ -132,7 +132,7 @@ class KbCatalog:
         pool: AsyncPostgresConnectionPool,
         *,
         schema: str = 'marie_scheduler',
-        platform_schema: str = 'marie_studio',
+        platform_schema: str = 'marie_runtime',
     ) -> None:
         if not all(
             re.fullmatch(r'[a-z_][a-z0-9_]*', name)

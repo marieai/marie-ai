@@ -146,10 +146,15 @@ async def test_gateway_can_publish_optional_accepted_event(
     message = submission_message()
     message['metadata'].update(organization_id=str(uuid4()), tenant_id=str(uuid4()))
     message['api_key'] = token
+    await gateway.handle_job_submit_command(message)
+    assert not submitted
+    message['metadata']['organization_id'] = str(org)
+    message['api_key'] = token
     response = await gateway.handle_job_submit_command(message)
     assert response.parameters['job_id'] == submitted[0].id
     assert submitted[0]._publish_accepted_event is True
     assert submitted[0]._job_event_scope == gateway_module.JobEventScope(org)
+    assert submitted[0]._organization_id == org
     assert submitted[0].data['metadata']['organization_id'] == str(org)
     assert 'tenant_id' not in submitted[0].data['metadata']
     assert token not in str(submitted[0].data)
@@ -171,6 +176,25 @@ async def test_disabled_event_bus_keeps_scoped_work_executable(monkeypatch):
         response.parameters['event_notifications'] == gateway_module.DISABLED_JOB_EVENTS
     )
     assert submitted[0]._job_event_scope is None
+    assert submitted[0]._organization_id == scope.organization_id
+    assert '_organization_id' not in submitted[0].model_dump()
+
+
+@pytest.mark.asyncio
+async def test_organization_only_admission(monkeypatch):
+    from uuid import uuid4
+
+    gateway, submitted = build_gateway()
+    scope = gateway_module.JobEventScope(uuid4())
+    monkeypatch.setattr(gateway_module.APIKeyManager, 'job_event_scope', lambda _: scope)
+    await gateway.handle_job_submit_command(submission_message())
+    assert submitted[0]._organization_id == scope.organization_id
+    monkeypatch.setattr(gateway_module.APIKeyManager, 'job_event_scope', lambda _: None)
+    message = submission_message()
+    message['metadata']['organization_id'] = str(scope.organization_id)
+    message['_organization_id'] = str(scope.organization_id)
+    await gateway.handle_job_submit_command(message)
+    assert submitted[1]._organization_id is None
 
 
 @pytest.mark.asyncio
@@ -223,7 +247,8 @@ async def test_event_registration_pins_workflow_identity_before_persistence() ->
         spec['registration_id'],
         spec['credential_id'],
     )
-    assert data['hitl_scope'] == {'organization_id': spec['organization_id']}
+    assert submitted[0]._organization_id == UUID(spec['organization_id'])
+    assert 'hitl_scope' not in data
     assert data['metadata']['organization_id'] == spec['organization_id']
     assert data['metadata']['project_id'] == spec['organization_id']
     assert not {'tenant_id', 'workspace_id'} & set(data['metadata'])
@@ -269,7 +294,8 @@ async def test_scheduled_review_scope_comes_from_enabled_key_policy(
     message.update(api_key=key, hitl_scope={'tenant_id': 'caller'})
     message['metadata']['tenant_id'] = 'caller'
     await gateway.handle_job_submit_command(message)
-    assert submitted[0].data['hitl_scope'] == scope
+    assert 'hitl_scope' not in submitted[0].data
+    assert str(submitted[0]._organization_id) == scope['organization_id']
     assert 'tenant_id' not in submitted[0].data['metadata']
     assert APIKeyManager.hitl_scope(key) == scope
     APIKeyManager._keys[key]['enabled'] = False
@@ -292,7 +318,7 @@ async def test_organization_credential_admits_job_without_tenant(monkeypatch):
     message['api_key'] = key
     message['metadata'].update(tenant_id=str(uuid4()), workspace_id=str(uuid4()))
     await gateway.handle_job_submit_command(message)
-    assert submitted[0].data['hitl_scope'] == {'organization_id': org}
+    assert str(submitted[0]._organization_id) == org
     assert 'tenant_id' not in submitted[0].data['metadata']
     assert 'workspace_id' not in submitted[0].data['metadata']
 

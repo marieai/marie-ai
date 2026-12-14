@@ -1,0 +1,16 @@
+# Legacy expanded deployment fixture for compatibility checks.
+sandbox:
+  isolation: attempt_v1
+  runtime:
+    provider: agentcore
+    runtime_arn: arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/marie_example
+    qualifier: CANARY
+  database_dsn_env: MARIE_AGENT_DATABASE_DSN
+  image_digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  max_input_bytes: 65536
+  max_output_bytes: 65536
+  bindings:
+    - contract: application
+      workload: python
+      profile_digest: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      policy: box

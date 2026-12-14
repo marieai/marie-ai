@@ -323,3 +323,41 @@ async def test_application_parameters_cannot_preseed_runtime_response_storage():
         parameters, _ = await GatewayJobDistributor()._build_payload('job', info)
         assert '__results__' not in parameters
         assert parameters['setting'] == 'opaque'
+
+
+async def test_claim_required_jobs_cannot_fall_back_to_ordinary_or_mixed_workers() -> (
+    None
+):
+    from unittest.mock import AsyncMock
+
+    import pytest
+
+    from marie.job.dispatch_confirmation import (
+        DispatchAdmission,
+        DispatchCallbacks,
+        DispatchRejected,
+    )
+
+    streamer = AsyncMock()
+    nodes = [{'endpoint': '/run'}]
+    distributor = GatewayJobDistributor(
+        gateway_streamer=streamer, deployment_nodes={'any_worker': nodes}
+    )
+    info = JobInfo(
+        status=JobStatus.PENDING,
+        entrypoint='any_worker://run',
+        metadata={'run_attempt_id': 'attempt'},
+    )
+    callbacks = DispatchCallbacks(
+        AsyncMock(), None, AsyncMock(), DispatchAdmission(True, AsyncMock())
+    )
+    with pytest.raises(DispatchRejected, match='claim-capable'):
+        await distributor.send('job', info, callbacks)
+    with pytest.raises(DispatchRejected, match='single request'):
+        await anext(distributor.send_stream('job', info, callbacks))
+    with pytest.raises(DispatchRejected, match='Missing scheduler'):
+        await distributor.send('job', info, callbacks._replace(admission=None))
+    nodes.append({'endpoint': '/run', 'requires_claim': True})
+    with pytest.raises(DispatchRejected, match='Mixed'):
+        await distributor.send('job', info, callbacks)
+    streamer.process_single_data.assert_not_called()

@@ -67,6 +67,27 @@ class JailedRunner:
         except OSError as error:
             raise CleanupUnconfirmed('VMM teardown could not be verified') from error
 
+    def recorded(self, key: str) -> bool:
+        return (self.state / 'inventory' / key).exists()
+
+    def reconcile_sandbox(self) -> list[str]:
+        """Preserve unknown inventory for explicit recovery while serving probes."""
+        unknown = []
+        for record in (self.state / 'inventory').iterdir():
+            if not re.fullmatch(r'[a-f0-9]{64}', record.name):
+                raise SupervisorError('unexpected inventory record')
+            if not self.cleaned(record.name):
+                try:
+                    self.reap_orphan(record.name)
+                except CleanupUnconfirmed:
+                    unknown.append(record.name)
+        return unknown
+
+    def reap_orphan(self, key: str) -> None:
+        """Only use for quarantined inventory without a local launch owner."""
+        if not self.seal_unlaunched(key):
+            self._reap_when_unowned(key)
+
     def cleaned(self, key: str) -> bool:
         return (self.state / 'inventory' / key / 'reaped').is_file()
 
@@ -112,6 +133,7 @@ class JailedRunner:
     ) -> Iterator[socket.socket]:
         if not re.fullmatch(r'[a-f0-9]{64}', key):
             raise ValueError('invalid jail identifier')
+        deadline = time.monotonic() + timeout
         record = self.state / 'inventory' / key
         try:
             record.mkdir(mode=0o700)
@@ -179,7 +201,11 @@ class JailedRunner:
             with (record / 'owner.lock').open('a') as owner:
                 fcntl.flock(owner, fcntl.LOCK_EX)
                 with running_vm(
-                    command, root, timeout, cgroup=group, owner_fd=owner.fileno()
+                    command,
+                    root,
+                    deadline - time.monotonic(),
+                    cgroup=group,
+                    owner_fd=owner.fileno(),
                 ) as connection:
                     yield connection
         finally:

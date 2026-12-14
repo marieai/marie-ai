@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import AsyncExitStack
+from uuid import uuid4
 
 from marie.scheduler.repository import JobRepository
 from tests.integration.scheduler._queue_consumer_harness import owned_database, seed_dag
@@ -66,7 +67,21 @@ async def test_one_dag_owner_fences_leases_dispatch_and_takeover() -> None:
         root_attempt = (await first.activate_from_lease([root], a, 60, 'gateway-a'))[
             root
         ]
-        assert await first.dispatch_attempt_is_current(root, a, root_attempt)
+        admission = await first.dispatch_admission(root, a, root_attempt)
+        assert admission and not admission.requires_claim
+        await conn.execute(
+            """UPDATE marie_scheduler.job SET data=jsonb_set(data, '{metadata,ref_type}', '"agent_turn"')
+               WHERE id=%s""",
+            root,
+        )
+        assert (await first.dispatch_admission(root, a, root_attempt)).requires_claim
+        await conn.execute(
+            """UPDATE marie_scheduler.job SET data=data #- '{metadata,ref_type}',
+               organization_id=gen_random_uuid() WHERE id=%s""",
+            root,
+        )
+        assert await admission.reserve(0, uuid4(), 'test')
+        assert (await first.dispatch_admission(root, a, root_attempt)).requires_claim
         assert await conn.fetchrow(
             """SELECT d.run_owner, j.run_owner, a.run_owner FROM marie_scheduler.job j
                JOIN marie_scheduler.dag d ON d.id=j.dag_id
@@ -82,7 +97,7 @@ async def test_one_dag_owner_fences_leases_dispatch_and_takeover() -> None:
         )
         assert not await first.renew_dag_claims({dag_id: 1}, queue)
         assert not await first.activate_from_lease([left], a, 60)
-        assert not await first.dispatch_attempt_is_current(root, a, root_attempt)
+        assert not await first.dispatch_admission(root, a, root_attempt)
         assert not await second.mark_dag_as_active(dag_id, subscribed_queues=queue)
         # The durable attempt recovery path must retire the old active root before handoff.
         await conn.execute(
@@ -109,8 +124,8 @@ async def test_one_dag_owner_fences_leases_dispatch_and_takeover() -> None:
             [left, right, join], b, 60, 'gateway-b'
         )
         assert set(attempts) == {left, right, join}
-        assert not await first.dispatch_attempt_is_current(join, a, attempts[join])
-        assert await second.dispatch_attempt_is_current(join, b, attempts[join])
+        assert not await first.dispatch_admission(join, a, attempts[join])
+        assert await second.dispatch_admission(join, b, attempts[join])
         assert (
             await conn.fetchval(
                 "SELECT count(*) FROM marie_scheduler.job_attempt WHERE dag_id=%s AND dag_owner_epoch=2 AND run_owner=%s",

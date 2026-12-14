@@ -1,0 +1,5 @@
+# AgentExecutor uses.with
+sandbox:
+  release: gce-canary
+  workloads: [python]
+  timeout_seconds: 120

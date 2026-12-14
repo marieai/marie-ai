@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS {schema}.job (
     id UUID NOT NULL DEFAULT gen_random_uuid(),
     name TEXT NOT NULL,
     priority INTEGER NOT NULL DEFAULT 0,
+    organization_id UUID,
     data JSONB,
     state {schema}.job_state NOT NULL DEFAULT 'created',
     retry_limit INTEGER NOT NULL DEFAULT 2,

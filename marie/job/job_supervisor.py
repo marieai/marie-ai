@@ -530,7 +530,9 @@ class JobSupervisor:
             )
 
             if managed:
-                send_callbacks = DispatchCallbacks(*send_callbacks)
+                send_callbacks = DispatchCallbacks(
+                    *send_callbacks, admission=confirmation.admission
+                )
 
             # Submit using the non-blocking wrapper, but DO NOT await the result here.
             send_task = await self._job_distributor.send_nowait(

@@ -1,0 +1,2 @@
+# Trusted controller only. The guest has no management client.
+google-auth[requests]==2.55.2

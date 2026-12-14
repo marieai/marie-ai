@@ -105,11 +105,12 @@ async def seed_wait(pool, scope, *, reason='human_approval'):
         str(dag),
     )
     await pool.execute(
-        '''INSERT INTO marie_scheduler.job(id,dag_id,name,state,data,session_id)
-        VALUES(%s,%s,'checks','suspended',%s,%s)''',
+        '''INSERT INTO marie_scheduler.job(id,dag_id,name,state,data,organization_id,session_id)
+        VALUES(%s,%s,'checks','suspended',%s,%s,%s)''',
         job,
         dag,
-        Jsonb({'hitl_scope': scope, 'metadata': {'fabric_group_id': 'test'}}),
+        Jsonb({'metadata': {'fabric_group_id': 'test'}}),
+        scope['organization_id'],
         session,
     )
     await pool.execute(
@@ -462,7 +463,7 @@ async def test_review_rejects_unpersisted_or_stale_proposals(runtime, violation)
         data['suspension_id'] = str(uuid4())
     elif violation == 'foreign_organization':
         await pool.execute(
-            """UPDATE marie_scheduler.job SET data=jsonb_set(data,'{hitl_scope,organization_id}',to_jsonb(%s::uuid)) WHERE id=%s""",
+            """UPDATE marie_scheduler.job SET organization_id=%s WHERE id=%s""",
             uuid4(),
             data['job_id'],
         )
@@ -579,7 +580,7 @@ async def test_resume_rejects_wrong_execution_scope_and_unrecorded_approval(
         )
     elif violation == 'organization':
         await pool.execute(
-            """UPDATE marie_scheduler.job SET data=jsonb_set(data,'{hitl_scope,organization_id}',to_jsonb(%s::uuid)) WHERE id=%s""",
+            """UPDATE marie_scheduler.job SET organization_id=%s WHERE id=%s""",
             uuid4(),
             data['job_id'],
         )
@@ -631,10 +632,10 @@ async def test_completed_job_review_keeps_exact_completion_data(runtime):
         for key in ('job_id', 'dag_id', 'document_id', 'document_revision')
     }
     await pool.execute(
-        "INSERT INTO marie_scheduler.job(id,dag_id,name,state,data,output) VALUES(%s,%s,'checks','completed',%s,%s)",
+        "INSERT INTO marie_scheduler.job(id,dag_id,name,state,organization_id,output) VALUES(%s,%s,'checks','completed',%s,%s)",
         data['job_id'],
         data['dag_id'],
-        Jsonb({'hitl_scope': scope}),
+        scope['organization_id'],
         Jsonb(original),
     )
     router, row, alias = await review_delivery(
@@ -811,10 +812,10 @@ async def test_another_organization_cannot_review_a_job(runtime, producer):
         }
         data['job_id'] = str(uuid4())
         await pool.execute(
-            "INSERT INTO marie_scheduler.job(id,dag_id,name,state,data,output) VALUES(%s,%s,'checks','completed',%s,%s)",
+            "INSERT INTO marie_scheduler.job(id,dag_id,name,state,organization_id,output) VALUES(%s,%s,'checks','completed',%s,%s)",
             data['job_id'],
             data['dag_id'],
-            Jsonb({'hitl_scope': scope}),
+            scope['organization_id'],
             Jsonb(data),
         )
     else:

@@ -1,0 +1,25 @@
+# Legacy expanded deployment fixture for compatibility checks.
+sandbox:
+  isolation: attempt_v1
+  runtime:
+    provider: self_hosted
+    profile: signed-plugin-guest
+    profile_digest: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  database_dsn_env: MARIE_AGENT_DATABASE_DSN
+  image_digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  max_input_bytes: 8388608
+  max_output_bytes: 1048576
+  timeout_seconds: 120
+  bindings:
+    - contract: plugin
+      entry: marie/document-extraction:extract
+      packages:
+        - package: marie/document-extraction
+          digest: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          actions: [capabilities, extract]
+          policy: direct
+        - package: marie/validator
+          digest: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+          actions: [validate]
+          policy: box
+          policy_digest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"

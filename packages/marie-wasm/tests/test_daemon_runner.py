@@ -60,12 +60,15 @@ def test_load_config(tmp_path):
 
 
 @pytest.mark.skipif(not FIXTURE_WASM.exists(), reason="built-in node missing")
-def test_run_execute_against_local_http(tmp_path):
+@pytest.mark.parametrize("memory_init_cow", [True, False])
+def test_run_execute_against_local_http(tmp_path, memory_init_cow):
     srv, url = _start_server()
     try:
         d = _make_plugin_dir(tmp_path)
         cfg = daemon_runner.load_config(str(d))
-        engine, component = daemon_runner.load_component(cfg)
+        engine, component = daemon_runner.load_component(
+            cfg, memory_init_cow=memory_init_cow
+        )
         payload = {
             "input": [],
             "env": json.dumps({"method": "GET", "url": url, "headers": {}}),

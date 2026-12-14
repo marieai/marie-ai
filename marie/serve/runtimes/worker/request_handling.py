@@ -226,7 +226,14 @@ class WorkerRequestHandler:
         if self.args.reload:
             self._hot_reload_task = asyncio.create_task(self._hot_reload())
 
-        self._job_info_client = self._init_job_info_client(self.args.kv_store_kwargs)
+        self._job_info_client = self._init_job_info_client(
+            getattr(self.args, "kv_store_kwargs", None)
+        )
+        if (
+            getattr(self._executor, "_attempt_worker", None) is not None
+            and self._job_info_client is None
+        ):
+            raise RuntimeError("Sandbox workers require the scheduler PostgreSQL store")
 
         # discovery
         args_dict = {k: v for k, v in vars(self.args).items() if v is not None}
@@ -252,11 +259,6 @@ class WorkerRequestHandler:
         self._worker_id = f"{self.args.name}@{self._node}"
         self._status_epoch: int | None = None
         self._status_epoch_lock = threading.Lock()
-
-        print('self.node_info')
-        print(self.node_info)
-        print('self._worker_id')
-        print(self._worker_id)
 
         # Short TTL for auto-GC of /status; heartbeat will keep it alive while the worker lives
         self._status_lease_cache = LeaseCache(
@@ -300,6 +302,9 @@ class WorkerRequestHandler:
         # Claim ownership and publish explicit readiness on boot
         self._claim_and_mark_ready()
         self.setup_heartbeat()
+        attempt = getattr(self._executor, "_attempt_worker", None)
+        if attempt is not None:
+            attempt.start_recovery(self)
 
     def _http_fastapi_default_app(self, **kwargs):
         from marie.serve.runtimes.worker.http_fastapi_app import (  # For Gateway, it works as for head
@@ -1367,6 +1372,11 @@ class WorkerRequestHandler:
                 inner_dict["input"]["model"] = inner_dict["input"]["model"].schema()
                 inner_dict["output"]["model"] = inner_dict["output"]["model"].schema()
                 inner_dict["parameters"] = {}
+        attempt = getattr(self._executor, '_attempt_worker', None)
+        if attempt is not None and context is not None:
+            context.set_trailing_metadata(
+                (('marie-attempt-v1', str(attempt.incarnation)),)
+            )
         json_format.ParseDict(schemas, endpoints_proto.schemas)
         return endpoints_proto
 
@@ -1411,6 +1421,9 @@ class WorkerRequestHandler:
                 else:
                     tracing_context = None
 
+                attempt = getattr(self._executor, '_attempt_worker', None)
+                if attempt is not None and not self.is_dry_run(requests):
+                    return await attempt.handle(self, requests, context)
                 if is_generator:
                     result = await self.handle_generator(
                         requests=requests, tracing_context=tracing_context
@@ -1644,10 +1657,9 @@ class WorkerRequestHandler:
             status=jina_pb2.RestoreSnapshotStatusProto.Status.NOT_FOUND,
         )
 
-    def _init_job_info_client(self, kv_store_kwargs: Dict):
-        self.logger.info(
-            f"[DEBUG] _init_job_info_client called with kv_store_kwargs: {kv_store_kwargs}"
-        )
+    def _init_job_info_client(
+        self, kv_store_kwargs: Optional[Dict]
+    ) -> Optional[JobInfoStorageClient]:
         if kv_store_kwargs is None:
             self.logger.warning(
                 "kv_store_kwargs is not provided, job info client will not be initialized"
@@ -1665,10 +1677,6 @@ class WorkerRequestHandler:
             raise ValueError(
                 f"kv_store_kwargs must contain the following keys: {expected_keys}"
             )
-        self.logger.info(f"[DEBUG] kv_store_kwargs config: {kv_store_kwargs}")
-        self.logger.info(
-            f"[DEBUG] kv_store_kwargs schema: {kv_store_kwargs.get('schema')}"
-        )
         storage = PostgreSQLKV(config=kv_store_kwargs, reset=False)
         return JobInfoStorageClient(storage)
 

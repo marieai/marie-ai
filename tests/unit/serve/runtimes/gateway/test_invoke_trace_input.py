@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sys
 from collections.abc import AsyncIterator
@@ -34,6 +35,7 @@ async def invoke_app(
         self.runtime_args = SimpleNamespace()
 
     monkeypatch.setattr(gateway_module.CompositeServer, '__init__', init_server)
+    monkeypatch.setattr(gateway_module, 'get_or_reuse_loop', asyncio.get_running_loop)
     monkeypatch.setattr(sys, 'excepthook', sys.excepthook)
     monkeypatch.setattr(gateway_module, 'install', MagicMock())
     monkeypatch.setattr(gateway_module, 'load_env_file', MagicMock())

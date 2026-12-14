@@ -130,13 +130,13 @@ class BaseHitlExecutor(MarieExecutor):
             async with self.db_pool.acquire() as conn:
                 async with conn.transaction():
                     binding = await conn.fetchrow(
-                        """SELECT j.name, j.dependencies, j.data->'hitl_scope' AS scope,
+                        """SELECT j.name, j.dependencies, j.organization_id::text AS organization_id,
                                   (extract(epoch FROM j.created_on) * 1000000)::bigint AS generation,
                                   j.data->'metadata'->'op_params'->'hitl' AS spec
                            FROM marie_scheduler.job j
                            JOIN marie_scheduler.job_attempt a ON (a.job_id,a.job_name,a.dag_id,a.run_attempt_id,a.run_owner)
                               =(j.id,j.name,j.dag_id,j.run_attempt_id,j.run_owner)
-                           JOIN marie_runtime.organization org ON org.id=(j.data#>>'{hitl_scope,organization_id}')::uuid
+                           JOIN marie_runtime.organization org ON org.id=j.organization_id
                            WHERE j.id=%s AND j.dag_id=%s AND j.run_attempt_id=%s AND j.run_owner=%s
                              AND j.state='active' AND j.run_lease_expires_at>clock_timestamp()
                              AND a.terminal_at IS NULL AND a.recovery_at IS NULL AND a.executor=%s
@@ -161,9 +161,17 @@ class BaseHitlExecutor(MarieExecutor):
                     generation = binding['generation']
                     review_id = uuid5(dag, f'marie:scheduled-review:{job}:{generation}')
                     row = await self._request(
-                        conn, review_id, job, dag, binding['scope'], generation, spec
+                        conn,
+                        review_id,
+                        job,
+                        dag,
+                        binding['organization_id'],
+                        generation,
+                        spec,
                     )
-                    result = await self._decision(conn, row, spec, binding['scope'])
+                    result = await self._decision(
+                        conn, row, spec, binding['organization_id']
+                    )
             if result is not None:
                 if result == 'timeout':
                     raise TimeoutError('Human review expired')
@@ -196,11 +204,11 @@ class BaseHitlExecutor(MarieExecutor):
         parents = await conn.fetch(
             """SELECT id, output FROM marie_scheduler.job
                WHERE dag_id=%s AND name=%s AND id=ANY(%s::uuid[]) AND state='completed'
-                 AND data->'hitl_scope'=%s AND output IS NOT NULL FOR SHARE""",
+                 AND organization_id=%s AND output IS NOT NULL FOR SHARE""",
             dag,
             binding['name'],
             binding['dependencies'] or [],
-            Jsonb(binding['scope']),
+            binding['organization_id'],
         )
         outputs = {str(p['id']): p['output'] for p in parents}
         if self._jsonpath is None:
@@ -218,7 +226,7 @@ class BaseHitlExecutor(MarieExecutor):
         review_id: UUID,
         job: UUID,
         dag: UUID,
-        scope: dict,
+        organization_id: str,
         generation: int,
         spec: ReviewDefinition,
     ) -> dict:
@@ -244,7 +252,7 @@ class BaseHitlExecutor(MarieExecutor):
             **presentation,
             'source_kind': 'scheduled_job',
             'job_created_at_us': generation,
-            'organization_id': scope['organization_id'],
+            'organization_id': organization_id,
             'job_id': str(job),
             'dag_id': str(dag),
         }
@@ -261,7 +269,7 @@ class BaseHitlExecutor(MarieExecutor):
                    WHERE m.organization_id=%s::uuid AND m.status='active'
                      AND (m.user_id=ANY(%s::uuid[]) OR m.role::text=ANY(%s::text[]))
                    ORDER BY m.user_id FOR SHARE OF m,u""",
-                scope['organization_id'],
+                organization_id,
                 users,
                 roles,
             )
@@ -324,7 +332,7 @@ class BaseHitlExecutor(MarieExecutor):
         conn: AsyncPostgresConnection,
         row: dict,
         spec: ReviewDefinition,
-        scope: dict,
+        organization_id: str,
     ) -> dict | str | None:
         status = row['status']
         if status == 'auto_approved' and row['auto_approved']:
@@ -356,7 +364,7 @@ class BaseHitlExecutor(MarieExecutor):
                WHERE h.request_id=%s AND m.organization_id=%s::uuid AND m.status='active'
                ORDER BY h.created_at,h.id FOR SHARE OF h,m,u""",
             row['id'],
-            scope['organization_id'],
+            organization_id,
         )
         summary = row['response_data'] or {}
         if (

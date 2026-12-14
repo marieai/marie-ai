@@ -54,6 +54,7 @@ async def runtime(event_database, monkeypatch):
             '111_event_source_registry.sql',
             '115_job_event_scope.sql',
             '116_native_review_completion.sql',
+            '130_execution_resource.sql',
             'lease/013_resolve_dag_state.sql',
         ):
             await pool.execute(
@@ -275,8 +276,8 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
     )
     assert not {'tenant_id', 'project_id', 'workspace_id'} & set(meta)
     assert await pool.fetchval(
-        "SELECT data->'hitl_scope' FROM marie_scheduler.job WHERE id=%s", job_id
-    ) == {'organization_id': str(ORG)}
+        "SELECT organization_id FROM marie_scheduler.job WHERE id=%s", job_id
+    ) == ORG
     attempt = uuid4()
     await pool.execute(
         "UPDATE marie_scheduler.job SET state='active',run_owner='test',run_attempt_id=%s WHERE id=%s",
@@ -423,10 +424,10 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
         'member',
     )
     await pool.execute(
-        "INSERT INTO marie_scheduler.job(id,dag_id,name,data,state,output) VALUES (%s,%s,'checks',%s,'completed',%s)",
+        "INSERT INTO marie_scheduler.job(id,dag_id,name,organization_id,state,output) VALUES (%s,%s,'checks',%s,'completed',%s)",
         job,
         dag,
-        Jsonb({'hitl_scope': {'organization_id': str(ORG)}}),
+        ORG,
         Jsonb({'document_id': 'd17', 'document_revision': 7}),
     )
     scope = {'organization_id': str(ORG)}
@@ -517,7 +518,7 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
                 {'hitl_scope': {'organization_id': str(uuid4())}, 'metadata': scope},
             ):
                 await pool.execute(
-                    "UPDATE marie_scheduler.job SET data=%s WHERE id=%s",
+                    "UPDATE marie_scheduler.job SET organization_id=NULL, data=%s WHERE id=%s",
                     Jsonb(untrusted),
                     job,
                 )
@@ -526,8 +527,8 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
                         row['id'], row['target'], row['event'], row['input'], **scope
                     )
             await pool.execute(
-                "UPDATE marie_scheduler.job SET data=%s WHERE id=%s",
-                Jsonb({'hitl_scope': scope}),
+                "UPDATE marie_scheduler.job SET organization_id=%s WHERE id=%s",
+                ORG,
                 job,
             )
         await router.deliver(row)

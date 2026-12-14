@@ -252,7 +252,13 @@ async def test_supervisor_authorizes_only_the_active_owner_and_route():
     job, attempt, dag = (str(uuid4()) for _ in range(3))
     sql = Path(__file__).resolve().parents[4] / 'config/psql/schema'
     try:
-        for name in ('001_schema', '002_enums', '005_job', '065_job_attempt'):
+        for name in (
+            '001_schema',
+            '002_enums',
+            '005_job',
+            '065_job_attempt',
+            '130_execution_resource',
+        ):
             [script] = sql.glob(name + '*.sql')
             await pool.execute(script.read_text().replace('{schema}', schema))
         await pool.execute(

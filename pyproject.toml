@@ -167,6 +167,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+evals = ["strands-agents-evals[stickler]==1.13.2"]
 agent-a2a-server = ["strands-agents[a2a]>=1.69.0,<2"]
 cu130 = [
     "vllm==0.23.1rc1.dev737+g11840796b",
@@ -205,6 +206,7 @@ zip-safe = false
 
 [tool.setuptools.package-data]
 marie = ["build_info.json"]
+"deploy.marie_sandbox" = ["profiles/*/*.toml", "profiles/*/*.py", "profiles/*/*.dw", "profiles/*/*.yaml"]
 
 [tool.setuptools.dynamic]
 version = { attr = "marie._version.__version__" }
@@ -214,6 +216,7 @@ namespaces = true
 include = [
     "hubble*",
     "deploy.firecracker",
+    "deploy.marie_sandbox",
     "marie*",
     "marie_server*",
 ]

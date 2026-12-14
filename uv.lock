@@ -2204,6 +2204,18 @@ wheels = [
 ]
 
 [[package]]
+name = "json-schema-to-pydantic"
+version = "0.4.13"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pydantic" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/25/13/998295a380cc1c5cac9adbc025bc24b7c6290e110181c01dac534005d70a/json_schema_to_pydantic-0.4.13.tar.gz", hash = "sha256:8a7b6f52aa4cbd683810667c0528656fe5bc965f6be09a2ae83e5497c1a863b2", size = 57486, upload-time = "2026-10-21T08:10:02.588Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e1/61/9592304902a6520d937d78edd14c23f01a703aea5991d091dbc43a8c9b89/json_schema_to_pydantic-0.4.13-py3-none-any.whl", hash = "sha256:3e6e72710c032161e6fe12d5fe41290be9024574290c26b2e2f3b0b867a712e7", size = 18053, upload-time = "2026-10-21T08:10:01.204Z" },
+]
+
+[[package]]
 name = "json5"
 version = "0.15.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2667,6 +2679,9 @@ cu130 = [
     { name = "transformers" },
     { name = "vllm" },
 ]
+evals = [
+    { name = "strands-agents-evals", extra = ["stickler"] },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -2900,6 +2915,7 @@ requires-dist = [
     { name = "simplejson", specifier = ">=3.20,<5" },
     { name = "sqlalchemy" },
     { name = "strands-agents", extras = ["a2a"], marker = "extra == 'agent-a2a-server'", specifier = ">=1.69.0,<2" },
+    { name = "strands-agents-evals", extras = ["stickler"], marker = "extra == 'evals'", specifier = "==1.13.2" },
     { name = "tenacity" },
     { name = "tensorboard", specifier = "<2.20" },
     { name = "tesserocr" },
@@ -2923,7 +2939,7 @@ requires-dist = [
     { name = "watchdog" },
     { name = "websockets" },
 ]
-provides-extras = ["agent-a2a-server", "cu130"]
+provides-extras = ["evals", "agent-a2a-server", "cu130"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -3552,6 +3568,18 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/e7/2b/45098135b5f9f13221820d90f9e0516e11a2a0f55012c13b081d202b782a/munch-4.0.0.tar.gz", hash = "sha256:542cb151461263216a4e37c3fd9afc425feeaf38aaa3025cd2a981fadb422235", size = 19089, upload-time = "2023-07-01T09:49:35.98Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/56/b3/7c69b37f03260a061883bec0e7b05be7117c1b1c85f5212c72c8c2bc3c8c/munch-4.0.0-py2.py3-none-any.whl", hash = "sha256:71033c45db9fb677a0b7eb517a4ce70ae09258490e419b0e7f00d1e386ecb1b4", size = 9950, upload-time = "2023-07-01T09:49:34.472Z" },
+]
+
+[[package]]
+name = "munkres"
+version = "3.0.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/19/e4/c5cc64941985d8f9fc0291ebf88329709f4df44f745e8e8c999c6e19e03f/munkres-3.0.0.tar.gz", hash = "sha256:21f8a04bc28b34bbefc35d4af824b3d70de2f3d37d655da0a1474e5c2ba341bf", size = 252231, upload-time = "2026-10-18T13:46:56.855Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b3/8b/2928562f24452f3c3b0201eebedd8cc476c83ed3f7c720999e132d28b357/munkres-3.0.0-cp312-cp312-macosx_10_13_universal2.whl", hash = "sha256:9071fbc430b23d007d6d8be914c277fb327f02642780a0a118eaa3cbdcb4fcfe", size = 144661, upload-time = "2026-10-18T13:46:40.495Z" },
+    { url = "https://files.pythonhosted.org/packages/a5/c4/fcceee54a4fbff8c53bbfee48ff83499caa39fde78480ce8ac2c26be1be3/munkres-3.0.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:d450e1b471678ea2f811869779d15944e08e59185112676072d1a76771c95b61", size = 174380, upload-time = "2026-10-18T13:46:41.811Z" },
+    { url = "https://files.pythonhosted.org/packages/30/ab/12bc2c91ecae62ee736a3bef6eb3ca57a632dacaf370b44dee59419afe71/munkres-3.0.0-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:a8c53195c7d573e5b7c9d5f8ca16f7c2c6d526921947a286e186b6ae9d51e091", size = 174322, upload-time = "2026-10-18T13:46:43.229Z" },
+    { url = "https://files.pythonhosted.org/packages/b7/74/469cc303db496e2259fdfb873bf09a847b74528cdcabbbc8b505cac74769/munkres-3.0.0-cp312-cp312-win_amd64.whl", hash = "sha256:2040243bb936d0371e2811e158b11566c858e62dafcdf739a8843f188f05a203", size = 136378, upload-time = "2026-10-18T13:46:44.548Z" },
 ]
 
 [[package]]
@@ -4598,6 +4626,15 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/90/15/1ac481626cb63db751f6281e294661947c1f0321ebe5d1c532a3b51a8006/pendulum-3.2.0-cp312-cp312-win_amd64.whl", hash = "sha256:fd55c12560816d9122ca2142d9e428f32c0c083bf77719320b1767539c7a3a3b", size = 258725, upload-time = "2026-01-30T11:21:20.558Z" },
     { url = "https://files.pythonhosted.org/packages/40/ae/50b0398d7d027eb70a3e1e336de7b6e599c6b74431cb7d3863287e1292bb/pendulum-3.2.0-cp312-cp312-win_arm64.whl", hash = "sha256:faef52a7ed99729f0838353b956f3fabf6c550c062db247e9e2fc2b48fcb9457", size = 253089, upload-time = "2026-01-30T11:21:22.497Z" },
     { url = "https://files.pythonhosted.org/packages/02/fb/d65db067a67df7252f18b0cb7420dda84078b9e8bfb375215469c14a50be/pendulum-3.2.0-py3-none-any.whl", hash = "sha256:f3a9c18a89b4d9ef39c5fa6a78722aaff8d5be2597c129a3b16b9f40a561acf3", size = 114111, upload-time = "2026-01-30T11:22:22.361Z" },
+]
+
+[[package]]
+name = "phonenumberslite"
+version = "9.0.45"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/f7/79/66807677123972e224318a0c066e99e68dc5f18f1361a8dbbae5b9bbc55a/phonenumberslite-9.0.45.tar.gz", hash = "sha256:7c0267f7481ed8af4ad211b1678c82473559c6e0655e0f1522baac7e59a99af9", size = 296681, upload-time = "2026-12-04T11:24:02.947Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/45/9f/a182e5fcfebb276dc2d000715dfae69e3773714a69780202df4c9cc8ae75/phonenumberslite-9.0.45-py2.py3-none-any.whl", hash = "sha256:b65896dbd569cfe26aebec652a25b922746a2da7e211567c5bc678f26e4a113e", size = 473832, upload-time = "2026-12-04T11:24:01.502Z" },
 ]
 
 [[package]]
@@ -6122,6 +6159,25 @@ wheels = [
 ]
 
 [[package]]
+name = "stickler-eval"
+version = "1.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "json-schema-to-pydantic" },
+    { name = "jsonschema" },
+    { name = "munkres" },
+    { name = "numpy" },
+    { name = "phonenumberslite" },
+    { name = "pydantic" },
+    { name = "python-dateutil" },
+    { name = "rapidfuzz" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e2/56/92d77ef5dac6733dbb0721f4507f538dd009c554b820d4789445c5ac05b5/stickler_eval-1.1.0.tar.gz", hash = "sha256:b352b2b20e33a2a40c37804bbc62acee450fa5120ecb978451cdfac05ab8de79", size = 458334, upload-time = "2026-12-04T18:22:46.288Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b0/5f/5c2c72461fbda51bbc258efc752b4a01af756b51039697a6a69f418a0483/stickler_eval-1.1.0-py3-none-any.whl", hash = "sha256:33ce3c7e04c0686902338b02d8bc7cf50f731b1d080f812089db0e4d3554742b", size = 470495, upload-time = "2026-12-04T18:22:44.521Z" },
+]
+
+[[package]]
 name = "strands-agents"
 version = "1.69.0"
 source = { registry = "https://pypi.org/simple" }
@@ -6156,6 +6212,33 @@ a2a = [
 openai = [
     { name = "aws-bedrock-token-generator" },
     { name = "openai" },
+]
+
+[[package]]
+name = "strands-agents-evals"
+version = "1.13.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "boto3" },
+    { name = "opentelemetry-api" },
+    { name = "opentelemetry-instrumentation-threading" },
+    { name = "opentelemetry-sdk" },
+    { name = "pydantic" },
+    { name = "pyyaml" },
+    { name = "rich" },
+    { name = "strands-agents" },
+    { name = "tenacity" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/2e/13/b77b282d04925583fdfc27afa6df90af668b27cd984bcc2b1b31be6fbc8c/strands_agents_evals-1.13.2.tar.gz", hash = "sha256:0958756b8917e27e88e5c1997fe685663b451ce2bc9e84cffa4be88e61cf4e82", size = 1677538, upload-time = "2026-11-30T20:18:25.474Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f4/47/ff9d418210e954d6b52921df0f58e6ce3bddc840f06200762b93598dd51f/strands_agents_evals-1.13.2-py3-none-any.whl", hash = "sha256:f3d6559c2d4c0b03619d813c24cc92329e6d6af0a57cddd65594efccd3e5cccc", size = 1046749, upload-time = "2026-11-30T20:18:24.038Z" },
+]
+
+[package.optional-dependencies]
+stickler = [
+    { name = "pydantic" },
+    { name = "stickler-eval" },
 ]
 
 [[package]]

@@ -1,5 +1,6 @@
 import asyncio
-from typing import Callable, NamedTuple
+from typing import Awaitable, Callable, NamedTuple
+from uuid import UUID
 
 
 class InactiveRunAttempt(RuntimeError):
@@ -18,11 +19,19 @@ class DispatchUnresolved(RuntimeError):
     """The handoff escaped the waiter and may still reach a worker."""
 
 
+class DispatchAdmission(NamedTuple):
+    """Scheduler authority bound to a single job, owner and run attempt."""
+
+    requires_claim: bool
+    reserve: Callable[[int, UUID | None, str], Awaitable[bool]]
+
+
 class DispatchConfirmation(asyncio.Event):
     """One scheduler attempt's signal, shared with its detached supervisor."""
 
     def __init__(self) -> None:
         super().__init__()
+        self.admission: DispatchAdmission | None = None
         self.handed_off = False
         self.send_detached = False
         self.rejection: DispatchRejected | None = None
@@ -39,8 +48,9 @@ class DispatchConfirmation(asyncio.Event):
 
 
 class DispatchCallbacks(NamedTuple):
-    """The scheduler's pre-send callback must finish before starting the RPC."""
+    """Confirm ordinary delivery before send and claimed delivery only after adoption."""
 
     before_send: Callable
     after_send: Callable | None
     on_failure: Callable
+    admission: DispatchAdmission | None = None
