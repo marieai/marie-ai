@@ -25,58 +25,10 @@ async def test_local_executor_keeps_existing_document_and_content_items(doc_text
     assert text == ([doc_text] if doc_text else []) + ['Existing content']
 
 
-def test_signed_deployment_settings_survive_agent_config_yaml_roundtrip(tmp_path):
-    from marie.executor.agent.config import AgentConfig
-
-    config = AgentConfig(
-        firecracker={
-            'supervisor_socket': tmp_path / 'control',
-            'profile_dir': tmp_path / 'profile',
-            'profile_digest': 'a' * 64,
-            'profile_public_key': 'deployment-public-key',
-        }
-    )
-    config_file = tmp_path / 'agent.yaml'
-    config.to_yaml(config_file)
-    assert AgentConfig.from_yaml(config_file).firecracker == config.firecracker
-
-
-@pytest.fixture
-def isolated_registration(tmp_path, monkeypatch):
-    # Route discovery and rejection happen before a guest or model is acquired.
-    from marie.executor.agent import firecracker
-
-    monkeypatch.setattr(
-        firecracker, 'load_profile', lambda *args, **kwargs: {'model': 'fixture'}
-    )
-    return {
-        'supervisor_socket': str(tmp_path / 'control'),
-        'profile_dir': str(tmp_path),
-        'profile_digest': 'a' * 64,
-        'profile_public_key': 'fixture',
-    }
-
-
-@pytest.mark.asyncio
-async def test_discovery_only_advertises_execution_and_health_for_isolated_workers(
-    isolated_registration,
-):
-    from marie.serve.executors import __dry_run_endpoint__
-    from marie.serve.runtimes.worker.request_handling import WorkerRequestHandler
-
-    local = AgentExecutor()
-    isolated = AgentExecutor(firecracker=isolated_registration)
-    worker = object.__new__(WorkerRequestHandler)
-    worker._executor, worker.logger = isolated, isolated.logger
-    discovery = await worker.endpoint_discovery(None, None)
-    assert set(discovery.endpoints) == {
-        '/agent/execute',
-        '/status',
-        __dry_run_endpoint__,
-    }
-    assert set(isolated._get_endpoint_models_dict()) == set(discovery.endpoints)
-    assert {'/chat', '/agent/run', '/agent/execute-reviewed'} <= set(local.requests)
-    assert set(AgentExecutor().requests) == set(local.requests)
+@pytest.mark.parametrize('old', [{}, {'capability': 'text'}, {'capability': 'invoice'}])
+def test_retired_firecracker_configuration_points_to_sandbox_release(old):
+    with pytest.raises(ValueError, match='sandbox.release'):
+        AgentExecutor(firecracker=old)
 
 
 @pytest.mark.parametrize(
@@ -85,20 +37,9 @@ async def test_discovery_only_advertises_execution_and_health_for_isolated_worke
         {'tools': ['calculator']},
         {'model': ReplyModel('local')},
         {'dynamic_batching': {'/agent/execute': {'preferred_batch_size': 5}}},
+        {'requests': {'/agent/execute': 'chat_endpoint'}},
     ],
 )
-def test_incompatible_isolated_deployment_fails_at_registration(
-    isolated_registration, overrides
-):
-    with pytest.raises(ValueError, match='Firecracker'):
-        AgentExecutor(firecracker=isolated_registration, **overrides)
-
-
-def test_isolated_deployment_refuses_rebinding_a_local_method_as_execution(
-    isolated_registration,
-):
-    with pytest.raises(ValueError, match='Firecracker'):
-        AgentExecutor(
-            firecracker=isolated_registration,
-            requests={'/agent/execute': 'chat_endpoint'},
-        )
+def test_sandbox_refuses_local_or_remapped_execution(overrides):
+    with pytest.raises(ValueError, match='Marie Sandbox'):
+        AgentExecutor(sandbox={'release': 'unused'}, **overrides)

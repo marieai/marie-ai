@@ -4,11 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from dataclasses import dataclass
 from uuid import UUID
-
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 TOOL = 'publish_invoice_note'
 SLOT = 'invoice-note'
@@ -166,23 +163,10 @@ def _wait_uuid(value: str) -> str:
 
 
 class ReviewCheckpoint:
-    """Encrypt native snapshots with a deployment key shared by authorized workers."""
+    """Persist a validated native snapshot and its review context as JSON."""
 
-    def __init__(
-        self, key: bytes, *, previous_keys: tuple[bytes, ...] | list[bytes] = ()
-    ) -> None:
-        keys = [key, *previous_keys]
-        if any(len(k) != 32 for k in keys):
-            raise ValueError('Expected a 256-bit checkpoint key')
-        self._ciphers = {
-            hashlib.sha256(b'marie-invoice-key-v1' + k).digest()[:8]: AESGCM(k)
-            for k in keys
-        }
-        self.active_id = next(iter(self._ciphers))
-        self.key_ids = [k.hex() for k in self._ciphers]
-
+    @staticmethod
     def freeze(
-        self,
         snapshot: dict,
         *,
         organization_id: str,
@@ -193,8 +177,16 @@ class ReviewCheckpoint:
         previous_snapshot: dict | None = None,
     ) -> Proposal:
         suspension_id = _wait_uuid(suspension_id)
-        body = canonical(snapshot)
-        if len(body) > MAX_CHECKPOINT:
+        context = [
+            SDK_VERSION,
+            organization_id,
+            job,
+            suspension_id,
+            input_digest,
+            profile,
+        ]
+        checkpoint = canonical({'context': context, 'snapshot': snapshot})
+        if len(checkpoint) > MAX_CHECKPOINT:
             raise ValueError('Checkpoint exceeds the invoice limit')
         interrupt_id, call_id, note = _pending(snapshot)
         if previous_snapshot is not None:
@@ -206,10 +198,6 @@ class ReviewCheckpoint:
                 or messages[: len(previous_messages)] != previous_messages
             ):
                 raise ValueError('Checkpoint rewrites previously authorized history')
-        aad = canonical(
-            [SDK_VERSION, organization_id, job, suspension_id, input_digest, profile]
-        )
-        nonce = os.urandom(12)
         operation = canonical(
             [
                 3,
@@ -224,18 +212,16 @@ class ReviewCheckpoint:
             ]
         )
         return Proposal(
-            self.active_id
-            + nonce
-            + self._ciphers[self.active_id].encrypt(nonce, body, aad + self.active_id),
-            hashlib.sha256(body).hexdigest(),
+            checkpoint,
+            hashlib.sha256(checkpoint).hexdigest(),
             hashlib.sha256(operation).hexdigest(),
             interrupt_id,
             call_id,
             note,
         )
 
+    @staticmethod
     def restore(
-        self,
         checkpoint: bytes,
         organization_id: str,
         job: str,
@@ -246,27 +232,27 @@ class ReviewCheckpoint:
         binding: tuple[str, str, str, str] | None = None,
     ) -> dict:
         suspension_id = _wait_uuid(suspension_id)
-        aad = canonical(
-            [SDK_VERSION, organization_id, job, suspension_id, input_digest, profile]
-        )
-        return self._open(checkpoint, aad, binding)
-
-    def _open(
-        self, checkpoint: bytes, aad: bytes, binding: tuple[str, str, str, str] | None
-    ) -> dict:
-        if len(checkpoint) > MAX_CHECKPOINT + 36:
-            raise ValueError('Oversized encrypted checkpoint')
-        key_id = checkpoint[:8]
-        if key_id not in self._ciphers:
-            raise ValueError('Checkpoint key unavailable')
-        data = json.loads(
-            self._ciphers[key_id].decrypt(
-                checkpoint[8:20], checkpoint[20:], aad + key_id
-            )
-        )
+        if len(checkpoint) > MAX_CHECKPOINT:
+            raise ValueError('Oversized invoice checkpoint')
+        stored = json.loads(checkpoint)
+        expected = [
+            SDK_VERSION,
+            organization_id,
+            job,
+            suspension_id,
+            input_digest,
+            profile,
+        ]
+        if (
+            not isinstance(stored, dict)
+            or stored.keys() != {'context', 'snapshot'}
+            or stored['context'] != expected
+        ):
+            raise ValueError('Stored checkpoint conflicts with review context')
+        data = stored['snapshot']
         ids = _pending(data)
         if binding is not None and binding != (
-            hashlib.sha256(canonical(data)).hexdigest(),
+            hashlib.sha256(checkpoint).hexdigest(),
             *ids,
         ):
             raise ValueError('Stored checkpoint conflicts with review binding')

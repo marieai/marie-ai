@@ -11,12 +11,6 @@ class MDCContextFilter(logging.Filter):
         self.context = kwargs
 
     def filter(self, record):
-        ctx_dict = MDC.get_all()
-        if not ctx_dict:
-            ctx_dict = {}
-
-        for key, value in self.context.items():
-            if key not in ctx_dict:
-                ctx_dict[key] = value
-        record.__dict__.update(ctx_dict)
+        record.__dict__.update(self.context)
+        record.__dict__.update(MDC.get_all() or {})
         return True

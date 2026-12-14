@@ -1,18 +1,17 @@
-"""Run a Marie agent with its deployment's model, skills and remote tools."""
+"""Run the selected agent model with this workload's skills and remote tools."""
 
 import json
 import os
 import sys
 
+from marie.agent import Agent, openai_model
 from strands.agent.conversation_manager import SlidingWindowConversationManager
 from strands.tools.mcp import MCPClient
 from strands.vended_plugins.skills import AgentSkills
 
-from marie.agent import Agent, openai_model
-
 request = json.load(sys.stdin)
 model = openai_model(
-    os.environ['MODEL_ID'],
+    request['model'],
     base_url=os.environ['MODEL_URL'],
     stream=False,
 )

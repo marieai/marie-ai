@@ -7,7 +7,6 @@ import hashlib
 import json
 import re
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
@@ -33,44 +32,14 @@ def load_profile(
     )
     key.verify(sig, raw)
     profile = json.loads(raw)
-    if profile.get('capability') == 'sandbox':
-        if set(profile) != {
-            'capability',
-            'profile',
-            *(name + '_sha256' for name in ASSETS),
-        } or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}', profile['profile']):
-            raise ValueError('Invalid sandbox profile')
-    else:
-        if set(profile) - {'capability'} != {
-            'model',
-            'model_url',
-            'sdk_version',
-            *(name + '_sha256' for name in ASSETS),
-        }:
-            raise ValueError('Invalid agent profile fields')
-        capability = profile.get('capability', 'text')
-        if capability not in ('text', 'invoice'):
-            raise ValueError('Invalid agent profile capability')
-        profile['capability'] = capability
-        url = urlsplit(profile['model_url'])
-        if (
-            not profile['model']
-            or profile['sdk_version'] != '1.69.0'
-            or url.username
-            or url.password
-            or not url.hostname
-            or url.query
-            or url.fragment
-            or not url.path.endswith('/chat/completions')
-            or not (
-                url.scheme == 'https'
-                or (
-                    url.scheme == 'http'
-                    and url.hostname in ('127.0.0.1', '::1', 'localhost')
-                )
-            )
-        ):
-            raise ValueError('Invalid agent model profile')
+    if profile.get('capability') != 'sandbox':
+        raise ValueError('Expected the signed sandbox capability')
+    if set(profile) != {
+        'capability',
+        'profile',
+        *(name + '_sha256' for name in ASSETS),
+    } or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}', profile['profile']):
+        raise ValueError('Invalid sandbox profile')
     for name in ASSETS:
         digest = profile[name + '_sha256']
         if not re.fullmatch('[0-9a-f]{64}', digest):
@@ -88,19 +57,9 @@ def main() -> None:
 
     parser = argparse.ArgumentParser()
     parser.add_argument('directory', type=Path)
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument('--sandbox', metavar='NAME')
-    mode.add_argument('--model')
-    parser.add_argument('--model-url')
+    parser.add_argument('--sandbox', metavar='NAME', required=True)
     args = parser.parse_args()
-    if args.sandbox:
-        manifest = dict(capability='sandbox', profile=args.sandbox)
-    elif args.model_url:
-        manifest = dict(
-            model=args.model, model_url=args.model_url, sdk_version='1.69.0'
-        )
-    else:
-        parser.error('Provide --model-url with --model')
+    manifest = dict(capability='sandbox', profile=args.sandbox)
     entries = (args.directory / 'SHA256SUMS').read_text().splitlines()
     sums = {name: digest for digest, name in (entry.split() for entry in entries)}
     if len(entries) != len(ASSETS) or set(sums) != set(ASSETS):

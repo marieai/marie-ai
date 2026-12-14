@@ -148,6 +148,7 @@ async def test_box_marie_agent_uses_remote_tool(tmp_path: Path) -> None:
             tmp_path,
             {
                 'workload': 'default',
+                'model': 'fixture-agent',
                 'task': 'Classify document doc_12345.',
                 'system_message': instruction,
             },

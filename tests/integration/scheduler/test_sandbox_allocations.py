@@ -10,7 +10,6 @@ import pytest
 
 from marie.executor.agent.sandbox_allocation import SandboxStore, sandbox_pin, snapshot
 from marie.executor.agent.sandbox_contracts import Binding, ClaimInput
-from marie.scheduler.agent_attempt import authorize_attempt
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 
 SQL = Path(__file__).resolve().parents[3] / 'config/psql/schema'
@@ -20,7 +19,7 @@ DATA = {'metadata': {'on': ROUTE, 'op_params': TASK}}
 
 
 def test_bundle_parity():
-    for revision in ('005', '006', '088', '130', '131', '132'):
+    for revision in ('005', '006', '088', '130', '131', '132', '133'):
         (path,) = SQL.glob(revision + '*.sql')
         assert (
             path.read_bytes()
@@ -165,26 +164,10 @@ async def test_two_workers_one_attempt(db):
     pool, store = db
     c, b = await prepare(db)
 
-    async def old():
-        return await authorize_attempt(
-            pool,
-            store.schema,
-            str(c.job_id),
-            str(c.run_attempt_id),
-            'owner',
-            task_digest=__import__('hashlib').sha256(b'answer').hexdigest(),
-            node='other',
-            profile='test',
-            workload='python',
-            claim=True,
-        )
-
-    assert not await old()
     results = await asyncio.gather(
         claim(db, c, b), claim(db, c, b), return_exceptions=True
     )
     assert sum(isinstance(r, PermissionError) for r in results) == 1
-    assert not await old()
     winner = next(r for r in results if not isinstance(r, Exception))
     async with pool.acquire() as tx, tx.transaction():
         assert await store.revalidate(tx, winner)

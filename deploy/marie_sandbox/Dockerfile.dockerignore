@@ -9,6 +9,11 @@
 !deploy/marie_sandbox/profiles
 !deploy/marie_sandbox/profiles/**
 !packages
+!packages/marie-workflow-examples/
+!packages/marie-workflow-examples/src/
+!packages/marie-workflow-examples/src/marie_workflow_examples/
+!packages/marie-workflow-examples/src/marie_workflow_examples/invoice/
+!packages/marie-workflow-examples/src/marie_workflow_examples/invoice/extractor.py
 !packages/marie-agent
 !packages/marie-agent/pyproject.toml
 !packages/marie-agent/README.md

@@ -1,4 +1,6 @@
 import contextvars
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 ctx_mdc = contextvars.ContextVar("mdc", default={})
 
@@ -9,11 +11,19 @@ class MDC(object):
     """
 
     @staticmethod
+    @contextmanager
+    def request_scope(request_id: str) -> Iterator[None]:
+        """Associate records with this request and restore the caller's context on exit."""
+        token = ctx_mdc.set({**ctx_mdc.get(), "request_id": request_id})
+        try:
+            yield
+        finally:
+            ctx_mdc.reset(token)
+
+    @staticmethod
     def put(key: str, value: object):
         """Put a context value as identified with the key parameter into the current thread's context map."""
-        d = ctx_mdc.get()
-        d[key] = value
-        ctx_mdc.set(d)
+        ctx_mdc.set({**ctx_mdc.get(), key: value})
 
     @staticmethod
     def get(key: str):
@@ -27,7 +37,7 @@ class MDC(object):
     @staticmethod
     def remove(key: str):
         """Remove the context identified by the key parameter."""
-        d = ctx_mdc.get()
+        d = ctx_mdc.get().copy()
         if key in d:
             del d[key]
         ctx_mdc.set(d)
@@ -35,9 +45,7 @@ class MDC(object):
     @staticmethod
     def clear():
         """Remove all values from the MDC."""
-        d = ctx_mdc.get()
-        d.clear()
-        ctx_mdc.set(d)
+        ctx_mdc.set({})
 
     @staticmethod
     def get_all() -> dict:

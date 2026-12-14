@@ -18,10 +18,15 @@ from pydantic import (
     model_validator,
 )
 
-from deploy.marie_sandbox.protocol import MAX_TEXT_BYTES, WORKLOAD_NAME
+from deploy.marie_sandbox.protocol import (
+    INVOICE_INPUT_BYTES,
+    INVOICE_OUTPUT_BYTES,
+    MAX_TEXT_BYTES,
+    WORKLOAD_NAME,
+)
 from marie.executor.agent import AGENT_ENDPOINT as APPLICATION
 from marie.executor.agent import ApplicationRoute
-from marie.executor.agent.config import AgentCoreBox, SandboxAuthority, SandboxConfig
+from marie.executor.agent.config import AgentCoreBox, SandboxAuthority
 
 Digest = Annotated[str, Field(pattern=r'^[0-9a-f]{64}$')]
 Name = Annotated[str, Field(pattern=r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$')]
@@ -142,12 +147,10 @@ class AttemptDeployment(SandboxAuthority, frozen=True):
     database_dsn_env: str | None = Field(
         default=None, pattern=r'^[A-Za-z_][A-Za-z0-9_]*$'
     )
-    checkpoint_key_env: str | None = Field(
-        default=None, pattern=r'^[A-Za-z_][A-Za-z0-9_]*$'
-    )
     timeout_seconds: float = Field(default=60, strict=True, gt=0, le=300)
     runtime: Runtime
     image_digest: Digest
+    invoice_input_root: Path | None = None
     max_input_bytes: ByteLimit
     max_output_bytes: ByteLimit
     bindings: tuple[Target, ...] = Field(min_length=1)
@@ -194,7 +197,11 @@ class AttemptDeployment(SandboxAuthority, frozen=True):
                         profile_digest=release.workloads[workload],
                     )
                 )
-            limits = MAX_TEXT_BYTES, MAX_TEXT_BYTES
+            limits = (
+                (INVOICE_INPUT_BYTES, INVOICE_OUTPUT_BYTES)
+                if 'invoice' in workloads
+                else (MAX_TEXT_BYTES, MAX_TEXT_BYTES)
+            )
         else:
             if not isinstance(plugins, list) or not plugins or 'workloads' in options:
                 raise ValueError('Select sandbox workloads or guest plugins')
@@ -235,6 +242,16 @@ class AttemptDeployment(SandboxAuthority, frozen=True):
 
     @model_validator(mode='after')
     def validate_catalog(self) -> Self:
+        if any(target.selector == 'invoice' for target in self.bindings):
+            if (
+                self.runtime.provider != 'self_hosted'
+                or self.invoice_input_root is None
+                or not self.invoice_input_root.is_absolute()
+                or self.schema_name != 'marie_scheduler'
+            ):
+                raise ValueError(
+                    'The invoice workload requires a self-hosted release, an absolute invoice_input_root and the scheduler database'
+                )
         if len({target.selector for target in self.bindings}) != len(self.bindings):
             raise ValueError('Duplicate sandbox selector')
         return self
@@ -248,7 +265,7 @@ class _DeploymentLoader(yaml.SafeLoader):
         return mapping
 
 
-def load_deployment(source: str) -> AttemptDeployment | SandboxConfig:
+def load_deployment(source: str) -> AttemptDeployment:
     """Read a standalone sandbox fragment before YAML can overwrite duplicate keys."""
     doc = yaml.load(source, Loader=_DeploymentLoader)
     if (
@@ -264,13 +281,11 @@ def load_deployment(source: str) -> AttemptDeployment | SandboxConfig:
     return parse_deployment(doc['sandbox'])
 
 
-def parse_deployment(data: dict) -> AttemptDeployment | SandboxConfig:
+def parse_deployment(data: dict) -> AttemptDeployment:
     """Validate a deployment fragment without enabling its execution route."""
     if not isinstance(data, dict):
         raise ValueError('Expected a sandbox configuration mapping')
-    if data.keys() & {'release', 'isolation', 'bindings'}:
-        return AttemptDeployment.from_config(data)
-    return SandboxConfig.model_validate(data)
+    return AttemptDeployment.from_config(data)
 
 
 class Binding(_Frozen):
@@ -344,8 +359,14 @@ def resolve_binding(
                 deployment.max_output_bytes,
             )
             if isinstance(target, ApplicationProfile):
-                max_input = min(MAX_TEXT_BYTES, max_input)
-                max_output = min(MAX_TEXT_BYTES, max_output)
+                max_input = min(
+                    INVOICE_INPUT_BYTES if selector == 'invoice' else MAX_TEXT_BYTES,
+                    max_input,
+                )
+                max_output = min(
+                    INVOICE_OUTPUT_BYTES if selector == 'invoice' else MAX_TEXT_BYTES,
+                    max_output,
+                )
             return Binding(
                 organization_id=organization_id,
                 route=route,

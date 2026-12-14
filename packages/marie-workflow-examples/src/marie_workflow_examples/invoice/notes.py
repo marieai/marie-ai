@@ -20,6 +20,19 @@ def _receipt(row: dict) -> dict:
     }
 
 
+def approved_receipt(wait: dict, tool_use_id: str, note: str) -> dict:
+    """Compute the receipt that publication of this reviewed tool call will store."""
+    return _receipt(
+        {
+            'id': str(uuid5(UUID(wait['session_id']), tool_use_id)),
+            'job_id': wait['job_id'],
+            'session_id': wait['session_id'],
+            'suspension_id': wait['id'],
+            'note': note,
+        }
+    )
+
+
 async def published_notes(
     pool: AsyncPostgresConnectionPool, job_id: str, session_id: str
 ) -> list[dict]:

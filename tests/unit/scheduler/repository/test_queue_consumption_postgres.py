@@ -23,6 +23,24 @@ async def database() -> AsyncIterator[tuple]:
         yield value
 
 
+async def test_gateway_requires_one_designated_default_organization(database) -> None:
+    repo, conn, _ = database
+    for name in ('first', 'second'):
+        await conn.execute(
+            'INSERT INTO marie_runtime.organization(name,slug,owner_id) VALUES(%s,%s,%s)',
+            name, name, uuid4(),
+        )
+    with pytest.raises(ValueError, match='exactly one default organization'):
+        await repo.get_default_job_organization()
+    default = await conn.fetchval(
+        "UPDATE marie_runtime.organization SET is_default=true WHERE slug='second' RETURNING id"
+    )
+    assert await repo.get_default_job_organization() == default
+    await conn.execute("UPDATE marie_runtime.organization SET is_default=true WHERE slug='first'")
+    with pytest.raises(ValueError, match='exactly one default organization'):
+        await repo.get_default_job_organization()
+
+
 @pytest.mark.parametrize("change", ["cancel", "reassign_queue", "reset"])
 @pytest.mark.parametrize("autocommit", [False, True])
 async def test_competing_admissions_write_once_and_recheck_after_blocking(

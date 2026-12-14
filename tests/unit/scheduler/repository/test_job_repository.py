@@ -757,6 +757,8 @@ async def test_create_dag_with_jobs_uses_bounded_batch_statements(
         "document-1",
         "REJECT_DUPLICATE",
         node_count,
+        None,
+        0,
     )
 
     _, job_query, job_params = connection.calls[1]

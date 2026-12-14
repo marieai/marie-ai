@@ -35,13 +35,13 @@ def test_continuation_counts_towards_the_application_limit() -> None:
         invocation(json.dumps({**request, 'workload': 'python'}).encode())
 
 
-def test_box_worker_registration(tmp_path: Path) -> None:
-    config = AgentConfig(
-        sandbox={
-            'database_dsn_env': 'SCHEDULER_DSN',
-            'runtime': {'provider': 'self_hosted', 'socket': tmp_path / 'runtime.sock'},
-        }
-    )
+def test_box_worker_registration(tmp_path: Path, monkeypatch) -> None:
+    import yaml
+
+    from tests.unit.executor.agent.test_sandbox_bindings import FIXTURES
+
+    config = AgentConfig(sandbox=yaml.safe_load((FIXTURES / 'application.yml').read_text())['sandbox'])
+    monkeypatch.setenv('MARIE_FIRECRACKER_NODE', 'test-node')
     path = tmp_path / 'agent.yaml'
     config.to_yaml(path)
     assert AgentConfig(strands_box=config.sandbox).sandbox == config.sandbox
@@ -55,7 +55,7 @@ def test_box_worker_registration(tmp_path: Path) -> None:
             '/status',
             __dry_run_endpoint__,
         }
-    with pytest.raises(ValueError, match='one isolated'):
+    with pytest.raises(ValueError, match='sandbox.release'):
         AgentExecutor(sandbox=config.sandbox, firecracker={})
     with pytest.raises(ValueError, match='Marie Sandbox'):
         AgentExecutor(

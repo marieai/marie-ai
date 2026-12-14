@@ -1,54 +1,17 @@
-"""Invoke the same Box workload service locally or through AWS AgentCore Runtime."""
+"""Invoke a Box workload through AWS AgentCore Runtime."""
 
 from __future__ import annotations
 
 import asyncio
 from contextlib import closing
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from botocore.client import BaseClient
 
-import httpx
 
 from deploy.marie_sandbox.protocol import MAX_WIRE_BYTES, result_text
-from marie.executor.agent.config import AgentCoreBox, SelfHostedBox
-
-
-class BoxRuntime(Protocol):
-    async def invoke(self, session_id: str, payload: bytes) -> str:
-        """Run a Box invocation and release its attempt-scoped resources."""
-        ...
-
-
-class SelfHostedRuntime:
-    def __init__(self, config: SelfHostedBox) -> None:
-        self.socket = str(config.socket)
-
-    async def invoke(self, session_id: str, payload: bytes) -> str:
-        transport = httpx.AsyncHTTPTransport(uds=self.socket)
-        async with httpx.AsyncClient(
-            transport=transport, timeout=None, trust_env=False
-        ) as client:
-            async with client.stream(
-                'POST',
-                'http://localhost/invocations',
-                content=payload,
-                headers={
-                    'Content-Type': 'application/json',
-                    'X-Amzn-Bedrock-AgentCore-Runtime-Session-Id': session_id,
-                },
-            ) as response:
-                if response.status_code != 200:
-                    raise RuntimeError(
-                        f'Box runtime returned HTTP {response.status_code}'
-                    )
-                body = bytearray()
-                async for chunk in response.aiter_raw(chunk_size=16384):
-                    body.extend(chunk)
-                    if len(body) > MAX_WIRE_BYTES:
-                        raise ValueError('Oversized Box response')
-                return result_text(bytes(body))
+from marie.executor.agent.config import AgentCoreBox
 
 
 def agentcore_client(config: AgentCoreBox, timeout: float) -> BaseClient:

@@ -11,10 +11,10 @@ from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .protocol import MAX_TEXT_BYTES, WORKLOAD_NAME, bounded_text
+from .protocol import INVOICE_OUTPUT_BYTES, MAX_TEXT_BYTES, WORKLOAD_NAME, bounded_text
 
 
-async def run_workload(binary: Path, profiles: Path, request: dict[str, str]) -> str:
+async def run_workload(binary: Path, profiles: Path, request: dict) -> str:
     name = request['workload']
     if not WORKLOAD_NAME.fullmatch(name):
         raise ValueError('Invalid Box workload')
@@ -43,7 +43,7 @@ async def run_workload(binary: Path, profiles: Path, request: dict[str, str]) ->
             json.dumps(
                 {
                     k: request[k]
-                    for k in ('task', 'system_message', 'session')
+                    for k in ('task', 'system_message', 'session', 'model', 'invoice')
                     if k in request
                 },
                 ensure_ascii=False,
@@ -73,11 +73,14 @@ async def run_workload(binary: Path, profiles: Path, request: dict[str, str]) ->
                 output = bytearray()
                 while chunk := await process.stdout.read(16384):
                     output.extend(chunk)
-                    if len(output) > MAX_TEXT_BYTES:
+                    if len(output) > (
+                        INVOICE_OUTPUT_BYTES if name == 'invoice' else MAX_TEXT_BYTES
+                    ):
                         raise ValueError('Box workload output exceeded 64 KiB')
                 if await process.wait() != 0:
                     raise RuntimeError('Box workload failed')
-                return bounded_text(output.decode('utf-8'))
+                text = output.decode('utf-8')
+                return text if name == 'invoice' else bounded_text(text)
             finally:
                 process = await launch
                 if process.returncode is None:

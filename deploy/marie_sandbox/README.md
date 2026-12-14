@@ -73,22 +73,29 @@ The node supervisor reconciles local guests. Cloud replicas recover abandoned re
 | `job_attempt.metadata` | Target and claim for this dispatch. |
 | `execution_resource` | Recovery handle per claimed attempt. Keep it until cleanup succeeds even if job history expires. |
 
+### Durable invoice review
+
+Select `workloads: [default, invoice]` on a self-hosted release and set `invoice_input_root` to the worker's invoice directory. Both workloads use the same worker and VM provider. A native Strands interrupt pauses the invoice job. A fresh guest receives the review decision and resumes under the same job ID. [Invoice deployment and review](../firecracker/durable-suspension.md)
+
 ### Scheduled agent conversations
 
-Install the full scheduler bundle through [revision 132](../../config/psql/schema/132_agent_conversations.sql). It installs the shared conversation records in the same database as the scheduler. An independent client can run this flow with only the runtime and scheduler schemas.
+Install the full scheduler bundle through [revision 133](../../config/psql/schema/133_agent_thread_assistant.sql). It installs the shared conversation records in the same database as the scheduler. An independent client can run this flow with only the runtime and scheduler schemas.
 
 | Runtime record | Purpose |
 | --- | --- |
-| `marie_runtime.agent_thread` | Organization and user, one pending turn and job, encrypted continuation. Removing the membership deletes the thread and its messages. Suspending the membership blocks access by the worker. |
+| `marie_runtime.agent_thread` | Organization, user, optional saved assistant, one pending turn and job, and the latest conversation snapshot as UTF-8 JSON in `agent_snapshot`. Removing the membership deletes the thread and its messages. Suspending the membership blocks access by the worker. |
 | `marie_runtime.agent_message` | User prompt, guarded assistant reply or tool outcome. Replies and tool outcomes carry the user message ID as `turn_id`, plus job and attempt IDs. Tool rows store `tool_call_id`, `tool_name` and `tool_success`. Clients choose how to display these fields. |
 
 1. Configure a Gateway credential for the authenticated organization. Include `agent_turn` if queue subscriptions are restricted. Use `agent_executor` with the installed `default` profile. Rebuild and qualify the slim image with the updated protocol and profile.
-2. Set `uses.with.sandbox.checkpoint_key_env` to the **name** of a worker secret containing a base64-encoded random 32-byte key. All replicas for that deployment need the same secret. A missing reference prevents admission. Changing the binding or key requires a new thread or an explicit checkpoint migration.
-3. In one transaction, a trusted client verifies active membership, creates or reserves the authenticated user's thread and inserts an `agent_message` with role `user`. Use a fresh message UUID as `pending_turn_id` and leave `pending_job_id` null. On an existing thread, require the expected user, organization, active thread, prior pending IDs and absence of a live job. Compare both pending IDs when replacing a stale reservation.
-4. Submit the ordinary Gateway job command with name, planner and reference type `agent_turn`. Use the reserved message UUID for `metadata.ref_id`, its exact content for `metadata.run_params.task` and the usual project and organization fields. The scheduler matches the user message, task, membership and verified organization before binding the job in the DAG transaction. Never clear a bound job on a lost submission acknowledgement.
-5. Grant the scheduler message and membership reads plus pending job updates. The trusted worker needs membership and thread reads, thread updates and message inserts. Keep database and encryption credentials outside guests. Clients should have no access to the encrypted checkpoint.
+2. In one transaction, a trusted client verifies active membership, creates or reserves the authenticated user's thread and inserts an `agent_message` with role `user`. Use a fresh message UUID as `pending_turn_id` and leave `pending_job_id` null. On an existing thread, require the expected user, organization, active thread, prior pending IDs and absence of a live job. Compare both pending IDs when replacing a stale reservation.
+3. Submit the ordinary Gateway job command with name, planner and reference type `agent_turn`. Use the reserved message UUID for `metadata.ref_id`, its exact content for `metadata.run_params.task` and the usual project and organization fields. The scheduler matches the user message, task, membership and verified organization before binding the job in the DAG transaction. Never clear a bound job on a lost submission acknowledgement.
+4. Grant the scheduler message and membership reads plus pending job updates. The trusted worker needs membership and thread reads, thread updates and message inserts. Keep database credentials outside guests. Studio omits the snapshot from its API.
 
-The winning attempt saves the guarded reply, tool summaries and encrypted Strands conversation in the transaction that publishes the job result. A new guest can continue the next turn. The worker keeps at most 128 messages and 48 KiB, removing complete older turns. When one valid turn alone exceeds the checkpoint budget, the worker drops its intermediate tool data and keeps the prompt and reply. A reply that still exceeds the budget leaves a short placeholder in model context. The transcript retains the guarded reply. The submitted message limit is 16 KiB. Size the application input and output limits for the full request and response. Only the scheduled default agent accepts the worker-supplied `session` field. Tool arguments and results stay inside the encrypted checkpoint and can be sent to the configured model on later turns. The transcript records call IDs, tool names and outcomes. Blocked or escalated replies leave previous context unchanged. A rewritten answer replaces this turn's raw output and tool data.
+A scheduled turn takes its model from the thread’s saved assistant. Studio’s Chat Assistant setting and then its system AI default supply the model when the assistant has none. The scheduler stores that choice on each new job. The default workload sends the model ID to its configured inference endpoint. Standalone agent profiles can supply their own model when running independently of Studio.
+
+The winning attempt saves the guarded reply, tool summaries and Strands conversation snapshot in the transaction that publishes the job result. A new guest can continue the next turn. The worker keeps at most 128 messages and 48 KiB, removing complete older turns. When one valid turn alone exceeds the checkpoint budget, the worker drops its intermediate tool data and keeps the prompt and reply. A reply that still exceeds the budget leaves a short placeholder in model context. The transcript retains the guarded reply. The submitted message limit is 16 KiB. Size the application input and output limits for the full request and response. Only the scheduled default agent accepts the worker-supplied `session` field. Tool arguments and results stay in the snapshot and can be sent to the configured model on later turns. The transcript records call IDs, tool names and outcomes. Blocked or escalated replies leave previous context unchanged. A rewritten answer replaces this turn's raw output and tool data.
+
+When upgrading a worker from the encrypted prototype, remove `checkpoint_key_env` from its sandbox configuration. Existing transcripts remain readable. To continue an encrypted prototype thread, convert its snapshot offline with the original key and deployment binding, or start a new thread. The worker preserves an unreadable snapshot.
 
 Recovery starts at the last completed turn. A failed attempt may already have called an external tool. Use idempotency at the destination for writes. Keep workflows requiring mid-tool approval on the durable execution path.
 
@@ -219,9 +226,10 @@ For AgentCore's default architecture, build with `docker buildx build --platform
 | `python` | Python source such as `print(sum(range(11)))` | `55` followed by a newline |
 | `echo` | Any text | The JSON envelope received by a native executable |
 | `default` | A text prompt | A Marie agent reply using its remote model and configured tools |
+| `invoice` | A verified PDF or a saved review decision | A pending note proposal or the final text and publication receipts |
 | `wasm` | A JSON string containing Marie node `input`, `env` and `ctx` | JSON containing the component's output items |
 
-For `default`, configure the model ID, URL, and egress destination in `profiles/default/box.toml` and the matching host, port, and path in `policy.dw`. Bind `OPENAI_API_KEY` to the Box **service** through the deployment's secret store. The Box gateway injects the credential for the approved destination. The example host is a placeholder. The Python and echo workloads run offline.
+For `default`, the job supplies the model ID. Configure the inference URL and egress destination in `profiles/default/box.toml` and the matching host, port, and path in `policy.dw`. Bind `OPENAI_API_KEY` to the Box **service** through the deployment's secret store. The Box gateway injects the credential for the approved destination. The example host is a placeholder. The Python and echo workloads run offline.
 
 ### Run a Marie agent with skills and remote executors
 
@@ -302,9 +310,7 @@ curl --fail --unix-socket /run/marie-sandbox/runtime.sock http://localhost/invoc
 
 In the self-hosted container, mount the private socket directory writable by the service user (UID 1000) and override the image command with `/opt/runtime/bin/uvicorn marie_sandbox.service:self_hosted_app --factory --workers 1 --uds /run/marie-sandbox/runtime.sock --no-access-log`. One HTTP server handles concurrent invocations. The image's default command runs the single-workload AgentCore entry point.
 
-Only the legacy socket adapter uses `runtime.socket`. Supply the DSN to the worker through the environment variable named by `database_dsn_env`. Its database role needs to read scheduler jobs and attempts and update attempt metadata.
-
-Submit a normal scheduled job with `op_params` such as `{"workload":"python","task":"print(6 * 7)","store_response":true}`. Omitting `workload` selects `default`. A spent claim, revoked lease, timeout, or containment error fails the attempt. The scheduler's retry policy applies.
+The socket service supports direct application probes. Scheduled jobs enter through the worker configured with a release.
 
 ## Legacy application service on AgentCore
 

@@ -49,10 +49,9 @@ def pending_snapshot():
 
 
 def test_checkpoint_validated_and_bound_to_job():
-    from cryptography.exceptions import InvalidTag
     from marie_workflow_examples.invoice.checkpoint import ReviewCheckpoint
 
-    codec = ReviewCheckpoint(b'x' * 32)
+    codec = ReviewCheckpoint()
     snapshot = pending_snapshot()
     proposal = codec.freeze(
         snapshot,
@@ -63,7 +62,7 @@ def test_checkpoint_validated_and_bound_to_job():
         profile='b' * 64,
     )
     assert proposal.note == 'Total 25.00'
-    assert b'Total' not in proposal.checkpoint
+    assert b'Total 25.00' in proposal.checkpoint
     assert (
         codec.restore(
             proposal.checkpoint,
@@ -75,7 +74,7 @@ def test_checkpoint_validated_and_bound_to_job():
         )
         == snapshot
     )
-    with pytest.raises(InvalidTag):
+    with pytest.raises(ValueError):
         codec.restore(
             proposal.checkpoint,
             'org',
@@ -108,37 +107,10 @@ def test_checkpoint_validated_and_bound_to_job():
         )
 
 
-def test_rotation_reads_old_key_only_while_it_is_in_keyring():
-    from marie_workflow_examples.invoice.checkpoint import ReviewCheckpoint
-
-    previous = ReviewCheckpoint(b'1' * 32)
-    frozen = previous.freeze(
-        pending_snapshot(),
-        suspension_id=FIRST_WAIT,
-        organization_id='org',
-        job='job',
-        input_digest='hash',
-        profile='profile',
-    )
-    rotated = ReviewCheckpoint(b'2' * 32, previous_keys=[b'1' * 32])
-    assert (
-        rotated.restore(
-            frozen.checkpoint, 'org', 'job', 'hash', 'profile', suspension_id=FIRST_WAIT
-        )
-        == pending_snapshot()
-    )
-    assert len(rotated.key_ids) == 2
-    with pytest.raises(ValueError):
-        ReviewCheckpoint(b'2' * 32).restore(
-            frozen.checkpoint, 'org', 'job', 'hash', 'profile', suspension_id=FIRST_WAIT
-        )
-
-
 def test_restored_checkpoint_matches_authorized_wait_and_call():
-    from cryptography.exceptions import InvalidTag
     from marie_workflow_examples.invoice.checkpoint import ReviewCheckpoint
 
-    codec = ReviewCheckpoint(b'z' * 32)
+    codec = ReviewCheckpoint()
     proposal = codec.freeze(
         pending_snapshot(),
         organization_id='t',
@@ -147,7 +119,7 @@ def test_restored_checkpoint_matches_authorized_wait_and_call():
         profile='p',
         suspension_id=FIRST_WAIT,
     )
-    with pytest.raises(InvalidTag):
+    with pytest.raises(ValueError):
         codec.restore(
             proposal.checkpoint, 't', 'j', 'd', 'p', suspension_id=SECOND_WAIT
         )
@@ -197,7 +169,7 @@ def second_snapshot():
 def test_checkpoint_preserves_prior_receipt_across_second_wait():
     from marie_workflow_examples.invoice.checkpoint import ReviewCheckpoint
 
-    codec = ReviewCheckpoint(b'x' * 32)
+    codec = ReviewCheckpoint()
     snapshot = second_snapshot()
     proposal = codec.freeze(
         snapshot,
@@ -260,7 +232,7 @@ def test_checkpoint_rejects_invalid_previous_tool_history(mutation):
     else:
         messages[2]['content'].append({'image': {'source': {'bytes': 'secret'}}})
     with pytest.raises(ValueError, match='checkpoint'):
-        ReviewCheckpoint(b'x' * 32).freeze(
+        ReviewCheckpoint().freeze(
             snapshot,
             organization_id='t',
             job='j',
@@ -274,7 +246,7 @@ def test_checkpoint_rejects_invalid_previous_tool_history(mutation):
 def test_restore_rejects_changed_snapshot_against_original_binding(mutation):
     from marie_workflow_examples.invoice.checkpoint import ReviewCheckpoint
 
-    codec = ReviewCheckpoint(b'x' * 32)
+    codec = ReviewCheckpoint()
     snapshot = second_snapshot()
     original = codec.freeze(
         snapshot,
@@ -289,9 +261,9 @@ def test_restore_rejects_changed_snapshot_against_original_binding(mutation):
             'text'
         ] = 'forged receipt'
     elif mutation == 'call':
-        snapshot['data']['messages'][-1]['content'][0]['toolUse']['input'][
-            'note'
-        ] = 'Changed'
+        snapshot['data']['messages'][-1]['content'][0]['toolUse']['input']['note'] = (
+            'Changed'
+        )
         snapshot['data']['interrupt_state']['pending_tool_execution'][
             'assistant_message'
         ] = copy.deepcopy(snapshot['data']['messages'][-1])
@@ -328,7 +300,7 @@ def test_restore_rejects_changed_snapshot_against_original_binding(mutation):
 def test_checkpoint_rejects_invalid_wait_uuid(suspension_id):
     from marie_workflow_examples.invoice.checkpoint import ReviewCheckpoint
 
-    codec = ReviewCheckpoint(b'x' * 32)
+    codec = ReviewCheckpoint()
     with pytest.raises(ValueError, match='UUID'):
         codec.freeze(
             pending_snapshot(),
@@ -355,7 +327,7 @@ def test_checkpoint_rejects_invalid_wait_uuid(suspension_id):
 def test_next_wait_preserves_the_previously_authorized_history():
     from marie_workflow_examples.invoice.checkpoint import ReviewCheckpoint
 
-    codec = ReviewCheckpoint(b'x' * 32)
+    codec = ReviewCheckpoint()
     previous = pending_snapshot()
     snapshot = second_snapshot()
     codec.freeze(
@@ -383,10 +355,9 @@ def test_next_wait_preserves_the_previously_authorized_history():
 def test_checkpoint_binds_suspension_uuid_and_organization():
     from uuid import uuid4
 
-    from cryptography.exceptions import InvalidTag
     from marie_workflow_examples.invoice.checkpoint import ReviewCheckpoint
 
-    codec = ReviewCheckpoint(b'x' * 32)
+    codec = ReviewCheckpoint()
     wait = str(uuid4())
     proposal = codec.freeze(
         pending_snapshot(),
@@ -407,7 +378,7 @@ def test_checkpoint_binds_suspension_uuid_and_organization():
         ('org', 'job:other', wait),
         ('org', 'job:session', str(uuid4())),
     ]:
-        with pytest.raises(InvalidTag):
+        with pytest.raises(ValueError):
             codec.restore(
                 proposal.checkpoint, org, job, 'd', 'p', suspension_id=other_wait
             )

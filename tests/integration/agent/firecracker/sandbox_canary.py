@@ -34,7 +34,54 @@ class SyntheticHandler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         body = json.loads(self.rfile.read(size))
-        if body['model'] != 'deployment-model' or 'canary' not in str(body['messages']):
+        choice = {
+            'index': 0,
+            'finish_reason': 'stop',
+            'message': {'role': 'assistant', 'content': 'canary passed'},
+        }
+        if (
+            body.get('tools')
+            and body['tools'][0]['function']['name'] == 'publish_invoice_note'
+        ):
+            if body['model'] != 'invoice-test' or 'Invoice total 119.25' not in str(
+                body['messages']
+            ):
+                self.send_error(403)
+                return
+            completed = [
+                m['tool_call_id'] for m in body['messages'] if m['role'] == 'tool'
+            ]
+            if 'call_second' in completed:
+                choice['message']['content'] = (
+                    'Both invoice review decisions were processed.'
+                )
+            else:
+                call, note = (
+                    ('call_second', 'Second invoice review')
+                    if completed
+                    else ('call_first', 'Invoice total 119.25')
+                )
+                choice = {
+                    'index': 0,
+                    'finish_reason': 'tool_calls',
+                    'message': {
+                        'role': 'assistant',
+                        'content': None,
+                        'tool_calls': [
+                            {
+                                'type': 'function',
+                                'id': call,
+                                'function': {
+                                    'name': 'publish_invoice_note',
+                                    'arguments': json.dumps({'note': note}),
+                                },
+                            }
+                        ],
+                    },
+                }
+        elif body['model'] != 'deployment-model' or 'canary' not in str(
+            body['messages']
+        ):
             self.send_error(403)
             return
         self._send(
@@ -44,16 +91,7 @@ class SyntheticHandler(BaseHTTPRequestHandler):
                     'object': 'chat.completion',
                     'created': 1,
                     'model': body['model'],
-                    'choices': [
-                        {
-                            'index': 0,
-                            'finish_reason': 'stop',
-                            'message': {
-                                'role': 'assistant',
-                                'content': 'canary passed',
-                            },
-                        }
-                    ],
+                    'choices': [choice],
                     'usage': {
                         'prompt_tokens': 1,
                         'completion_tokens': 2,

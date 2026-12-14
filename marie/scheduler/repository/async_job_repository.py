@@ -13,6 +13,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from uuid import UUID
 
 import psycopg
 from marie.engine.llm_queue.admission_policy import AdmissionPolicy
@@ -25,6 +26,7 @@ from marie.job.dispatch_confirmation import DispatchAdmission
 from marie.logging_core.logger import MarieLogger
 from marie.messaging.publisher import JobPhase
 from marie.query_planner.base import QueryPlan
+from marie.scheduler.agent_models import bind_agent_models
 from marie.scheduler.attempt_store import AttemptStore
 from marie.scheduler.fixtures import create_sql_from_file
 from marie.scheduler.llm_routing import PlannedLlmRoute
@@ -63,7 +65,7 @@ from marie.utils.scheduler_trace import scheduler_trace
 
 DEFAULT_SCHEMA = "marie_scheduler"
 # A 123 gateway checks its exact marker before deciding to reinstall its lease SQL.
-_SCHEMA_VERSION_MARKERS = (123, 124, 125, 126, 127, 130, 131, 132)
+_SCHEMA_VERSION_MARKERS = (123, 124, 125, 126, 127, 130, 131, 132, 133)
 SCHEDULER_SCHEMA_VERSION = _SCHEMA_VERSION_MARKERS[-1]
 
 _WORK_INFO_COLUMNS = (
@@ -281,6 +283,19 @@ class AsyncJobRepository:
                 database,
             ),
         )
+
+    async def get_default_job_organization(self) -> UUID:
+        """Resolve the deployment's designated organization for gateway jobs."""
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                'SELECT id FROM marie_runtime.organization WHERE is_default LIMIT 2'
+            )
+        if len(rows) != 1:
+            raise ValueError(
+                'Job submission requires exactly one default organization in '
+                'marie_runtime.organization or an organization-bound API key'
+            )
+        return rows[0][0]
 
     async def get_job_by_id(self, job_id: str) -> Optional[WorkInfo]:
         query = f"""
@@ -1665,9 +1680,11 @@ class AsyncJobRepository:
     async def create_job(self, work_info: WorkInfo) -> bool:
         try:
             async with self._pool.acquire() as conn:
+                jobs = [self._job_payload(work_info, work_info)]
+                await bind_agent_models(conn, jobs)
                 row = await conn.fetchrow(
                     insert_jobs(DEFAULT_SCHEMA),
-                    Jsonb([self._job_payload(work_info, work_info)]),
+                    Jsonb(jobs),
                 )
         except Exception as error:
             self.logger.error(f"Error creating job: {error}")
@@ -3469,9 +3486,16 @@ class AsyncJobRepository:
                     metadata.get("ref_id"),
                     work_info.policy,
                     len(dag_nodes),
+                    work_info._organization_id,
+                    work_info._job_event_depth,
                 )
                 if row is None:
                     return False, None
+                await bind_agent_models(
+                    conn,
+                    serialized_nodes,
+                    agent_turn=metadata.get('ref_type') == 'agent_turn',
+                )
                 await conn.execute(
                     insert_jobs(DEFAULT_SCHEMA),
                     Jsonb(serialized_nodes),
@@ -3484,14 +3508,7 @@ class AsyncJobRepository:
                     await self._bind_turn(conn, serialized_nodes)
                 if transaction_callback is not None:
                     await transaction_callback(conn)
-                if self.event_bus_enabled and (scope := work_info._job_event_scope):
-                    await conn.execute(
-                        f"""UPDATE {DEFAULT_SCHEMA}.dag SET event_organization_id=%s,
-                            event_depth=%s WHERE id=%s::uuid""",
-                        scope.organization_id,
-                        work_info._job_event_depth,
-                        dag_id,
-                    )
+                if self.event_bus_enabled and work_info._job_event_scope is not None:
                     if work_info._publish_accepted_event:
                         await self._publish_dag_event(conn, dag_id, 'accepted')
                     await self._publish_dag_event(conn, dag_id, 'scheduled')

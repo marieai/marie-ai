@@ -2,41 +2,32 @@
 
 Gateway submission/distribution are called in process. JobManager storage and
 etcd tickets are fixtures; the worker endpoint, node supervisor, fresh VMs,
-encrypted snapshots, database authorization and signed Studio votes are real.
+native snapshots, database authorization and signed Studio votes are real.
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import json
 import os
 import signal
 import socket
-import subprocess
 import threading
 import time
 from contextlib import contextmanager
-from functools import partial
 from importlib.resources import files
 from pathlib import Path
-from selectors import EVENT_READ, DefaultSelector
 from uuid import uuid4
 
 import psycopg
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from psycopg.rows import tuple_row
 
 from deploy.firecracker.runner import FirecrackerRunner
-from deploy.firecracker.service import authorize_attempt
-from deploy.firecracker.supervisor import Supervisor, SupervisorClient
-from deploy.firecracker.transport import Channel
 from marie.auth.api_key_manager import APIKeyManager, KeyGenerator
 from marie.events.routing import EventRouter
 from marie.events.targets import SchedulerTargetDispatcher
-from marie.executor.agent import AgentExecutor
 from marie.job.common import JobInfo, JobStatus
 from marie.job.gateway_job_distributor import GatewayJobDistributor
 from marie.query_planner import mapper
@@ -50,6 +41,11 @@ from marie.scheduler import planner_util, psql
 from marie.scheduler.repository import JobRepository
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 from tests.events.runtime_identity import seed_runtime_key
+from tests.integration.agent.firecracker.invoice_sandbox import (
+    forward_invoice,
+    invoice_executor,
+    invoice_node,
+)
 from tests.integration.scheduler._queue_consumer_harness import owned_database
 from tests.integration.scheduler.test_gateway_suspension_stress import (
     Tickets,
@@ -61,29 +57,10 @@ from tests.unit.serve.runtimes.gateway.test_marie_gateway_submission import (
 )
 
 
-@pytest.fixture(scope="module")
-def multicycle_model():
-    if not os.getenv("MARIE_INVOICE_FIRECRACKER_ASSETS") or not os.getenv(
-        "MARIE_STUDIO_TEST_CHECKOUT"
-    ):
-        pytest.skip("Requires the invoice KVM profile and a built Studio checkout")
-    script = Path(__file__).parents[1] / "agent/firecracker/aimock_multicycle.mjs"
-    with subprocess.Popen(
-        ["node", str(script)], stdout=subprocess.PIPE, text=True
-    ) as server:
-        try:
-            with DefaultSelector() as selector:
-                selector.register(server.stdout, EVENT_READ)
-                assert selector.select(10), "AIMock startup timed out"
-            url = server.stdout.readline().strip()
-            assert url.startswith("http://127.0.0.1:")
-            yield url
-        finally:
-            server.terminate()
-            server.wait(timeout=5)
-
-
 class AgentTickets(Tickets):
+    def validate_holder(self, executor, job, *, owner, run_attempt_id):
+        return owner == job and self.renew(executor, job, run_attempt_id=run_attempt_id)
+
     def available_count_all(self) -> dict[str, int]:
         count = super().available_count_all()["stress"]
         return {"stress": count, "agent_executor": count}
@@ -104,22 +81,12 @@ class AgentBoundary(WorkerBoundary):
 
     async def process_single_data(self, *, request, send_callback):
         assert request.header.target_executor == "agent_executor"
-        completion = []
-
-        async def record(output, error):
-            completion.append((output, error))
-
-        await self.worker.__acall__(
-            request.header.exec_endpoint,
-            completion_callback=record,
-            docs=request.docs,
-            parameters=request.parameters,
-            tracing_context=None,
-        )
-        ((output, error),) = completion
-        if error:
-            raise error
-        return output
+        try:
+            return await forward_invoice(self.worker, self.pool, self.tickets, request)
+        except RuntimeError:
+            if self.shared.pop('lost_receipt', False):
+                raise InjectedReceiptLoss from None
+            raise
 
     async def execute(self, job: str, info: JobInfo) -> None:
         blocked = await self.pool.fetchval(
@@ -212,31 +179,33 @@ async def studio_vote(
     ],
 )
 async def test_gateway_agent_native_multicycle_review(
-    monkeypatch, tmp_path, multicycle_model, decisions, lose_receipt
+    monkeypatch, tmp_path, decisions, lose_receipt
 ):
-    assets = os.environ.get("MARIE_INVOICE_FIRECRACKER_ASSETS")
+    assets = os.environ.get("MARIE_SANDBOX_TEST_KVM")
     checkout = os.environ.get("MARIE_STUDIO_TEST_CHECKOUT")
     if not assets or not checkout:
-        pytest.skip(
-            "Set MARIE_INVOICE_FIRECRACKER_ASSETS and MARIE_STUDIO_TEST_CHECKOUT"
-        )
+        pytest.skip("Set MARIE_SANDBOX_TEST_KVM and MARIE_STUDIO_TEST_CHECKOUT")
     from reportlab.pdfgen.canvas import Canvas
 
     assets, checkout = Path(assets), Path(checkout)
     started = time.monotonic()
     shared = dict(infos={}, errors=[], dispatches=[])
     lost_effects = []
-    send = Channel.send
+    from marie_workflow_examples.invoice import notes
 
-    def lose_first_receipt(channel, kind, request_id, payload):
-        if lose_receipt and kind == "tool_result" and not lost_effects:
-            lost_effects.append(json.loads(payload["result"])["effect_id"])
+    publish = notes.publish_note
+
+    async def lose_first_receipt(*args, **kwargs):
+        result = await publish(*args, **kwargs)
+        if lose_receipt and not lost_effects:
+            lost_effects.append(result['effect_id'])
+            shared['lost_receipt'] = True
             raise InjectedReceiptLoss(
-                "guest transport disconnected after effect commit"
+                'Lost acknowledgement after invoice effect commit'
             )
-        return send(channel, kind, request_id, payload)
+        return result
 
-    monkeypatch.setattr(Channel, "send", lose_first_receipt)
+    monkeypatch.setattr(notes, 'publish_note', lose_first_receipt)
     tickets = AgentTickets(2)
     monkeypatch.setattr(psql, "SemaphoreStore", lambda *a, **k: tickets)
     monkeypatch.setattr(APIKeyManager, "_keys", {})
@@ -273,6 +242,8 @@ async def test_gateway_agent_native_multicycle_review(
                         params=(
                             dict(
                                 task="Review both proposed invoice notes.",
+                                workload="invoice",
+                                model="invoice-test",
                                 document_id="invoice-17",
                                 document_revision=1,
                                 input_path="invoice.pdf",
@@ -305,20 +276,6 @@ async def test_gateway_agent_native_multicycle_review(
     canvas = Canvas(str(pdf))
     canvas.drawString(72, 720, "Invoice total 119.25")
     canvas.save()
-    key = Ed25519PrivateKey.generate()
-    profile = {
-        "capability": "invoice",
-        "model": "aimock",
-        "model_url": multicycle_model + "/v1/chat/completions",
-        "sdk_version": "1.69.0",
-    }
-    for name in ("firecracker", "kernel", "jailer", "rootfs"):
-        with (assets / name).open("rb") as image:
-            profile[name + "_sha256"] = hashlib.file_digest(image, "sha256").hexdigest()
-    manifest = json.dumps(profile).encode()
-    (tmp_path / "profile.json").write_bytes(manifest)
-    (tmp_path / "profile.sig").write_bytes(base64.b64encode(key.sign(manifest)))
-    digest = hashlib.sha256(manifest).hexdigest()
     runs = tmp_path / "runs"
     runs.mkdir()
     launches, live = [], set()
@@ -357,9 +314,6 @@ async def test_gateway_agent_native_multicycle_review(
             "DOTENV_CONFIG_PATH": "/dev/null",
         }
         monkeypatch.setenv("MARIE_TEST_INVOICE_DATABASE", dsn)
-        monkeypatch.setenv(
-            "MARIE_TEST_INVOICE_CHECKPOINT", base64.b64encode(os.urandom(32)).decode()
-        )
         org = uuid4()
         await pool.execute(
             "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES(%s,'Native',%s,%s)",
@@ -369,52 +323,12 @@ async def test_gateway_agent_native_multicycle_review(
         )
         with psycopg.connect(dsn) as studio:
             _, _, reviewer = seed_runtime_key(studio, org)
-        loop = asyncio.get_running_loop()
-
-        def authorize(job, attempt, owner, task_digest, *, claim):
-            return asyncio.run_coroutine_threadsafe(
-                authorize_attempt(
-                    pool,
-                    "marie_scheduler",
-                    job,
-                    attempt,
-                    owner,
-                    task_digest=task_digest,
-                    node="native-test",
-                    profile=digest,
-                    claim=claim,
-                ),
-                loop,
-            ).result(10)
-
-        supervisor = Supervisor(
-            os.getuid(),
-            digest,
-            1,
-            partial(authorize, claim=False),
-            launch,
-            claim=partial(authorize, claim=True),
-            capability="invoice",
+        path = tmp_path / 'control'
+        supervisor = invoice_node(
+            pool, assets, tmp_path, 'native-test', launch, monkeypatch
         )
-        path = tmp_path / "control"
-        monkeypatch.setattr(
-            "deploy.firecracker.supervisor.SupervisorClient",
-            lambda *a, **k: SupervisorClient(*a, **k, expected_uid=os.getuid()),
-        )
-        worker = AgentExecutor(
-            firecracker=dict(
-                capability="invoice",
-                input_root=str(tmp_path),
-                checkpoint_key_env="MARIE_TEST_INVOICE_CHECKPOINT",
-                database_dsn_env="MARIE_TEST_INVOICE_DATABASE",
-                supervisor_socket=str(path),
-                profile_dir=str(tmp_path),
-                profile_digest=digest,
-                profile_public_key=base64.b64encode(
-                    key.public_key().public_bytes_raw()
-                ).decode(),
-                timeout_seconds=45,
-            )
+        worker = invoice_executor(
+            assets, tmp_path, path, 'native-test', 'MARIE_TEST_INVOICE_DATABASE'
         )
         manager = AgentBoundary(pool, tickets, shared, worker)
         scheduler = psql.PostgreSQLJobScheduler(
@@ -520,6 +434,8 @@ async def test_gateway_agent_native_multicycle_review(
                             planner=planner_name,
                             op_params=dict(
                                 task="Review both proposed invoice notes.",
+                                workload="invoice",
+                                model="invoice-test",
                                 document_id="invoice-17",
                                 document_revision=1,
                                 input_path="invoice.pdf",

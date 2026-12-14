@@ -147,7 +147,7 @@ class SuspensionStore:
         if reason not in _REASONS or (reason == 'timer') != (wake_at is not None):
             raise ValueError('Invalid suspension reason or timer')
         if not isinstance(checkpoint, bytes) or len(checkpoint) > 1024 * 1024:
-            raise ValueError('Expected at most 1 MiB of encrypted checkpoint bytes')
+            raise ValueError('Expected at most 1 MiB of checkpoint bytes')
         if expires_at.utcoffset() is None or wake_at and wake_at.utcoffset() is None:
             raise ValueError('Suspension deadlines require a timezone')
         if wake_at and wake_at >= expires_at:
@@ -342,9 +342,15 @@ class SuspensionStore:
                 dag_state,
             )
 
-    async def confirm_cleanup(self, suspension_id: str, *, run_attempt_id: str) -> dict:
+    async def confirm_cleanup(
+        self,
+        suspension_id: str,
+        *,
+        run_attempt_id: str,
+        connection: AsyncPostgresConnection | None = None,
+    ) -> dict:
         """Record the trusted supervisor's positive teardown acknowledgement."""
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self._transaction(connection) as conn:
             record, job, dag_state, now = await self._wait(conn, suspension_id)
             if record['run_attempt_id'] != str(run_attempt_id):
                 raise SuspensionConflict('Cleanup does not match the suspended attempt')

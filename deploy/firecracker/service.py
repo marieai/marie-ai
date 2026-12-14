@@ -6,8 +6,6 @@ import argparse
 import asyncio
 import fcntl
 import hashlib
-import json
-import logging
 import os
 import re
 import resource
@@ -15,8 +13,7 @@ import shutil
 import socket
 import stat
 import time
-from collections.abc import Callable, Mapping
-from functools import partial
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
@@ -24,11 +21,9 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 
-from marie.scheduler.agent_attempt import authorize_attempt
 
 from .jailer import JailedRunner
 from .profile import load_profile
-from .supervisor import Supervisor
 
 
 def trusted_path(path: Path) -> Path:
@@ -125,11 +120,8 @@ async def serve_supervisor(
     assets: Path,
     profile: str,
     public_key: str,
-    verify: Callable[..., bool | None],
-    may_seal: Callable[[str, str], bool] | None = None,
-    claim: Callable[..., bool | None] | None = None,
-    suspension_pool: AsyncPostgresConnectionPool | None = None,
-    node: str | None = None,
+    pool: AsyncPostgresConnectionPool,
+    node: str,
 ) -> None:
     """Serve one deployment-pinned image with the caller's attempt authority."""
 
@@ -165,49 +157,25 @@ async def serve_supervisor(
             'CPU, memory and PID controllers must be enabled on the delegated cgroup'
         )
     manifest = load_profile(assets, profile, public_key)
-    sandbox = manifest['capability'] == 'sandbox'
-    if sandbox:
-        from .sandbox_supervisor import SandboxSupervisor
+    from .sandbox_supervisor import SandboxSupervisor
 
-        if (
-            node is None
-            or suspension_pool is None
-            or endpoint != Path('/run/marie/sandbox.sock')
-        ):
-            raise ValueError(
-                'Sandbox requires a dedicated supervisor, node and authority'
-            )
-        service = SandboxSupervisor(
-            args.worker_uid,
-            profile,
-            args.capacity,
-            sandbox_authority(
-                suspension_pool,
-                os.environ.get('MARIE_FIRECRACKER_SCHEMA', 'marie_scheduler'),
-            ),
-            runner,
-            node,
-            manifest,
-        )
-    else:
-        service = Supervisor(
-            args.worker_uid,
-            profile,
-            args.capacity,
-            verify,
-            runner.open,
-            cleaned=runner.cleaned,
-            seal=runner.seal_unlaunched,
-            may_seal=may_seal,
-            claim=claim,
-            capability=manifest['capability'],
-        )
+    if endpoint != Path('/run/marie/sandbox.sock'):
+        raise ValueError('Sandbox requires a dedicated supervisor, node and authority')
+    service = SandboxSupervisor(
+        args.worker_uid,
+        profile,
+        args.capacity,
+        sandbox_authority(
+            pool,
+            os.environ.get('MARIE_FIRECRACKER_SCHEMA', 'marie_scheduler'),
+        ),
+        runner,
+        node,
+        manifest,
+    )
     with (state / 'supervisor.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if sandbox:
-            service.reconcile()
-        else:
-            runner.reconcile()
+        service.reconcile()
         if endpoint.exists():
             if not stat.S_ISSOCK(endpoint.lstat().st_mode):
                 raise ValueError('unexpected control endpoint')
@@ -217,88 +185,21 @@ async def serve_supervisor(
             os.chown(endpoint, 0, args.worker_gid)
             endpoint.chmod(0o660)
             listener.listen(2 * args.capacity + 2)
-            reconciliation = None
-            if suspension_pool is not None and node is not None:
-                if sandbox:
-                    from marie.executor.agent.sandbox_recovery import Lifecycle
+            from marie.executor.agent.sandbox_recovery import Lifecycle
 
-                    lifecycle = Lifecycle(
-                        suspension_pool,
-                        os.environ.get('MARIE_FIRECRACKER_SCHEMA', 'marie_scheduler'),
-                    )
-                    reconciliation = asyncio.create_task(
-                        lifecycle.recover(node=node, provider=service)
-                    )
-                else:
-                    reconciliation = asyncio.create_task(
-                        _reconcile_suspensions(suspension_pool, node, runner.cleaned)
-                    )
+            lifecycle = Lifecycle(
+                pool,
+                os.environ.get('MARIE_FIRECRACKER_SCHEMA', 'marie_scheduler'),
+            )
+            reconciliation = asyncio.create_task(
+                lifecycle.recover(node=node, provider=service)
+            )
             try:
                 await asyncio.to_thread(service.serve, listener)
             finally:
-                if reconciliation is not None:
-                    reconciliation.cancel()
-                    await asyncio.gather(reconciliation, return_exceptions=True)
+                reconciliation.cancel()
+                await asyncio.gather(reconciliation, return_exceptions=True)
                 endpoint.unlink(missing_ok=True)
-
-
-async def reconcile_suspension_cleanup(
-    pool: AsyncPostgresConnectionPool,
-    *,
-    node: str,
-    cleaned: Callable[[str], bool],
-    limit: int = 100,
-) -> int:
-    """Confirm suspended cleanup from this node's durable reaper receipts only."""
-    from marie.scheduler.suspension import SuspensionConflict, SuspensionStore
-
-    async with pool.acquire() as conn:
-        rows = await conn.fetch(
-            """SELECT s.id,s.job_id,s.run_attempt_id FROM marie_scheduler.job_suspension s
-                JOIN marie_scheduler.job_attempt a ON a.run_attempt_id=s.run_attempt_id
-                AND a.job_id=s.job_id AND a.run_owner=s.run_owner
-                WHERE s.cleanup_confirmed_at IS NULL AND a.metadata#>>'{firecracker,node}'=%s
-                ORDER BY COALESCE(s.cleanup_checked_at,s.created_at),s.id LIMIT %s""",
-            node,
-            limit,
-        )
-    store = SuspensionStore(pool)
-    confirmed = 0
-    for row in rows:
-        ident, job, attempt = (
-            (row[name] for name in ('id', 'job_id', 'run_attempt_id'))
-            if isinstance(row, Mapping)
-            else row
-        )
-        key = hashlib.sha256(f'{job}/{attempt}'.encode()).hexdigest()
-        if await asyncio.to_thread(cleaned, key):
-            try:
-                await store.confirm_cleanup(str(ident), run_attempt_id=str(attempt))
-            except SuspensionConflict:
-                pass  # A concurrent purge or reset can invalidate the candidate.
-            else:
-                confirmed += 1
-        async with pool.acquire() as conn:
-            await conn.execute(
-                'UPDATE marie_scheduler.job_suspension SET cleanup_checked_at=clock_timestamp() WHERE id=%s',
-                ident,
-            )
-    return confirmed
-
-
-async def _reconcile_suspensions(
-    pool: AsyncPostgresConnectionPool,
-    node: str,
-    cleaned: Callable[[str], bool],
-) -> None:
-    while True:
-        try:
-            await reconcile_suspension_cleanup(pool, node=node, cleaned=cleaned)
-        except Exception:
-            logging.getLogger(__name__).warning(
-                'Suspended cleanup reconciliation failed; retrying without admitting continuation'
-            )
-        await asyncio.sleep(1)
 
 
 async def serve(args: argparse.Namespace) -> None:
@@ -306,43 +207,15 @@ async def serve(args: argparse.Namespace) -> None:
 
     pool = AsyncPostgresConnectionPool()
     await pool.initialize_dsn(os.environ['MARIE_FIRECRACKER_DSN'])
-    loop = asyncio.get_running_loop()
-    schema = os.environ.get('MARIE_FIRECRACKER_SCHEMA', 'marie_scheduler')
-
     node = os.environ['MARIE_FIRECRACKER_NODE']
     assets = Path(os.environ['MARIE_FIRECRACKER_PROFILE_DIR'])
     profile = os.environ.get('MARIE_FIRECRACKER_PROFILE')
     if profile is None:
         # The scheduled worker pins this same signed manifest in its release.
         manifest = trusted_path(assets / 'profile.json').read_bytes()
-        if json.loads(manifest).get('capability') != 'sandbox':
-            raise ValueError('Expected a pinned profile for legacy Firecracker workers')
         profile = hashlib.sha256(manifest).hexdigest()
     if not node.strip() or len(node.encode()) > 256:
         raise ValueError('Invalid supervisor node ID')
-
-    def authorize(
-        job: str, attempt: str, owner: str, task_digest: str, *, claim: bool
-    ) -> bool | None:
-        future = asyncio.run_coroutine_threadsafe(
-            authorize_attempt(
-                pool,
-                schema,
-                job,
-                attempt,
-                owner,
-                task_digest=task_digest,
-                node=node,
-                profile=profile,
-                claim=claim,
-            ),
-            loop,
-        )
-        try:
-            return future.result(timeout=1)
-        except Exception:
-            future.cancel()
-            return None
 
     try:
         await serve_supervisor(
@@ -351,9 +224,7 @@ async def serve(args: argparse.Namespace) -> None:
             assets=assets,
             profile=profile,
             public_key=os.environ['MARIE_FIRECRACKER_PROFILE_PUBLIC_KEY'],
-            verify=partial(authorize, claim=False),
-            claim=partial(authorize, claim=True),
-            suspension_pool=pool,
+            pool=pool,
             node=node,
         )
     finally:

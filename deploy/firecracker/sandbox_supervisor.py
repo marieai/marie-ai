@@ -1,4 +1,4 @@
-"""Node-local, single-use sandbox allocations, independent of the invoice protocol."""
+"""Node-local, single-use allocations for scheduled sandbox workloads."""
 
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ from .jailer import JailedRunner
 from .sandbox_channel import BOOT_SIZE, Boot
 from .supervisor import (
     REAP_TIMEOUT_SECONDS,
-    Supervisor,
     SupervisorError,
     _peer_uid,
     _receive,
@@ -34,7 +33,7 @@ class _Active:
     status: str = 'starting'
 
 
-class SandboxSupervisor(Supervisor):
+class SandboxSupervisor:
     """Use the signed sandbox profile only on a dedicated control listener."""
 
     def __init__(
@@ -47,7 +46,14 @@ class SandboxSupervisor(Supervisor):
         node: str,
         manifest: dict,
     ) -> None:
-        super().__init__(worker_uid, profile, capacity, authorize, runner.open)
+        if not 1 <= capacity <= 128:
+            raise ValueError('invalid capacity')
+        self.worker_uid = worker_uid
+        self.profile = profile
+        self.capacity = capacity
+        self.verify = authorize
+        self.lock = threading.Lock()
+        self.slots = set(range(capacity))
         self.runner = runner
         self.node = node
         self.manifest = manifest
@@ -192,3 +198,21 @@ class SandboxSupervisor(Supervisor):
         except (OSError, ValueError, RuntimeError):
             # Closing the control connection never constitutes a positive receipt.
             return
+
+    def serve(self, listener: socket.socket) -> None:
+        """Bound unauthenticated outstanding requests before spawning handlers."""
+        budget = threading.BoundedSemaphore(2 * self.capacity + 2)
+
+        def handle(conn: socket.socket) -> None:
+            try:
+                with conn:
+                    self.handle(conn)
+            finally:
+                budget.release()
+
+        while True:
+            conn, _ = listener.accept()
+            if budget.acquire(blocking=False):
+                threading.Thread(target=handle, args=(conn,), daemon=True).start()
+            else:
+                conn.close()

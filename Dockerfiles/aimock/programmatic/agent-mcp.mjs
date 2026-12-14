@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { LLMock, MCPMock } from "@copilotkit/aimock";
+import { getTextContent, LLMock, MCPMock } from "@copilotkit/aimock";
 
 const catalogPath = new URL("../fixtures/mcp/tools.json", import.meta.url);
 const catalog = JSON.parse(readFileSync(catalogPath, "utf8"));
@@ -143,5 +143,29 @@ server.addFixture({
   response: (request) => ({
     content: JSON.stringify(request.messages).includes(memory) ? "Euros." : "Unknown.",
   }),
+});
+const deliveryNotice = "Delivery DN-104: three cartons expected on March 14. Two cartons received on March 15.";
+for (const [prompt, reply] of [
+  ["Summarize this delivery notice", "DN-104 received two of three cartons on March 15, one day after the March 14 due date."],
+  ["Report the quantity discrepancy", "DN-104 is missing one carton."],
+  ["Report the timing discrepancy", "DN-104 arrived one day late."],
+]) {
+  server.addFixture({
+    match: { model: "delivery-review", userMessage: new RegExp(`^${prompt}.*${deliveryNotice.replaceAll(".", "\\.")}`) },
+    response: { content: reply },
+  });
+}
+server.addFixture({
+  match: { model: "delivery-review", userMessage: "Draft one question for the carrier asking when the missing carton for delivery DN-104 will arrive." },
+  response: { content: "When will the missing carton for DN-104 arrive?" },
+});
+server.addFixture({
+  match: { model: "delivery-review", userMessage: "What was the receiving code? Return only the code." },
+  response: (request) => {
+    const notice = request.messages.findLast((message) =>
+      message.role === "user" && getTextContent(message.content)?.includes(deliveryNotice));
+    const code = notice && /Receiving code: ([\da-f-]{36})\./.exec(getTextContent(notice.content))?.[1];
+    return { content: code || "Unknown." };
+  },
 });
 console.log(`AIMock model and MCP server listening at ${await server.start()}`);

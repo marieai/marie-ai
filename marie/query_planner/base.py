@@ -896,6 +896,17 @@ class ExecutorEndpointQueryDefinition(QueryDefinition):
         pass
 
 
+@QueryTypeRegistry.register("AGENT")
+class AgentQueryDefinition(ExecutorEndpointQueryDefinition):
+    """A Studio agent node selects a saved agent and supplies its task."""
+
+    method: str = "AGENT"
+    endpoint: str = "agent_executor://agent/execute"
+    params: dict = Field(default_factory=dict)
+    agent_id: str | None = None
+    task_description: str | None = None
+
+
 @QueryTypeRegistry.register("PLUGIN")
 class PluginQueryDefinition(QueryDefinition):
     """

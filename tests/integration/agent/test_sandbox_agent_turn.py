@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextlib
 import io
 import json
-import os
 import runpy
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
@@ -21,12 +19,8 @@ from strands.types import Snapshot
 
 from deploy.marie_sandbox.protocol import invocation
 from marie.executor.agent.agent_turn import CHECKPOINT_LIMIT, AgentTurn, _messages
-from marie.executor.agent.sandbox_allocation import APPLICATION, digest, snapshot
-from marie.executor.agent.sandbox_contracts import (
-    AttemptDeployment,
-    ClaimInput,
-    resolve_binding,
-)
+from marie.executor.agent.sandbox_allocation import digest
+from marie.executor.agent.sandbox_contracts import AttemptDeployment
 from marie.executor.agent.sandbox_worker import _CURRENT, AttemptWorker
 from marie.query_planner.agent_turn import plan_agent_turn
 from marie.query_planner.base import PlannerInfo, QueryPlanRegistry
@@ -89,11 +83,12 @@ class Application(FixtureProvider):
         output = io.StringIO()
         with (
             patch('marie.agent.Agent', agent),
-            patch('marie.agent.openai_model', return_value=self.model),
+            patch('marie.agent.openai_model', return_value=self.model) as create_model,
             patch.object(sys, 'stdin', io.StringIO(json.dumps(request))),
             contextlib.redirect_stdout(output),
         ):
             runpy.run_path(str(ROOT / 'profiles/default/agent.py'))
+            assert create_model.call_args.args == (request['model'],)
         return json.dumps({'text': output.getvalue()}).encode()
 
     async def invoke(self, item, payload: bytes) -> bytes:
@@ -104,14 +99,10 @@ async def test_agent_continuity_across_workers(monkeypatch, sandbox_releases):
     org, user, thread = uuid4(), uuid4(), uuid4()
     monkeypatch.setattr(QueryPlanRegistry, '_plans', {NAME: plan_agent_turn})
     monkeypatch.setenv('MODEL_URL', 'https://example.invalid')
-    monkeypatch.setenv('MODEL_ID', 'fake')
+    monkeypatch.delenv('MODEL_ID', raising=False)
     monkeypatch.delenv('MCP_SERVER_URL', raising=False)
     monkeypatch.setenv('MARIE_FIRECRACKER_NODE', 'host')
-    monkeypatch.setenv('TEST_CHECKPOINT', base64.b64encode(os.urandom(32)).decode())
     flow = yaml.safe_load((ROOT / 'flow-canary.yml').read_text())
-    flow['executors'][0]['uses']['with']['sandbox']['checkpoint_key_env'] = (
-        'TEST_CHECKPOINT'
-    )
     settings = flow['executors'][0]['uses']['with']['sandbox']
     deployment = AttemptDeployment.from_config(settings)
     async with owned_database() as (repo, tx, config):
@@ -133,6 +124,13 @@ async def test_agent_continuity_across_workers(monkeypatch, sandbox_releases):
             org,
             user,
         )
+        assistant = uuid4()
+        await tx.execute("""CREATE VIEW marie_runtime.agent_model_default AS SELECT 'system-fallback'::text AS model""")
+        await tx.execute("""CREATE TABLE marie_runtime.agent_model_overrides (
+            id uuid, model text, visibility text, organization_id uuid, created_by_id uuid)""")
+        await tx.execute("INSERT INTO marie_runtime.agent_model_overrides VALUES (%s,'agent-choice','personal',%s,%s)",
+                         assistant, org, user)
+        await tx.execute('UPDATE marie_runtime.agent_thread SET assistant_id=%s WHERE id=%s', assistant, thread)
         for index, task in enumerate(('Look up demo', 'Confirm receipt')):
             message = uuid4()
             await tx.execute(
@@ -167,7 +165,8 @@ async def test_agent_continuity_across_workers(monkeypatch, sandbox_releases):
                     'UPDATE marie_runtime.agent_thread SET pending_turn_id=%s', message
                 )
             assert (await repo.create_dag_with_jobs(work.dag_id, plan, jobs, work))[0]
-            job = jobs[0]
+            job = await repo.get_job_by_id(jobs[0].id)
+            assert job.data['metadata']['op_params']['model'] == 'agent-choice'
             attempt = await activate(tx, job.id)
             worker = AttemptWorker(deployment, 'application')
             model = (
@@ -178,21 +177,17 @@ async def test_agent_continuity_across_workers(monkeypatch, sandbox_releases):
             worker.provider = Application(model)
             await worker.pool.initialize(config)
             store = worker.lifecycle.store
-            _, identity = snapshot(job.data)
-            c = ClaimInput(
-                job_id=job.id,
-                run_attempt_id=attempt,
-                run_owner='owner',
-                organization_id=org,
-                route=APPLICATION,
-                dispatch_epoch=1,
-                worker_incarnation=worker.incarnation,
-                host_id='host',
-                input_digest=identity,
+            handler = MagicMock(_deployment='agent_executor')
+            handler._semaphore.validate_holder.return_value = True
+            handler._job_info_client.storage.connection_pool = AsyncMock(
+                return_value=worker.pool
             )
-            binding = resolve_binding(
-                deployment, APPLICATION, 'default', organization_id=org
-            )
+            params = {
+                'job_id': str(job.id),
+                'run_attempt_id': str(attempt),
+                'run_owner': 'owner',
+                'payload': job.data['metadata'],
+            }
             try:
                 async with tx.transaction():
                     assert await store.target(
@@ -204,27 +199,48 @@ async def test_agent_continuity_across_workers(monkeypatch, sandbox_releases):
                         worker.incarnation,
                         proof=digest('proof'),
                     )
-                    claim, row = await store.claim_and_record(tx, c, binding)
-                item = worker.lifecycle.restore(row, claim)
+                item = await worker._claim(
+                    handler,
+                    params,
+                    '/agent/execute',
+                    {
+                        'marie-worker': str(worker.incarnation),
+                        'marie-proof': 'proof',
+                        'marie-epoch': '1',
+                    },
+                )
+                claim = item.claim
                 with pytest.raises(PermissionError):
-                    await AgentTurn.load(worker.pool, claim, uuid4(), 'TEST_CHECKPOINT')
+                    await AgentTurn.load(worker.pool, claim, uuid4())
                 if not index:
                     await tx.execute(
                         "UPDATE marie_runtime.organization_membership SET status='suspended' WHERE user_id=%s",
                         user,
                     )
                     with pytest.raises(PermissionError):
-                        await AgentTurn.load(
-                            worker.pool, claim, message, 'TEST_CHECKPOINT'
-                        )
+                        await AgentTurn.load(worker.pool, claim, message)
                     await tx.execute(
                         "UPDATE marie_runtime.organization_membership SET status='active' WHERE user_id=%s",
                         user,
                     )
-                turn = await AgentTurn.load(
-                    worker.pool, claim, message, 'TEST_CHECKPOINT'
-                )
+                    # An unreadable prototype checkpoint must not silently reset history.
+                    await tx.execute(
+                        'UPDATE marie_runtime.agent_thread SET agent_snapshot=%s WHERE id=%s',
+                        b'\xfflegacy',
+                        thread,
+                    )
+                    with pytest.raises(ValueError, match='Unreadable agent snapshot'):
+                        await AgentTurn.load(worker.pool, claim, message)
+                    await tx.execute(
+                        'UPDATE marie_runtime.agent_thread SET agent_snapshot=NULL WHERE id=%s',
+                        thread,
+                    )
+                turn = await AgentTurn.load(worker.pool, claim, message)
                 if index:
+                    changed = claim.model_copy(update={'binding_digest': '0' * 64})
+                    with pytest.raises(PermissionError, match='thread and deployment'):
+                        await AgentTurn.load(worker.pool, changed, message)
+                    assert 'owner' not in json.loads(turn.session)
                     assert (
                         len(
                             Snapshot.from_dict(json.loads(turn.session)).data[
@@ -238,7 +254,7 @@ async def test_agent_continuity_across_workers(monkeypatch, sandbox_releases):
                     answer = await worker.execute(
                         task,
                         'System',
-                        {'job_id': job.id, 'payload': job.data['metadata']},
+                        params,
                         submitted_task=task,
                     )
                 finally:
@@ -255,22 +271,15 @@ async def test_agent_continuity_across_workers(monkeypatch, sandbox_releases):
                     with patch.object(turn, 'current', oversized):
                         compact, calls = turn._checkpoint(answer)
                         assert calls == turn.calls
-                        messages = json.loads(
-                            turn.cipher.decrypt(
-                                compact[:12], compact[12:], turn._scope()
-                            )
-                        )['data']['messages']
+                        messages = json.loads(compact)['data']['messages']
                         assert messages == [oversized[0], oversized[-1]]
                     filtered, calls = turn._checkpoint('Redacted')
                     assert not calls
-                    recovered = turn.cipher.decrypt(
-                        filtered[:12], filtered[12:], turn._scope()
-                    )
                     assert (
-                        b'private-tool-value' not in recovered
-                        and b'Found it' not in recovered
+                        b'private-tool-value' not in filtered
+                        and b'Found it' not in filtered
                     )
-                    assert b'Redacted' in recovered
+                    assert b'Redacted' in filtered
                     # The oldest turn contains a tool pair. Dropping just the
                     # first two messages would strand its result at the start.
                     pair = [turn.current[0], turn.current[-1]]
@@ -279,10 +288,9 @@ async def test_agent_continuity_across_workers(monkeypatch, sandbox_releases):
                             turn, 'session', json.dumps({'data': {'messages': history}})
                         ):
                             saved, _ = turn._checkpoint(answer)
-                        raw = turn.cipher.decrypt(saved[:12], saved[12:], turn._scope())
-                        assert len(raw) <= CHECKPOINT_LIMIT
+                        assert len(saved) <= CHECKPOINT_LIMIT
                         assert (
-                            json.loads(raw)['data']['messages']
+                            json.loads(saved)['data']['messages']
                             == history[4:] + turn.current
                         )
                 # Losing the reservation after execution must also roll back publication.
@@ -328,9 +336,15 @@ async def test_agent_continuity_across_workers(monkeypatch, sandbox_releases):
         assert all(records[1][5:]) and records[1][5:] == records[2][5:]
         assert 'private-tool-value' not in str(records)
         assert 'forge_tool_result' not in str(records)
-        assert b'private-tool-value' not in await tx.fetchval(
-            "SELECT agent_snapshot FROM marie_runtime.agent_thread"
+        saved = json.loads(
+            await tx.fetchval(
+                'SELECT agent_snapshot FROM marie_runtime.agent_thread WHERE id=%s',
+                thread,
+            )
         )
+        assert saved['data']['messages'][2]['content'][0]['toolResult']['content'] == [
+            {'text': 'private-tool-value'}
+        ]
 
 
 def test_reject_unpaired_tool_call():

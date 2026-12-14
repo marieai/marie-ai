@@ -7,6 +7,7 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
+from deploy.marie_sandbox.protocol import INVOICE_FIELDS, model_name
 from marie.executor.agent.sandbox_contracts import (
     APPLICATION,
     EXTRACT,
@@ -32,15 +33,38 @@ def snapshot(data: dict) -> tuple[str, str]:
         raise ValueError('Invalid sandbox input')
     if route == APPLICATION:
         selector = op.get('workload', 'default')
+        if selector == 'invoice':
+            if (
+                set(op) - {'model', 'store_response'}
+                != {'task', 'workload', *INVOICE_FIELDS}
+                or metadata.get('ref_type') == 'agent_turn'
+            ):
+                raise ValueError('Invalid invoice task')
+            model_name(op.get('model'))
+            # Protobuf Struct delivers JSON integers as doubles on the worker.
+            revision = op['document_revision']
+            if (
+                type(revision) not in (int, float)
+                or not 1 <= revision < 2**53
+                or revision != int(revision)
+            ):
+                raise ValueError('Expected an exact positive invoice revision')
+            return selector, digest(
+                [1, route, {**op, 'document_revision': int(revision)}]
+            )
         if (
             not isinstance(op.get('task'), str)
             or not isinstance(selector, str)
-            or op.keys() - {'task', 'workload', 'store_response'}
+            or op.keys() - {'task', 'workload', 'store_response', 'model'}
         ):
             raise ValueError('Expected a scheduled application task')
         fields = [selector, op['task'], op.get('store_response', False)]
+        if 'model' in op:
+            if selector != 'default':
+                raise ValueError('Only the Marie agent accepts a model')
+            fields.append(model_name(op['model']))
         if metadata.get('ref_type') == 'agent_turn':
-            if selector != 'default' or set(op) != {'task'}:
+            if selector != 'default' or op.keys() - {'task', 'model'}:
                 raise ValueError('agent turns require the default agent')
             fields.append(str(UUID(metadata['ref_id'])))
     else:

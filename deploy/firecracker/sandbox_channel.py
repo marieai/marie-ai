@@ -11,9 +11,12 @@ import struct
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from deploy.marie_sandbox.protocol import MAX_WIRE_BYTES
+from deploy.marie_sandbox.protocol import wire_limit
 
-from .transport import ProtocolError
+
+class ProtocolError(ValueError):
+    """The peer violated the sandbox wire contract."""
+
 
 _VERSION = b'MSB1'
 BOOT_SIZE = 65536
@@ -53,10 +56,7 @@ class Boot:
         return cls(binding, attempt, data[4:36])
 
     def limit(self, direction: str) -> int:
-        if self.binding['target']['contract'] == 'application':
-            return MAX_WIRE_BYTES
-        size = self.binding[f'max_{direction}_bytes']
-        return min(4 * ((size + 2) // 3) + 65536, 64 << 20)
+        return wire_limit(self.binding, direction)
 
 
 def _read(sock: socket.socket, size: int) -> bytes:

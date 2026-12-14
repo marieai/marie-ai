@@ -19,7 +19,7 @@ from deploy.firecracker.supervisor import (
     _receive,
     _send,
 )
-from deploy.marie_sandbox.protocol import invocation, result_text
+from deploy.marie_sandbox.protocol import application_result, invocation
 from marie.executor.agent.sandbox_contracts import Claim
 from marie.executor.agent.sandbox_provider import Allocation, Observation
 
@@ -161,9 +161,11 @@ class FirecrackerProvider:
         session.invoked = True
         binding = allocation.binding
         if binding.target.contract == 'application':
-            request = invocation(payload, max_input_bytes=binding.max_input_bytes)
-            if request['workload'] != binding.target.workload:
-                raise ValueError('application request outside binding')
+            invocation(
+                payload,
+                max_input_bytes=binding.max_input_bytes,
+                workload=binding.target.workload,
+            )
         try:
             async with asyncio.timeout(_remaining(allocation)):
                 result = await asyncio.to_thread(
@@ -172,11 +174,10 @@ class FirecrackerProvider:
         finally:
             # Closing the control socket also fences a blocked sender after cancellation.
             session.close()
-        if (
-            binding.target.contract == 'application'
-            and len(result_text(result).encode()) > binding.max_output_bytes
-        ):
-            raise ValueError('application result exceeds binding')
+        if binding.target.contract == 'application':
+            application_result(
+                result, binding.target.workload, binding.max_output_bytes
+            )
         return result
 
     async def inspect(self, allocation: Allocation) -> Observation:

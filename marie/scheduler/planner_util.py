@@ -97,6 +97,18 @@ def query_plan_work_items(work_info: WorkInfo) -> tuple[QueryPlan, list[WorkInfo
         meta = JobMetadata.from_task(node, query_planner_name)
         meta_dict = meta.model_dump()  # need plain dict
         metadata = meta_dict["metadata"]
+        # Studio resolves private agent selections with the submitting user's permissions.
+        agent_models = wi.data['metadata'].pop('agent_models', {})
+        op = metadata.get('op_params') or {}
+        if (
+            metadata.get('on') == 'agent_executor://agent/execute'
+            and isinstance(agent_models, dict)
+            and op.get('agent_id') in agent_models
+        ):
+            model = agent_models[op.pop('agent_id')]
+            op.pop('model', None)
+            if model is not None:
+                op['model'] = model
         wi.data['metadata'].update(metadata)
 
         # Restore user's endpoint override when it targets the same executor.

@@ -99,7 +99,7 @@ Marie-Studio uses Prisma ORM and maintains its own schema definitions. When this
 ### Schema Separation
 
 - **marie_scheduler** holds scheduled jobs, attempts, MCP registrations and resource cleanup.
-- **marie_runtime** holds shared identity and agent conversations. [132_agent_conversations.sql](132_agent_conversations.sql) owns the thread, message and tool outcome schema. A catalog provider may expose optional read-only relations here for installed datasources and workflow templates.
+- **marie_runtime** holds shared identity and agent conversations. [132_agent_conversations.sql](132_agent_conversations.sql) owns the thread, message and tool outcome schema. [Revision 133](133_agent_thread_assistant.sql) adds the saved assistant ID. Studio exposes read-only agent model settings, installed datasources and workflow templates here.
 - **marie_studio**: Studio-only tables (owned by Marie-Studio)
 
 Marie-AI is not aware of `marie_studio` tables. This allows Marie-AI to run independently.

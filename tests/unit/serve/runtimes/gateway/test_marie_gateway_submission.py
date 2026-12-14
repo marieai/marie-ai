@@ -6,6 +6,7 @@ from uuid import UUID
 
 import pytest
 
+from marie.auth.api_key_manager import APIKeyManager, KeyGenerator
 from marie.scheduler.llm_routing import TrustedRoutingOverride
 from marie.serve.runtimes.gateway.marie.llm_dispatch_runtime import (  # noqa: F401
     GatewayLlmDispatchRuntime,
@@ -13,6 +14,14 @@ from marie.serve.runtimes.gateway.marie.llm_dispatch_runtime import (  # noqa: F
 from marie.serve.runtimes.servers.marie_gateway import MarieServerGateway
 
 gateway_module = import_module(MarieServerGateway.__module__)
+DEFAULT_ORGANIZATION = UUID('00000000-0000-4000-8000-000000000011')
+SUBMISSION_KEY = KeyGenerator.generate_key('mas_')
+
+
+@pytest.fixture(autouse=True)
+def register_submission_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(APIKeyManager, '_keys', {})
+    APIKeyManager.add_key({'name': 'test gateway', 'api_key': SUBMISSION_KEY})
 
 
 def build_gateway() -> tuple[MarieServerGateway, list[Any]]:
@@ -23,7 +32,12 @@ def build_gateway() -> tuple[MarieServerGateway, list[Any]]:
         submitted.append(work_info)
         return work_info.id
 
-    gateway.job_scheduler = SimpleNamespace(submit_job=submit)
+    gateway.job_scheduler = SimpleNamespace(
+        submit_job=submit,
+        repository=SimpleNamespace(
+            get_default_job_organization=AsyncMock(return_value=DEFAULT_ORGANIZATION)
+        ),
+    )
     gateway.llm_dispatch_runtime = SimpleNamespace(
         config=SimpleNamespace(fabric_group_id='default')
     )
@@ -35,7 +49,7 @@ def build_gateway() -> tuple[MarieServerGateway, list[Any]]:
 
 def submission_message() -> dict[str, object]:
     return {
-        'api_key': 'project-1',
+        'api_key': SUBMISSION_KEY,
         'action_type': 'invoke',
         'command': 'submit',
         'action': 'submit',
@@ -124,8 +138,10 @@ async def test_gateway_generates_job_id_without_publishing_acceptance_by_default
     assert UUID(job_id).version == 7
     assert response.parameters['job_id'] == job_id
     assert submitted[0]._publish_accepted_event is False
-    assert submitted[0]._job_event_scope is None
-    assert 'event_notifications' in response.parameters
+    assert submitted[0]._job_event_scope == gateway_module.JobEventScope(DEFAULT_ORGANIZATION)
+    assert submitted[0]._organization_id == DEFAULT_ORGANIZATION
+    assert submitted[0].data['metadata']['organization_id'] == str(DEFAULT_ORGANIZATION)
+    assert 'event_notifications' not in response.parameters
     assert 'api_key' not in submitted[0].data
 
 
@@ -155,6 +171,7 @@ async def test_gateway_can_publish_optional_accepted_event(
     assert submitted[0]._publish_accepted_event is True
     assert submitted[0]._job_event_scope == gateway_module.JobEventScope(org)
     assert submitted[0]._organization_id == org
+    gateway.job_scheduler.repository.get_default_job_organization.assert_not_awaited()
     assert submitted[0].data['metadata']['organization_id'] == str(org)
     assert 'tenant_id' not in submitted[0].data['metadata']
     assert token not in str(submitted[0].data)
@@ -193,8 +210,24 @@ async def test_organization_only_admission(monkeypatch):
     message = submission_message()
     message['metadata']['organization_id'] = str(scope.organization_id)
     message['_organization_id'] = str(scope.organization_id)
-    await gateway.handle_job_submit_command(message)
-    assert submitted[1]._organization_id is None
+    response = await gateway.handle_job_submit_command(message)
+    assert response.parameters['status'] == 'error'
+    assert len(submitted) == 1
+
+
+async def test_gateway_rejects_missing_default_and_restricted_keys() -> None:
+    gateway, submitted = build_gateway()
+    lookup = gateway.job_scheduler.repository.get_default_job_organization
+    lookup.side_effect = ValueError('Job submission requires exactly one default organization')
+    reply = await gateway.handle_job_submit_command(submission_message())
+    assert 'exactly one default organization' in reply.parameters['msg']
+    restricted = KeyGenerator.generate_key('mas_')
+    APIKeyManager.add_key({'name': 'restricted', 'api_key': restricted, 'tenant_id': 'tenant-a'})
+    for credential in (restricted, None):
+        reply = await gateway.handle_job_submit_command(dict(submission_message(), api_key=credential))
+        assert reply.parameters['status'] == 'error'
+    lookup.assert_awaited_once()
+    assert not submitted
 
 
 @pytest.mark.asyncio

@@ -17,7 +17,6 @@ from pydantic import (
     ConfigDict,
     Field,
     field_validator,
-    model_validator,
 )
 
 logger = logging.getLogger("marie.executor.agent.config")
@@ -301,61 +300,6 @@ class CoordinationConfig(BaseModel):
     )
 
 
-class FirecrackerConfig(BaseModel):
-    """Deployment-pinned supervisor, image profile and turn limits for /agent/execute."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    supervisor_socket: Path
-    profile_dir: Path
-    profile_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
-    profile_public_key: str
-    timeout_seconds: float = Field(default=60, gt=0, le=300)
-    max_tokens: int = Field(default=2048, gt=0, le=8192)
-    capability: Literal['text', 'invoice'] = 'text'
-    input_root: Path | None = None
-    checkpoint_key_env: str | None = Field(
-        default=None, pattern=r'^[A-Za-z_][A-Za-z0-9_]*$'
-    )
-    database_dsn_env: str | None = Field(
-        default=None, pattern=r'^[A-Za-z_][A-Za-z0-9_]*$'
-    )
-    suspension_timeout_seconds: int = Field(default=86400, gt=0, le=604800)
-
-    @model_validator(mode='after')
-    def durable_bindings(self) -> 'FirecrackerConfig':
-        if self.capability == 'invoice' and (
-            self.input_root is None
-            or not self.input_root.is_absolute()
-            or not self.checkpoint_key_env
-            or not self.database_dsn_env
-        ):
-            raise ValueError(
-                'Invoice execution requires an absolute input_root and checkpoint/database environment bindings'
-            )
-        return self
-
-    @field_validator('supervisor_socket', 'profile_dir')
-    @classmethod
-    def absolute_path(cls, path: Path) -> Path:
-        if not path.is_absolute():
-            raise ValueError('Firecracker paths must be absolute')
-        return path
-
-
-class SelfHostedBox(BaseModel):
-    model_config = ConfigDict(extra='forbid')
-    provider: Literal['self_hosted']
-    socket: Path
-
-    @field_validator('socket')
-    @classmethod
-    def absolute_socket(cls, value: Path) -> Path:
-        if not value.is_absolute():
-            raise ValueError('Box runtime socket must be absolute')
-        return value
-
-
 class AgentCoreBox(BaseModel):
     model_config = ConfigDict(extra='forbid')
     provider: Literal['agentcore']
@@ -374,12 +318,6 @@ class SandboxAuthority(BaseModel):
         default='marie_scheduler', pattern=r'^[A-Za-z_][A-Za-z0-9_]*$'
     )
     timeout_seconds: float = Field(default=60, gt=0, le=300)
-
-
-class SandboxConfig(SandboxAuthority):
-    """Currently runnable Box transports. Attempt bindings require a separate parser."""
-
-    runtime: SelfHostedBox | AgentCoreBox = Field(discriminator='provider')
 
 
 class AgentConfig(BaseModel):
@@ -434,16 +372,18 @@ class AgentConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    sandbox: SandboxConfig | None = Field(
+    sandbox: dict[str, Any] | None = Field(
         default=None, validation_alias=AliasChoices('sandbox', 'strands_box')
     )
-    firecracker: FirecrackerConfig | None = None
 
-    @model_validator(mode='after')
-    def exclusive_sandbox(self) -> 'AgentConfig':
-        if self.firecracker is not None and self.sandbox is not None:
-            raise ValueError('Select one isolated execution backend')
-        return self
+    @field_validator('sandbox', mode='before')
+    @classmethod
+    def validate_sandbox(cls, value: Any) -> Any:
+        if isinstance(value, dict) and 'release' not in value:
+            from marie.executor.agent.sandbox_contracts import AttemptDeployment
+
+            AttemptDeployment.model_validate(value)
+        return value
 
     name: str = Field(default="agent", description="Agent name")
     description: str = Field(default="", description="Agent description")
@@ -626,7 +566,7 @@ class AgentConfig(BaseModel):
         """
         # Convert to dict with serializable types
         fields = self.model_dump(mode="json", exclude_none=True)
-        if (self.sandbox or self.firecracker) and 'skills' not in self.model_fields_set:
+        if self.sandbox and 'skills' not in self.model_fields_set:
             fields.pop('skills', None)
         data = {"agent": fields}
 

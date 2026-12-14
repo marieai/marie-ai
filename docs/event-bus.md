@@ -91,7 +91,9 @@ An admitted job publishes `<queue>.scheduled` with its DAG and jobs in one trans
 
 The source is `urn:marie:job:<organization-uuid>`. The subject and correlation ID carry the submission UUID. The occurrence ID is `<submission-uuid>/<phase>`. The JSON data contains `job_id` and `status`. For example, a rule can match `{"type":["extract.completed"]}` and read the completed DAG ID at `$.data.job_id`.
 
-For gateway submissions and direct REST executor requests, set `organization_id` on the submitting key's server-side configuration. A registered workflow inherits its authorized source registration, and a job launched by a bus target inherits its delivery binding. The scheduler persists this ownership on the DAG. Jobs submitted with unbound keys execute without owned lifecycle events. Gateway admissions report an `event_notifications` explanation for unbound keys. Setting `event_bus.enabled: false` suppresses job lifecycle publication on that gateway and scheduler.
+Scheduled gateway jobs inherit the submitting key's `organization_id`. An enabled key with no organization, tenant or workspace binding uses the organization marked `is_default` in `marie_runtime.organization`. Studio marks its initial organization during setup. On an existing installation, designate exactly one default or bind the submitting key to its organization. The scheduler stores the owner on the DAG and every job, including when `event_bus.enabled` is false.
+
+A registered workflow inherits its authorized source registration, and a job launched by a bus target inherits its delivery binding. Direct REST executor requests use an organization-bound key for lifecycle notifications.
 
 ## Receive a provider webhook
 

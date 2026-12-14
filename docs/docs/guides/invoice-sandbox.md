@@ -1,32 +1,33 @@
 ---
 title: Run a reviewed invoice agent in Firecracker
-description: Configure the signed invoice worker and follow a proposed note across guest teardown, review and publication.
+description: Configure the invoice workload and follow a proposed note across guest teardown, review and publication.
 ---
 
 The invoice worker runs a native Strands agent on a PDF admitted to `agent_executor://agent/execute`. When the agent proposes a note, the worker persists its checkpoint and tears down the guest. Approval starts the continuation in a fresh VM. The existing job and agent session connect the two attempts.
 
-## Provision the invoice worker
+## Configure the invoice workload
 
-1. Prepare an x86_64 Linux execution host with KVM and a cgroup-v2 subtree for the Firecracker supervisor. Give the worker access to its protected Unix socket. The node supervisor starts and reaps one jailed microVM per active attempt. The query-plan node selects the executor endpoint. [Supervisor host configuration](https://github.com/marieai/marie-ai/blob/b5dd39d2cc936eaf101d1dcd670bb4fb1b630785/deploy/firecracker/README.md#operate-the-supervisor)
-2. Install `marie-agent` and `marie-workflow-examples` in the worker environment. From the matching Marie AI checkout, build the invoice image into an empty directory. Use the new asset hashes when signing the profile.
+1. Prepare an x86_64 Linux execution host with KVM and a cgroup-v2 subtree for the Firecracker supervisor. Give the worker access to its protected Unix socket. The node supervisor starts and reaps one jailed microVM per active attempt. The query-plan node selects the executor endpoint. [Supervisor host configuration](https://github.com/marieai/marie-ai/blob/design/strands-agent-migration/deploy/firecracker/README.md#operate-the-supervisor)
+2. Install `marie-agent` and `marie-workflow-examples` in the worker environment. From the matching Marie AI checkout, build the shared sandbox image into an empty directory. Use the new asset hashes when signing the profile.
 3. After scheduler bootstrap, install the example's note table in the scheduler database. The commands below use the deployment's configured libpq service. A separate worker database role needs schema usage and read/insert permissions on this table.
 
 ```bash
-deploy/firecracker/build-image.sh /tmp/marie-invoice-assets --invoice-example
+deploy/firecracker/build-image.sh /tmp/marie-sandbox-assets --sandbox marie-sandbox:amd64 signed-application-guest
 PGSERVICE=marie_scheduler psql -X -v ON_ERROR_STOP=1 \
   -f packages/marie-workflow-examples/src/marie_workflow_examples/invoice/notes.sql
 ```
 
-Set `"capability": "invoice"` in the signed `profile.json` along with the fixed model endpoint, SDK version, kernel, rootfs, Firecracker and jailer digests. Install the signed assets on the supervisor. In the executor registration, set the matching profile, supervisor socket, input root and credential bindings. The checkpoint encryption key is shared by authorized continuation workers. Keep the key, profile and matching worker/guest versions available while a session is waiting. [Profile signing and supervisor startup](https://github.com/marieai/marie-ai/blob/b5dd39d2cc936eaf101d1dcd670bb4fb1b630785/deploy/firecracker/README.md) · [Complete executor YAML and credential bindings](https://github.com/marieai/marie-ai/blob/b5dd39d2cc936eaf101d1dcd670bb4fb1b630785/deploy/firecracker/durable-suspension.md#configure-the-worker)
+Install the signed release on the node. Configure `uses.with.sandbox` with `release: signed-application-guest`, `workloads: [default, invoice]` and an absolute `invoice_input_root`. The guest uses the model selected by the agent or Studio. Keep the release available while its reviews are pending. [Worker configuration](https://github.com/marieai/marie-ai/blob/design/strands-agent-migration/deploy/firecracker/durable-suspension.md#configure-the-worker)
 
 ## Submit an invoice and review its proposed note
 
-Use an authenticated organization with a configured `human_review` target, such as `invoice-review`, and an operator-managed `resume` target for the same queue and fabric. Route the organization's `ai.marie.job.suspended.v1` events to the review target. Route `ai.marie.review.completed.v1` events with that review binding to the resume target. Include both approval and rejection, since either decision completes the pending call. [Review and continuation rule configuration](https://github.com/marieai/marie-ai/blob/b5dd39d2cc936eaf101d1dcd670bb4fb1b630785/deploy/firecracker/durable-suspension.md#register-cloudevent-review-and-continuation-rules)
+Use an authenticated organization with a configured `human_review` target, such as `invoice-review`, and an operator-managed `resume` target for the same queue and fabric. Route the organization's `ai.marie.job.suspended.v1` events to the review target. Route `ai.marie.review.completed.v1` events with that review binding to the resume target. Include both approval and rejection, since either decision completes the pending call. [Review and continuation rule configuration](https://github.com/marieai/marie-ai/blob/design/strands-agent-migration/deploy/firecracker/durable-suspension.md#register-cloudevent-review-and-continuation-rules)
 
 Place a test PDF called `invoice-17.pdf` under the configured `input_root`. From that directory run `sha256sum invoice-17.pdf`. Use its 64-character digest in the following parameters on a query-plan executor node targeting `agent_executor://agent/execute`.
 
 ```json
 {
+  "workload": "invoice",
   "task": "Read the invoice and propose its summary using publish_invoice_note.",
   "document_id": "invoice-17",
   "document_revision": 1,
@@ -56,4 +57,4 @@ ORDER BY published_at;
 
 If the reviewer has acted but no new guest starts, check whether the supervisor has confirmed teardown for the suspended attempt and whether the wait has expired. [Inspect a checkpointed wait](../getting-started/job-management/checkpointed-waits.md#inspect-an-overdue-wait)
 
-The native qualification uses a built invoice image, a disposable PostgreSQL server with `vector`, a matching Studio checkout with dependencies installed, and KVM. It exercises approval, rejection and a lost publication receipt against a fixture model. [Native test and qualification commands](https://github.com/marieai/marie-ai/blob/b5dd39d2cc936eaf101d1dcd670bb4fb1b630785/deploy/firecracker/durable-suspension.md#run-qualification)
+The native qualification uses the shared sandbox canary image, a disposable PostgreSQL server with `vector`, a matching Studio checkout with dependencies installed, and KVM. It exercises approval, rejection and a lost publication receipt against a fixture model. [Native test and qualification commands](https://github.com/marieai/marie-ai/blob/design/strands-agent-migration/deploy/firecracker/durable-suspension.md#run-qualification)

@@ -10,6 +10,7 @@ import time
 import traceback
 import uuid
 import warnings
+from contextlib import ExitStack
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -45,6 +46,7 @@ from marie.job.dispatch_confirmation import (
     WorkerAttemptAlreadyRunning,
 )
 from marie.job.lease_cache import LeaseCache, is_poisoned_lease_client_error
+from marie.logging_core.mdc import MDC
 from marie.proto import jina_pb2
 from marie.serve.discovery.base import ConnectionState
 from marie.serve.discovery.container import EtcdConfig
@@ -234,6 +236,10 @@ class WorkerRequestHandler:
             and self._job_info_client is None
         ):
             raise RuntimeError("Sandbox workers require the scheduler PostgreSQL store")
+
+        bind_catalog = getattr(self._executor, 'set_agent_model_catalog', None)
+        if bind_catalog is not None and self._job_info_client is not None:
+            bind_catalog(self._job_info_client.storage.connection_pool)
 
         # discovery
         args_dict = {k: v for k, v in vars(self.args).items() if v is not None}
@@ -1407,7 +1413,10 @@ class WorkerRequestHandler:
         :param is_generator: whether the request should be handled with streaming
         :returns: the response request
         """
-        with MetricsTimer(self._receiving_request_seconds, self._metric_attributes):
+        with (
+            MetricsTimer(self._receiving_request_seconds, self._metric_attributes),
+            ExitStack() as log_scope,
+        ):
             try:
                 if self.logger.debug_enabled:
                     self.logger.debug(
@@ -1424,6 +1433,10 @@ class WorkerRequestHandler:
                 attempt = getattr(self._executor, '_attempt_worker', None)
                 if attempt is not None and not self.is_dry_run(requests):
                     return await attempt.handle(self, requests, context)
+                if len(requests) == 1:
+                    job_id = (requests[0].parameters or {}).get("job_id")
+                    if isinstance(job_id, str) and job_id:
+                        log_scope.enter_context(MDC.request_scope(job_id))
                 if is_generator:
                     result = await self.handle_generator(
                         requests=requests, tracing_context=tracing_context

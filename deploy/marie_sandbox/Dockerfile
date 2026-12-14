@@ -29,6 +29,7 @@ RUN /opt/runtime/bin/pip install --no-cache-dir 'uv==0.11.28' \
     && UV_PROJECT_ENVIRONMENT=/opt/agent /opt/runtime/bin/uv sync --project /build/marie-agent \
         --python /usr/bin/python3 --locked --no-dev --no-editable --extra openai \
     && /opt/agent/bin/python -m ensurepip
+RUN /opt/agent/bin/python -m pip install --no-deps pypdf==7.2.0
 COPY packages/marie-wasm /build/marie-wasm
 COPY deploy/marie_sandbox/install-wasm-runtime.sh /build/
 RUN --mount=type=bind,from=wasmtime-release,source=/runtime.tar.xz,target=/build/runtime.tar.xz \
@@ -41,6 +42,7 @@ FROM base AS runtime
 COPY --from=guest-build /opt/agent /opt/agent
 COPY deploy/marie_sandbox/__init__.py deploy/marie_sandbox/protocol.py deploy/marie_sandbox/runner.py deploy/marie_sandbox/service.py /app/marie_sandbox/
 COPY deploy/marie_sandbox/profiles /opt/workloads
+COPY packages/marie-workflow-examples/src/marie_workflow_examples/invoice/extractor.py /opt/workloads/invoice/extractor.py
 COPY packages/marie-wasm/nodes/compiled/http-request.wasm /opt/workloads/wasm/node.wasm
 USER ubuntu
 EXPOSE 8080
@@ -54,6 +56,9 @@ USER root
 COPY deploy/marie_sandbox/service.py deploy/marie_sandbox/guest.py deploy/marie_sandbox/runner.py deploy/marie_sandbox/protocol.py /app/marie_sandbox/
 # Keep the scheduled wire protocol and its default agent in sync on a reused base.
 COPY deploy/marie_sandbox/profiles/default/agent.py /opt/workloads/default/agent.py
+COPY deploy/marie_sandbox/profiles/invoice /opt/workloads/invoice
+COPY packages/marie-workflow-examples/src/marie_workflow_examples/invoice/extractor.py /opt/workloads/invoice/extractor.py
+RUN /opt/agent/bin/python -m pip install --no-deps pypdf==7.2.0
 COPY deploy/marie_sandbox/gce/channel.py /app/marie_sandbox/gce/
 RUN echo '/opt/agent/lib/python3.12/site-packages' > /opt/runtime/lib/python3.12/site-packages/agent.pth \
     && /opt/runtime/bin/python -c 'import cryptography, marie_sandbox.gce.channel'

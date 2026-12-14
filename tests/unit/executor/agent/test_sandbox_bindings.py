@@ -14,7 +14,7 @@ import yaml
 from pydantic import ValidationError
 
 from deploy.marie_sandbox.protocol import MAX_TEXT_BYTES, invocation, result_text
-from marie.executor.agent.config import AgentConfig, SandboxConfig
+from marie.executor.agent.config import AgentConfig
 from marie.executor.agent.sandbox_contracts import (
     Claim,
     ClaimInput,
@@ -64,8 +64,7 @@ def test_deployment_round_trip_without_enabling_workers(name: str) -> None:
     deployment = load_deployment((FIXTURES / f'{name}.yml').read_text())
     encoded = yaml.safe_dump(deployment.model_dump(mode='json', exclude_none=True))
     assert parse_deployment(yaml.safe_load(encoded)) == deployment
-    with pytest.raises(ValidationError):
-        AgentConfig(sandbox=config(name))
+    assert AgentConfig(sandbox=config(name)).sandbox == config(name)
     with pytest.raises(ValidationError):
         parse_deployment({**config(name), 'firecracker': {}})
     with pytest.raises(ValidationError):
@@ -77,8 +76,9 @@ def test_socket_migration_is_explicit() -> None:
         'database_dsn_env': 'DB',
         'runtime': {'provider': 'self_hosted', 'socket': '/run/legacy.sock'},
     }
-    assert isinstance(parse_deployment(legacy), SandboxConfig)
-    with pytest.raises(ValidationError, match='socket'):
+    with pytest.raises(ValidationError):
+        parse_deployment(legacy)
+    with pytest.raises(ValidationError, match='profile'):
         parse_deployment({**legacy, 'runtime': {'provider': 'self_hosted'}})
     migrated = config()
     assert parse_deployment(migrated).isolation == 'attempt_v1'
@@ -268,7 +268,7 @@ claim = ClaimInput(job_id=uid, run_attempt_id=uid, run_owner='worker',
     organization_id=uid, dispatch_epoch=1, host_id='node-1', worker_incarnation=uid,
     input_digest='b'*64, route='extract_t://document/extract')
 assert 'marie.executor.agent.box_runtime' not in sys.modules
-assert 'marie.executor.agent.firecracker' not in sys.modules
+assert 'marie.executor.agent.sandbox_worker' not in sys.modules
 print(derive_handle(claim, binding).model_dump_json())
 print(binding.digest)
 print(*gce_request_ids(uid))

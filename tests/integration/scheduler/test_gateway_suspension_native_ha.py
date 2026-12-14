@@ -9,7 +9,6 @@ both gateway processes with test-user peer credentials, without a jailer.
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import json
 import os
@@ -18,7 +17,6 @@ import socket
 import threading
 import time
 from contextlib import contextmanager
-from functools import partial
 from importlib.resources import files
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,16 +24,12 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
 
 from deploy.firecracker.runner import FirecrackerRunner
-from deploy.firecracker.service import authorize_attempt
-from deploy.firecracker.supervisor import Supervisor, SupervisorClient
 from marie.events.routing import EventRouter
 from marie.events.targets import SchedulerTargetDispatcher
-from marie.executor.agent import AgentExecutor
 from marie.job.common import JobInfo, JobStatus
 from marie.job.event_publisher import EventPublisher
 from marie.job.gateway_job_distributor import GatewayJobDistributor
@@ -46,10 +40,12 @@ from marie.serve.runtimes.gateway.marie.llm_dispatch_runtime import (
 )
 from marie.state.semaphore_store import SemaphoreStore
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
-from tests.integration.scheduler._queue_consumer_harness import owned_database
-from tests.integration.scheduler.test_gateway_suspension_firecracker import (
-    multicycle_model as multicycle_model,
+from tests.integration.agent.firecracker.invoice_sandbox import (
+    forward_invoice,
+    invoice_executor,
+    invoice_node,
 )
+from tests.integration.scheduler._queue_consumer_harness import owned_database
 from tests.integration.scheduler.test_gateway_suspension_firecracker import (
     studio_vote,
 )
@@ -87,12 +83,6 @@ def native_plan(_info, settings: dict) -> QueryPlan:
 
 
 def native_worker(pool, etcd, name: str, settings: dict):
-    # Production defaults require root; this isolated test authenticates our UID.
-    import deploy.firecracker.supervisor as supervisor_module
-
-    supervisor_module.SupervisorClient = partial(
-        SupervisorClient, expected_uid=os.getuid()
-    )
     if settings.get("crash_after_effect"):
         from marie_workflow_examples.invoice import notes
 
@@ -124,7 +114,8 @@ class NativeWorker:
         self.pool, self._etcd_client, self.name = pool, etcd, name
         self.event_publisher = EventPublisher(worker_count=2, publish_blocking=True)
         self.tasks: set[asyncio.Task] = set()
-        self.worker = AgentExecutor(firecracker=settings["firecracker"])
+        self.worker = invoice_executor(**settings['sandbox'])
+        self.tickets = SemaphoreStore(etcd)
         self.distributor = GatewayJobDistributor(
             gateway_streamer=self,
             deployment_nodes={"agent_executor": [{"endpoint": "/agent/execute"}]},
@@ -159,22 +150,7 @@ class NativeWorker:
         pass
 
     async def process_single_data(self, *, request, send_callback):
-        completion = []
-
-        async def record(output, error):
-            completion.append((output, error))
-
-        await self.worker.__acall__(
-            request.header.exec_endpoint,
-            completion_callback=record,
-            docs=request.docs,
-            parameters=request.parameters,
-            tracing_context=None,
-        )
-        ((output, error),) = completion
-        if error:
-            raise error
-        return output
+        return await forward_invoice(self.worker, self.pool, self.tickets, request)
 
     async def submit_job(
         self,
@@ -292,11 +268,9 @@ class NativeWorker:
 
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize("fault_phase", ["during_wait", "after_effect"])
-async def test_native_wait_survives_gateway_sigkill(
-    tmp_path, monkeypatch, multicycle_model, fault_phase
-):
+async def test_native_wait_survives_gateway_sigkill(tmp_path, monkeypatch, fault_phase):
     port = os.getenv("MARIE_SUSPENSION_HA_ETCD_PORT")
-    assets = os.getenv("MARIE_INVOICE_FIRECRACKER_ASSETS")
+    assets = os.getenv("MARIE_SANDBOX_TEST_KVM")
     checkout = os.getenv("MARIE_STUDIO_TEST_CHECKOUT")
     if not port or not assets or not checkout:
         pytest.skip("Requires disposable etcd, invoice KVM assets and built Studio")
@@ -309,22 +283,6 @@ async def test_native_wait_survives_gateway_sigkill(
     canvas = Canvas(str(pdf))
     canvas.drawString(72, 720, "Invoice total 119.25")
     canvas.save()
-    private = Ed25519PrivateKey.generate()
-    profile = {
-        "capability": "invoice",
-        "model": "aimock",
-        "model_url": multicycle_model + "/v1/chat/completions",
-        "sdk_version": "1.69.0",
-    }
-    for name in ("firecracker", "kernel", "jailer", "rootfs"):
-        with (assets / name).open("rb") as stream:
-            profile[name + "_sha256"] = hashlib.file_digest(
-                stream, "sha256"
-            ).hexdigest()
-    manifest = json.dumps(profile).encode()
-    (tmp_path / "profile.json").write_bytes(manifest)
-    (tmp_path / "profile.sig").write_bytes(base64.b64encode(private.sign(manifest)))
-    digest = hashlib.sha256(manifest).hexdigest()
     runs = tmp_path / "runs"
     runs.mkdir()
     launches, live, topology, timeline = [], set(), [], []
@@ -377,9 +335,6 @@ async def test_native_wait_survives_gateway_sigkill(
             "DOTENV_CONFIG_PATH": "/dev/null",
         }
         monkeypatch.setenv("MARIE_NATIVE_HA_DATABASE", dsn)
-        monkeypatch.setenv(
-            "MARIE_NATIVE_HA_CHECKPOINT", base64.b64encode(os.urandom(32)).decode()
-        )
         scopes, tokens = seed_credentials(config)
         scope = scopes[0]
         reviewer = await pool.fetchval(
@@ -430,32 +385,8 @@ async def test_native_wait_survives_gateway_sigkill(
                     ],
                 ),
             )
-        loop = asyncio.get_running_loop()
-
-        def authorize(job, attempt, owner, task_digest, *, claim):
-            return asyncio.run_coroutine_threadsafe(
-                authorize_attempt(
-                    pool,
-                    "marie_scheduler",
-                    job,
-                    attempt,
-                    owner,
-                    task_digest=task_digest,
-                    node="native-ha-host",
-                    profile=digest,
-                    claim=claim,
-                ),
-                loop,
-            ).result(10)
-
-        supervisor = Supervisor(
-            os.getuid(),
-            digest,
-            1,
-            partial(authorize, claim=False),
-            launch,
-            claim=partial(authorize, claim=True),
-            capability="invoice",
+        supervisor = invoice_node(
+            pool, assets, tmp_path, 'native-ha-host', launch, monkeypatch
         )
         control = tmp_path / "s"
         settings = [
@@ -474,23 +405,19 @@ async def test_native_wait_survives_gateway_sigkill(
                 crash_after_effect=fault_phase == "after_effect",
                 native_params=dict(
                     task="Review both proposed invoice notes.",
+                    workload="invoice",
+                    model="invoice-test",
                     document_id="native-ha-invoice",
                     document_revision=1,
                     input_path="invoice.pdf",
                     input_sha256=hashlib.sha256(pdf.read_bytes()).hexdigest(),
                 ),
-                firecracker=dict(
-                    capability="invoice",
-                    input_root=str(tmp_path),
-                    checkpoint_key_env="MARIE_NATIVE_HA_CHECKPOINT",
-                    database_dsn_env="MARIE_NATIVE_HA_DATABASE",
-                    supervisor_socket=str(control),
-                    profile_dir=str(tmp_path),
-                    profile_digest=digest,
-                    profile_public_key=base64.b64encode(
-                        private.public_key().public_bytes_raw()
-                    ).decode(),
-                    timeout_seconds=45,
+                sandbox=dict(
+                    assets=str(assets),
+                    directory=str(tmp_path),
+                    endpoint=str(control),
+                    node='native-ha-host',
+                    dsn_env='MARIE_NATIVE_HA_DATABASE',
                 ),
             )
             for index in range(2)
@@ -679,8 +606,12 @@ async def test_native_wait_survives_gateway_sigkill(
                                 )
 
                             barrier = await until(committed, timeout=60)
-                            assert len(live) == 1 and supervisor.slots == set()
-                            assert list(runs.iterdir())
+
+                            # The guest returned before the durable publication callback.
+                            async def guest_returned():
+                                return not live
+
+                            await until(guest_returned, timeout=10)
                             holders = await asyncio.to_thread(tickets.list_holders_all)
                             holder = holders["agent_executor"][str(job)]
                             assert holder.run_attempt_id == barrier["attempt_id"]

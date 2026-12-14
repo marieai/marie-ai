@@ -209,8 +209,8 @@ class Lifecycle:
                     attempt,
                     type(error).__name__,
                 )
-        return bool(
-            await self.pool.fetchval(
+        async with self.pool.acquire() as tx, tx.transaction():
+            confirmed = await tx.fetchval(
                 f"""UPDATE {self.s}.execution_resource SET
             cleanup=CASE WHEN %s THEN 'confirmed' ELSE 'pending' END,cleanup_owner=NULL,cleanup_until=NULL,
             first_failure=CASE WHEN %s THEN first_failure ELSE coalesce(first_failure,clock_timestamp()) END,
@@ -223,7 +223,18 @@ class Lifecycle:
                 attempt,
                 token,
             )
-        )
+            if confirmed and item.binding.target.selector == 'invoice':
+                wait = await tx.fetchval(
+                    f"SELECT id FROM {self.s}.job_suspension WHERE run_attempt_id=%s AND cleanup_confirmed_at IS NULL",
+                    attempt,
+                )
+                if wait:
+                    from marie.scheduler.suspension import SuspensionStore
+
+                    await SuspensionStore(self.pool).confirm_cleanup(
+                        str(wait), run_attempt_id=str(attempt), connection=tx
+                    )
+            return bool(confirmed)
 
     async def recover(
         self,

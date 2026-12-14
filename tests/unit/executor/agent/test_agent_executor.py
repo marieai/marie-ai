@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -448,7 +449,10 @@ async def test_execute_raises_on_backend_failure() -> None:
         )
 
 
-def test_openai_backend_keeps_model_configuration() -> None:
+async def test_executor_uses_the_running_agents_model() -> None:
+    with pytest.raises(ValueError, match="Move backend_config.model"):
+        AgentExecutor(backend_config={"model": "fixed-worker-model"})
+
     executor = AgentExecutor(
         backend="openai",
         backend_config={
@@ -457,7 +461,6 @@ def test_openai_backend_keeps_model_configuration() -> None:
             "temperature": 0.0,
             "max_tokens": 4096,
             "timeout_seconds": 45,
-            "model": "qwen_v3_30b_instruct",
             "base_url": "http://llm.test/v1",
         },
         system_message="Repair extraction findings.",
@@ -466,7 +469,21 @@ def test_openai_backend_keeps_model_configuration() -> None:
     from strands import Agent
     from strands.models.openai import OpenAIModel
 
-    agent = executor._create_agent({})
+    with pytest.raises(ValueError, match="Studio AI Settings"):
+        await executor._create_agent({})
+    agent = await executor._create_agent({"payload": {"op_params": {"model": "qwen_v3_30b_instruct"}}})
+    pool = AsyncMock()
+    pool.fetchval.side_effect = [True, 'studio-default']
+    executor.set_agent_model_catalog(AsyncMock(return_value=pool))
+    fallback = await executor._create_agent({})
+    assert fallback.model.get_config()["model_id"] == "studio-default"
+    from marie.executor.agent.config import AgentConfig, LLMConfig
+
+    configured = AgentExecutor.from_config(AgentConfig(llm=LLMConfig(model="agent-yaml", api_key="fixture")))
+    inherited = {"payload": {"agent_model_source": "default", "op_params": {"model": "studio-default"}}}
+    assert (await configured._create_agent(inherited)).model.get_config()["model_id"] == "agent-yaml"
+    second = await executor._create_agent({"model": "second-agent-model"})
+    assert second.model.get_config()["model_id"] == "second-agent-model"
     assert isinstance(agent, Agent)
     assert agent.system_prompt == "Repair extraction findings."
     assert executor._turn_limit({}) == {"turns": 4}
@@ -665,3 +682,26 @@ async def test_executor_asks_before_writing(
         assert path.read_text() == "Reviewed"
     else:
         assert not path.exists()
+
+
+@pytest.mark.parametrize('pool_failure', [False, True])
+async def test_executor_async_close_always_awaits_base_shutdown(
+    monkeypatch, pool_failure
+):
+    from marie.executor.agent import AgentExecutor
+    from marie.executor.marie_executor import MarieExecutor
+
+    executor = AgentExecutor()
+    pool_close = AsyncMock(
+        side_effect=RuntimeError('close failed') if pool_failure else None
+    )
+    executor._isolated_execution = SimpleNamespace(aclose=pool_close)
+    base_close = AsyncMock()
+    monkeypatch.setattr(MarieExecutor, 'aclose', base_close)
+    if pool_failure:
+        with pytest.raises(RuntimeError, match='close failed'):
+            await executor.aclose()
+    else:
+        await executor.aclose()
+    pool_close.assert_awaited_once()
+    base_close.assert_awaited_once()

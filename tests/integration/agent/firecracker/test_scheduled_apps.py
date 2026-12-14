@@ -191,7 +191,16 @@ def test_real_sandbox_kvm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
             with turn as sock:
                 key = connect_guest(sock, boot)
                 data = json.dumps(
-                    {'workload': workload, 'task': task, 'system_message': 'Run'}
+                    {
+                        'workload': workload,
+                        'task': task,
+                        'system_message': 'Run',
+                        **(
+                            {'model': 'deployment-model'}
+                            if workload == 'default'
+                            else {}
+                        ),
+                    }
                 ).encode()
                 result = result_text(exchange(sock, key, boot, data))
                 if workload == 'python':

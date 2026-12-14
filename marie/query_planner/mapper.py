@@ -9,7 +9,7 @@ from typing import Any, Dict, Optional
 from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel, Field
 
-from marie.constants import __config_dir__, __default_extract_dir__
+from marie.constants import __default_extract_dir__
 from marie.query_planner.base import Query
 from marie.query_planner.guardrail import GuardrailQueryDefinition
 from marie.query_planner.hitl import HITL_DEFINITIONS, hitl_route
@@ -229,6 +229,15 @@ class JobMetadata(BaseModel):
 
         if method == "EXECUTOR_ENDPOINT":
             executor_endpoint = endpoint
+        elif method == "AGENT":
+            executor_endpoint = "agent_executor://agent/execute"
+            params = dict(params)
+            if task_definition.task_description:
+                params['task'] = task_definition.task_description
+            if task_definition.agent_id:
+                params['agent_id'] = task_definition.agent_id
+            if not isinstance(params.get('task'), str) or not params['task'].strip():
+                raise ValueError('An agent node requires a task description')
         elif method == "PYTHON_FUNCTION":
             serverless_exec = layout_conf.serverless_executor or "default"
             if has_executor:

@@ -1,8 +1,17 @@
+import asyncio
+import json
+import logging
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 
 from marie._docarray import DocumentArray, LegacyDocument, docarray_v2
 from marie.job.common import JobInfo, JobStatus
+from marie.logging_core.job_log_sink import JobLogSink
 from marie.logging_core.logger import MarieLogger
+from marie.logging_core.mdc import MDC
+from marie.logging_core.mdc_filter import MDCContextFilter
 from marie.serve.runtimes.worker.request_handling import WorkerRequestHandler
 
 
@@ -25,6 +34,38 @@ class RecordingJobInfoClient:
                 "kwargs": kwargs,
             }
         )
+
+
+async def test_concurrent_failures_write_only_to_their_own_job_logs(tmp_path):
+    logger = logging.Logger('agent_executor')
+    logger.addFilter(MDCContextFilter())
+    handler = object.__new__(WorkerRequestHandler)
+    handler.logger = SimpleNamespace(debug_enabled=False, error=logger.error)
+    handler._receiving_request_seconds = handler._failed_requests_counter = None
+    handler._metric_attributes = {}
+    handler._executor = object()
+    handler.args = SimpleNamespace(quiet_error=False, exit_on_exceptions=[])
+
+    async def fail(requests, **kwargs):
+        await asyncio.sleep(0)
+        raise ValueError(f"Failed task {requests[0].parameters['job_id']}")
+
+    handler.handle = fail
+    requests = [Mock(parameters={'job_id': job}) for job in ('first', 'second')]
+    sink = JobLogSink(str(tmp_path))
+    logger.addHandler(sink)
+    try:
+        with MDC.request_scope('caller'):
+            await asyncio.gather(*(handler.process_data([req], None) for req in requests))
+            assert MDC.get('request_id') == 'caller'
+        for req in requests:
+            job_id = req.parameters['job_id']
+            entry = json.loads((tmp_path / f'job-{job_id}.log').read_text())
+            assert entry['request_id'] == job_id
+            assert f'ValueError: Failed task {job_id}' in entry['exc']
+        assert not (tmp_path / 'job-caller.log').exists()
+    finally:
+        sink.close()
 
 
 @pytest.mark.parametrize(

@@ -62,11 +62,7 @@ def test_signed_profile_rejects_modified_asset(tmp_path):
 
     from deploy.firecracker.profile import load_profile
 
-    data = dict(
-        model='aimock',
-        model_url='http://127.0.0.1:4010/v1/chat/completions',
-        sdk_version='1.69.0',
-    )
+    data = dict(capability='sandbox', profile='applications')
     for asset in ('firecracker', 'jailer', 'kernel', 'rootfs'):
         (tmp_path / asset).write_bytes(asset.encode())
         data[asset + '_sha256'] = hashlib.sha256(asset.encode()).hexdigest()
@@ -76,7 +72,7 @@ def test_signed_profile_rejects_modified_asset(tmp_path):
     (tmp_path / 'profile.json').write_bytes(raw)
     (tmp_path / 'profile.sig').write_bytes(base64.b64encode(key.sign(raw)))
     pin = hashlib.sha256(raw).hexdigest()
-    assert load_profile(tmp_path, pin, pub) == {**data, 'capability': 'text'}
+    assert load_profile(tmp_path, pin, pub) == data
     (tmp_path / 'kernel').write_bytes(b'changed')
     with pytest.raises(ValueError, match='kernel'):
         load_profile(tmp_path, pin, pub)

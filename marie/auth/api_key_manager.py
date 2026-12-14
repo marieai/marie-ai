@@ -136,6 +136,10 @@ class APIKeyManager:
             job_scope = JobEventScope.from_binding(key_conf)
         cls._keys[key_conf["api_key"]] = {
             "job_event_scope": job_scope,
+            "use_default_job_organization": job_scope is None
+            and all(
+                key_conf.get(field) is None for field in ('tenant_id', 'workspace_id')
+            ),
             "name": key_conf["name"],
             "api_key": key_conf["api_key"],
             "enabled": enabled,
@@ -178,6 +182,13 @@ class APIKeyManager:
         if key and cls.is_valid(key):
             return cls._keys.get(key, {}).get('job_event_scope')
         return None
+
+    @classmethod
+    def uses_default_job_organization(cls, key: str | None) -> bool:
+        """Only an enabled, unrestricted key may submit to the deployment default."""
+        return bool(
+            key and cls.is_valid(key) and cls._keys[key]['use_default_job_organization']
+        )
 
     @classmethod
     def hitl_scope(cls, key: str) -> dict[str, str] | None:

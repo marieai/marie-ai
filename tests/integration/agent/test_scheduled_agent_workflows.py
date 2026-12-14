@@ -124,6 +124,22 @@ async def test_agents_receive_their_scheduled_prompts(
         await dispatch_agent(job, prompt, f'Label {index}')
 
 
+@pytest.mark.parametrize("selected", ["agent-choice", None])
+def test_authorized_studio_agent_selection_reaches_only_its_job(selected: str | None) -> None:
+    name, agent_id = 'selected-agent', generate_job_id()
+    assert QueryPlanRegistry.register_from_json(name, {"nodes": [{
+        "task_id": generate_job_id(), "query_str": "Review delivery",
+        "definition": {"method": "AGENT", "agent_id": agent_id, "task_description": "Check the notice"},
+    }]})
+    work = submission(name)
+    work.data['metadata']['agent_models'] = {agent_id: selected}
+    _, (job,) = query_plan_work_items(work)
+    metadata = job.data['metadata']
+    assert metadata['on'] == AGENT
+    assert metadata['op_params'] == {'task': 'Check the notice', **({'model': selected} if selected else {})}
+    assert 'agent_models' not in metadata
+
+
 async def test_second_submission_preserves_both_runs_and_their_answers() -> None:
     name = 'parallel-agents'
     publish_workflow(name, PROMPTS)

@@ -20,6 +20,7 @@ from fastapi import FastAPI, Request
 from grpc_health.v1.health_pb2 import HealthCheckResponse
 from marie.engine.llm_queue.config import resolve_fabric_id
 from marie.engine.llm_queue.registry import SnapshotUnavailable
+from marie.instrumentation import set_span_input
 from marie.registry.model_registry import ModelRegistry
 from opentelemetry import trace
 from rich.traceback import install
@@ -37,7 +38,6 @@ from marie.constants import (
 from marie.events.publish import publish_platform
 from marie.excepts import BadConfigSource, RuntimeFailToStart
 from marie.helper import get_or_reuse_loop
-from marie.instrumentation import set_span_input
 from marie.jaml import JAML
 from marie.job.attempt_dispatch import discover_worker
 from marie.job.gateway_job_distributor import GatewayJobDistributor
@@ -56,7 +56,6 @@ from marie.messaging.events import (
 from marie.messaging.grpc_event_broker import GrpcEventBroker
 from marie.messaging.publisher import (
     DISABLED_JOB_EVENTS,
-    UNBOUND_JOB_EVENTS,
     JobEventScope,
     publish_job_event,
 )
@@ -1943,22 +1942,35 @@ class MarieServerGateway(CompositeServer):
             if event_registration
             else APIKeyManager.job_event_scope(credential)
         )
+        if scope is None:
+            if not (
+                APIKeyManager.uses_default_job_organization(credential)
+                or (routing_override is not None and credential is None)
+            ):
+                return self.error_response(
+                    'An organization-wide job submission credential is required',
+                    None,
+                    silence_exceptions,
+                )
+            try:
+                scope = JobEventScope(
+                    await self.job_scheduler.repository.get_default_job_organization()
+                )
+            except ValueError as exc:
+                return self.error_response(str(exc), None, silence_exceptions)
 
         now = datetime.now(timezone.utc)
         submission_model = JobSubmissionModel(**message)
         metadata = submission_model.metadata
-        organization_id = scope.organization_id if scope else None
-        if scope is not None:
-            if str(metadata.get('organization_id', organization_id)) != str(
-                organization_id
-            ):
-                return self.error_response(
-                    'Conflicting organization', None, silence_exceptions
-                )
-            metadata['organization_id'] = str(scope.organization_id)
-            # The credential vouches for its organization only.
-            metadata.pop('tenant_id', None)
-            metadata.pop('workspace_id', None)
+        organization_id = scope.organization_id
+        requested_org = metadata.get('organization_id')
+        if requested_org is not None and str(requested_org) != str(organization_id):
+            return self.error_response(
+                'Conflicting organization', None, silence_exceptions
+            )
+        metadata['organization_id'] = str(organization_id)
+        metadata.pop('tenant_id', None)
+        metadata.pop('workspace_id', None)
         fabric_group_id = self.llm_dispatch_runtime.config.fabric_group_id
         if fabric_group_id:
             metadata['fabric_group_id'] = fabric_group_id
@@ -2081,11 +2093,7 @@ class MarieServerGateway(CompositeServer):
             self.logger.info(f"Job submitted with id {job_id}")
             if work_info._job_event_scope is None:
                 result = dict(response.parameters)
-                result["event_notifications"] = (
-                    DISABLED_JOB_EVENTS
-                    if self.event_router is None
-                    else UNBOUND_JOB_EVENTS
-                )
+                result["event_notifications"] = DISABLED_JOB_EVENTS
                 response.parameters = result
 
             return response

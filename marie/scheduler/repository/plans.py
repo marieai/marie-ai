@@ -209,7 +209,9 @@ def insert_dag(schema: str) -> str:
             ref_type,
             ref_id,
             policy,
-            task_count
+            task_count,
+            event_organization_id,
+            event_depth
             )
         VALUES (
             %s::uuid,
@@ -225,6 +227,8 @@ def insert_dag(schema: str) -> str:
             %s,
             %s,
             %s,
+            %s,
+            %s::uuid,
             %s
             )
         ON CONFLICT DO NOTHING

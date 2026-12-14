@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import base64
 import json
-import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from uuid import UUID
 
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from psycopg.types.json import Jsonb
 
 from deploy.marie_sandbox.protocol import bounded_text
@@ -122,20 +119,16 @@ class AgentTurn:
     user: UUID
     message: UUID
     claim: Claim
-    cipher: AESGCM = field(repr=False)
     session: str = field(repr=False, default='null')
     calls: list[dict] = field(default_factory=list)
     current: list[dict] = field(default_factory=list, repr=False)
 
-    def _scope(self) -> bytes:
-        return _encode(
-            [
-                'agent-turn-v1',
-                str(self.thread),
-                str(self.user),
-                self.claim.binding_digest,
-            ]
-        )
+    def _checkpoint_owner(self) -> dict[str, str]:
+        return {
+            'thread_id': str(self.thread),
+            'user_id': str(self.user),
+            'binding_digest': self.claim.binding_digest,
+        }
 
     @classmethod
     async def load(
@@ -143,11 +136,8 @@ class AgentTurn:
         pool: AsyncPostgresConnectionPool,
         claim: Claim,
         message: UUID,
-        key_env: str | None,
     ) -> AgentTurn:
         """Load history only for the job to which the runtime assigned the pending message."""
-        if not key_env:
-            raise PermissionError('Unavailable agent session')
         c = claim.claim_input
         row = await pool.fetchrow(
             """SELECT t.id,t.user_id,t.agent_snapshot FROM marie_runtime.agent_thread t
@@ -161,15 +151,23 @@ class AgentTurn:
         )
         if not row:
             raise PermissionError('Unavailable agent session')
-        key = base64.b64decode(os.environ[key_env], altchars=b'-_', validate=True)
-        if len(key) != 32:
-            raise ValueError('Expected a 32-byte checkpoint key')
-        turn = cls(row['id'], row['user_id'], message, claim, AESGCM(key))
+        turn = cls(row['id'], row['user_id'], message, claim)
         blob = row['agent_snapshot']
         if blob is not None:
-            turn.session = bounded_text(
-                turn.cipher.decrypt(blob[:12], blob[12:], turn._scope()).decode()
-            )
+            try:
+                snapshot = json.loads(blob)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise ValueError(
+                    'Unreadable agent snapshot. Migrate the snapshot or start a new thread.'
+                ) from None
+            if (
+                not isinstance(snapshot, dict)
+                or snapshot.pop('owner', None) != turn._checkpoint_owner()
+            ):
+                raise PermissionError(
+                    'Agent snapshot does not match this thread and deployment'
+                )
+            turn.session = bounded_text(_encode(snapshot).decode())
         return turn
 
     def accept(self, raw: str, task: str) -> str:
@@ -200,6 +198,7 @@ class AgentTurn:
         messages = history + current
         snapshot = {
             **SNAPSHOT_HEADER,
+            'owner': self._checkpoint_owner(),
             'created_at': datetime.now(timezone.utc).isoformat(),
             'data': {'messages': messages},
         }
@@ -232,8 +231,7 @@ class AgentTurn:
                     'content': [{'text': f'[Long {label} saved in transcript]'}],
                 }
                 raw = _encode(snapshot)
-        nonce = os.urandom(12)
-        return nonce + self.cipher.encrypt(nonce, raw, self._scope()), calls
+        return raw, calls
 
     async def publish(
         self, tx: AsyncPostgresConnection, reply: str, status: str

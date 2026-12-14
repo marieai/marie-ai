@@ -18,9 +18,10 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 if TYPE_CHECKING:
     from marie.agent.guardrails.chain import GuardrailChain
+    from marie.agent.memory import Mem0Store
     from strands.vended_plugins.skills import Skill
 
-    from marie.agent.memory import Mem0Store
+    from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 
 from docarray import DocList
 from docarray.documents import TextDoc
@@ -34,9 +35,10 @@ from strands.types.content import ContentBlock, Message
 from strands.types.tools import AgentTool
 from strands.vended_interventions.hitl import HumanInTheLoop
 
+from deploy.marie_sandbox.protocol import model_name
 from marie.api import AssetKeyDoc
 from marie.constants import DEFAULT_DAEMON_ADDR
-from marie.executor.agent.config import AgentConfig, FirecrackerConfig, SandboxConfig
+from marie.executor.agent.config import AgentConfig
 from marie.executor.agent.conversation import (
     ConversationStore,
     Scope,
@@ -88,7 +90,6 @@ class AgentExecutor(MarieExecutor):
         with:
           backend: openai
           backend_config:
-            model: qwen2_5_vl_7b
             base_url: http://localhost:8000/v1
             max_iterations: 10
           tools:
@@ -102,7 +103,6 @@ class AgentExecutor(MarieExecutor):
         executor = AgentExecutor(
             backend="openai",
             backend_config={
-                "model": "qwen2_5_vl_7b",
                 "base_url": "http://localhost:8000/v1",
             },
             tools=["search", "calculator"],
@@ -111,7 +111,7 @@ class AgentExecutor(MarieExecutor):
         # Via endpoint
         result = await executor.chat_endpoint(
             docs=[TextDoc(text="Hello, what can you do?")],
-            parameters={"conversation_id": "conv-123"},
+            parameters={"conversation_id": "conv-123", "model": "qwen2_5_vl_7b"},
         )
         ```
     """
@@ -129,9 +129,8 @@ class AgentExecutor(MarieExecutor):
         plugin_daemon_addr: str = DEFAULT_DAEMON_ADDR,
         model: Model | None = None,
         review_tool_call: Callable[[str], Awaitable[bool]] | str | None = None,
-        firecracker: dict[str, Any] | FirecrackerConfig | None = None,
-        sandbox: dict[str, Any] | SandboxConfig | None = None,
-        strands_box: dict[str, Any] | SandboxConfig | None = None,
+        sandbox: dict[str, Any] | None = None,
+        strands_box: dict[str, Any] | None = None,
         **kwargs: Any,
     ):
         """Initialize the AgentExecutor.
@@ -141,7 +140,6 @@ class AgentExecutor(MarieExecutor):
             backend_config: OpenAI inference and execution limit settings
             sandbox: Marie Sandbox transport and scheduler database binding
             strands_box: Previous name for the sandbox setting
-            firecracker: Signed image and node supervisor configuration for scheduled text tasks
             model: Optional native Strands model supplied by the deployment
             review_tool_call: Async reviewer callable, or its module:function deployment path
             tools: List of tool names, configs, or instances
@@ -153,6 +151,10 @@ class AgentExecutor(MarieExecutor):
             plugin_daemon_addr: Host-selected address for the owned plugin daemon
             **kwargs: Additional MarieExecutor arguments
         """
+        if 'firecracker' in kwargs:
+            raise ValueError(
+                'Use sandbox.release and select the default or invoice workload'
+            )
         if strands_box is not None:
             if sandbox is not None:
                 raise ValueError('Specify the sandbox setting once')
@@ -165,11 +167,9 @@ class AgentExecutor(MarieExecutor):
             config = AgentConfig.from_yaml(config_path)
             backend = config.backend
             backend_config = {
-                **config.llm.model_dump(exclude_none=True),
+                **config.llm.model_dump(exclude_none=True, exclude={"model"}),
                 "max_iterations": config.max_iterations,
             }
-            if config.firecracker is not None:
-                firecracker = config.firecracker
             if config.sandbox is not None:
                 sandbox = config.sandbox
             tools = config.get_tool_list()
@@ -185,6 +185,7 @@ class AgentExecutor(MarieExecutor):
             )
         self._mem0_client = None
         self._model = model
+        self._agent_catalog = None
         if isinstance(review_tool_call, str):
             if ":" not in review_tool_call:
                 raise ValueError("Configure review_tool_call as module:function")
@@ -215,19 +216,17 @@ class AgentExecutor(MarieExecutor):
             "stream",
             "max_iterations",
         }
+        if "model" in self._backend_config:
+            raise ValueError(
+                "Move backend_config.model to the agent definition or Studio AI Settings"
+            )
         if unknown:
             raise ValueError(
                 f"Unsupported executor backend_config options: {sorted(unknown)}"
             )
         self._execute_task = self._execute_local_task
         self._isolated_execution = None
-        self._box_worker = sandbox is not None
-        self._invoice_worker = False
-        if self._box_worker and firecracker is not None:
-            raise ValueError('Select one isolated execution backend')
-        if self._box_worker or firecracker is not None:
-            backend_name = 'Marie Sandbox' if self._box_worker else 'Firecracker'
-
+        if sandbox is not None:
             allowed_routes = {'/agent/execute', '/status', __dry_run_endpoint__}
             canonical = AgentExecutor.requests_by_class['AgentExecutor']
             for route in allowed_routes:
@@ -236,7 +235,7 @@ class AgentExecutor(MarieExecutor):
                     or self.requests[route].fn is not canonical[route].fn
                 ):
                     raise ValueError(
-                        f'{backend_name} execution and health routes cannot be remapped'
+                        'Marie Sandbox execution and health routes cannot be remapped'
                     )
             for route in self.requests.keys() - allowed_routes:
                 del self.requests[route]
@@ -248,19 +247,17 @@ class AgentExecutor(MarieExecutor):
                 or review_tool_call is not None
             ):
                 raise ValueError(
-                    f'{backend_name} workers cannot host a local model, tools or plugin routes'
+                    'Marie Sandbox workers cannot host a local model, tools or plugin routes'
                 )
             if getattr(self, 'dynamic_batching', {}):
                 raise ValueError(
-                    f'{backend_name} workers require one request per scheduler attempt and cannot batch tasks'
+                    'Marie Sandbox workers require one request per scheduler attempt and cannot batch tasks'
                 )
             if config is not None:
                 self._validate_isolated_config(config)
             self._execute_task = self._execute_isolated_task
 
         if sandbox is not None:
-            from marie.executor.agent.sandbox import SandboxExecution
-
             unsupported = self._backend_config.keys() - {
                 'system_message',
                 'max_iterations',
@@ -269,59 +266,12 @@ class AgentExecutor(MarieExecutor):
                 raise ValueError(
                     'Configure Box workload model settings in its deployment profile'
                 )
-            from marie.executor.agent.sandbox_contracts import (
-                AttemptDeployment,
-                parse_deployment,
-            )
+            from marie.executor.agent.sandbox_contracts import AttemptDeployment
+            from marie.executor.agent.sandbox_worker import AttemptWorker
 
-            deployment = (
-                parse_deployment(sandbox) if isinstance(sandbox, dict) else sandbox
-            )
-            if isinstance(deployment, AttemptDeployment):
-                from marie.executor.agent.sandbox_worker import AttemptWorker
-
-                self._attempt_worker = AttemptWorker(deployment, 'application')
-                self._isolated_execution = self._attempt_worker
-            else:
-                self._isolated_execution = SandboxExecution(
-                    SandboxConfig.model_validate(deployment)
-                )
-        elif firecracker is not None:
-            from marie.executor.agent.firecracker import FirecrackerExecution
-
-            isolation = FirecrackerConfig.model_validate(firecracker)
-            execution_type = FirecrackerExecution
-            self._invoice_worker = isolation.capability == 'invoice'
-            if self._invoice_worker:
-                from marie.executor.agent.durable import DurableFirecrackerExecution
-
-                execution_type = DurableFirecrackerExecution
-            self._isolated_execution = execution_type(
-                isolation,
-                self._backend_config.get("api_key") or os.getenv("OPENAI_API_KEY"),
-                self._backend_config.get("temperature"),
-            )
-            fixed = {
-                'model': self._isolated_execution.profile['model'],
-                'max_tokens': isolation.max_tokens,
-                'timeout_seconds': isolation.timeout_seconds,
-                'max_retries': 0,
-                'stream': False,
-            }
-            for key, value in fixed.items():
-                if key in self._backend_config and self._backend_config[key] != value:
-                    raise ValueError(
-                        f'Firecracker deployment conflicts with backend_config.{key}'
-                    )
-            base_url = self._backend_config.get('base_url')
-            if (
-                base_url
-                and base_url.rstrip('/') + '/chat/completions'
-                != self._isolated_execution.profile['model_url']
-            ):
-                raise ValueError(
-                    'Firecracker deployment conflicts with backend_config.base_url'
-                )
+            deployment = AttemptDeployment.from_config(sandbox)
+            self._attempt_worker = AttemptWorker(deployment, 'application')
+            self._isolated_execution = self._attempt_worker
         self._system_message = system_message
         self._tool_specs = tools or []
 
@@ -368,6 +318,10 @@ class AgentExecutor(MarieExecutor):
 
     @staticmethod
     def _validate_isolated_config(config: AgentConfig) -> None:
+        if config.sandbox and config.llm.model is not None:
+            raise ValueError(
+                'Choose the sandbox agent model on the agent or in Studio AI Settings'
+            )
         if (
             config.mem0.enabled
             or config.mcp.enabled
@@ -506,7 +460,13 @@ class AgentExecutor(MarieExecutor):
             auto_store=False,
         )
 
-    def _create_agent(
+    def set_agent_model_catalog(
+        self, connection_pool: Callable[[], Awaitable["AsyncPostgresConnectionPool"]]
+    ) -> None:
+        """Use the worker's job store for requests without an admitted model selection."""
+        self._agent_catalog = connection_pool
+
+    async def _create_agent(
         self,
         parameters: dict[str, Any],
         history: list[Message] | None = None,
@@ -515,11 +475,29 @@ class AgentExecutor(MarieExecutor):
         review: Callable[[str], Awaitable[bool]] | None = None,
     ) -> Agent:
         config = self._backend_config
-        model = self._model
+        payload = parameters.get('payload') or {}
+        op = payload.get('op_params') or {}
+        selected = op.get('model', parameters.get('model'))
+        inherited = payload.get('agent_model_source') == 'default'
+        model = self._model if selected is None or inherited else None
         if model is None:
-            if not config.get("model"):
+            if (
+                self._config
+                and self._config.llm.model
+                and (selected is None or inherited)
+            ):
+                selected = self._config.llm.model
+            if selected is None and self._agent_catalog is not None:
+                pool = await self._agent_catalog()
+                if await pool.fetchval(
+                    "SELECT to_regclass('marie_runtime.agent_model_default') IS NOT NULL"
+                ):
+                    selected = await pool.fetchval(
+                        'SELECT model FROM marie_runtime.agent_model_default'
+                    )
+            if selected is None:
                 raise ValueError(
-                    "Configure backend_config.model or supply a Strands model"
+                    "Choose a model for the agent or set Chat Assistant or the system default in Studio AI Settings"
                 )
             params = {
                 name: config[name]
@@ -529,7 +507,7 @@ class AgentExecutor(MarieExecutor):
             if parameters.get("seed") is not None:
                 params["seed"] = parameters["seed"]
             model = openai_model(
-                config["model"],
+                model_name(selected),
                 api_key=config.get("api_key"),
                 base_url=config.get("base_url"),
                 timeout=config.get("timeout_seconds", 300.0),
@@ -622,7 +600,7 @@ class AgentExecutor(MarieExecutor):
 
         result = await self._execute(
             DocList[TextDoc]([TextDoc(text=task)]),
-            {"execution_id": job_id},
+            {"execution_id": job_id, "payload": parameters["payload"]},
             review=review,
         )
         for doc in result:
@@ -684,14 +662,21 @@ class AgentExecutor(MarieExecutor):
 
         payload = parameters.get('payload')
         op_params = payload.get('op_params') if isinstance(payload, dict) else None
-        invoice = self._invoice_worker
+        invoice = isinstance(op_params, dict) and op_params.get("workload") == "invoice"
         allowed_fields = {'task'}
-        if self._box_worker and isinstance(op_params, dict) and 'workload' in op_params:
+        if isinstance(op_params, dict) and 'workload' in op_params:
             allowed_fields.add('workload')
+        if (
+            isinstance(op_params, dict)
+            and 'model' in op_params
+            and op_params.get('workload', 'default') in ('default', 'invoice')
+        ):
+            model_name(op_params['model'])
+            allowed_fields.add('model')
         if invoice:
-            from marie.executor.agent.durable import INVOICE_FIELDS
+            from deploy.marie_sandbox.protocol import INVOICE_FIELDS
 
-            allowed_fields = INVOICE_FIELDS
+            allowed_fields.update(INVOICE_FIELDS)
         if (
             docs
             or not isinstance(op_params, dict)
@@ -736,16 +721,8 @@ class AgentExecutor(MarieExecutor):
         output = answer['job_output'] if invoice else None
         if output is not None:
             answer = output['text']
-        if self._box_worker:
-            details = {'workload': op_params.get('workload', 'default')}
-            guardrail_context = details
-        else:
-            details = {
-                'iterations': 1,
-                'tool_calls': 0,
-                'structured_output_attempts': 1,
-            }
-            guardrail_context = {'iterations': 1, 'tool_calls_count': 0}
+        details = {'workload': op_params.get('workload', 'default')}
+        guardrail_context = details
         answer, after, status = await self._run_after_guardrails(
             answer, execution_id, parameters, guardrail_context
         )
@@ -806,7 +783,7 @@ class AgentExecutor(MarieExecutor):
         )
         start_time = time.time()
         memory = self._request_memory(parameters)
-        agent = self._create_agent(parameters, memory_store=memory, review=review)
+        agent = await self._create_agent(parameters, memory_store=memory, review=review)
         for attempt in range(retries + 1):
             with plugin_tool_runtime(parameters):
                 try:
@@ -1090,7 +1067,7 @@ class AgentExecutor(MarieExecutor):
             else []
         )
         memory = self._request_memory(parameters)
-        agent = self._create_agent(parameters, history, memory)
+        agent = await self._create_agent(parameters, history, memory)
         start_time = time.monotonic()
         tags = {"conversation_id": conversation_id}
         if streamed:
@@ -1478,14 +1455,13 @@ class AgentExecutor(MarieExecutor):
         Returns:
             Configured AgentExecutor
         """
-        if config.firecracker is not None or config.sandbox is not None:
+        if config.sandbox is not None:
             cls._validate_isolated_config(config)
         instance = cls(
             backend=config.backend,
-            firecracker=config.firecracker,
             sandbox=config.sandbox,
             backend_config={
-                **config.llm.model_dump(exclude_none=True),
+                **config.llm.model_dump(exclude_none=True, exclude={"model"}),
                 "max_iterations": config.max_iterations,
             },
             tools=config.get_tool_list(),

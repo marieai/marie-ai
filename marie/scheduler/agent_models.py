@@ -1,0 +1,88 @@
+"""Bind an agent's model to its scheduled job when admitting the workflow."""
+
+from uuid import UUID
+
+from deploy.marie_sandbox.protocol import INVOICE_FIELDS, model_name
+from marie.storage.database.postgres_pool import AsyncPostgresConnection
+
+
+async def bind_agent_models(
+    conn: AsyncPostgresConnection, jobs: list[dict], *, agent_turn: bool = False
+) -> None:
+    pending = []
+    for job in jobs:
+        meta = (job.get('data') or {}).get('metadata') or {}
+        op = meta.get('op_params')
+        if (
+            meta.get('on')
+            not in (
+                'agent_executor://agent/execute',
+                'agent_executor://agent/execute-reviewed',
+            )
+            or not isinstance(op, dict)
+            or 'task' not in op
+            or op.get('workload', 'default') not in ('default', 'invoice')
+            or op.keys()
+            - {'task', 'model', 'agent_id', 'workload', 'store_response'}
+            - (INVOICE_FIELDS if op.get('workload') == 'invoice' else set())
+        ):
+            continue
+        meta.pop('agent_model_source', None)
+        if 'model' in op and not op.get('agent_id') and not agent_turn:
+            model_name(op['model'])
+        else:
+            pending.append((job, meta, op))
+    if not pending:
+        return
+    catalog = await conn.fetchval(
+        "SELECT to_regclass('marie_runtime.agent_model_default') IS NOT NULL"
+    )
+    default = (
+        await conn.fetchval('SELECT model FROM marie_runtime.agent_model_default')
+        if catalog
+        else None
+    )
+    for job, meta, op in pending:
+        agent_id = op.pop('agent_id', None)
+        actor = None
+        if agent_turn:
+            thread = await conn.fetchrow(
+                """SELECT t.assistant_id, t.user_id FROM marie_runtime.agent_thread t
+                   JOIN marie_runtime.agent_message m ON m.thread_id=t.id AND m.id=t.pending_turn_id
+                   JOIN marie_runtime.organization_membership members
+                     ON members.user_id=t.user_id AND members.organization_id=t.organization_id
+                   WHERE t.pending_turn_id=%s AND t.organization_id=%s AND NOT t.is_archived
+                     AND m.role='user' AND m.content=%s AND members.status='active'""",
+                UUID(meta['ref_id']),
+                job['organization_id'],
+                op['task'],
+            )
+            if thread is None:
+                raise PermissionError('Unavailable agent turn')
+            agent_id, actor = thread
+        if not catalog:
+            if agent_id:
+                raise ValueError('Install the Studio runtime agent model catalog')
+            continue  # Independent installations can supply a model with the agent.
+        model = None
+        if agent_id:
+            agent = await conn.fetchrow(
+                """SELECT model FROM marie_runtime.agent_model_overrides WHERE id=%s
+                   AND (visibility='system' OR (organization_id=%s AND
+                        (visibility='organization' OR (visibility='personal' AND created_by_id=%s))))""",
+                UUID(str(agent_id)),
+                job.get('organization_id'),
+                actor,
+            )
+            if agent is None:
+                raise ValueError('Selected agent is unavailable to this run')
+            (model,) = agent
+        if not (model or default):
+            if not agent_id and not agent_turn:
+                continue  # The executing agent can own its model in its YAML or Python definition.
+            raise ValueError(
+                'Set a model on the agent or in Studio AI Settings (Chat Assistant or system default)'
+            )
+        op['model'] = model_name(model or default)
+        if not model:
+            meta['agent_model_source'] = 'default'

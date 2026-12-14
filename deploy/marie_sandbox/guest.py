@@ -44,13 +44,17 @@ def invoke_handler(binding: dict, attempt_id: str, payload: bytes) -> bytes:
         from .plugin_handler import invoke_plugin
 
         return invoke_plugin(binding, attempt_id, payload)
-    request = invocation(payload, max_input_bytes=binding['max_input_bytes'])
-    if request['workload'] != binding['target']['workload']:
-        raise ValueError('Application request outside binding')
-    text = bounded_text(asyncio.run(run_workload(BINARY, PROFILES, request)))
+    request = invocation(
+        payload,
+        max_input_bytes=binding['max_input_bytes'],
+        workload=binding['target']['workload'],
+    )
+    text = asyncio.run(run_workload(BINARY, PROFILES, request))
     if len(text.encode()) > binding['max_output_bytes']:
         raise ValueError('Application result exceeds binding')
-    return json.dumps({'text': text}, ensure_ascii=False).encode()
+    if request['workload'] == 'invoice':
+        return text.encode()
+    return json.dumps({'text': bounded_text(text)}, ensure_ascii=False).encode()
 
 
 def main() -> None:

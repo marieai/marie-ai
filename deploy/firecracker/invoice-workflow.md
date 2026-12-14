@@ -152,8 +152,7 @@ The test serves the reviewer, gateway and Studio HITL routes over loopback HTTP.
 The optional Firecracker test image exercises PDF extraction and native Strands tool interruption in one VM followed by snapshot restoration in a fresh VM. It is a guest protocol test with a simulated approval response. Build it on an x86_64 KVM test host using the tools in the [Firecracker deployment guide](README.md).
 
 ```bash
-deploy/firecracker/build-image.sh /tmp/marie-invoice-guest --invoice-example
-MARIE_INVOICE_FIRECRACKER_ASSETS=/tmp/marie-invoice-guest python -m pytest -q \
-  tests/integration/agent/firecracker/test_kvm.py \
-  tests/integration/agent/firecracker/test_extractor.py -k 'invoice or extractor'
+deploy/firecracker/build-image.sh /tmp/marie-canary --sandbox marie-sandbox:amd64 sandbox-canary
+MARIE_SANDBOX_TEST_KVM=/tmp/marie-canary python -m pytest -q \
+  tests/integration/agent/firecracker/test_kvm.py tests/integration/agent/firecracker/test_extractor.py
 ```

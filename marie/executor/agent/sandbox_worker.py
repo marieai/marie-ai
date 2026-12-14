@@ -7,12 +7,13 @@ import json
 import logging
 import os
 import socket
+from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
-from deploy.marie_sandbox.protocol import bounded_text, result_text
+from deploy.marie_sandbox.protocol import application_result, bounded_text
 from marie.executor.agent.agent_turn import AgentTurn
 from marie.executor.agent.sandbox_allocation import APPLICATION, Busy, digest, snapshot
 from marie.executor.agent.sandbox_contracts import (
@@ -22,6 +23,7 @@ from marie.executor.agent.sandbox_contracts import (
 )
 from marie.executor.agent.sandbox_provider import Allocation, Provider
 from marie.executor.agent.sandbox_recovery import Lifecycle
+from marie.logging_core.mdc import MDC
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 
 _LOG = logging.getLogger(__name__)
@@ -99,7 +101,7 @@ class AttemptWorker:
 
     async def execute(
         self, task: str, system_message: str, parameters: dict, *, submitted_task: str
-    ) -> str:
+    ) -> str | dict:
         """Run the deployment-selected workload after worker admission."""
         item, turn = _CURRENT.get((None, None))
         if (
@@ -116,20 +118,44 @@ class AttemptWorker:
             > item.binding.max_input_bytes
         ):
             raise ValueError('Mismatched sandbox task')
-        payload = json.dumps(
-            dict(
-                workload=workload,
-                task=bounded_text(task),
-                system_message=bounded_text(system_message),
-                **({'session': turn.session} if turn else {}),
-            ),
-            ensure_ascii=False,
-        ).encode()
-        answer = result_text(
-            await self.lifecycle.run_claimed(item, self.provider, payload)
+        op = parameters['payload']['op_params']
+        if workload in ('default', 'invoice') and 'model' not in op:
+            raise ValueError('Choose a model on the agent or in Studio AI Settings')
+        request = dict(
+            workload=workload,
+            task=bounded_text(task),
+            **({'model': op['model']} if 'model' in op else {}),
+            system_message=bounded_text(system_message),
+            **({'session': turn.session} if turn else {}),
         )
-        if len(answer.encode()) > item.binding.max_output_bytes:
-            raise ValueError('Sandbox result exceeds binding')
+        if workload == 'invoice':
+            from marie_workflow_examples.invoice.workload import run_invoice
+
+            from marie.scheduler.suspension import SuspensionStore
+
+            async def invoke(data: dict) -> dict:
+                payload = json.dumps(
+                    {**request, 'invoice': data}, ensure_ascii=False
+                ).encode()
+                if len(payload) > item.binding.max_input_bytes:
+                    raise ValueError('Invoice input exceeds binding')
+                result = await self.lifecycle.run_claimed(item, self.provider, payload)
+                return application_result(
+                    result, workload, item.binding.max_output_bytes
+                )
+
+            return await run_invoice(
+                submitted_task,
+                parameters,
+                store=SuspensionStore(self.pool),
+                input_root=self.config.invoice_input_root,
+                profile_digest=item.binding.image_digest,
+                invoke=invoke,
+            )
+        result = await self.lifecycle.run_claimed(
+            item, self.provider, json.dumps(request, ensure_ascii=False).encode()
+        )
+        answer = application_result(result, workload, item.binding.max_output_bytes)
         return turn.accept(answer, task) if turn else answer
 
     async def _claim(
@@ -146,10 +172,8 @@ class AttemptWorker:
             job
         ):
             raise PermissionError('Unexpected sandbox route')
-        if payload.get('ref_type') == 'agent_turn' and (
-            route != APPLICATION or not self.config.checkpoint_key_env
-        ):
-            raise PermissionError('Agent turns require encrypted session storage')
+        if payload.get('ref_type') == 'agent_turn' and route != APPLICATION:
+            raise PermissionError('Agent turns require the scheduled agent endpoint')
         selector, identity = snapshot({'metadata': payload})
         valid = await asyncio.to_thread(
             handler._semaphore.validate_holder,
@@ -203,7 +227,7 @@ class AttemptWorker:
                 (('marie-admission', 'BUSY_UNCLAIMED'),)
             )
             return request
-        async with self.permit:
+        async with self.permit, AsyncExitStack() as log_scope:
             params = dict(request.parameters)
             try:
                 item = await self._claim(handler, params, endpoint, headers)
@@ -218,6 +242,7 @@ class AttemptWorker:
                 return request
             claim = item.claim
             job = params['job_id']
+            log_scope.enter_context(MDC.request_scope(str(claim.claim_input.job_id)))
             expected = (params['run_owner'], params['run_attempt_id'])
             attributes = {'dag_id': params.get('dag_id')}
             turn = None
@@ -234,7 +259,6 @@ class AttemptWorker:
                             self.pool,
                             claim,
                             UUID(params['payload']['ref_id']),
-                            self.config.checkpoint_key_env,
                         )
                     token = _CURRENT.set((item, turn))
                     try:
@@ -249,23 +273,27 @@ class AttemptWorker:
                     result = await handler._executor.extract_attempt(item, docs, params)
                     winner = {'on_complete': 'done', 'input_ref': result['input_ref']}
                 materialize = False
-                async with self.pool.acquire() as tx, tx.transaction():
-                    if not await self.lifecycle.store.commit_result(tx, claim, winner):
-                        raise PermissionError('Lost sandbox publication authority')
-                    if turn is not None:
-                        (answer,) = result
-                        await turn.publish(
-                            tx, answer.text, answer.tags.get('status', 'blocked')
-                        )
-                    if item.binding.route != APPLICATION and (
-                        handler._executor.storage_enabled
-                        or handler._executor.asset_tracking_enabled
-                    ):
-                        materialize = (
-                            await self.lifecycle.store.reserve_materialization(
-                                tx, claim
+                suspended = isinstance(result, dict) and 'job_suspension' in result
+                if not suspended:
+                    async with self.pool.acquire() as tx, tx.transaction():
+                        if not await self.lifecycle.store.commit_result(
+                            tx, claim, winner
+                        ):
+                            raise PermissionError('Lost sandbox publication authority')
+                        if turn is not None:
+                            (answer,) = result
+                            await turn.publish(
+                                tx, answer.text, answer.tags.get('status', 'blocked')
                             )
-                        )
+                        if item.binding.route != APPLICATION and (
+                            handler._executor.storage_enabled
+                            or handler._executor.asset_tracking_enabled
+                        ):
+                            materialize = (
+                                await self.lifecycle.store.reserve_materialization(
+                                    tx, claim
+                                )
+                            )
                 committed = True
                 if item.binding.route != APPLICATION:
                     if materialize:

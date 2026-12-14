@@ -103,7 +103,8 @@ async def test_example_submits_a_valid_gateway_extraction_job(
     from marie.serve.runtimes.servers import marie_gateway
 
     monkeypatch.setattr(
-        marie_gateway.APIKeyManager, 'is_valid', lambda key: key == 'test-auth'
+        marie_gateway.APIKeyManager, '_keys',
+        {'test-auth': {'enabled': True, 'use_default_job_organization': True}}
     )
     gateway, submitted = build_gateway()
     responses = await gateway.decode_request(
