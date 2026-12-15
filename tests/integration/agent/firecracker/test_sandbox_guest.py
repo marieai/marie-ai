@@ -10,6 +10,63 @@ from uuid import uuid4
 import pytest
 
 from deploy.firecracker.sandbox_channel import Boot, connect_guest, serve_guest
+from deploy.marie_sandbox.tool_contract import ToolChannel
+
+
+@pytest.mark.parametrize(
+    'fault', ['replayed-call', 'unexpected-field', 'withdrawn-tool']
+)
+async def test_tool_channel_stops_on_invalid_call(fault: str) -> None:
+    from deploy.firecracker import sandbox_channel as channel
+
+    boot = Boot.create(
+        {
+            'target': {'contract': 'repository_agent'},
+            'max_input_bytes': 512,
+            'max_output_bytes': 512,
+        },
+        str(uuid4()),
+    )
+    key = b'synthetic test key'
+    calls = []
+    event = b'C{"callId":"call-1","toolId":"test","arguments":{}}'
+
+    async def dispatch(call_id: str, identity: str, arguments: dict) -> str:
+        assert call_id == 'call-1'
+        if fault == 'withdrawn-tool':
+            raise PermissionError('tool withdrawn')
+        calls.append((identity, arguments))
+        return 'ok'
+
+    def guest(sock: socket.socket) -> None:
+        with sock:
+            for role in (b'manifest', b'wheel', b'request'):
+                channel._receive(sock, key, role, 512)
+            if fault == 'unexpected-field':
+                channel._send(sock, key, b'event\0', event[:-1] + b',"extra":0}', 512)
+            else:
+                channel._send(sock, key, b'event\0', event, 512)
+                if fault == 'replayed-call':
+                    assert (
+                        channel._receive(sock, key, b'tool-reply\0', 512)
+                        == b'{"result":"ok"}'
+                    )
+                    channel._send(sock, key, b'event\0', event, 512)
+
+    with ThreadPoolExecutor() as pool:
+        left, right = socket.socketpair()
+        with left:
+            left.settimeout(2)
+            right.settimeout(2)
+            peer = pool.submit(guest, right)
+            with pytest.raises(
+                PermissionError if fault == 'withdrawn-tool' else channel.ProtocolError
+            ):
+                await channel.exchange_tools(
+                    left, key, boot, b'{}', (b'{}', b'wheel'), ToolChannel(dispatch, lambda _: None)
+                )
+            peer.result(timeout=2)
+    assert calls == ([('test', {})] if fault == 'replayed-call' else [])
 
 
 def test_crossed_guest_channel() -> None:
@@ -164,7 +221,6 @@ async def test_busy_leaf_keeps_pool_ticket(local_node, monkeypatch) -> None:
     c = item.claim.claim_input
     config = AttemptDeployment(
         database_dsn_env='TEST_DSN',
-        isolation='attempt_v1',
         runtime=item.binding.runtime,
         image_digest=item.binding.image_digest,
         max_input_bytes=512,

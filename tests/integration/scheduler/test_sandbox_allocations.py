@@ -19,7 +19,7 @@ DATA = {'metadata': {'on': ROUTE, 'op_params': TASK}}
 
 
 def test_bundle_parity():
-    for revision in ('005', '006', '088', '130', '131', '132', '133'):
+    for revision in ('005', '006', '088', '130', '131', '132', '133', '134'):
         (path,) = SQL.glob(revision + '*.sql')
         assert (
             path.read_bytes()
@@ -49,10 +49,12 @@ async def db():
         await pool.close()
 
 
-async def prepare(db, target=True):
+async def prepare(db, target=True, *, organization_id=None, data=None):
     pool, store = db
     s = store.schema
     org, job, attempt, worker, dag = (uuid4() for _ in range(5))
+    org = organization_id or org
+    data = DATA if data is None else data
     b = Binding(
         organization_id=org,
         route=ROUTE,
@@ -72,7 +74,7 @@ async def prepare(db, target=True):
             'policy': 'box',
         },
     )
-    _, identity = snapshot(DATA)
+    _, identity = snapshot(data)
     async with pool.acquire() as tx, tx.transaction():
         await tx.execute(
             f"""INSERT INTO {s}.job(id,dag_id,name,state,run_owner,run_attempt_id,run_lease_expires_at,data,organization_id,sandbox)
@@ -80,7 +82,7 @@ async def prepare(db, target=True):
             job,
             dag,
             attempt,
-            json.dumps(DATA),
+            json.dumps(data),
             org,
             json.dumps(sandbox_pin(identity, b.digest)),
         )

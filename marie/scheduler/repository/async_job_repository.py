@@ -65,7 +65,7 @@ from marie.utils.scheduler_trace import scheduler_trace
 
 DEFAULT_SCHEMA = "marie_scheduler"
 # A 123 gateway checks its exact marker before deciding to reinstall its lease SQL.
-_SCHEMA_VERSION_MARKERS = (123, 124, 125, 126, 127, 130, 131, 132, 133)
+_SCHEMA_VERSION_MARKERS = (123, 124, 125, 126, 127, 130, 131, 132, 133, 134)
 SCHEDULER_SCHEMA_VERSION = _SCHEMA_VERSION_MARKERS[-1]
 
 _WORK_INFO_COLUMNS = (
@@ -1679,9 +1679,11 @@ class AsyncJobRepository:
 
     async def create_job(self, work_info: WorkInfo) -> bool:
         try:
-            async with self._pool.acquire() as conn:
+            async with self._pool.acquire() as conn, conn.transaction():
                 jobs = [self._job_payload(work_info, work_info)]
-                await bind_agent_models(conn, jobs)
+                await bind_agent_models(
+                    conn, jobs, fabric_group_id=work_info.routing_fabric_group_id
+                )
                 row = await conn.fetchrow(
                     insert_jobs(DEFAULT_SCHEMA),
                     Jsonb(jobs),
@@ -2676,6 +2678,7 @@ class AsyncJobRepository:
         output_metadata: Optional[dict] = None,
         allow_retry: bool = True,
         schema: str = DEFAULT_SCHEMA,
+        connection: AsyncPostgresConnection | None = None,
     ) -> tuple[bool, Optional[str]]:
         emit_events = terminal_status == "SUCCEEDED" and self.event_bus_enabled
         returning_event = (
@@ -2971,11 +2974,16 @@ class AsyncJobRepository:
         )
         operation_started = time.perf_counter()
         pool_wait_started = time.perf_counter()
-        async with self._pool.acquire() as conn:
+        acquire = (
+            nullcontext(connection) if connection is not None else self._pool.acquire()
+        )
+        async with acquire as conn:
             acquired_at = time.perf_counter()
             sql_started = time.perf_counter()
             async with conn.transaction() if emit_events else nullcontext():
                 row = await conn.fetchrow(query, *transition_params, *audit_params)
+                if isinstance(row, dict):
+                    row = tuple(row.values())
                 if emit_events and row[0] and row[3]:
                     from marie.events.emissions import emit_workflow_completion
 
@@ -3495,6 +3503,7 @@ class AsyncJobRepository:
                     conn,
                     serialized_nodes,
                     agent_turn=metadata.get('ref_type') == 'agent_turn',
+                    fabric_group_id=work_info.routing_fabric_group_id,
                 )
                 await conn.execute(
                     insert_jobs(DEFAULT_SCHEMA),

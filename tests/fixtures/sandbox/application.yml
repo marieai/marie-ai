@@ -1,6 +1,5 @@
 # Legacy expanded deployment fixture for compatibility checks.
 sandbox:
-  isolation: attempt_v1
   runtime:
     provider: agentcore
     runtime_arn: arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/marie_example

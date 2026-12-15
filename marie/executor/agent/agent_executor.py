@@ -152,9 +152,7 @@ class AgentExecutor(MarieExecutor):
             **kwargs: Additional MarieExecutor arguments
         """
         if 'firecracker' in kwargs:
-            raise ValueError(
-                'Use sandbox.release and select the default or invoice workload'
-            )
+            raise ValueError('Use sandbox.release and select an installed workload')
         if strands_box is not None:
             if sandbox is not None:
                 raise ValueError('Specify the sandbox setting once')
@@ -475,10 +473,14 @@ class AgentExecutor(MarieExecutor):
         review: Callable[[str], Awaitable[bool]] | None = None,
     ) -> Agent:
         config = self._backend_config
-        payload = parameters.get('payload') or {}
-        op = payload.get('op_params') or {}
-        selected = op.get('model', parameters.get('model'))
-        inherited = payload.get('agent_model_source') == 'default'
+        payload = parameters.get('payload')
+        op = payload.get('op_params') if isinstance(payload, dict) else None
+        selected = parameters.get('model')
+        if isinstance(op, dict):
+            selected = op.get('model', selected)
+        inherited = (
+            isinstance(payload, dict) and payload.get('agent_model_source') == 'default'
+        )
         model = self._model if selected is None or inherited else None
         if model is None:
             if (
@@ -641,10 +643,14 @@ class AgentExecutor(MarieExecutor):
     async def _execute_local_task(
         self, docs: DocList[TextDoc], parameters: dict[str, Any]
     ) -> DocList[AgentResponseDoc]:
-        if not docs and 'content_items' not in parameters:
-            payload = parameters.get('payload')
-            op_params = payload.get('op_params') if isinstance(payload, dict) else None
-            if isinstance(op_params, dict) and 'task' in op_params:
+        payload = parameters.get('payload')
+        op_params = payload.get('op_params') if isinstance(payload, dict) else None
+        if isinstance(op_params, dict):
+            if op_params.get('workload') == 'repository-agent':
+                raise ValueError(
+                    'Saved agents require an isolated repository-agent deployment'
+                )
+            if not docs and 'content_items' not in parameters and 'task' in op_params:
                 task = op_params['task']
                 if not isinstance(task, str) or not task.strip():
                     raise ValueError(
@@ -659,24 +665,24 @@ class AgentExecutor(MarieExecutor):
         self, docs: DocList[TextDoc], parameters: dict[str, Any]
     ) -> DocList[AgentResponseDoc]:
         from deploy.marie_sandbox.protocol import bounded_text
+        from deploy.marie_sandbox.workload_contract import contract_for
 
         payload = parameters.get('payload')
         op_params = payload.get('op_params') if isinstance(payload, dict) else None
-        invoice = isinstance(op_params, dict) and op_params.get("workload") == "invoice"
+        contract = contract_for(
+            op_params.get('workload', 'default')
+            if isinstance(op_params, dict)
+            else None
+        )
         allowed_fields = {'task'}
         if isinstance(op_params, dict) and 'workload' in op_params:
             allowed_fields.add('workload')
-        if (
-            isinstance(op_params, dict)
-            and 'model' in op_params
-            and op_params.get('workload', 'default') in ('default', 'invoice')
-        ):
+        if isinstance(op_params, dict) and 'model' in op_params and contract.model:
             model_name(op_params['model'])
             allowed_fields.add('model')
-        if invoice:
-            from deploy.marie_sandbox.protocol import INVOICE_FIELDS
-
-            allowed_fields.update(INVOICE_FIELDS)
+        if contract.binding_kind == 'repository_agent' and 'step_tool_ids' in op_params:
+            allowed_fields.add('step_tool_ids')
+        allowed_fields.update(contract.task_fields)
         if (
             docs
             or not isinstance(op_params, dict)
@@ -716,9 +722,9 @@ class AgentExecutor(MarieExecutor):
             parameters,
             submitted_task=submitted_task,
         )
-        if invoice and 'job_suspension' in answer:
+        if contract.run_review and 'job_suspension' in answer:
             return answer
-        output = answer['job_output'] if invoice else None
+        output = answer['job_output'] if contract.run_review else None
         if output is not None:
             answer = output['text']
         details = {'workload': op_params.get('workload', 'default')}

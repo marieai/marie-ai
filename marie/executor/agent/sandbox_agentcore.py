@@ -27,7 +27,7 @@ from marie.executor.agent.sandbox_contracts import (
     AttemptDeployment,
     Claim,
 )
-from marie.executor.agent.sandbox_provider import Allocation, Observation
+from marie.executor.agent.sandbox_provider import Allocation, Observation, ToolDispatch
 
 if TYPE_CHECKING:
     from botocore.client import BaseClient
@@ -133,7 +133,15 @@ class AgentCoreProvider:
             result_text(body)
         return body
 
-    async def invoke(self, allocation: Allocation, payload: bytes) -> bytes:
+    async def invoke(
+        self,
+        allocation: Allocation,
+        payload: bytes,
+        *,
+        tool_dispatch: ToolDispatch | None = None,
+    ) -> bytes:
+        if tool_dispatch is not None:
+            raise ValueError('This provider does not support repository tools')
         if isinstance(allocation.binding.target, ApplicationProfile):
             return await self._once(allocation, payload)
         self._target(allocation)

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
+from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
-
 from marie.agent.tools.base import AgentTool, ToolMetadata, ToolOutput
+from pydantic import BaseModel, Field
 
 
 class ShellInput(BaseModel):
@@ -109,13 +110,7 @@ class ShellTool(AgentTool):
             )
 
         try:
-            result_proc = subprocess.run(
-                command,
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
+            result_proc = self._execute(command, timeout)
 
             stdout = result_proc.stdout
             stderr = result_proc.stderr
@@ -163,3 +158,32 @@ class ShellTool(AgentTool):
                 raw_output=result,
                 is_error=True,
             )
+
+    def _execute(self, command: str, timeout: int) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            command, shell=True, capture_output=True, text=True, timeout=timeout
+        )
+
+
+class WorkspaceShellTool(ShellTool):
+    """Run one installed utility in the Box workspace without a shell interpreter."""
+
+    # Commands that read file contents would bypass a separate file_read grant.
+    ALLOWED_COMMANDS = frozenset({"echo", "pwd", "ls"})
+
+    def _execute(self, command: str, timeout: int) -> subprocess.CompletedProcess[str]:
+        args = shlex.split(command)
+        if args[0] not in self.ALLOWED_COMMANDS or not 1 <= timeout <= 30:
+            raise ValueError("Use one allowed command and a timeout of 1 to 30 seconds")
+        if args[0] == "ls":
+            for arg in args[1:]:
+                path = Path(arg)
+                if path.is_absolute() or not path.resolve().is_relative_to(Path.cwd()):
+                    raise ValueError("Use workspace-relative paths")
+        return subprocess.run(
+            ["/usr/bin/" + args[0], *args[1:]],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )

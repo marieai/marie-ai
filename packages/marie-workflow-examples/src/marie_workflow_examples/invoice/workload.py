@@ -9,7 +9,8 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from deploy.marie_sandbox.protocol import INVOICE_FIELDS, bounded_text
+from deploy.marie_sandbox.profiles.invoice.contract import CONTRACT
+from deploy.marie_sandbox.protocol import bounded_text
 from marie.scheduler.suspension import SuspensionStore, suspension_id_for_attempt
 from marie_workflow_examples.invoice import notes
 from marie_workflow_examples.invoice.checkpoint import ReviewCheckpoint, canonical
@@ -70,7 +71,7 @@ async def run_invoice(
     if (
         not isinstance(params, dict)
         or set(params) - {'model', 'store_response'}
-        != {'task', 'workload', *INVOICE_FIELDS}
+        != {'task', 'workload', *CONTRACT.task_fields}
         or params.get('workload') != 'invoice'
         or params['task'] != submitted_task
         or not isinstance(params['document_id'], str)

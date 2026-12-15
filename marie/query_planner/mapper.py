@@ -236,6 +236,10 @@ class JobMetadata(BaseModel):
                 params['task'] = task_definition.task_description
             if task_definition.agent_id:
                 params['agent_id'] = task_definition.agent_id
+            if 'step_tool_ids' in params:
+                raise ValueError('Set step_tool_ids on the agent step definition')
+            if task_definition.step_tool_ids:
+                params['step_tool_ids'] = task_definition.step_tool_ids
             if not isinstance(params.get('task'), str) or not params['task'].strip():
                 raise ValueError('An agent node requires a task description')
         elif method == "PYTHON_FUNCTION":

@@ -2,17 +2,55 @@
 
 from uuid import UUID
 
-from deploy.marie_sandbox.protocol import INVOICE_FIELDS, model_name
+from deploy.marie_sandbox.protocol import model_name
+from deploy.marie_sandbox.workload_contract import contract_for
+from marie.scheduler.repository_agents import bind_repository_agent
 from marie.storage.database.postgres_pool import AsyncPostgresConnection
 
 
 async def bind_agent_models(
-    conn: AsyncPostgresConnection, jobs: list[dict], *, agent_turn: bool = False
+    conn: AsyncPostgresConnection,
+    jobs: list[dict],
+    *,
+    agent_turn: bool = False,
+    fabric_group_id: str | None = None,
 ) -> None:
     pending = []
     for job in jobs:
         meta = (job.get('data') or {}).get('metadata') or {}
         op = meta.get('op_params')
+        if (
+            isinstance(op, dict)
+            and (
+                op.get('workload') == 'repository-agent'
+                or (agent_turn and meta.get('ref_type') == 'agent_turn')
+            )
+            and await bind_repository_agent(
+                conn,
+                job,
+                meta,
+                op,
+                agent_turn=agent_turn,
+                fabric_group_id=fabric_group_id,
+            )
+        ):
+            continue
+        meta.pop('agent_tool_grants', None)
+        if (
+            isinstance(op, dict)
+            and 'step_tool_ids' in op
+            and meta.get('on')
+            in (
+                'agent_executor://agent/execute',
+                'agent_executor://agent/execute-reviewed',
+            )
+        ):
+            raise ValueError('Step tool additions require a saved agent step')
+        meta.pop('agent_package_digest', None)
+        meta.pop('agent_model_selection', None)
+        contract = contract_for(
+            op.get('workload', 'default') if isinstance(op, dict) else None
+        )
         if (
             meta.get('on')
             not in (
@@ -21,10 +59,10 @@ async def bind_agent_models(
             )
             or not isinstance(op, dict)
             or 'task' not in op
-            or op.get('workload', 'default') not in ('default', 'invoice')
+            or not contract.model
             or op.keys()
             - {'task', 'model', 'agent_id', 'workload', 'store_response'}
-            - (INVOICE_FIELDS if op.get('workload') == 'invoice' else set())
+            - contract.task_fields
         ):
             continue
         meta.pop('agent_model_source', None)

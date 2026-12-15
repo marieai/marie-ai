@@ -1,0 +1,244 @@
+"""Run the read-only tool through a real claim and Studio's live catalog."""
+
+import asyncio
+import json
+import os
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from marie.executor.agent.repository_activity import ToolActivity
+from marie.executor.agent.sandbox_contracts import Binding
+from marie.executor.agent.sandbox_recovery import Lifecycle
+from marie.executor.agent.sandbox_worker import AttemptWorker
+from marie.scheduler.repository_agents import _admit_tools
+from tests.integration.scheduler.test_sandbox_allocations import db as db
+from tests.integration.scheduler.test_sandbox_allocations import prepare
+
+
+@pytest.fixture
+async def tools_catalog(db):
+    studio = os.getenv('MARIE_STUDIO_TEST_CHECKOUT')
+    if not studio:
+        pytest.skip('requires the Studio tool catalog migration')
+    migrations = Path(studio) / 'packages/@marie/db/prisma/migrations'
+    pool, _ = db
+    # This fixture only runs on the explicitly provided disposable PostgreSQL server.
+    await pool.execute('CREATE SCHEMA marie_studio; CREATE SCHEMA marie_runtime')
+    try:
+        await pool.execute("""
+            CREATE TABLE marie_runtime.fabric_groups (
+                group_id text PRIMARY KEY, is_enabled boolean DEFAULT true, metadata jsonb);
+            CREATE TABLE marie_studio.agent_categories (
+                id uuid DEFAULT gen_random_uuid(), name text UNIQUE, label text,
+                description text, icon text, is_builtin boolean, sort_order int);
+            CREATE TABLE marie_studio.tool_definitions (
+                category_id uuid, icon text, color text,
+                id uuid PRIMARY KEY,name text,slug text UNIQUE,description text,type text,
+                visibility text,organization_id uuid,created_by_id uuid,is_builtin boolean,
+                is_enabled boolean,input_schema jsonb,updated_at timestamptz);
+            CREATE TABLE marie_studio.agent_definitions (
+                id uuid PRIMARY KEY,purpose text,visibility text,organization_id uuid,
+                created_by_id uuid,package_definition jsonb,package_digest text);
+            CREATE VIEW marie_runtime.agent_package_access AS
+                SELECT id,purpose,visibility,organization_id,created_by_id,package_digest
+                FROM marie_studio.agent_definitions;
+        """)
+        await pool.execute(
+            (migrations / '20261215_agent_packages_tools/migration.sql').read_text()
+        )
+        await pool.execute(
+            (migrations / '20261215_agent_system_tools/migration.sql').read_text()
+        )
+        rows = await pool.fetch(
+            'SELECT tool_id,binding FROM marie_studio.agent_package_tool_bindings'
+        )
+        yield {row['binding']: str(row['tool_id']) for row in rows}
+    finally:
+        await pool.execute(
+            'DROP SCHEMA marie_runtime CASCADE; DROP SCHEMA marie_studio CASCADE'
+        )
+
+
+async def test_admission_and_live_tool_call(db, tools_catalog):
+    pool, store = db
+    org, agent = uuid4(), uuid4()
+    defaults, types = (
+        tools_catalog['get_node_defaults'],
+        tools_catalog['get_node_types'],
+    )
+    digest = 'a' * 64
+    assigned = {'toolId': defaults, 'enabled': True}
+    manifest = {'tools': [assigned], 'allowStepTools': True}
+
+    await pool.execute(
+        "INSERT INTO marie_studio.agent_definitions (id,purpose,visibility,organization_id,package_definition,package_digest) "
+        "VALUES (%s,'agent','organization',%s,%s::jsonb,%s)",
+        agent,
+        org,
+        json.dumps(manifest),
+        digest,
+    )
+    async with pool.acquire() as tx, tx.transaction():
+        grants = await _admit_tools(tx, org, agent, manifest, [types])
+        assert await _admit_tools(tx, org, agent, manifest, []) == [grants[0]]
+        with pytest.raises(ValueError, match='does not allow'):
+            await _admit_tools(
+                tx, org, agent, {**manifest, 'allowStepTools': False}, [types]
+            )
+        with pytest.raises(PermissionError):
+            await _admit_tools(tx, uuid4(), agent, manifest, [])
+    read, write = tools_catalog['file_read'], tools_catalog['file_write']
+    await pool.execute(
+        "INSERT INTO marie_runtime.fabric_groups (group_id,metadata) VALUES ('guest',%s::jsonb)",
+        json.dumps({'agentSystemTools': ['file_read', 'file_write']}),
+    )
+    async with pool.acquire() as tx, tx.transaction():
+        grants = await _admit_tools(tx, org, agent, manifest, [types, read, write], 'guest')
+        with pytest.raises(PermissionError):
+            await _admit_tools(tx, org, agent, manifest, [read], 'other')
+    op = {
+        'task': 'Review',
+        'workload': 'repository-agent',
+        'agent_id': str(agent),
+        'step_tool_ids': [types, read, write],
+    }
+    data = {
+        'metadata': {
+            'on': 'agent_executor://agent/execute',
+            'agent_package_digest': digest,
+            'agent_tool_grants': grants,
+            'fabric_group_id': 'guest',
+            'op_params': op,
+        }
+    }
+    claim_input, installed = await prepare(db, organization_id=org, data=data)
+    binding = Binding.model_validate(
+        {
+            **installed.model_dump(),
+            'target': {
+                **installed.target.model_dump(),
+                'workload': 'repository-agent',
+                'contract': 'repository_agent',
+                'agent_id': agent,
+                'manifest_digest': digest,
+            },
+        }
+    )
+    # A first launch gets its deployment pin as part of worker claim.
+    await pool.execute(
+        f"UPDATE {store.schema}.job SET sandbox='{{}}' WHERE id=%s", claim_input.job_id
+    )
+    worker = object.__new__(AttemptWorker)
+    worker.lifecycle = Lifecycle(pool, store.schema)
+    async with pool.acquire() as tx, tx.transaction():
+        claim, row = await store.claim_and_record(tx, claim_input, binding)
+        item = worker.lifecycle.restore(row, claim)
+    activity = ToolActivity(item, None)
+
+    async def call(item, ident, arguments):
+        return await worker._dispatch_repository_tool(
+            item, str(uuid4()), ident, arguments, activity=activity
+        )
+
+    with pytest.raises(PermissionError, match='Expired'):
+        await call(item, defaults, {'method': 'BRANCH'})
+    for phase in ('launching', 'ready', 'running'):
+        await worker.lifecycle.check(claim, phase)
+    assert (await call(item, defaults, {'method': 'BRANCH'}))[
+        'evaluation_mode'
+    ] == 'first_match'
+    assert (await call(item, types, {}))['total'] > 1
+    with pytest.raises(PermissionError, match='outside'):
+        await call(item, str(uuid4()), {})
+    with pytest.raises(ValueError, match='Invalid arguments'):
+        await call(item, defaults, {'method': 'BRANCH', 'endpoint': '/invoke'})
+
+    # Withdraw write after admission. The worker must recheck the actual run target.
+    await pool.execute(
+        "UPDATE marie_runtime.fabric_groups SET metadata=%s::jsonb WHERE group_id='guest'",
+        json.dumps({'agentSystemTools': ['file_read']}),
+    )
+    with pytest.raises(PermissionError, match='unavailable'):
+        await call(item, write, {'path': 'report.txt', 'content': 'blocked'})
+    assert await call(item, read, {'path': 'report.txt'}) == {'executeInBox': 'file_read'}
+    activity.finish('success')
+
+    async def save(**changes):
+        await pool.execute(
+            'UPDATE marie_studio.agent_definitions SET package_definition=%s::jsonb WHERE id=%s',
+            json.dumps({**manifest, **changes}),
+            agent,
+        )
+
+    await save(allowStepTools=False)
+    with pytest.raises(PermissionError, match='unavailable'):
+        await call(item, types, {})
+    assert (await call(item, defaults, {'method': 'NOOP'}))['endpoint'] == 'noop'
+    await save(tools=[{**assigned, 'enabled': False}])
+    with pytest.raises(PermissionError, match='unavailable'):
+        await call(item, defaults, {'method': 'BRANCH'})
+    await save()
+    await pool.execute(
+        "UPDATE marie_studio.tool_definitions SET is_enabled=false WHERE id=%s",
+        defaults,
+    )
+    with pytest.raises(PermissionError, match='unavailable'):
+        await call(item, defaults, {'method': 'BRANCH'})
+    await pool.execute(
+        "UPDATE marie_studio.tool_definitions SET is_enabled=true WHERE id=%s", defaults
+    )
+    await pool.execute(
+        "UPDATE marie_studio.agent_package_tool_bindings SET binding='get_node_types' WHERE tool_id=%s",
+        defaults,
+    )
+    with pytest.raises(PermissionError, match='changed'):
+        await call(item, defaults, {'method': 'BRANCH'})
+
+    # The attempt is initially runnable. Hold the catalog row until the DB clock
+    # crosses each fence while the dispatch transaction is actually waiting there.
+    for table, key, clock in (
+        ('job', 'id', 'run_lease_expires_at'),
+        ('execution_resource', 'job_id', 'deadline'),
+    ):
+        async with pool.acquire() as writer, writer.transaction():
+            await writer.fetchval(
+                'SELECT id FROM marie_studio.tool_definitions WHERE id=%s FOR UPDATE',
+                types,
+            )
+            expires = await pool.fetchval(
+                f"UPDATE {store.schema}.{table} SET {clock}=clock_timestamp()+interval '1 second' "
+                f"WHERE {key}=%s RETURNING {clock}",
+                claim_input.job_id,
+            )
+            pending = asyncio.create_task(call(item, types, {}))
+            async with asyncio.timeout(5):
+                while not await pool.fetchval(
+                    """SELECT EXISTS(SELECT FROM pg_stat_activity
+                       WHERE wait_event_type='Lock' AND query LIKE
+                         'SELECT marie_runtime.agent_package_tool_allowed(%')"""
+                ):
+                    if pending.done():
+                        await pending
+                        pytest.fail(
+                            'Tool call returned before the catalog row was unlocked'
+                        )
+                    await asyncio.sleep(0.01)
+            await writer.execute(
+                'SELECT pg_sleep(GREATEST(0, EXTRACT(epoch FROM %s::timestamptz-clock_timestamp())) + 0.02)',
+                expires,
+            )
+        with pytest.raises(PermissionError, match='Expired'):
+            await pending
+        await pool.execute(
+            f"UPDATE {store.schema}.{table} SET {clock}=clock_timestamp()+interval '30 seconds' WHERE {key}=%s",
+            claim_input.job_id,
+        )
+
+    await pool.execute(
+        f"UPDATE {store.schema}.job_attempt SET terminal_at=now() WHERE run_attempt_id=%s",
+        claim_input.run_attempt_id,
+    )
+    with pytest.raises(PermissionError, match='Expired'):
+        await call(item, types, {})

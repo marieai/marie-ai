@@ -28,6 +28,8 @@ sandbox:
   workloads: [default, python, echo, wasm]
 ```
 
+A release workload uses text output by default. On a VM worker, select a JSON object result for an installed workload in the deployment entry. For example, `workloads: [default, {workload: receipt-audit, output_format: json}]` keeps the default agent on text and lets the audit program emit one UTF-8 JSON object on stdout. Rebuild the guest and roll out the updated worker before selecting this format. An older guest rejects the structured invocation before launching the workload. The worker validates the object before passing its text to agent guardrails. The scheduler’s separate 256 KiB job-output limit applies when storing a response. An existing invoice review binding continues to use the JSON checkpoint contract. AgentCore application invocations use text.
+
 For extraction, declare the packages once in the existing plugin list. The scheduled worker uses guest `binary_child` discovery. Direct execution requires an explicit choice. Other plugins use Box.
 
 ```yaml
@@ -45,13 +47,16 @@ plugins:
 
 The [Flow](flow-canary.yml) needs only the extraction package in a mixed image. Add the validator as shown above when the image includes it and its Box policy. For an application-only build, use the [single worker](worker-deployment.yml). Each workload uses its own installed Box profile. The short plugin configuration supports one shared installed plugin Box policy. If the image has zero or several policy files, a Box plugin cannot start through this format. Existing expanded deployments with explicit per-package policies still work.
 
+The `sandbox` block selects isolated execution. When upgrading an older expanded deployment, remove the `isolation` key. The worker reads the provider and installed release from the rest of that block.
+
 Install the build output at `/etc/marie/sandbox/releases/<name>.json` on each worker serving that release. Distribute it read-only through the same trusted process as the Flow. The [builder](release.py) measures the image, workloads and plugin catalog. The YAML only selects allowed entries. Missing releases or artifacts stop startup. Keep the same release and access policy on all replicas of one deployment. Use a fresh name for every rollout and retain old releases during recovery.
 
 | Setting | Default |
 | --- | --- |
 | Database | The worker's configured PostgreSQL job store. A separate credential reference remains available for an existing deployment. |
 | Timeout | 60 seconds, adjustable up to 300 |
-| Application input and output | 64 KiB each |
+| Application text input and output | 64 KiB each |
+| Application JSON object output | 1 MiB. Set a smaller `max_output_bytes` on the deployment to enforce it while reading stdout. |
 | Extraction input and output | 8 MiB and 1 MiB |
 
 ### How a job reaches a worker
@@ -68,14 +73,50 @@ The node supervisor reconciles local guests. Cloud replicas recover abandoned re
 | Record | Purpose |
 | --- | --- |
 | `job.data` | Submitted input, including the task. Apply job retention and access controls to prompts. |
-| `job.output` | Result needed by the workflow. An ordinary task can request `store_response: true`. A conversational agent turn publishes only `{"on_complete":"done"}`. |
+| `job.output` | Result needed by the workflow. An ordinary task can request `store_response: true`. A text conversation stores its answer in the transcript. A named-schema result also records `text` and `structured` in job output. |
 | `job.sandbox` | Empty object at first targeting, then an input and release fingerprint at first claim, the winning attempt ID and any extraction handoff. NULL for ordinary jobs. |
 | `job_attempt.metadata` | Target and claim for this dispatch. |
 | `execution_resource` | Recovery handle per claimed attempt. Keep it until cleanup succeeds even if job history expires. |
 
 ### Durable invoice review
 
-Select `workloads: [default, invoice]` on a self-hosted release and set `invoice_input_root` to the worker's invoice directory. Both workloads use the same worker and VM provider. A native Strands interrupt pauses the invoice job. A fresh guest receives the review decision and resumes under the same job ID. [Invoice deployment and review](../firecracker/durable-suspension.md)
+Select `workloads: [default, invoice]` on a self-hosted release and set `input_roots: {invoice: /var/lib/marie/invoices}` to the worker’s document directory. Both workloads use the same worker and VM provider. A native Strands interrupt pauses the invoice job. A fresh guest receives the review decision and resumes under the same job ID. [Invoice deployment and review](../firecracker/durable-suspension.md)
+
+### Run a saved Agent Repository package
+
+A self-hosted application worker can execute a Single agent saved by Studio. Include the repository launcher when building the Firecracker release and enable it in the worker deployment.
+
+```yaml
+sandbox:
+  release: sandbox-canary
+  workloads:
+    - default
+    - workload: repository-agent
+      contract: repository_agent
+```
+
+Give the scheduler and each eligible worker read-only access to the same organization store Studio writes. Set `MARIE_AGENT_PACKAGE_ROOT` to that mount, or use `MARIE_DEFAULT_MOUNT` (default `/mnt/data/marie-ai`). Install Studio’s `marie_runtime.agent_package_access` and `marie_runtime.agent_package_sessions` views in the runtime database. The package supplies the saved model ID. The qualification image serves the model fixture over loopback inside the VM. The current Firecracker release has no external network interface or model credential bridge. A deployment that needs an external model requires the scoped egress broker described in the [Firecracker deployment notes](../firecracker/README.md).
+
+When Studio submits a DAG, the scheduler looks up its authorized organization agent and pins the manifest digest. A conversation uses the digest reserved on its Studio thread and checks the thread owner’s current access on every turn. Save can replace the active definition during a run. Retries and subsequent turns use the immutable directory recorded at admission. Retain those directories while jobs or sessions refer to them.
+
+Install Studio’s `20261215_agent_packages_settings` migration to admit packages with model settings or a named output schema. At admission the scheduler checks the selected fabric’s enabled model and capabilities and saves `job.data.metadata.agent_model_selection` with the model ID, settings and output contract. Withdrawn settings prevent new admissions. A retry uses its pinned package.
+
+A named schema requires a JSON object. The worker validates the model reply and the output of any guardrail that modifies it. Successful runs store the accepted reply in `job.output.text` and its parsed object in `job.output.structured`. Conversation runs also retain the accepted text in the transcript and checkpoint. A malformed reply fails before publication. For a guardrail block, a conversation records the guardrail notice and a workflow node requiring a structured result fails.
+
+The worker and guest independently verify the manifest and wheel. Package frames have separate limits of 64 KiB for the manifest and 4 MiB for the wheel. The guest accepts the three generated Python modules and checks their source digests before launching Python inside Box. A missing file, a digest mismatch, or an unsupported package contract fails the run. The launcher currently accepts Python 3.12 Single agents with empty tool and skill lists on self-hosted Firecracker.
+
+Use two distinct outputs of Studio’s `agent:build` command to exercise real deliveries through a local scheduler and VM. Set the existing test ports `MARIE_SANDBOX_TEST_PG_PORT` and `MARIE_SUSPENSION_HA_ETCD_PORT` to disposable services, and `MARIE_SANDBOX_TEST_KVM` to the built sandbox-canary guest directory.
+
+```bash
+MARIE_TEST_BUILT_PACKAGES="/path/to/first/package:/path/to/second/package" \
+    .venv/bin/python -m pytest -q -o asyncio_mode=auto tests/integration/agent/firecracker/test_repository_package.py
+```
+
+### Cancel a saved agent run
+
+In Studio, open Agent Repository → Runs or select the agent job in the DAG inspector. Choose **Cancel run** and enter the reason. The gateway records the requester and reason in `marie_runtime.agent_run_cancellation`. The scheduler treats a cancelled workflow step as a failure and cancels pending steps. A result published before cancellation wins the race. The worker loses permission to publish when the attempt stops. Sandbox cleanup runs separately and can retry after a worker restart.
+
+Install the runtime receipt table from [revision 134](../../config/psql/schema/134_agent_run_cancellation.sql) and grant `job:cancel` to the Runtime Fabric service connection. A user also needs that permission in Studio. [Configure the gateway service credential](../../docs/gateway-authentication.md#cancel-an-agent-run-from-studio)
 
 ### Scheduled agent conversations
 
@@ -252,7 +293,7 @@ For document processing, expose a submission tool accepting an authorized S3 obj
 
 Install the binary or agent and its dependencies on the runtime host or in the image. Add `profiles/<workload>/box.toml` and an optional Dogwood policy. Use the existing profiles as examples. Keep the directory containing every profile, its policy and its executable deployment-owned. A job selects an installed name. Only names matching `[a-z][a-z0-9_-]{0,63}` are accepted.
 
-The program reads one UTF-8 JSON object containing `task` and `system_message` on stdin and writes its nonempty text result to stdout. Each text field and the result have a 64 KiB limit. A wrapper inside Box can translate that contract to a toolkit's native API. Set `box_dir = "{{run_dir}}/state"` and `agent.workspace = "{{run_dir}}/workspace"`. Use `{{profile_dir}}` for absolute paths to packaged code or policy. The runner substitutes deployment paths before launch. Grant filesystem access in the profile and brokered shell, HTTP, or MCP operations in Dogwood. [Box Core configuration](https://strandsagents.com/docs/user-guide/box/core/quickstart/) · [Box enforcement model](https://strandsagents.com/docs/user-guide/box/security/)
+The program reads one UTF-8 JSON object containing `task` and `system_message` on stdin and writes its nonempty text result to stdout. Each text field has a 64 KiB limit. A VM workload configured for JSON output writes a JSON object and uses the admitted JSON byte limit. A wrapper inside Box can translate that contract to a toolkit's native API. Set `box_dir = "{{run_dir}}/state"` and `agent.workspace = "{{run_dir}}/workspace"`. Use `{{profile_dir}}` for absolute paths to packaged code or policy. The runner substitutes deployment paths before launch. Grant filesystem access in the profile and brokered shell, HTTP, or MCP operations in Dogwood. [Box Core configuration](https://strandsagents.com/docs/user-guide/box/core/quickstart/) · [Box enforcement model](https://strandsagents.com/docs/user-guide/box/security/)
 
 ## Run a Marie Wasm node
 

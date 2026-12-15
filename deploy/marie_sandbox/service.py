@@ -16,7 +16,7 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from .protocol import MAX_WIRE_BYTES, _decode, invocation, plugin_stop
+from .protocol import MAX_WIRE_BYTES, decode_json, invocation, plugin_stop
 from .runner import run_workload
 
 
@@ -74,7 +74,7 @@ def create_app(
                     data.extend(chunk)
                 try:
                     raw = bytes(data)
-                    envelope = _decode(raw) if plugin else None
+                    envelope = decode_json(raw) if plugin else None
                     if (
                         plugin
                         and isinstance(envelope, dict)
@@ -157,7 +157,9 @@ def _configured_app(
 ) -> Starlette:
     approved = None
     if scheduled:
-        approved = _decode(os.environ['MARIE_SANDBOX_APPLICATION_PROFILES'].encode())
+        approved = decode_json(
+            os.environ['MARIE_SANDBOX_APPLICATION_PROFILES'].encode()
+        )
         if not isinstance(approved, dict):
             raise ValueError('Missing application profile allowlist')
     return create_app(

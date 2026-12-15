@@ -31,7 +31,7 @@ def invoice_vm(tmp_path, monkeypatch):
     monkeypatch.setattr(sandbox_contracts, 'RELEASE_DIR', assets / 'releases')
     deployment = AttemptDeployment.from_config(
         dict(
-            release='sandbox-canary', workloads=['invoice'], invoice_input_root=tmp_path
+            release='sandbox-canary', workloads=['invoice'], input_roots={'invoice': tmp_path}
         )
     )
     binding = resolve_binding(

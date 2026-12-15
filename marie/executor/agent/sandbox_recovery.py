@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Coroutine
 from datetime import UTC, datetime
+from typing import Any, TypeVar
 from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
+from deploy.marie_sandbox.workload_contract import contract_for
 from marie.executor.agent.sandbox_allocation import SandboxStore
 from marie.executor.agent.sandbox_contracts import (
     GCE_DELETE_SUFFIXES,
@@ -21,10 +24,12 @@ from marie.executor.agent.sandbox_provider import (
     CleanupProvider,
     Observation,
     Provider,
+    ToolDispatch,
 )
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 
 LOG = logging.getLogger(__name__)
+_T = TypeVar('_T')
 _FIELDS = set(
     """settled aws_arn aws_qualifier aws_session release_digest invoke_deadline max_lifetime invoke_started
 gce_project gce_zone gce_name gce_image_id gce_owner insert_uuid insert_operation
@@ -125,7 +130,13 @@ class Lifecycle:
         return self.restore(row, claim)
 
     async def run_claimed(
-        self, item: Allocation, provider: Provider, payload: bytes
+        self,
+        item: Allocation,
+        provider: Provider,
+        payload: bytes,
+        *,
+        monitor: bool = True,
+        tool_dispatch: ToolDispatch | None = None,
     ) -> bytes:
         """Run once, leaving validated publication to the worker callback."""
 
@@ -133,10 +144,20 @@ class Lifecycle:
             await provider.start(item)
             await self.check(item.claim, 'ready')
             await self.check(item.claim, 'running')
+            if tool_dispatch is not None:
+                return await provider.invoke(item, payload, tool_dispatch=tool_dispatch)
             return await provider.invoke(item, payload)
 
         await self.check(item.claim, 'launching')
-        task = asyncio.create_task(run())
+        if monitor:
+            return await self.while_authorized(item, run())
+        return await run()
+
+    async def while_authorized(
+        self, item: Allocation, operation: Coroutine[Any, Any, _T]
+    ) -> _T:
+        """Interrupt host or guest work when its claim or deadline expires."""
+        task = asyncio.create_task(operation)
         try:
             async with asyncio.timeout(
                 (item.deadline - datetime.now(UTC)).total_seconds()
@@ -223,9 +244,15 @@ class Lifecycle:
                 attempt,
                 token,
             )
-            if confirmed and item.binding.target.selector == 'invoice':
+            if confirmed and (
+                contract_for(item.binding.target.selector).run_review
+                or (
+                    item.binding.target.contract == 'repository_agent'
+                    and self.s == 'marie_scheduler'
+                )
+            ):
                 wait = await tx.fetchval(
-                    f"SELECT id FROM {self.s}.job_suspension WHERE run_attempt_id=%s AND cleanup_confirmed_at IS NULL",
+                    f'SELECT id FROM {self.s}.job_suspension WHERE run_attempt_id=%s AND cleanup_confirmed_at IS NULL',
                     attempt,
                 )
                 if wait:
@@ -234,7 +261,7 @@ class Lifecycle:
                     await SuspensionStore(self.pool).confirm_cleanup(
                         str(wait), run_attempt_id=str(attempt), connection=tx
                     )
-            return bool(confirmed)
+        return bool(confirmed)
 
     async def recover(
         self,

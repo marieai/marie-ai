@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import socket
 from contextlib import suppress
@@ -11,7 +12,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
-from deploy.firecracker.sandbox_channel import Boot, connect_guest, exchange
+from deploy.firecracker.sandbox_channel import (
+    Boot,
+    connect_guest,
+    exchange,
+    exchange_tools,
+)
 from deploy.firecracker.supervisor import (
     REAP_TIMEOUT_SECONDS,
     SupervisorError,
@@ -19,9 +25,10 @@ from deploy.firecracker.supervisor import (
     _receive,
     _send,
 )
-from deploy.marie_sandbox.protocol import application_result, invocation
+from deploy.marie_sandbox.agent_package import package_root, read_package
+from deploy.marie_sandbox.protocol import invocation
 from marie.executor.agent.sandbox_contracts import Claim
-from marie.executor.agent.sandbox_provider import Allocation, Observation
+from marie.executor.agent.sandbox_provider import Allocation, Observation, ToolDispatch
 
 
 def _remaining(allocation: Allocation) -> float:
@@ -51,10 +58,18 @@ class _Session:
     guest: socket.socket | None = None
     boot: Boot | None = field(default=None, repr=False)
     key: bytes | None = field(default=None, repr=False)
+    package: tuple[bytes, bytes] | None = field(default=None, repr=False)
     invoked: bool = False
 
     def open(self, allocation: Allocation, endpoint: Path, uid: int) -> None:
         binding = allocation.binding.model_dump(mode='json')
+        if binding['target']['contract'] == 'repository_agent':
+            self.package = read_package(
+                package_root(),
+                binding['organization_id'],
+                binding['target']['agent_id'],
+                binding['target']['manifest_digest'],
+            )
         reply, fds = _request(
             self.control,
             endpoint,
@@ -146,7 +161,13 @@ class FirecrackerProvider:
                 if self.sessions.get(ident) is session:
                     self.sessions.pop(ident)
 
-    async def invoke(self, allocation: Allocation, payload: bytes) -> bytes:
+    async def invoke(
+        self,
+        allocation: Allocation,
+        payload: bytes,
+        *,
+        tool_dispatch: ToolDispatch | None = None,
+    ) -> bytes:
         session = self.sessions.get(allocation.claim.handle.attempt_id)
         if (
             not session
@@ -160,25 +181,52 @@ class FirecrackerProvider:
             raise SupervisorError('guest not ready or already invoked')
         session.invoked = True
         binding = allocation.binding
-        if binding.target.contract == 'application':
-            invocation(
+        if binding.target.contract in ('application', 'repository_agent'):
+            request = invocation(
                 payload,
                 max_input_bytes=binding.max_input_bytes,
                 workload=binding.target.workload,
+                configured_output=binding.target.output_format,
             )
         try:
             async with asyncio.timeout(_remaining(allocation)):
-                result = await asyncio.to_thread(
+                if binding.target.contract == 'repository_agent':
+                    if request.get('tools'):
+                        if tool_dispatch is None or session.package is None:
+                            raise ValueError('Missing repository tool dispatcher')
+                        raw = await exchange_tools(
+                            session.guest,
+                            session.key,
+                            session.boot,
+                            payload,
+                            session.package,
+                            tool_dispatch,
+                        )
+                    else:
+                        raw = await asyncio.to_thread(
+                            exchange,
+                            session.guest,
+                            session.key,
+                            session.boot,
+                            payload,
+                            session.package,
+                        )
+                    result = json.loads(raw)
+                    if (
+                        not isinstance(result, dict)
+                        or set(result) != {'text', 'manifest_digest'}
+                        or result['manifest_digest'] != binding.target.manifest_digest
+                    ):
+                        raise ValueError('Guest did not confirm the admitted package')
+                    return json.dumps(
+                        {'text': result['text']}, ensure_ascii=False
+                    ).encode()
+                return await asyncio.to_thread(
                     exchange, session.guest, session.key, session.boot, payload
                 )
         finally:
             # Closing the control socket also fences a blocked sender after cancellation.
             session.close()
-        if binding.target.contract == 'application':
-            application_result(
-                result, binding.target.workload, binding.max_output_bytes
-            )
-        return result
 
     async def inspect(self, allocation: Allocation) -> Observation:
         reply = await asyncio.to_thread(self._query, 'inspect', allocation)

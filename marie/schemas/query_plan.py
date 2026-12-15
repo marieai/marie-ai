@@ -264,6 +264,11 @@ class NodeDefinition(BaseModel):
 
     # Agent fields
     agent_id: Optional[str] = Field(default=None, description="Agent UUID")
+    step_tool_ids: Optional[List[str]] = Field(
+        default=None,
+        max_length=32,
+        description="Additional library tool IDs for this saved agent step",
+    )
     agent_slug: Optional[str] = Field(default=None, description="Agent slug name")
     agent_version: Optional[int] = Field(default=None, description="Agent version")
     task_description: Optional[str] = Field(

@@ -1,6 +1,5 @@
 # Legacy expanded deployment fixture for compatibility checks.
 sandbox:
-  isolation: attempt_v1
   runtime:
     provider: self_hosted
     profile: signed-plugin-guest

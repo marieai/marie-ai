@@ -99,8 +99,17 @@ def query_plan_work_items(work_info: WorkInfo) -> tuple[QueryPlan, list[WorkInfo
         metadata = meta_dict["metadata"]
         # Studio resolves private agent selections with the submitting user's permissions.
         agent_models = wi.data['metadata'].pop('agent_models', {})
+        package_ids = wi.data['metadata'].pop('agent_packages', [])
         op = metadata.get('op_params') or {}
         if (
+            metadata.get('on') == 'agent_executor://agent/execute'
+            and isinstance(package_ids, list)
+            and op.get('agent_id')
+            and op['agent_id'] in package_ids
+        ):
+            op.pop('model', None)
+            op.update(workload='repository-agent', store_response=True)
+        elif (
             metadata.get('on') == 'agent_executor://agent/execute'
             and isinstance(agent_models, dict)
             and op.get('agent_id') in agent_models

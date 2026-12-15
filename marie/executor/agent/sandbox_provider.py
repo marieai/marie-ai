@@ -8,6 +8,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Protocol
 
+from deploy.marie_sandbox.tool_contract import ToolChannel as ToolDispatch
 from marie.executor.agent.sandbox_contracts import Binding, Claim
 
 
@@ -39,4 +40,10 @@ class Provider(CleanupProvider, Protocol):
 
     async def available(self) -> bool: ...
     async def start(self, allocation: Allocation) -> None: ...
-    async def invoke(self, allocation: Allocation, payload: bytes) -> bytes: ...
+    async def invoke(
+        self,
+        allocation: Allocation,
+        payload: bytes,
+        *,
+        tool_dispatch: ToolDispatch | None = None,
+    ) -> bytes: ...

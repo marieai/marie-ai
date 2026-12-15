@@ -87,9 +87,10 @@ async def admit_review(pool, delivery_id, binding, event, payload):
     try:
         job_id = UUID(str(payload['job_id']))
         dag_id = UUID(str(payload['dag_id']))
-        document = payload['document_id']
-        revision = payload['document_revision']
-        if (
+        agent_tool = payload.get('kind') == 'agent_tool' and 'suspension_id' in payload
+        document = payload.get('document_id')
+        revision = payload.get('document_revision')
+        if not agent_tool and (
             not isinstance(document, str)
             or not document
             or type(revision) is not int
@@ -108,6 +109,10 @@ async def admit_review(pool, delivery_id, binding, event, payload):
         'document_id': document,
         'document_revision': revision,
     }
+    if agent_tool:
+        context.pop('document_id')
+        context.pop('document_revision')
+        context['kind'] = 'agent_tool'
     marker = suspension_marker(payload) if 'suspension_id' in payload else None
     if marker:
         context['suspension_id'] = marker['id']
@@ -182,7 +187,9 @@ async def admit_review(pool, delivery_id, binding, event, payload):
                     job_id,
                     dag_id,
                     str(job_id),
-                    binding['title'],
+                    f"{binding['title']} · {payload['tool']}"[:255]
+                    if agent_tool
+                    else binding['title'],
                     [assignee],
                     Jsonb(context),
                     Jsonb(payload, dumps=dumps),

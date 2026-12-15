@@ -16,7 +16,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from ..protocol import MAX_WIRE_BYTES
+from ..protocol import wire_limit
 
 PORT = 9443
 
@@ -81,12 +81,6 @@ def ready(boot: dict, instance_id: str) -> bytes:
     ).digest()
 
 
-def _limit(binding: dict, direction: str) -> int:
-    if binding['target']['contract'] == 'application':
-        return MAX_WIRE_BYTES
-    return min(4 * ((binding[f'max_{direction}_bytes'] + 2) // 3) + 65536, 64 << 20)
-
-
 def _send(sock: ssl.SSLSocket, data: bytes, limit: int) -> None:
     if not 0 < len(data) <= limit:
         raise ValueError('Invalid channel payload size')
@@ -119,8 +113,8 @@ def exchange(
             if _read(sock, 32) != ready(boot, instance_id):
                 raise ValueError('Guest identity mismatch')
             sock.settimeout(boot['expires'] - time.time())
-            _send(sock, payload, _limit(boot['binding'], 'input'))
-            return _receive(sock, _limit(boot['binding'], 'output'))
+            _send(sock, payload, wire_limit(boot['binding'], 'input'))
+            return _receive(sock, wire_limit(boot['binding'], 'output'))
 
 
 def _metadata(path: str, value: bytes | None = None) -> bytes:
@@ -153,10 +147,10 @@ def main() -> None:
         conn.settimeout(boot['expires'] - time.time())
         with ctx.wrap_socket(conn, server_side=True) as sock:
             sock.sendall(ready(boot, instance_id))
-            payload = _receive(sock, _limit(boot['binding'], 'input'))
+            payload = _receive(sock, wire_limit(boot['binding'], 'input'))
             ready(boot, instance_id)
             result = invoke_handler(boot['binding'], boot['attempt'], payload)
-            _send(sock, result, _limit(boot['binding'], 'output'))
+            _send(sock, result, wire_limit(boot['binding'], 'output'))
 
 
 if __name__ == '__main__':

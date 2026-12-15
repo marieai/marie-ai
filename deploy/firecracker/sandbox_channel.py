@@ -1,7 +1,8 @@
-"""One authenticated request and reply over the supervisor's private vsock FD."""
+"""Authenticated invocation and optional tool calls on the supervisor's private vsock."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -11,7 +12,15 @@ import struct
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from deploy.marie_sandbox.protocol import wire_limit
+from deploy.marie_sandbox.agent_package import MANIFEST_LIMIT, WHEEL_LIMIT
+from deploy.marie_sandbox.protocol import MAX_TEXT_BYTES, decode_json, wire_limit
+from deploy.marie_sandbox.tool_contract import (
+    MAX_TOOL_CALLS,
+    MAX_TOOL_FRAMES,
+    InvalidToolArguments,
+    ToolChannel,
+    valid_tool_frame,
+)
 
 
 class ProtocolError(ValueError):
@@ -110,14 +119,92 @@ def connect_guest(sock: socket.socket, boot: Boot) -> bytes:
     return key
 
 
-def exchange(sock: socket.socket, key: bytes, boot: Boot, payload: bytes) -> bytes:
+def _send_invocation(
+    sock: socket.socket,
+    key: bytes,
+    boot: Boot,
+    payload: bytes,
+    package: tuple[bytes, bytes] | None = None,
+) -> None:
+    if boot.binding['target']['contract'] == 'repository_agent':
+        if package is None:
+            raise ProtocolError('Missing bound package')
+        _send(sock, key, b'manifest', package[0], MANIFEST_LIMIT)
+        _send(sock, key, b'wheel', package[1], WHEEL_LIMIT)
+    elif package is not None:
+        raise ProtocolError('Unexpected package for installed workload')
     _send(sock, key, b'request', payload, boot.limit('input'))
+
+
+def exchange(
+    sock: socket.socket,
+    key: bytes,
+    boot: Boot,
+    payload: bytes,
+    package: tuple[bytes, bytes] | None = None,
+) -> bytes:
+    _send_invocation(sock, key, boot, payload, package)
     return _receive(sock, key, b'result', boot.limit('output'))
 
 
-def serve_guest(
-    sock: socket.socket, boot: Boot, handler: Callable[[dict, str, bytes], bytes]
-) -> None:
+async def exchange_tools(
+    sock: socket.socket,
+    key: bytes,
+    boot: Boot,
+    payload: bytes,
+    package: tuple[bytes, bytes],
+    dispatch: ToolChannel,
+) -> bytes:
+    """Handle repository tool calls on the worker loop until the signed guest result arrives."""
+    if boot.binding['target']['contract'] != 'repository_agent':
+        raise ProtocolError('Unexpected tool channel')
+    await asyncio.to_thread(_send_invocation, sock, key, boot, payload, package)
+    seen: set[str] = set()
+    for sequence in range(MAX_TOOL_FRAMES + 1):
+        index = bytes([sequence])
+        event = await asyncio.to_thread(
+            _receive, sock, key, b'event' + index, boot.limit('output') + 1
+        )
+        if event[:1] == b'R':
+            return event[1:]
+        if event[:1] != b'C' or sequence == MAX_TOOL_FRAMES:
+            raise ProtocolError('Unexpected tool dispatch')
+        request = decode_json(event[1:])
+        if (
+            not isinstance(request, dict)
+            or not valid_tool_frame(request)
+            or ('checkpoint' not in request and len(event) > MAX_TEXT_BYTES + 1)
+        ):
+            raise ProtocolError('Invalid tool dispatch')
+        if 'callId' in request:
+            call_id = request['callId']
+            if call_id in seen or len(seen) >= MAX_TOOL_CALLS:
+                raise ProtocolError('Repeated or excessive tool call')
+            seen.add(call_id)
+            try:
+                response = {
+                    'result': await dispatch.dispatch(
+                        call_id, request['toolId'], request['arguments']
+                    )
+                }
+            except InvalidToolArguments as exc:
+                response = {'error': str(exc)}
+        else:
+            dispatch.observe(request)
+            response = {'result': None}
+        reply = json.dumps(
+            response,
+            allow_nan=False,
+            ensure_ascii=False,
+            separators=(',', ':'),
+        ).encode()
+        await asyncio.to_thread(
+            _send, sock, key, b'tool-reply' + index, reply, MAX_TEXT_BYTES
+        )
+    raise ProtocolError('Too many tool calls')
+
+
+def serve_guest(sock: socket.socket, boot: Boot, handler: Callable[..., bytes]) -> None:
     """Serve exactly one turn. Never authorize a CID or accept another connection."""
     hello = _read(sock, 36)
     if not hello.startswith(_VERSION):
@@ -127,6 +214,40 @@ def serve_guest(
     sock.sendall(nonce + _proof(key, b'guest'))
     _verify(_read(sock, 32), _proof(key, b'host'))
     sock.sendall(_proof(key, b'ready'))
+    package = None
+    if boot.binding['target']['contract'] == 'repository_agent':
+        package = (
+            _receive(sock, key, b'manifest', MANIFEST_LIMIT),
+            _receive(sock, key, b'wheel', WHEEL_LIMIT),
+        )
     data = _receive(sock, key, b'request', boot.limit('input'))
-    result = handler(boot.binding, boot.attempt, data)
+    request = decode_json(data) if package is not None else None
+    if isinstance(request, dict) and request.get('tools'):
+        sequence = 0
+
+        def dispatch(request: bytes) -> bytes:
+            nonlocal sequence
+            if sequence >= MAX_TOOL_FRAMES:
+                raise ProtocolError('Too many tool calls')
+            index = bytes([sequence])
+            sequence += 1
+            _send(sock, key, b'event' + index, b'C' + request, boot.limit('output') + 1)
+            return _receive(sock, key, b'tool-reply' + index, MAX_TEXT_BYTES)
+
+        result = handler(
+            boot.binding, boot.attempt, data, package=package, tool_dispatch=dispatch
+        )
+        _send(
+            sock,
+            key,
+            b'event' + bytes([sequence]),
+            b'R' + result,
+            boot.limit('output') + 1,
+        )
+        return
+    result = (
+        handler(boot.binding, boot.attempt, data, package=package)
+        if package is not None
+        else handler(boot.binding, boot.attempt, data)
+    )
     _send(sock, key, b'result', result, boot.limit('output'))

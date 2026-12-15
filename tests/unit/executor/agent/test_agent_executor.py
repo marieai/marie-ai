@@ -77,6 +77,14 @@ def plugin_parameters(**request_overrides) -> dict:
     }
 
 
+@pytest.mark.parametrize('payload', ['metadata', {'op_params': ['metadata']}])
+async def test_local_task_with_documents_ignores_unrelated_payload(payload: object) -> None:
+    executor, _ = executor_with_reply('processed')
+    docs = DocList[TextDoc]([TextDoc(text='Review the record')])
+    result = await executor.execute_endpoint(docs, parameters={'payload': payload})
+    assert result[0].text == 'processed'
+
+
 def test_agent_executor_only_uses_executor_namespace() -> None:
     import marie.agent
 

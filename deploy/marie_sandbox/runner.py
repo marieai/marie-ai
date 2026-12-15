@@ -7,14 +7,27 @@ import json
 import os
 import signal
 import tomllib
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .protocol import INVOICE_OUTPUT_BYTES, MAX_TEXT_BYTES, WORKLOAD_NAME, bounded_text
+from .protocol import MAX_TEXT_BYTES, MAX_WIRE_BYTES, WORKLOAD_NAME, decode_json
+from .tool_contract import MAX_TOOL_FRAMES, valid_tool_frame
 
 
-async def run_workload(binary: Path, profiles: Path, request: dict) -> str:
+async def run_workload(
+    binary: Path,
+    profiles: Path,
+    request: dict,
+    *,
+    max_output_bytes: int = MAX_TEXT_BYTES,
+    package_files: dict[str, bytes] | None = None,
+    tool_dispatch: Callable[[bytes], bytes] | None = None,
+) -> str:
+    """Run a validated invocation with the output budget supplied by its caller."""
+    if max_output_bytes <= 0:
+        raise ValueError('Box workload output limit must be positive')
     name = request['workload']
     if not WORKLOAD_NAME.fullmatch(name):
         raise ValueError('Invalid Box workload')
@@ -25,6 +38,13 @@ async def run_workload(binary: Path, profiles: Path, request: dict) -> str:
         root = Path(directory)
         workspace = root / 'workspace'
         workspace.mkdir(mode=0o700)
+        if package_files is not None:
+            # File names are derived from the authenticated module and a fixed allowlist.
+            for filename, content in package_files.items():
+                path = root / 'package' / filename
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+                path.chmod(0o444)
         # Only substitute paths from the deployment. Job data travels over stdin.
         template = profile.read_text()
         rendered = template.replace('{{run_dir}}', directory).replace(
@@ -39,19 +59,22 @@ async def run_workload(binary: Path, profiles: Path, request: dict) -> str:
             )
         config = root / 'box.toml'
         config.write_text(rendered)
+        fields = {key: value for key, value in request.items() if key != 'workload'}
+        if tool_dispatch is not None and 'session' in request:
+            fields['session_output_limit'] = max_output_bytes
         payload = (
             json.dumps(
-                {
-                    k: request[k]
-                    for k in ('task', 'system_message', 'session', 'model', 'invoice')
-                    if k in request
-                },
+                fields,
                 ensure_ascii=False,
             ).encode()
             + b'\n'
         )
-        # Feed stdin from a private file so a workload that never reads it cannot
-        # deadlock the output limit. The descriptor is the only guest access needed.
+        if tool_dispatch is not None and (
+            package_files is None or not request.get('tools')
+        ):
+            raise ValueError('Unexpected tool channel')
+        # Plain workloads get a private input file. Only a tool-enabled package
+        # receives a pipe for the replies to its calls.
         input_file = root / 'input'
         input_file.write_bytes(payload)
         with input_file.open('rb') as source:
@@ -61,26 +84,33 @@ async def run_workload(binary: Path, profiles: Path, request: dict) -> str:
                     'run',
                     '--config',
                     str(config),
-                    stdin=source,
+                    stdin=source if tool_dispatch is None else asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,
                     cwd=workspace,
                     start_new_session=True,
+                    limit=MAX_WIRE_BYTES if tool_dispatch else 65536,
                 )
             )
             try:
                 process = await asyncio.shield(launch)
+                if tool_dispatch is not None:
+                    return await _tool_output(
+                        process, payload, tool_dispatch, max_output_bytes
+                    )
                 output = bytearray()
                 while chunk := await process.stdout.read(16384):
+                    if len(output) + len(chunk) > max_output_bytes:
+                        raise ValueError(
+                            f'Box workload output exceeded {max_output_bytes} bytes'
+                        )
                     output.extend(chunk)
-                    if len(output) > (
-                        INVOICE_OUTPUT_BYTES if name == 'invoice' else MAX_TEXT_BYTES
-                    ):
-                        raise ValueError('Box workload output exceeded 64 KiB')
                 if await process.wait() != 0:
                     raise RuntimeError('Box workload failed')
                 text = output.decode('utf-8')
-                return text if name == 'invoice' else bounded_text(text)
+                if not text.strip():
+                    raise ValueError('Box workload returned empty output')
+                return text
             finally:
                 process = await launch
                 if process.returncode is None:
@@ -94,6 +124,46 @@ async def run_workload(binary: Path, profiles: Path, request: dict) -> str:
                         with suppress(ProcessLookupError):
                             os.killpg(process.pid, signal.SIGKILL)
                         await _drain_and_wait(process)
+
+
+async def _tool_output(
+    process: asyncio.subprocess.Process,
+    payload: bytes,
+    dispatch: Callable[[bytes], bytes],
+    limit: int,
+) -> str:
+    assert process.stdin is not None and process.stdout is not None
+    process.stdin.write(payload)
+    await process.stdin.drain()
+    for sequence in range(MAX_TOOL_FRAMES + 1):
+        line = await process.stdout.readline()
+        if not line:
+            raise RuntimeError('Box workload exited before producing a result')
+        event = decode_json(line)
+        if not isinstance(event, dict):
+            raise ValueError('Invalid package tool channel event')
+        if event.keys() == {'result'}:
+            process.stdin.close()
+            text = event['result']
+            if (
+                not isinstance(text, str)
+                or not text.strip()
+                or len(text.encode()) > limit
+            ):
+                raise ValueError('Invalid package result')
+            if await process.stdout.read(1) or await process.wait() != 0:
+                raise RuntimeError('Box workload failed')
+            return text
+        if (
+            not valid_tool_frame(event)
+            or ('checkpoint' not in event and len(line) > MAX_TEXT_BYTES)
+            or sequence == MAX_TOOL_FRAMES
+        ):
+            raise ValueError('Invalid package tool call')
+        reply = await asyncio.to_thread(dispatch, line.rstrip(b'\n'))
+        process.stdin.write(reply + b'\n')
+        await process.stdin.drain()
+    raise ValueError('Too many package tool calls')
 
 
 async def _drain_and_wait(process: asyncio.subprocess.Process) -> None:

@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 
 
 EVENT_MANAGEMENT_SCOPE = 'event-management'
+JOB_CANCEL_SCOPE = 'job:cancel'
 
 
 def str2bool(v):
@@ -129,6 +130,16 @@ class APIKeyManager:
             )
         ):
             raise ValueError('Event management requires a deployment service key')
+        if JOB_CANCEL_SCOPE in scopes and (
+            not key_conf['api_key'].startswith('mas_')
+            or any(
+                key_conf.get(field) is not None
+                for field in ('tenant_id', 'workspace_id')
+            )
+        ):
+            raise ValueError(
+                'Job cancellation requires an organization-wide service key'
+            )
         from marie.messaging.publisher import JobEventScope
 
         job_scope = None
@@ -151,6 +162,13 @@ class APIKeyManager:
     def can_delegate_event_management(cls, key: str) -> bool:
         policy = cls._keys.get(key, {})
         return cls.is_valid(key) and EVENT_MANAGEMENT_SCOPE in policy.get('scopes', ())
+
+    @classmethod
+    def can_delegate_job_cancellation(cls, key: str | None) -> bool:
+        policy = cls._keys.get(key, {})
+        return bool(
+            key and cls.is_valid(key) and JOB_CANCEL_SCOPE in policy.get('scopes', ())
+        )
 
     @classmethod
     def can_observe_runtime(

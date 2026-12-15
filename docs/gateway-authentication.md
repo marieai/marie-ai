@@ -31,3 +31,16 @@ Restart the service after changing its configuration. Give each client the crede
 For event subscription management, assign the `event-management` scope to Studio's existing Runtime Fabric service connection. The service forwards the authenticated user's UUID in `X-Marie-Actor-ID` and the selected organization UUID in `X-Marie-Organization-ID`. The gateway checks active owner or administrator membership for each request. Organization owners and administrators enroll applications and register destinations in Studio. [Event bus setup](event-bus.md#enable-the-shared-deployment)
 
 For a regular job containing a scheduled HITL gate, configure the organization UUID in `organization_id` on its gateway API key. The gateway stamps the job with that scope at admission. Jobs admitted through a verified CloudEvents registration inherit its scope. [HITL deployment](docs/guides/hitl.md)
+
+### Cancel an agent run from Studio
+
+Give the Runtime Fabric service connection the `job:cancel` scope and use a server-to-server credential (`mas_`). Bind it to the organization that owns the jobs. A single-organization deployment can use its designated default organization. Studio checks the signed-in user's `job:cancel` permission and access to the run and runtime. It forwards the authenticated user ID and the entered reason to that runtime's gateway.
+
+```yaml
+- name: studio-agent-runs
+  api_key: ${{ ENV.MARIE_GATEWAY_API_KEY }}
+  organization_id: <organization UUID>
+  scopes: [job:cancel]
+```
+
+Add the scope to the existing key entry if the connection also handles other commands. Studio sends `command=agent_run` and `action=cancel` to the invoke endpoint. The gateway validates the bearer credential and matches its bound organization against the request before addressing a single scheduler job. The gateway stores the requester and reason in `marie_runtime.agent_run_cancellation`. The usual job cancellation and workflow failure rules apply.

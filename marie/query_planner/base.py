@@ -905,6 +905,7 @@ class AgentQueryDefinition(ExecutorEndpointQueryDefinition):
     params: dict = Field(default_factory=dict)
     agent_id: str | None = None
     task_description: str | None = None
+    step_tool_ids: list[str] = Field(default_factory=list, max_length=32)
 
 
 @QueryTypeRegistry.register("PLUGIN")

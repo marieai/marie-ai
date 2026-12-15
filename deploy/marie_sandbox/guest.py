@@ -7,10 +7,13 @@ import hashlib
 import json
 import os
 import socket
+from collections.abc import Callable
 from pathlib import Path
 
-from .protocol import WORKLOAD_NAME, bounded_text, invocation
+from .agent_package import package_sources
+from .protocol import WORKLOAD_NAME, invocation, output_format
 from .runner import run_workload
+from .workload_contract import contract_for
 
 BINARY = Path('/opt/box/box')
 PROFILES = Path('/opt/workloads')
@@ -25,7 +28,7 @@ def check_handler(binding: dict) -> None:
         check_plugin(binding)
         return
     if (
-        target['contract'] != 'application'
+        target['contract'] != contract_for(target['workload']).binding_kind
         or target['policy'] != 'box'
         or not WORKLOAD_NAME.fullmatch(target['workload'])
         or not BINARY.is_file()
@@ -37,7 +40,14 @@ def check_handler(binding: dict) -> None:
         raise ValueError('Unapproved installed application')
 
 
-def invoke_handler(binding: dict, attempt_id: str, payload: bytes) -> bytes:
+def invoke_handler(
+    binding: dict,
+    attempt_id: str,
+    payload: bytes,
+    *,
+    package: tuple[bytes, bytes] | None = None,
+    tool_dispatch: Callable[[bytes], bytes] | None = None,
+) -> bytes:
     """Dispatch only the bound contract after bootstrap authentication."""
     check_handler(binding)
     if binding['target']['contract'] == 'plugin':
@@ -48,13 +58,32 @@ def invoke_handler(binding: dict, attempt_id: str, payload: bytes) -> bytes:
         payload,
         max_input_bytes=binding['max_input_bytes'],
         workload=binding['target']['workload'],
+        configured_output=binding['target'].get('output_format'),
     )
-    text = asyncio.run(run_workload(BINARY, PROFILES, request))
-    if len(text.encode()) > binding['max_output_bytes']:
-        raise ValueError('Application result exceeds binding')
-    if request['workload'] == 'invoice':
+    files = None
+    if binding['target']['contract'] == 'repository_agent':
+        if package is None:
+            raise ValueError('Missing admitted package')
+        files = package_sources(*package, binding)
+    text = asyncio.run(
+        run_workload(
+            BINARY,
+            PROFILES,
+            request,
+            max_output_bytes=binding['max_output_bytes'],
+            **({'package_files': files} if files is not None else {}),
+            **({'tool_dispatch': tool_dispatch} if tool_dispatch is not None else {}),
+        )
+    )
+    target = binding['target']
+    if target['contract'] == 'repository_agent':
+        return json.dumps(
+            {'text': text, 'manifest_digest': target['manifest_digest']},
+            ensure_ascii=False,
+        ).encode()
+    if output_format(target['workload'], target.get('output_format')) == 'json':
         return text.encode()
-    return json.dumps({'text': bounded_text(text)}, ensure_ascii=False).encode()
+    return json.dumps({'text': text}, ensure_ascii=False).encode()
 
 
 def main() -> None:

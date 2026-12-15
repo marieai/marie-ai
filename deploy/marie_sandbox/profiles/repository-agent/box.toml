@@ -1,0 +1,24 @@
+name = "repository-agent"
+box_dir = "{{run_dir}}/state"
+policy = "{{profile_dir}}/policy.dw"
+
+[agent]
+command = ["/opt/agent/bin/python", "-IB", "{{profile_dir}}/launch.py", "{{run_dir}}/package"]
+workspace = "{{run_dir}}/workspace"
+
+[agent.env]
+MODEL_URL = "https://model.example.org/v1"
+OTEL_SDK_DISABLED = "true"
+
+[agent.filesystem]
+read = ["/opt/agent", "/usr/lib", "{{run_dir}}/package", "{{run_dir}}/workspace"]
+write = ["{{run_dir}}/workspace"]
+read_file = ["{{profile_dir}}/launch.py"]
+exec = [
+    "/opt/agent/lib/python3.12/site-packages", "/usr/lib/python3.12/lib-dynload",
+    "/usr/bin/echo", "/usr/bin/pwd", "/usr/bin/ls",
+]
+
+[egress.model]
+destinations = ["model.example.org/v1/chat/completions"]
+secret.ref = "env://OPENAI_API_KEY"

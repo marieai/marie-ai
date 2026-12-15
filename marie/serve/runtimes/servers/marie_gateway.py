@@ -79,6 +79,7 @@ from marie.serve.discovery.registry import _is_known_connection_error
 from marie.serve.discovery.resolver import EtcdServiceResolver
 from marie.serve.instrumentation import MetricsTimer
 from marie.serve.networking.balancer.load_balancer import LoadBalancerType
+from marie.serve.runtimes.gateway.marie.agent_run_commands import cancel_agent_run
 from marie.serve.runtimes.gateway.marie.llm_dispatch_runtime import (
     GatewayLlmDispatchRuntime,
 )
@@ -1785,6 +1786,12 @@ class MarieServerGateway(CompositeServer):
 
         if command == "job":
             return self.handle_job_command(invoke_action)
+        elif command == "agent_run" and invoke_action.get("action") == "cancel":
+            response = Response()
+            response.parameters = await cancel_agent_run(
+                invoke_action, self.job_scheduler
+            )
+            return response
         elif command == "nodes":
             return self.handle_nodes_command(invoke_action)
         else:

@@ -33,7 +33,8 @@ executors:
         sandbox:
           release: signed-application-guest
           workloads: [default, invoice]
-          invoice_input_root: /var/lib/marie/invoices
+          input_roots:
+            invoice: /var/lib/marie/invoices
 ```
 
 Submit an endpoint node on `agent_executor://agent/execute` with these parameters. The running agent supplies its model or inherits the Studio Chat Assistant model, followed by the system AI default. The guest model endpoint must be reachable inside the VM.

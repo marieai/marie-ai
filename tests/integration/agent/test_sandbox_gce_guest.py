@@ -26,7 +26,12 @@ def test_authenticated_channel_rejects_stale_readiness(monkeypatch) -> None:
     server = channel.context(guest, controller[1], server=True)
     boot = {
         'attempt': 'a',
-        'binding': {'organization_id': 'o', 'target': {'contract': 'application'}},
+        'binding': {
+            'organization_id': 'o',
+            'target': {'contract': 'application', 'workload': 'echo'},
+            'max_input_bytes': 100,
+            'max_output_bytes': 100,
+        },
         'expires': time.time() + 10,
     }
     seen = []

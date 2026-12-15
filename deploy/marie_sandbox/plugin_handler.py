@@ -18,7 +18,7 @@ from uuid import UUID
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from .protocol import _unique_fields, check_plugin_deadline, plugin_stop
+from .protocol import _unique_fields, binding_digest, check_plugin_deadline, plugin_stop
 
 _MAX_META = 65536
 _spent: dict[str, int] = {}
@@ -147,7 +147,7 @@ def verify_request(binding: dict, attempt_id: str, payload: bytes) -> dict:
         organizationId=binding['organization_id'],
         attemptId=attempt_id,
         audience=binding['image_digest'],
-        bindingDigest=hashlib.sha256(b'attempt_v1\0' + _canonical(binding)).hexdigest(),
+        bindingDigest=binding_digest(binding),
         packages=binding['target']['packages'],
         action=binding['target']['entry'],
         maxInputBytes=binding['max_input_bytes'],

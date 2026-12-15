@@ -24,7 +24,7 @@ from marie.executor.agent.sandbox_contracts import (
     GCEProfile,
     gce_request_ids,
 )
-from marie.executor.agent.sandbox_provider import Allocation, Observation
+from marie.executor.agent.sandbox_provider import Allocation, Observation, ToolDispatch
 
 _NAME = r'^[a-z][a-z0-9-]{0,61}[a-z0-9]$'
 
@@ -427,7 +427,15 @@ class GCEProvider:
                         return
                 await asyncio.sleep(1)
 
-    async def invoke(self, allocation: Allocation, payload: bytes) -> bytes:
+    async def invoke(
+        self,
+        allocation: Allocation,
+        payload: bytes,
+        *,
+        tool_dispatch: ToolDispatch | None = None,
+    ) -> bytes:
+        if tool_dispatch is not None:
+            raise ValueError('This provider does not support repository tools')
         data = self._data(allocation)
         ctx, boot, address = self._channels.pop(data['gce_name'])
         async with asyncio.timeout(

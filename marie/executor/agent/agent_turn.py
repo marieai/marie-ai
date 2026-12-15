@@ -11,6 +11,7 @@ from uuid import UUID
 from psycopg.types.json import Jsonb
 
 from deploy.marie_sandbox.protocol import bounded_text
+from deploy.marie_sandbox.tool_contract import MAX_TOOL_CALLS
 from marie.executor.agent.sandbox_contracts import Claim
 from marie.storage.database.postgres_pool import (
     AsyncPostgresConnection,
@@ -31,7 +32,7 @@ def _messages(messages: list, task: str) -> tuple[str, list[dict]]:
     """Validate tool pairs and retain only message blocks supported by this profile."""
     if (
         not isinstance(messages, list)
-        or not 2 <= len(messages) <= 66
+        or not 2 <= len(messages) <= 2 * MAX_TOOL_CALLS + 2
         or len(messages) % 2
     ):
         raise ValueError('Invalid turn length')
@@ -67,7 +68,7 @@ def _messages(messages: list, task: str) -> tuple[str, list[dict]]:
             if assistant:
                 if (
                     ident in calls
-                    or len(calls) >= 64
+                    or len(calls) >= MAX_TOOL_CALLS
                     or set(item) != {'toolUseId', 'name', 'input'}
                     or not isinstance(item['input'], dict)
                     or not re.fullmatch(r'[\w.:-]{1,128}', item['name'])
@@ -218,7 +219,7 @@ class AgentTurn:
                     break
             del messages[:start]
             raw = _encode(snapshot)
-        if len(raw) > CHECKPOINT_LIMIT:
+        if len(raw) > CHECKPOINT_LIMIT or len(messages) > 128:
             # Keep the completed turn without its large tool data. Even a
             # bounded prompt or reply may expand beyond the limit in JSON.
             messages[:] = [current[0], current[-1]]

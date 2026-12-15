@@ -2,21 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
+from collections.abc import Callable
 from contextvars import ContextVar
 from threading import Event
 
-MAX_TEXT_BYTES = 64 * 1024
+from .tool_contract import validate_descriptors
+from .workload_contract import MAX_TEXT_BYTES, OutputFormat, contract_for
+
 # JSON escaping can expand one control byte to six ASCII bytes.
 MAX_WIRE_BYTES = 12 * MAX_TEXT_BYTES + 1024
-# Invoice inputs carry a verified 8 MiB PDF (base64) or a native checkpoint.
-INVOICE_INPUT_BYTES = 12 * 1024 * 1024
-INVOICE_OUTPUT_BYTES = 1024 * 1024
-INVOICE_FIELDS = frozenset(
-    {'document_id', 'document_revision', 'input_path', 'input_sha256'}
-)
+MAX_JSON_BYTES = 1024 * 1024
 WORKLOAD_NAME = re.compile(r'[a-z][a-z0-9_-]{0,63}')
 
 
@@ -24,6 +23,15 @@ WORKLOAD_NAME = re.compile(r'[a-z][a-z0-9_-]{0,63}')
 plugin_stop: ContextVar[tuple[Event, float] | None] = ContextVar(
     'plugin_stop', default=None
 )
+
+
+def binding_digest(binding: dict) -> str:
+    """Compute the digest shared by scheduler admission and guest verification."""
+    payload = json.dumps(
+        binding, sort_keys=True, separators=(',', ':'), allow_nan=False
+    )
+    # Existing signed grants include this domain separator in their digest.
+    return hashlib.sha256(b'attempt_v1\0' + payload.encode()).hexdigest()
 
 
 def check_plugin_deadline() -> None:
@@ -65,42 +73,72 @@ def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return obj
 
 
-def _decode(data: bytes, limit: int = MAX_WIRE_BYTES) -> object:
+def _invalid_number(value: str) -> None:
+    raise ValueError(f'Invalid JSON number: {value}')
+
+
+def decode_json(
+    data: bytes,
+    limit: int = MAX_WIRE_BYTES,
+    *,
+    parse_float: Callable[[str], float] = float,
+    parse_int: Callable[[str], int] = int,
+) -> object:
+    """Decode a bounded UTF-8 JSON message and reject duplicate fields."""
     if len(data) > limit:
         raise ValueError('Oversized Box message')
     try:
-        return json.loads(data.decode('utf-8'), object_pairs_hook=_unique_fields)
+        return json.loads(
+            data.decode('utf-8'),
+            object_pairs_hook=_unique_fields,
+            parse_constant=_invalid_number,
+            parse_float=parse_float,
+            parse_int=parse_int,
+        )
     except RecursionError as exc:
         raise ValueError('Excessive Box message nesting') from exc
 
 
 def invocation(
-    data: bytes, *, max_input_bytes: int = MAX_TEXT_BYTES, workload: str | None = None
+    data: bytes,
+    *,
+    max_input_bytes: int = MAX_TEXT_BYTES,
+    workload: str | None = None,
+    configured_output: OutputFormat | None = None,
 ) -> dict:
-    if workload == 'invoice':
-        value = _decode(data, min(INVOICE_INPUT_BYTES, max_input_bytes))
+    contract = contract_for(workload)
+    limit = (
+        min(contract.max_input_bytes, max_input_bytes)
+        if contract.payload_field
+        else MAX_WIRE_BYTES
+    )
+    value = decode_json(data, limit)
+    if configured_output == 'json':
+        # Older guests reject this wire field before launching a text-only handler.
+        if not isinstance(value, dict) or value.pop('output_format', None) != 'json':
+            raise ValueError('Application output format does not match its binding')
+    if contract.payload_field:
+        required = {'workload', 'task', 'system_message', contract.payload_field}
+        if contract.model:
+            required.add('model')
         if (
             not isinstance(value, dict)
-            or value.keys()
-            != {'workload', 'task', 'system_message', 'model', 'invoice'}
+            or value.keys() != required
             or value['workload'] != workload
-            or not isinstance(value['invoice'], dict)
+            or not isinstance(value[contract.payload_field], dict)
         ):
-            raise ValueError('Invalid invoice invocation')
+            raise ValueError('Invalid structured application invocation')
         bounded_text(value['task'])
         bounded_text(value['system_message'])
-        model_name(value['model'])
+        if contract.model:
+            model_name(value['model'])
         return value
-    value = _decode(data)
-    if isinstance(value, dict) and 'session' in value:
-        if value.get('workload') != 'default':
-            raise ValueError('Only the Marie agent supports sessions')
-        bounded_text(value['session'])
-    if isinstance(value, dict) and 'model' in value:
-        if value.get('workload') != 'default':
-            raise ValueError('Only the Marie agent accepts a model')
-        model_name(value['model'])
-    if not isinstance(value, dict) or value.keys() - {'session', 'model'} != {
+    if not isinstance(value, dict) or value.keys() - {
+        'session',
+        'model',
+        'tools',
+        'continuation',
+    } != {
         'task',
         'workload',
         'system_message',
@@ -112,6 +150,30 @@ def invocation(
         value['workload']
     ):
         raise ValueError('Invalid Box workload')
+    declared = contract_for(value['workload'])
+    if 'tools' in value:
+        if declared.binding_kind != 'repository_agent':
+            raise ValueError('Only saved agents accept granted tools')
+        validate_descriptors(value['tools'])
+    if 'continuation' in value:
+        resume = value['continuation']
+        if (
+            not any(t.get('requireApproval') for t in value.get('tools', []))
+            or not isinstance(resume, dict)
+            or resume.keys() != {'snapshot', 'interruptId', 'approved'}
+            or type(resume['approved']) is not bool
+            or not isinstance(resume['snapshot'], dict)
+            or not isinstance(resume['interruptId'], str)
+        ):
+            raise ValueError('Invalid tool review continuation')
+    if 'session' in value:
+        if not declared.session:
+            raise ValueError('Only the Marie agent supports sessions')
+        bounded_text(value['session'])
+    if 'model' in value:
+        if not declared.model or declared.payload_field:
+            raise ValueError('Only the Marie agent accepts a model')
+        model_name(value['model'])
     for field in ('task', 'system_message'):
         bounded_text(value[field])
     if (
@@ -123,18 +185,27 @@ def invocation(
 
 
 def result_text(data: bytes) -> str:
-    value = _decode(data)
+    value = decode_json(data)
     if not isinstance(value, dict) or value.keys() != {'text'}:
         raise ValueError('Invalid Box response')
     return bounded_text(value['text'])
 
 
-def application_result(data: bytes, workload: str, limit: int) -> str | dict:
-    """Read one result within the selected workload's output allowance."""
-    if workload == 'invoice':
-        result = _decode(data, min(limit, INVOICE_OUTPUT_BYTES))
+def output_format(workload: str, configured: OutputFormat | None) -> OutputFormat:
+    """Read the admitted format, including bindings recorded before it was explicit."""
+    if configured is not None:
+        return configured
+    return contract_for(workload).required_output or 'text'
+
+
+def application_result(
+    data: bytes, result_format: OutputFormat, limit: int
+) -> str | dict:
+    """Decode a guest result according to its admitted wire format."""
+    if result_format == 'json':
+        result = decode_json(data, min(limit, MAX_JSON_BYTES))
         if not isinstance(result, dict):
-            raise ValueError('Expected an invoice review result')
+            raise ValueError('Expected a JSON object from the workload')
         return result
     text = result_text(data)
     if len(text.encode()) > limit:
@@ -146,10 +217,16 @@ def wire_limit(binding: dict, direction: str) -> int:
     """Bound the encoded request or response before reading it from a guest."""
     size = binding[f'max_{direction}_bytes']
     target = binding['target']
-    if target.get('workload') == 'invoice':
-        return min(
-            size, INVOICE_INPUT_BYTES if direction == 'input' else INVOICE_OUTPUT_BYTES
-        )
+    if target['contract'] == 'repository_agent':
+        return MAX_WIRE_BYTES
     if target['contract'] == 'application':
+        contract = contract_for(target['workload'])
+        if direction == 'input' and contract.payload_field:
+            return min(size, contract.max_input_bytes)
+        if (
+            direction == 'output'
+            and output_format(target['workload'], target.get('output_format')) == 'json'
+        ):
+            return min(size, MAX_JSON_BYTES)
         return MAX_WIRE_BYTES
     return min(4 * ((size + 2) // 3) + 65536, 64 << 20)

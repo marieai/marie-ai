@@ -65,7 +65,7 @@ test -d "$root/opt/runtime"
 test -f "$root/opt/workloads/wasm/node.wasm"
 mkdir -p "$root"/{mnt/work,app/deploy/firecracker,app/deploy/marie_sandbox}
 cp "$src/sandbox_channel.py" "$root/app/deploy/firecracker/"
-cp "$src"/../marie_sandbox/{guest.py,protocol.py,runner.py} "$root/app/deploy/marie_sandbox/"
+cp "$src"/../marie_sandbox/{guest.py,protocol.py,workload_contract.py,runner.py,agent_package.py,model_contract.py,tool_contract.py} "$root/app/deploy/marie_sandbox/"
 if [[ -f "$root/usr/local/bin/marie-plugin-daemon" ]]; then
     test -d "$root/opt/marie/plugins"
     cp "$src"/../marie_sandbox/plugin_handler.py "$root/app/deploy/marie_sandbox/"
@@ -77,11 +77,21 @@ if [[ -f "$root/usr/local/bin/marie-plugin-daemon" ]]; then
     fi
     chmod 444 "$root/opt/marie/plugin-verification.pub"
 fi
+install -m 644 "$repo/packages/marie-agent/src/marie/agent/repository_tools.py" \
+    "$root/opt/agent/lib/python3.12/site-packages/marie/agent/repository_tools.py"
+install -m 644 "$repo"/packages/marie-agent/src/marie/agent/tools/filesystem/{file_edit,file_read,file_write,shell}.py \
+    "$root/opt/agent/lib/python3.12/site-packages/marie/agent/tools/filesystem/"
+install -d -m 755 "$root/opt/workloads/repository-agent"
+install -m 644 "$src"/../marie_sandbox/profiles/repository-agent/{box.toml,launch.py,policy.dw} "$root/opt/workloads/repository-agent/"
+for contract in "$src"/../marie_sandbox/profiles/*/contract.py; do
+    module_dir=$(basename "$(dirname "$contract")")
+    install -D -m 444 "$contract" "$root/app/deploy/marie_sandbox/profiles/$module_dir/contract.py"
+done
 install -m 755 "$src/sandbox-init" "$root/init"
 if [[ "$profile" == sandbox-canary ]]; then
     cp "$repo/tests/integration/agent/firecracker/sandbox_canary.py" "$root/app/deploy/"
     sed -i 's/deploy.marie_sandbox.guest/deploy.sandbox_canary/' "$root/init"
-    for workload in default invoice; do
+    for workload in default invoice repository-agent; do
         sed -i 's|model.example.org/v1/chat/completions|model.example.org|; /^secret.ref/d; /^\[agent.env\]/a OPENAI_API_KEY = "synthetic-only"' "$root/opt/workloads/$workload/box.toml"
         cat >> "$root/opt/workloads/$workload/box.toml" <<'TOML'
 

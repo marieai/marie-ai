@@ -81,10 +81,18 @@ def test_socket_migration_is_explicit() -> None:
     with pytest.raises(ValidationError, match='profile'):
         parse_deployment({**legacy, 'runtime': {'provider': 'self_hosted'}})
     migrated = config()
-    assert parse_deployment(migrated).isolation == 'attempt_v1'
+    assert 'isolation' not in parse_deployment(migrated).model_dump()
     migrated['runtime']['socket'] = '/run/legacy.sock'
     with pytest.raises(ValidationError, match='socket'):
         parse_deployment(migrated)
+
+
+def test_sandbox_has_no_isolation_selector() -> None:
+    from marie.executor.agent.sandbox_contracts import AttemptDeployment
+
+    assert 'isolation' not in AttemptDeployment.model_json_schema()['properties']
+    with pytest.raises(ValidationError, match='isolation'):
+        parse_deployment({**config(), 'isolation': 'anything'})
 
 
 def test_application_is_bound_to_the_installed_profile() -> None:
@@ -117,6 +125,11 @@ def test_application_is_bound_to_the_installed_profile() -> None:
 def test_one_binding_two_packages() -> None:
     binding = resolve_binding(
         parse_deployment(config()), EXTRACT, ENTRY, organization_id=ORG
+    )
+    # Compatibility with signed grants issued for the checked-in fixture.
+    assert (
+        binding.digest
+        == '153c855622b4dc0b7ce5f21bd89364702532c5a670d24f4e19d0490b1a3166a3'
     )
     first, second = binding.target.packages
     for action in ('capabilities', 'extract'):

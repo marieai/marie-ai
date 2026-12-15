@@ -249,7 +249,7 @@ async def test_agent_continuity_across_workers(monkeypatch, sandbox_releases):
                         )
                         == 4
                     )
-                token = _CURRENT.set((item, turn))
+                token = _CURRENT.set((item, turn, None))
                 try:
                     answer = await worker.execute(
                         task,

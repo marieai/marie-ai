@@ -62,8 +62,10 @@ async def invoke_app(
     monkeypatch.setattr(
         marie.helper, 'extend_rest_interface', marie.helper.extend_rest_interface
     )
+    registered_key = gateway_module.APIKeyManager.is_valid
+    monkeypatch.setattr(gateway_module.APIKeyManager, '_keys', {})
     monkeypatch.setattr(
-        gateway_module.APIKeyManager, 'is_valid', lambda token: token == 'test-auth'
+        gateway_module.APIKeyManager, 'is_valid', lambda token: token == 'test-auth' or registered_key(token)
     )
     config = dict.fromkeys(
         ('provider', 'hostname', 'port', 'username', 'password', 'database'), 'test'

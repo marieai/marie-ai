@@ -7,7 +7,9 @@ from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
-from deploy.marie_sandbox.protocol import INVOICE_FIELDS, model_name
+from deploy.marie_sandbox.protocol import model_name
+from deploy.marie_sandbox.tool_contract import step_ids
+from deploy.marie_sandbox.workload_contract import contract_for
 from marie.executor.agent.sandbox_contracts import (
     APPLICATION,
     EXTRACT,
@@ -33,25 +35,64 @@ def snapshot(data: dict) -> tuple[str, str]:
         raise ValueError('Invalid sandbox input')
     if route == APPLICATION:
         selector = op.get('workload', 'default')
-        if selector == 'invoice':
+        if selector == 'repository-agent':
+            try:
+                agent_id = str(UUID(op['agent_id']))
+                manifest = metadata['agent_package_digest']
+                session = (
+                    str(UUID(metadata['ref_id']))
+                    if metadata.get('ref_type') == 'agent_turn'
+                    else None
+                )
+                store = op.get('store_response', False)
+                if (
+                    op.keys()
+                    - {
+                        'task',
+                        'workload',
+                        'agent_id',
+                        'store_response',
+                        'step_tool_ids',
+                    }
+                    or (session is not None and 'step_tool_ids' in op)
+                    or type(store) is not bool
+                    or not isinstance(op['task'], str)
+                    or not isinstance(manifest, str)
+                    or not re.fullmatch('[0-9a-f]{64}', manifest)
+                ):
+                    raise ValueError
+            except (KeyError, TypeError, AttributeError, ValueError) as error:
+                raise ValueError('Invalid scheduled repository agent') from error
+            fields = [
+                1,
+                route,
+                selector,
+                agent_id,
+                manifest,
+                op['task'],
+                store,
+                session,
+            ]
+            if 'step_tool_ids' in op or 'agent_tool_grants' in metadata:
+                # Preserve the input digests of previously admitted empty packages.
+                fields.extend(
+                    [
+                        step_ids(op.get('step_tool_ids', [])),
+                        metadata.get('agent_tool_grants', []),
+                    ]
+                )
+            return selector, digest(fields)
+        contract = contract_for(selector)
+        if contract.normalize_task:
             if (
                 set(op) - {'model', 'store_response'}
-                != {'task', 'workload', *INVOICE_FIELDS}
+                != {'task', 'workload', *contract.task_fields}
                 or metadata.get('ref_type') == 'agent_turn'
             ):
-                raise ValueError('Invalid invoice task')
-            model_name(op.get('model'))
-            # Protobuf Struct delivers JSON integers as doubles on the worker.
-            revision = op['document_revision']
-            if (
-                type(revision) not in (int, float)
-                or not 1 <= revision < 2**53
-                or revision != int(revision)
-            ):
-                raise ValueError('Expected an exact positive invoice revision')
-            return selector, digest(
-                [1, route, {**op, 'document_revision': int(revision)}]
-            )
+                raise ValueError('Invalid application task')
+            if contract.model:
+                model_name(op.get('model'))
+            return selector, digest([1, route, contract.normalize_task(op)])
         if (
             not isinstance(op.get('task'), str)
             or not isinstance(selector, str)
@@ -60,11 +101,11 @@ def snapshot(data: dict) -> tuple[str, str]:
             raise ValueError('Expected a scheduled application task')
         fields = [selector, op['task'], op.get('store_response', False)]
         if 'model' in op:
-            if selector != 'default':
-                raise ValueError('Only the Marie agent accepts a model')
+            if not contract.model:
+                raise ValueError('Workload does not accept a model')
             fields.append(model_name(op['model']))
         if metadata.get('ref_type') == 'agent_turn':
-            if selector != 'default' or op.keys() - {'task', 'model'}:
+            if not contract.session or op.keys() - {'task', 'model'}:
                 raise ValueError('agent turns require the default agent')
             fields.append(str(UUID(metadata['ref_id'])))
     else:
@@ -198,7 +239,9 @@ class SandboxStore(AttemptStore):
         )
         return claim, row
 
-    async def revalidate(self, tx: Tx, claim: Claim) -> tuple[int, dict] | None:
+    async def revalidate(
+        self, tx: Tx, claim: Claim, *, phase: str | None = None
+    ) -> tuple[int, dict] | None:
         """Return the locked resource version and verified job metadata while authorized."""
         c = claim.claim_input
         metadata = await self._authority(tx, claim, pending=False)
@@ -207,12 +250,14 @@ class SandboxStore(AttemptStore):
         version = await tx.fetchval(
             f"""SELECT a.version FROM {self.schema}.execution_resource a
             JOIN {self.schema}.job j ON j.id=a.job_id WHERE a.run_attempt_id=%s AND a.job_id=%s
-            AND a.claim=%s AND a.phase<>'terminal'
+            AND a.claim=%s AND a.phase<>'terminal' AND (%s::text IS NULL OR a.phase=%s)
             AND (a.cleanup='pending' OR (a.phase='running' AND a.plugin_disposition IS NOT NULL))
             AND a.deadline>clock_timestamp() AND j.run_lease_expires_at>clock_timestamp() FOR UPDATE OF a""",
             c.run_attempt_id,
             c.job_id,
             Jsonb(claim.model_dump(mode='json')),
+            phase,
+            phase,
         )
         return (version, metadata) if version is not None else None
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
@@ -34,6 +35,8 @@ class SyntheticHandler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         body = json.loads(self.rfile.read(size))
+        if 'Hold this canary model call for cancellation' in str(body.get('messages')):
+            time.sleep(30)
         choice = {
             'index': 0,
             'finish_reason': 'stop',
@@ -79,11 +82,138 @@ class SyntheticHandler(BaseHTTPRequestHandler):
                         ],
                     },
                 }
+        elif body['model'] == 'structured-canary':
+            expected_schema = {
+                'type': 'object',
+                'properties': {
+                    'count': {'type': 'integer'},
+                    'status': {'type': ['string', 'null'], 'enum': ['ready', None]},
+                },
+                'required': ['count', 'status'],
+                'additionalProperties': False,
+            }
+            if (
+                body.get('reasoning_effort') != 'low'
+                or body.get('verbosity') != 'high'
+                or 'temperature' in body
+                or body.get('response_format')
+                != {
+                    'type': 'json_schema',
+                    'json_schema': {
+                        'name': 'ReceiptCount',
+                        'strict': True,
+                        'schema': expected_schema,
+                    },
+                }
+            ):
+                self.send_error(422)
+                return
+            choice['message']['content'] = (
+                '{"count":"wrong","status":null}'
+                if 'invalid canary' in str(body['messages'])
+                else '{"count":4294967297,"status":null}'
+            )
         elif body['model'] != 'deployment-model' or 'canary' not in str(
             body['messages']
         ):
             self.send_error(403)
             return
+        prompts = str(
+            [m.get('content') for m in body['messages'] if m['role'] == 'user']
+        )
+        if 'workspace canary' in prompts:
+            path = {'path': 'report.txt'}
+            steps = [
+                ('file_write', {**path, 'content': 'before'}, {'bytes_written': 6}),
+                (
+                    'file_edit',
+                    {**path, 'old_text': 'before', 'new_text': 'after'},
+                    {'replacements': 1},
+                ),
+                ('file_read', path, {'content': 'after'}),
+            ]
+            if 'without shell' not in prompts:
+                steps.append(
+                    (
+                        'shell',
+                        {'command': 'echo guest-ok'},
+                        {'stdout': 'guest-ok\n', 'return_code': 0},
+                    )
+                )
+            names = {item['function']['name'] for item in body.get('tools', [])}
+            replies = [m for m in body['messages'] if m['role'] == 'tool']
+            if names != {step[0] for step in steps} or len(replies) > len(steps):
+                self.send_error(422)
+                return
+            if replies:
+                expected = steps[len(replies) - 1][2]
+                try:
+                    result = json.loads(replies[-1]['content'])
+                    if any(result.get(k) != v for k, v in expected.items()):
+                        raise ValueError
+                except (ValueError, TypeError, AttributeError):
+                    choice['message']['content'] = (
+                        f'Unexpected workspace result at step {len(replies)}'
+                    )
+                    steps = []
+            if len(replies) < len(steps):
+                name, arguments, _ = steps[len(replies)]
+                choice['finish_reason'] = 'tool_calls'
+                choice['message'] = {
+                    'role': 'assistant',
+                    'content': None,
+                    'tool_calls': [
+                        {
+                            'type': 'function',
+                            'id': f'call_{name}',
+                            'function': {
+                                'name': name,
+                                'arguments': json.dumps(arguments),
+                            },
+                        }
+                    ],
+                }
+        elif 'library canary' in prompts:
+            list_types = 'list node types' in prompts
+            name = 'get_node_types' if list_types else 'get_node_defaults'
+            arguments = {} if list_types else {'method': 'BRANCH'}
+            if [item['function']['name'] for item in body.get('tools', [])] != [name]:
+                self.send_error(422)
+                return
+            replies = [m for m in body['messages'] if m['role'] == 'tool']
+            # Make the session recover from a schema error before its real lookup.
+            correct_retry = (
+                not list_types
+                and len(replies) == 1
+                and 'Invalid arguments' in str(replies[0]['content'])
+            )
+            if not replies or correct_retry:
+                invalid = not list_types and not replies
+                choice = {
+                    'index': 0,
+                    'finish_reason': 'tool_calls',
+                    'message': {
+                        'role': 'assistant',
+                        'content': None,
+                        'tool_calls': [
+                            {
+                                'type': 'function',
+                                'id': 'canary_bad_input' if invalid else 'canary_call',
+                                'function': {
+                                    'name': name,
+                                    'arguments': json.dumps(
+                                        {} if invalid else arguments
+                                    ),
+                                },
+                            }
+                        ],
+                    },
+                }
+            elif ('START_END' if list_types else 'first_match') not in str(
+                replies[-1]['content']
+            ):
+                self.send_error(422)
+                return
         self._send(
             json.dumps(
                 {

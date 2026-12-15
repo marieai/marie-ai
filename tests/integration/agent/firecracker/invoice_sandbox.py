@@ -57,7 +57,7 @@ def invoice_executor(assets, directory, endpoint, node, dsn_env):
                     profile_digest=config.workloads['invoice'],
                 )
             ],
-            invoice_input_root=str(directory),
+            input_roots={'invoice': str(directory)},
             database_dsn_env=dsn_env,
             timeout_seconds=45,
             max_input_bytes=12 << 20,

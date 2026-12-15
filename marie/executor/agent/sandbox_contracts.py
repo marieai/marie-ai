@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from pathlib import Path
 from typing import Annotated, Literal, Self, get_args
 from uuid import UUID, uuid5
@@ -14,16 +12,21 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     TypeAdapter,
+    model_serializer,
     model_validator,
 )
 
 from deploy.marie_sandbox.protocol import (
-    INVOICE_INPUT_BYTES,
-    INVOICE_OUTPUT_BYTES,
+    MAX_JSON_BYTES,
     MAX_TEXT_BYTES,
     WORKLOAD_NAME,
+    OutputFormat,
+    binding_digest,
+    output_format,
 )
+from deploy.marie_sandbox.workload_contract import contract_for, installed_contracts
 from marie.executor.agent import AGENT_ENDPOINT as APPLICATION
 from marie.executor.agent import ApplicationRoute
 from marie.executor.agent.config import AgentCoreBox, SandboxAuthority
@@ -113,18 +116,61 @@ class PluginProgram(_Frozen):
         return self.entry
 
 
-class ApplicationProfile(_Frozen):
-    contract: Literal['application']
+class WorkloadSelection(_Frozen):
     workload: str = Field(pattern='^' + WORKLOAD_NAME.pattern + '$')
+    output_format: OutputFormat | None = None
+
+    @property
+    def result_format(self) -> OutputFormat:
+        return output_format(self.workload, self.output_format)
+
+
+class ApplicationProfile(WorkloadSelection):
+    contract: Literal['application']
     profile_digest: Digest
     policy: Literal['box']
+
+    @model_validator(mode='after')
+    def validate_kind(self) -> Self:
+        if self.contract != contract_for(self.workload).binding_kind:
+            raise ValueError(
+                'Binding kind does not match the installed workload contract'
+            )
+        return self
+
+    @model_serializer(mode='wrap')
+    def serialize_profile(self, handler: SerializerFunctionWrapHandler) -> dict:
+        data = handler(self)
+        # Existing claims include the serialized profile in their binding digest.
+        if self.output_format is None:
+            data.pop('output_format', None)
+        return data
 
     @property
     def selector(self) -> str:
         return self.workload
 
 
-Target = Annotated[PluginProgram | ApplicationProfile, Field(discriminator='contract')]
+class RepositoryLauncher(ApplicationProfile):
+    contract: Literal['repository_agent']
+    workload: Literal['repository-agent']
+
+
+class RepositoryPackage(RepositoryLauncher):
+    agent_id: Identity
+    manifest_digest: Digest
+
+
+Target = Annotated[
+    PluginProgram | ApplicationProfile | RepositoryPackage,
+    Field(discriminator='contract'),
+]
+
+
+DeploymentTarget = Annotated[
+    PluginProgram | ApplicationProfile | RepositoryLauncher,
+    Field(discriminator='contract'),
+]
 
 
 RELEASE_DIR = Path('/etc/marie/sandbox/releases')
@@ -143,17 +189,34 @@ class Release(_Frozen):
 class AttemptDeployment(SandboxAuthority, frozen=True):
     """Offline uses.with.sandbox fragment. No socket or request-defined policy."""
 
-    isolation: Literal['attempt_v1'] = 'attempt_v1'
     database_dsn_env: str | None = Field(
         default=None, pattern=r'^[A-Za-z_][A-Za-z0-9_]*$'
     )
     timeout_seconds: float = Field(default=60, strict=True, gt=0, le=300)
     runtime: Runtime
     image_digest: Digest
-    invoice_input_root: Path | None = None
+    input_roots: dict[Name, Path] = Field(default_factory=dict)
     max_input_bytes: ByteLimit
     max_output_bytes: ByteLimit
-    bindings: tuple[Target, ...] = Field(min_length=1)
+    bindings: tuple[DeploymentTarget, ...] = Field(min_length=1)
+
+    @model_validator(mode='before')
+    @classmethod
+    def normalize_input_roots(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        options = dict(data)
+        for name, contract in installed_contracts().items():
+            alias = contract.input_root_setting
+            if alias and alias in options:
+                roots = dict(options.get('input_roots', {}))
+                if name in roots:
+                    raise ValueError(f'Duplicate workload input root: {name}')
+                value = options.pop(alias)
+                if value is not None:
+                    roots[name] = value
+                options['input_roots'] = roots
+        return options
 
     @classmethod
     def from_config(
@@ -179,28 +242,41 @@ class AttemptDeployment(SandboxAuthority, frozen=True):
         name = TypeAdapter(Name).validate_python(options.pop('release'))
         path = RELEASE_DIR / f'{name}.json'
         release = Release.model_validate_json(path.read_bytes())
-        if options.keys() & {'runtime', 'image_digest', 'bindings', 'isolation'}:
+        if options.keys() & {'runtime', 'image_digest', 'bindings'}:
             raise ValueError('Sandbox release cannot be overridden')
         if plugins is None:
             workloads = options.pop('workloads', None)
             if not isinstance(workloads, list) or not workloads:
                 raise ValueError('Select at least one sandbox workload')
-            targets: list[Target] = []
-            for workload in workloads:
-                if not isinstance(workload, str) or workload not in release.workloads:
+            targets: list[DeploymentTarget] = []
+            for entry in workloads:
+                options_for_target = (
+                    {'workload': entry} if isinstance(entry, str) else dict(entry)
+                )
+                contract = options_for_target.pop('contract', 'application')
+                if contract not in ('application', 'repository_agent'):
+                    raise ValueError('Unsupported sandbox workload contract')
+                selection = WorkloadSelection.model_validate(options_for_target)
+                workload = selection.workload
+                if workload not in release.workloads:
                     raise ValueError(f'Unknown workload in sandbox release {name}')
                 targets.append(
-                    ApplicationProfile(
-                        contract='application',
-                        workload=workload,
+                    (
+                        RepositoryLauncher
+                        if contract == 'repository_agent'
+                        else ApplicationProfile
+                    )(
+                        contract=contract,
+                        **selection.model_dump(),
                         policy='box',
                         profile_digest=release.workloads[workload],
                     )
                 )
             limits = (
-                (INVOICE_INPUT_BYTES, INVOICE_OUTPUT_BYTES)
-                if 'invoice' in workloads
-                else (MAX_TEXT_BYTES, MAX_TEXT_BYTES)
+                max(contract_for(t.workload).max_input_bytes for t in targets),
+                MAX_JSON_BYTES
+                if any(t.result_format == 'json' for t in targets)
+                else MAX_TEXT_BYTES,
             )
         else:
             if not isinstance(plugins, list) or not plugins or 'workloads' in options:
@@ -242,16 +318,36 @@ class AttemptDeployment(SandboxAuthority, frozen=True):
 
     @model_validator(mode='after')
     def validate_catalog(self) -> Self:
-        if any(target.selector == 'invoice' for target in self.bindings):
-            if (
-                self.runtime.provider != 'self_hosted'
-                or self.invoice_input_root is None
-                or not self.invoice_input_root.is_absolute()
-                or self.schema_name != 'marie_scheduler'
-            ):
-                raise ValueError(
-                    'The invoice workload requires a self-hosted release, an absolute invoice_input_root and the scheduler database'
-                )
+        for target in self.bindings:
+            if isinstance(target, ApplicationProfile):
+                if isinstance(target, RepositoryLauncher) and (
+                    self.runtime.provider != 'self_hosted'
+                    or target.result_format != 'text'
+                ):
+                    raise ValueError(
+                        'Repository agents require a self-hosted text launcher'
+                    )
+                contract = contract_for(target.workload)
+                if (
+                    contract.required_output
+                    and target.result_format != contract.required_output
+                ):
+                    raise ValueError(
+                        f'Workload {target.workload} requires {contract.required_output.upper()} output'
+                    )
+                if contract.validate_deployment:
+                    contract.validate_deployment(
+                        self.runtime.provider,
+                        self.schema_name,
+                        self.input_roots.get(target.workload),
+                    )
+                if (
+                    target.result_format == 'json'
+                    and self.runtime.provider == 'agentcore'
+                ):
+                    raise ValueError(
+                        'The AgentCore HTTP application protocol requires text output'
+                    )
         if len({target.selector for target in self.bindings}) != len(self.bindings):
             raise ValueError('Duplicate sandbox selector')
         return self
@@ -302,6 +398,11 @@ class Binding(_Frozen):
 
     @model_validator(mode='after')
     def validate_route(self) -> Self:
+        if isinstance(self.target, RepositoryPackage) and (
+            self.runtime.provider != 'self_hosted'
+            or self.target.result_format != 'text'
+        ):
+            raise ValueError('Repository agents require a self-hosted text launcher')
         if self.route == APPLICATION:
             if not isinstance(self.target, ApplicationProfile):
                 raise ValueError('Expected a standalone application')
@@ -312,10 +413,7 @@ class Binding(_Frozen):
     @property
     def digest(self) -> str:
         """Cover the full ordered grant list, including every secondary action."""
-        body = json.dumps(
-            self.model_dump(mode='json'), sort_keys=True, separators=(',', ':')
-        )
-        return hashlib.sha256(b'attempt_v1\0' + body.encode()).hexdigest()
+        return binding_digest(self.model_dump(mode='json'))
 
     def verify_application(self, image_digest: str, profile_digest: str) -> None:
         """Match observed release identities before running a standalone workload."""
@@ -349,7 +447,12 @@ class Binding(_Frozen):
 
 
 def resolve_binding(
-    deployment: AttemptDeployment, route: str, selector: str, *, organization_id: UUID
+    deployment: AttemptDeployment,
+    route: str,
+    selector: str,
+    *,
+    organization_id: UUID,
+    repository: tuple[UUID, str] | None = None,
 ) -> Binding:
     """Bind a trusted ingress organization to a deployment selector before allocation."""
     for target in deployment.bindings:
@@ -360,13 +463,27 @@ def resolve_binding(
             )
             if isinstance(target, ApplicationProfile):
                 max_input = min(
-                    INVOICE_INPUT_BYTES if selector == 'invoice' else MAX_TEXT_BYTES,
+                    contract_for(selector).max_input_bytes,
                     max_input,
                 )
                 max_output = min(
-                    INVOICE_OUTPUT_BYTES if selector == 'invoice' else MAX_TEXT_BYTES,
+                    MAX_JSON_BYTES
+                    if target.result_format == 'json'
+                    else MAX_TEXT_BYTES,
                     max_output,
                 )
+            if isinstance(target, RepositoryLauncher):
+                if repository is None:
+                    raise ValueError(
+                        'Repository agent binding requires an admitted package'
+                    )
+                target = RepositoryPackage(
+                    **{**target.model_dump(), 'contract': 'repository_agent'},
+                    agent_id=repository[0],
+                    manifest_digest=repository[1],
+                )
+            elif repository is not None:
+                raise ValueError('Unexpected package selection')
             return Binding(
                 organization_id=organization_id,
                 route=route,

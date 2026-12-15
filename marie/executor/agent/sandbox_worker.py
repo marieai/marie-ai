@@ -5,16 +5,44 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import socket
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
+from decimal import Decimal, InvalidOperation
+from functools import partial
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
-from deploy.marie_sandbox.protocol import application_result, bounded_text
+from jsonschema import Draft202012Validator
+from opentelemetry import trace
+from opentelemetry.trace import StatusCode
+
+from deploy.marie_sandbox.agent_package import package_root, read_manifest
+from deploy.marie_sandbox.model_contract import valid_json_text
+from deploy.marie_sandbox.protocol import (
+    MAX_TEXT_BYTES,
+    application_result,
+    bounded_text,
+    decode_json,
+)
+from deploy.marie_sandbox.tool_contract import (
+    BOX_TOOLS,
+    ToolChannel,
+    effective_tool_ids,
+    tool_id,
+)
+from deploy.marie_sandbox.workload_contract import contract_for
 from marie.executor.agent.agent_turn import AgentTurn
+from marie.executor.agent.repository_activity import ToolActivity, run_attributes
+from marie.executor.agent.repository_review import ReviewPending, ToolReview
+from marie.executor.agent.repository_tools import (
+    call_repository_tool,
+    tool_descriptors,
+    validate_repository_tool_arguments,
+)
 from marie.executor.agent.sandbox_allocation import APPLICATION, Busy, digest, snapshot
 from marie.executor.agent.sandbox_contracts import (
     AttemptDeployment,
@@ -24,10 +52,72 @@ from marie.executor.agent.sandbox_contracts import (
 from marie.executor.agent.sandbox_provider import Allocation, Provider
 from marie.executor.agent.sandbox_recovery import Lifecycle
 from marie.logging_core.mdc import MDC
+from marie.scheduler.repository_agents import authorized_package, current_tool_binding
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 
 _LOG = logging.getLogger(__name__)
-_CURRENT: ContextVar[tuple[Allocation, AgentTurn | None]] = ContextVar('marie_attempt')
+_CURRENT: ContextVar[tuple[Allocation, AgentTurn | None, dict | None]] = ContextVar(
+    'marie_attempt'
+)
+
+
+def _result_number(token: str) -> float:
+    value = float(token)
+    try:
+        if math.isfinite(value) and Decimal(str(value)) == Decimal(token):
+            return value
+    except InvalidOperation:
+        pass
+    raise ValueError('Agent reply contains an unrepresentable JSON number')
+
+
+def _result_integer(token: str) -> int:
+    value = int(token)
+    # Protobuf Struct transports every numeric field as a double.
+    if float(token) != value:
+        raise ValueError('Agent reply contains an unrepresentable JSON integer')
+    return value
+
+
+def _valid_json_strings(value: object) -> bool:
+    if isinstance(value, str):
+        return valid_json_text(value)
+    if isinstance(value, list):
+        return all(_valid_json_strings(entry) for entry in value)
+    if isinstance(value, dict):
+        return all(_valid_json_strings(entry) for entry in value.values())
+    return True
+
+
+def _structured_answer(schema: dict, text: str) -> dict:
+    """Validate the exact model or guardrail text against its pinned, reference-free schema."""
+    value = decode_json(
+        bounded_text(text).encode(),
+        MAX_TEXT_BYTES,
+        parse_float=_result_number,
+        parse_int=_result_integer,
+    )
+    if not isinstance(value, dict) or not Draft202012Validator(schema).is_valid(value):
+        raise ValueError('Agent reply does not match the admitted output schema')
+    if not _valid_json_strings(value):
+        raise ValueError('Agent reply contains text that cannot be stored as JSON')
+    return value
+
+
+def _publishable_answer(
+    result: Any, schema: dict, turn: AgentTurn | None
+) -> dict | None:
+    (answer,) = result
+    if answer.tags.get('status') == 'completed':
+        # Guardrail transformations apply to both the text and the downstream object.
+        return {
+            'text': answer.text,
+            'structured': _structured_answer(schema, answer.text),
+        }
+    if turn is None:
+        raise ValueError('Guardrails withheld the required structured result')
+    # The transcript can retain a guardrail notice without a model result.
+    return None
 
 
 def configured_provider(config: AttemptDeployment) -> Provider:
@@ -47,7 +137,12 @@ def configured_provider(config: AttemptDeployment) -> Provider:
 
 class AttemptWorker:
     def __init__(self, config: AttemptDeployment, contract: str):
-        if any(b.contract != contract for b in config.bindings):
+        allowed = (
+            {'application', 'repository_agent'}
+            if contract == 'application'
+            else {contract}
+        )
+        if any(b.contract not in allowed for b in config.bindings):
             raise ValueError('Wrong sandbox contract for executor')
         self.config = config
         self.incarnation = uuid4()
@@ -103,7 +198,7 @@ class AttemptWorker:
         self, task: str, system_message: str, parameters: dict, *, submitted_task: str
     ) -> str | dict:
         """Run the deployment-selected workload after worker admission."""
-        item, turn = _CURRENT.get((None, None))
+        item, turn, schema = _CURRENT.get((None, None, None))
         if (
             item is None
             or item.claim.claim_input.worker_incarnation != self.incarnation
@@ -119,7 +214,8 @@ class AttemptWorker:
         ):
             raise ValueError('Mismatched sandbox task')
         op = parameters['payload']['op_params']
-        if workload in ('default', 'invoice') and 'model' not in op:
+        contract = contract_for(workload)
+        if contract.model and 'model' not in op:
             raise ValueError('Choose a model on the agent or in Studio AI Settings')
         request = dict(
             workload=workload,
@@ -128,35 +224,190 @@ class AttemptWorker:
             system_message=bounded_text(system_message),
             **({'session': turn.session} if turn else {}),
         )
-        if workload == 'invoice':
-            from marie_workflow_examples.invoice.workload import run_invoice
-
+        if item.binding.target.output_format == 'json':
+            request['output_format'] = 'json'
+        if contract.run_review:
             from marie.scheduler.suspension import SuspensionStore
 
             async def invoke(data: dict) -> dict:
                 payload = json.dumps(
-                    {**request, 'invoice': data}, ensure_ascii=False
+                    {**request, contract.payload_field: data}, ensure_ascii=False
                 ).encode()
                 if len(payload) > item.binding.max_input_bytes:
-                    raise ValueError('Invoice input exceeds binding')
+                    raise ValueError('Application input exceeds binding')
                 result = await self.lifecycle.run_claimed(item, self.provider, payload)
                 return application_result(
-                    result, workload, item.binding.max_output_bytes
+                    result,
+                    item.binding.target.result_format,
+                    item.binding.max_output_bytes,
                 )
 
-            return await run_invoice(
+            return await contract.run_review(
                 submitted_task,
                 parameters,
                 store=SuspensionStore(self.pool),
-                input_root=self.config.invoice_input_root,
+                input_root=self.config.input_roots.get(workload),
                 profile_digest=item.binding.image_digest,
                 invoke=invoke,
             )
-        result = await self.lifecycle.run_claimed(
-            item, self.provider, json.dumps(request, ensure_ascii=False).encode()
+        grants = parameters['payload'].get('agent_tool_grants', [])
+        dispatch = None
+        activity = None
+        if grants:
+            if item.binding.target.contract != 'repository_agent':
+                raise PermissionError('Only a saved agent can invoke library tools')
+            request['tools'] = tool_descriptors(grants)
+            review = None
+            if any(grant.get('requireApproval') for grant in grants):
+                from marie.scheduler.suspension import SuspensionStore
+
+                if self.lifecycle.s != 'marie_scheduler':
+                    raise PermissionError(
+                        'Agent approval requires scheduler review routing'
+                    )
+                review = ToolReview(item, grants, SuspensionStore(self.pool))
+                continuation = await review.continuation()
+                if continuation:
+                    request['continuation'] = continuation
+                    if not continuation['approved']:
+                        trace.get_current_span().add_event(
+                            'agent.tool.decision',
+                            {
+                                'decision': 'reject',
+                                'marie.tool_call_id': review.call['tool_use_id'],
+                            },
+                        )
+            activity = ToolActivity(item, review)
+            dispatch = ToolChannel(
+                partial(self._dispatch_repository_tool, item, activity=activity),
+                activity.observe,
+            )
+        try:
+            result = await self.lifecycle.run_claimed(
+                item,
+                self.provider,
+                json.dumps(request, ensure_ascii=False, allow_nan=False).encode(),
+                monitor=item.binding.target.contract != 'repository_agent',
+                tool_dispatch=dispatch,
+            )
+            if activity and activity.pending:
+                raise ValueError('Missing Box tool result')
+        finally:
+            if activity:
+                activity.finish('interrupted')
+        answer = application_result(
+            result, item.binding.target.result_format, item.binding.max_output_bytes
         )
-        answer = application_result(result, workload, item.binding.max_output_bytes)
-        return turn.accept(answer, task) if turn else answer
+        if isinstance(answer, dict):
+            # Output guardrails consume text for ordinary structured responses.
+            answer = result.decode('utf-8')
+        answer = turn.accept(answer, task) if turn else answer
+        if schema is not None:
+            _structured_answer(schema, answer)
+        return answer
+
+    async def _dispatch_repository_tool(
+        self,
+        item: Allocation,
+        call_id: str,
+        identity: str,
+        arguments: dict,
+        *,
+        activity: ToolActivity,
+    ) -> dict:
+        identity = tool_id(identity)
+        target = item.binding.target
+        if target.contract != 'repository_agent':
+            raise PermissionError('Repository tool call outside its attempt')
+        claim = item.claim
+        org = claim.claim_input.organization_id
+        span = activity.begin(call_id, identity)
+        authorized = False
+        try:
+            async with self.pool.acquire() as tx, tx.transaction():
+                current = await self.lifecycle.store.revalidate(
+                    tx, claim, phase='running'
+                )
+                if current is None:
+                    raise PermissionError('Expired repository tool attempt')
+                _, metadata = current
+                grant = next(
+                    (
+                        g
+                        for g in metadata.get('agent_tool_grants', [])
+                        if g['toolId'] == identity
+                    ),
+                    None,
+                )
+                if grant is None:
+                    raise PermissionError('Tool is outside the admitted step grants')
+                binding = await current_tool_binding(
+                    tx,
+                    org,
+                    target.agent_id,
+                    identity,
+                    grant['fromStep'],
+                    metadata.get('fabric_group_id'),
+                )
+                if isinstance(binding, str):
+                    span.set_attribute('marie.tool.binding', binding)
+                if binding != grant['binding']:
+                    raise PermissionError(
+                        'Library tool binding changed after admission'
+                    )
+                message = (
+                    UUID(metadata['ref_id'])
+                    if metadata.get('ref_type') == 'agent_turn'
+                    else None
+                )
+                current_digest = await authorized_package(
+                    tx,
+                    org,
+                    target.agent_id,
+                    message=message,
+                    task=metadata['op_params']['task'],
+                    job=claim.claim_input.job_id,
+                    fabric_group_id=metadata.get('fabric_group_id'),
+                )
+                if message is not None and current_digest != target.manifest_digest:
+                    raise PermissionError('Agent session package changed')
+                # Catalog and session locks can wait past the lease or allocation deadline.
+                if (
+                    await self.lifecycle.store.revalidate(tx, claim, phase='running')
+                    is None
+                ):
+                    raise PermissionError('Expired repository tool attempt')
+                validate_repository_tool_arguments(binding, arguments)
+                if grant.get('requireApproval'):
+                    if activity.review is None:
+                        raise PermissionError('Missing tool approval')
+                    await activity.review.consume(tx, call_id, identity, arguments)
+                span.set_attribute('tool.name', binding)
+                authorized = True
+                span.add_event('agent.tool.decision', {'decision': 'allow'})
+                if binding not in BOX_TOOLS:
+                    span.add_event('agent.tool.call')
+                    result = call_repository_tool(binding, arguments)
+            # Commit the one-use authorization before returning a guest permit.
+            if binding in BOX_TOOLS:
+                activity.pending = (call_id, span)
+                span.add_event('agent.tool.call')
+                return {'executeInBox': binding}
+            failed = isinstance(result, dict) and 'error' in result
+            span.add_event(
+                'agent.tool.result', {'status': 'error' if failed else 'success'}
+            )
+            span.set_status(StatusCode.ERROR if failed else StatusCode.OK)
+            return result
+        except (Exception, asyncio.CancelledError) as exc:
+            if not authorized:
+                span.add_event('agent.tool.decision', {'decision': 'deny'})
+            span.add_event('agent.tool.result', {'status': 'error'})
+            span.set_status(StatusCode.ERROR, type(exc).__name__)
+            raise
+        finally:
+            if activity.pending is None:
+                span.end()
 
     async def _claim(
         self, handler: Any, params: dict, endpoint: str, headers: dict
@@ -198,7 +449,29 @@ class AttemptWorker:
             )
             if org is None:
                 raise PermissionError('Missing sandbox authority')
-            binding = resolve_binding(self.config, route, selector, organization_id=org)
+            repository = None
+            if selector == 'repository-agent':
+                agent = UUID(payload['op_params']['agent_id'])
+                message = (
+                    UUID(payload['ref_id'])
+                    if payload.get('ref_type') == 'agent_turn'
+                    else None
+                )
+                current = await authorized_package(
+                    tx,
+                    org,
+                    agent,
+                    message=message,
+                    task=payload['op_params']['task'],
+                    job=job,
+                )
+                admitted = payload['agent_package_digest']
+                if message is not None and admitted != current:
+                    raise PermissionError('Agent session package changed')
+                repository = (agent, admitted)
+            binding = resolve_binding(
+                self.config, route, selector, organization_id=org, repository=repository
+            )
             c = ClaimInput(
                 job_id=job,
                 run_attempt_id=attempt,
@@ -248,6 +521,7 @@ class AttemptWorker:
             turn = None
             committed = False
             terminal = False
+            cancelled = False
             try:
                 await handler._record_started_job(job, requests, params)
                 await context.send_initial_metadata((('marie-admission', 'CLAIMED'),))
@@ -260,11 +534,96 @@ class AttemptWorker:
                             claim,
                             UUID(params['payload']['ref_id']),
                         )
-                    token = _CURRENT.set((item, turn))
+                    schema = None
+                    if item.binding.target.contract == 'repository_agent':
+                        target = item.binding.target
+                        _, _, manifest = await asyncio.to_thread(
+                            read_manifest,
+                            package_root(),
+                            str(item.binding.organization_id),
+                            str(target.agent_id),
+                            target.manifest_digest,
+                        )
+                        metadata = params['payload']
+                        expected_tools = effective_tool_ids(
+                            manifest, metadata['op_params'].get('step_tool_ids', [])
+                        )
+                        admitted = metadata.get('agent_tool_grants', [])
+                        if expected_tools != {
+                            g['toolId']: g['fromStep'] for g in admitted
+                        }:
+                            raise PermissionError(
+                                'Tool grants do not match the pinned package and step'
+                            )
+                        reviewed = {
+                            t['toolId']
+                            for t in manifest['tools']
+                            if t.get('requireApproval')
+                        }
+                        if any(
+                            g.get('requireApproval', False)
+                            != (
+                                manifest.get('reviewAllTools', False)
+                                or g['toolId'] in reviewed
+                            )
+                            for g in admitted
+                        ):
+                            raise PermissionError(
+                                'Review policy differs from the pinned package'
+                            )
+                        output_contract = manifest.get('output', 'text')
+                        if isinstance(output_contract, dict):
+                            schema = output_contract['schema']
+                    token = _CURRENT.set((item, turn, schema))
                     try:
-                        result = await handler._executor.execute_endpoint(docs, params)
+                        if item.binding.target.contract == 'repository_agent':
+                            with trace.get_tracer(
+                                'marie.agent.runtime'
+                            ).start_as_current_span(
+                                'agent.invoke',
+                                attributes={
+                                    **run_attributes(item),
+                                    'openinference.span.kind': 'AGENT',
+                                },
+                                record_exception=False,
+                                set_status_on_exception=False,
+                            ) as agent_span:
+                                agent_span.add_event('agent.invocation.start')
+                                try:
+                                    result = await self.lifecycle.while_authorized(
+                                        item,
+                                        handler._executor.execute_endpoint(
+                                            docs, params
+                                        ),
+                                    )
+                                except ReviewPending as pending:
+                                    # Close the leased segment only after its cancellation monitor exits.
+                                    result = await pending.review.suspend(
+                                        pending.snapshot
+                                    )
+                                    agent_span.add_event('agent.invocation.suspended')
+                                except (Exception, asyncio.CancelledError) as exc:
+                                    agent_span.set_status(
+                                        StatusCode.ERROR, type(exc).__name__
+                                    )
+                                    raise
+                                else:
+                                    agent_span.add_event('agent.invocation.result')
+                                    agent_span.set_status(StatusCode.OK)
+                        else:
+                            operation = handler._executor.execute_endpoint(docs, params)
+                            result = await operation
                     finally:
                         _CURRENT.reset(token)
+                    waiting = isinstance(result, dict) and 'job_suspension' in result
+                    if turn is not None and not waiting:
+                        (turn_answer,) = result
+                    if schema is not None and not waiting:
+                        output = _publishable_answer(result, schema, turn)
+                        if output is not None:
+                            # DocArray encodes nested Python ints as int32. Keep the accepted
+                            # text document and return the object on the job-output channel.
+                            docs, result = result, {'job_output': output}
                     output = handler._job_output(result)
                     winner = {'on_complete': 'done'}
                     if output is not None:
@@ -281,9 +640,10 @@ class AttemptWorker:
                         ):
                             raise PermissionError('Lost sandbox publication authority')
                         if turn is not None:
-                            (answer,) = result
                             await turn.publish(
-                                tx, answer.text, answer.tags.get('status', 'blocked')
+                                tx,
+                                turn_answer.text,
+                                turn_answer.tags.get('status', 'blocked'),
                             )
                         if item.binding.route != APPLICATION and (
                             handler._executor.storage_enabled
@@ -317,6 +677,17 @@ class AttemptWorker:
                 return request
             except Exception:
                 if not committed:
+                    if (
+                        item.binding.target.contract == 'repository_agent'
+                        and await self.pool.fetchval(
+                            f"SELECT terminal_status='STOPPED' AND terminal_accepted "
+                            f'FROM {self.lifecycle.s}.job_attempt WHERE job_id=%s AND run_attempt_id=%s',
+                            job,
+                            claim.handle.attempt_id,
+                        )
+                    ):
+                        cancelled = True
+                        return request
                     await handler._record_failed_job(
                         job,
                         requests,
@@ -341,6 +712,11 @@ class AttemptWorker:
                 except Exception:
                     _LOG.warning(
                         'Pending sandbox cleanup attempt=%s', claim.handle.attempt_id
+                    )
+                if cancelled:
+                    # This updates replica readiness. The gateway already stopped this attempt.
+                    handler._schedule_deployment_ready_after_terminal(
+                        job, attributes['dag_id'], 'cancelled'
                     )
 
     async def _materialize(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import os
@@ -106,6 +107,8 @@ elif task.startswith('hold-'):
     while not (marker / 'release').is_file():
         time.sleep(0.01)
     print(profile['agent']['workspace'])
+elif task == 'json-result':
+    print(json.dumps({'value': 'é' * 32768}, ensure_ascii=False))
 elif task == 'overflow':
     print('x' * 100000)
 elif task == 'fail':
@@ -125,6 +128,90 @@ else:
         + '\n[agent]\nworkspace = "{{run_dir}}/workspace"\n'
     )
     return create_app(tool, folder.parent, timeout=1), marker
+
+
+@pytest.mark.parametrize('name', ['parcel-review', 'invoice'])
+def test_admitted_structured_output(runtime, monkeypatch, name: str) -> None:
+    from deploy.marie_sandbox import guest
+    from deploy.marie_sandbox.protocol import application_result, wire_limit
+    from marie.executor.agent import AGENT_ENDPOINT, sandbox_contracts
+
+    _, marker = runtime
+    root = marker.parent
+    profiles = root / 'profiles'
+    profile = profiles / name / 'box.toml'
+    profile.parent.mkdir()
+    profile.write_bytes((profiles / 'test/box.toml').read_bytes())
+    profile_digest = hashlib.sha256(profile.read_bytes()).hexdigest()
+    release = sandbox_contracts.Release(
+        runtime={
+            'provider': 'self_hosted',
+            'profile': 'test',
+            'profile_digest': 'a' * 64,
+        },
+        image_digest='b' * 64,
+        workloads={name: profile_digest, 'test': profile_digest},
+        packages={},
+    )
+    (root / 'test.json').write_text(release.model_dump_json())
+    monkeypatch.setattr(sandbox_contracts, 'RELEASE_DIR', root)
+    monkeypatch.setattr(guest, 'BINARY', root / 'test-box')
+    monkeypatch.setattr(guest, 'PROFILES', profiles)
+    entry = name if name == 'invoice' else {'workload': name, 'output_format': 'json'}
+    deployment = sandbox_contracts.AttemptDeployment.from_config(
+        dict(release='test', workloads=[entry, 'test'], input_roots={'invoice': root})
+    )
+    org = uuid4()
+    plain = sandbox_contracts.resolve_binding(
+        deployment, AGENT_ENDPOINT, 'test', organization_id=org
+    )
+    assert plain.max_output_bytes == MAX_TEXT_BYTES
+    assert 'output_format' not in plain.model_dump()['target']
+
+    payload = dict(workload=name, task='json-result', system_message='Run')
+    if name == 'invoice':
+        payload.update(model='fixture', invoice={})
+    else:
+        encoded = json.dumps(payload).encode()
+        with pytest.raises(ValueError, match='output format'):
+            invocation(encoded, workload=name, configured_output='json')
+        payload['output_format'] = 'json'
+        with pytest.raises(ValueError, match='Invalid Box invocation'):
+            invocation(json.dumps(payload).encode(), workload=name)
+    expected = {'value': 'é' * 32768}
+    size = len((json.dumps(expected, ensure_ascii=False) + '\n').encode())
+    for budget in (size, size - 1):
+        binding = sandbox_contracts.resolve_binding(
+            deployment.model_copy(update={'max_output_bytes': budget}),
+            AGENT_ENDPOINT,
+            name,
+            organization_id=org,
+        )
+        grant = binding.model_dump(mode='json')
+        assert binding.target.result_format == 'json'
+        assert wire_limit(grant, 'output') == budget
+        if budget < size:
+            with pytest.raises(ValueError, match=f'exceeded {budget} bytes'):
+                guest.invoke_handler(grant, str(uuid4()), json.dumps(payload).encode())
+        else:
+            data = guest.invoke_handler(
+                grant, str(uuid4()), json.dumps(payload).encode()
+            )
+            assert len(data) == size
+            assert (
+                application_result(data, binding.target.result_format, budget)
+                == expected
+            )
+            with pytest.raises(ValueError):
+                application_result(data, binding.target.result_format, budget - 1)
+            for malformed in ('broken', '[]', '{"field":1,"field":2}', '{"value":NaN}'):
+                data = guest.invoke_handler(
+                    grant,
+                    str(uuid4()),
+                    json.dumps({**payload, 'task': malformed}).encode(),
+                )
+                with pytest.raises(ValueError):
+                    application_result(data, binding.target.result_format, budget)
 
 
 async def test_service_bounds_and_private_errors(runtime) -> None:

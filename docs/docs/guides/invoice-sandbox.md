@@ -17,7 +17,7 @@ PGSERVICE=marie_scheduler psql -X -v ON_ERROR_STOP=1 \
   -f packages/marie-workflow-examples/src/marie_workflow_examples/invoice/notes.sql
 ```
 
-Install the signed release on the node. Configure `uses.with.sandbox` with `release: signed-application-guest`, `workloads: [default, invoice]` and an absolute `invoice_input_root`. The guest uses the model selected by the agent or Studio. Keep the release available while its reviews are pending. [Worker configuration](https://github.com/marieai/marie-ai/blob/design/strands-agent-migration/deploy/firecracker/durable-suspension.md#configure-the-worker)
+Install the signed release on the node. Configure `uses.with.sandbox` with `release: signed-application-guest`, `workloads: [default, invoice]` and set `input_roots.invoice` to the absolute directory containing the documents. The guest uses the model selected by the agent or Studio. Keep the release available while its reviews are pending. [Worker configuration](https://github.com/marieai/marie-ai/blob/design/strands-agent-migration/deploy/firecracker/durable-suspension.md#configure-the-worker)
 
 ## Submit an invoice and review its proposed note
 
