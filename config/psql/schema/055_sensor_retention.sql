@@ -53,27 +53,6 @@ COMMENT ON FUNCTION {schema}.cleanup_old_run_keys(INTEGER) IS
     'Default retention: 30 days. Returns count of deleted rows.';
 
 -- ============================================================================
--- EVENT LOG CLEANUP
--- ============================================================================
-
-CREATE OR REPLACE FUNCTION {schema}.cleanup_old_events(retention_days INTEGER DEFAULT 14)
-RETURNS INTEGER AS $$
-DECLARE
-    deleted_count INTEGER;
-BEGIN
-    DELETE FROM {schema}.event_log
-    WHERE received_at < NOW() - (retention_days || ' days')::INTERVAL;
-
-    GET DIAGNOSTICS deleted_count = ROW_COUNT;
-    RETURN deleted_count;
-END;
-$$ LANGUAGE plpgsql;
-
-COMMENT ON FUNCTION {schema}.cleanup_old_events(INTEGER) IS
-    'Deletes event_log rows older than retention_days. '
-    'Default retention: 14 days. Returns count of deleted rows.';
-
--- ============================================================================
 -- COMBINED CLEANUP
 -- ============================================================================
 

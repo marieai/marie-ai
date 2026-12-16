@@ -17,21 +17,11 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
-from deploy.marie_sandbox.model_contract import valid_json_text
-from deploy.marie_sandbox.workload_contract import contract_for
 from jsonschema import Draft202012Validator
-from marie.executor.agent.agent_turn import AgentTurn
-from marie.executor.agent.repository_tools import (
-    call_repository_tool,
-    tool_descriptors,
-    validate_repository_tool_arguments,
-)
-from marie.executor.agent.sandbox_recovery import Lifecycle
-from marie.logging_core.mdc import MDC
-from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 from opentelemetry.trace import StatusCode
 
 from deploy.marie_sandbox.agent_package import package_root, read_manifest
+from deploy.marie_sandbox.model_contract import valid_json_text
 from deploy.marie_sandbox.protocol import (
     MAX_TEXT_BYTES,
     application_result,
@@ -44,9 +34,17 @@ from deploy.marie_sandbox.tool_contract import (
     effective_tool_ids,
     tool_id,
 )
+from deploy.marie_sandbox.workload_contract import contract_for
+from marie.executor.agent.agent_turn import AgentTurn
 from marie.executor.agent.repository_activity import ToolActivity, invocation_span
+from marie.executor.agent.repository_progress import current_run, track_run
 from marie.executor.agent.repository_review import ReviewPending, ToolReview
 from marie.executor.agent.repository_specialists import SpecialistRun
+from marie.executor.agent.repository_tools import (
+    call_repository_tool,
+    tool_descriptors,
+    validate_repository_tool_arguments,
+)
 from marie.executor.agent.sandbox_allocation import APPLICATION, Busy, digest, snapshot
 from marie.executor.agent.sandbox_contracts import (
     AttemptDeployment,
@@ -54,7 +52,10 @@ from marie.executor.agent.sandbox_contracts import (
     resolve_binding,
 )
 from marie.executor.agent.sandbox_provider import Allocation, Provider
+from marie.executor.agent.sandbox_recovery import Lifecycle
+from marie.logging_core.mdc import MDC
 from marie.scheduler.repository_agents import authorized_package, current_tool_binding
+from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 
 _LOG = logging.getLogger(__name__)
 _CURRENT: ContextVar[tuple[Allocation, AgentTurn | None, dict | None, bool]] = (
@@ -121,7 +122,9 @@ def _publishable_answer(
     return None
 
 
-def configured_provider(config: AttemptDeployment) -> Provider:
+def configured_provider(
+    config: AttemptDeployment, *, model_base_url: str | None = None
+) -> Provider:
     """Construct the provider selected by uses.with.sandbox."""
     if config.runtime.provider == 'self_hosted':
         from deploy.firecracker.profile import LOCAL_PROFILE
@@ -129,7 +132,7 @@ def configured_provider(config: AttemptDeployment) -> Provider:
         if config.runtime.profile == LOCAL_PROFILE:
             from deploy.firecracker.local import LocalFirecracker
 
-            return LocalFirecracker(config)
+            return LocalFirecracker(config, model_base_url)
         from marie.executor.agent.sandbox_firecracker import FirecrackerProvider
 
         return FirecrackerProvider()
@@ -143,7 +146,13 @@ def configured_provider(config: AttemptDeployment) -> Provider:
 
 
 class AttemptWorker:
-    def __init__(self, config: AttemptDeployment, contract: str):
+    def __init__(
+        self,
+        config: AttemptDeployment,
+        contract: str,
+        *,
+        model_base_url: str | None = None,
+    ) -> None:
         allowed = (
             {'application', 'repository_agent'}
             if contract == 'application'
@@ -153,17 +162,46 @@ class AttemptWorker:
             raise ValueError('Wrong sandbox contract for executor')
         self.config = config
         self.incarnation = uuid4()
-        self.host_id = (
-            os.environ['MARIE_FIRECRACKER_NODE']
-            if config.runtime.provider == 'self_hosted'
-            else socket.gethostname()
-        )
+        self.host_id = socket.gethostname()
+        self.provider = configured_provider(config, model_base_url=model_base_url)
         self._owned_pool = AsyncPostgresConnectionPool()
         self.lifecycle = Lifecycle(self._owned_pool, config.schema_name)
-        self.provider = configured_provider(config)
         self.permit = asyncio.Lock()
         self._recovery: asyncio.Task | None = None
         self._connect_lock = asyncio.Lock()
+
+    def startup_summary(self) -> str:
+        """Describe the resolved sandbox without dumping credentials or configuration."""
+        config = self.config
+        runtime = config.runtime
+        workloads = ', '.join(binding.selector for binding in config.bindings)
+        lines = [
+            f'Host                   {self.host_id}',
+            f'Provider               {runtime.provider}',
+            f'Qualifier              {runtime.qualifier}'
+            if runtime.provider == 'agentcore'
+            else f'Profile                {runtime.profile}',
+            f'Workloads              {workloads}',
+            f'Timeout                {config.timeout_seconds:g}s',
+            f'Guest image            sha256:{config.image_digest[:12]}',
+        ]
+        if runtime.provider == 'self_hosted':
+            from deploy.firecracker.local_model import LocalModel
+            from marie.executor.agent.sandbox_firecracker import FirecrackerProvider
+
+            provider = self.provider
+            if isinstance(provider, FirecrackerProvider):
+                if isinstance(provider.complete, LocalModel):
+                    lines.extend(
+                        [
+                            f'Firecracker directory  {provider.endpoint.parent}',
+                            f'Supervisor socket      {provider.endpoint.name}',
+                            f'Model relay            http://127.0.0.1:{provider.complete.port}/v1',
+                        ]
+                    )
+                else:
+                    lines.append(f'Firecracker socket     {provider.endpoint}')
+        return '\n'.join(lines)
 
     @property
     def pool(self) -> AsyncPostgresConnectionPool:
@@ -206,6 +244,14 @@ class AttemptWorker:
             await asyncio.gather(self._recovery, return_exceptions=True)
             self._recovery = None
         await self._owned_pool.close()
+
+    def has_claim(self) -> bool:
+        """Check the current request's claim without affecting concurrent calls."""
+        current = _CURRENT.get(None)
+        return (
+            current is not None
+            and current[0].claim.claim_input.worker_incarnation == self.incarnation
+        )
 
     async def execute(
         self, task: str, system_message: str, parameters: dict, *, submitted_task: str
@@ -358,6 +404,8 @@ class AttemptWorker:
                 specialists.close()
             if activity:
                 activity.finish('interrupted')
+        if run := current_run.get():
+            run.stage = 'output'
         answer = application_result(
             result, item.binding.target.result_format, item.binding.max_output_bytes
         )
@@ -481,21 +529,32 @@ class AttemptWorker:
                 span.add_event('agent.tool.decision', {'decision': 'allow'})
                 if binding not in BOX_TOOLS:
                     span.add_event('agent.tool.call')
+                    activity.started_tool(binding)
                     result = call_repository_tool(binding, arguments)
             # Commit the one-use authorization before returning a guest permit.
             if binding in BOX_TOOLS:
+                activity.started_tool(binding)
                 activity.pending = (call_id, span)
                 span.add_event('agent.tool.call')
                 return {'executeInBox': binding}
             failed = isinstance(result, dict) and 'error' in result
+            activity.finished_tool('error' if failed else 'success')
             span.add_event(
                 'agent.tool.result', {'status': 'error' if failed else 'success'}
             )
             span.set_status(StatusCode.ERROR if failed else StatusCode.OK)
             return result
         except (Exception, asyncio.CancelledError) as exc:
+            activity.finished_tool('error')
+            run = current_run.get()
+            if run:
+                run.stage = 'tool'
             if not authorized:
                 span.add_event('agent.tool.decision', {'decision': 'deny'})
+                if run:
+                    run.logger.warning(
+                        '[agent] Tool denied error=%s', type(exc).__name__
+                    )
             span.add_event('agent.tool.result', {'status': 'error'})
             span.set_status(StatusCode.ERROR, type(exc).__name__)
             raise
@@ -626,21 +685,35 @@ class AttemptWorker:
             committed = False
             terminal = False
             cancelled = False
+            run = None
             try:
+                if item.binding.target.contract == 'repository_agent':
+                    run = log_scope.enter_context(
+                        track_run(getattr(handler, 'logger', _LOG), item)
+                    )
                 await handler._record_started_job(job, requests, params)
                 await context.send_initial_metadata((('marie-admission', 'CLAIMED'),))
                 handler._setup_req_doc_array_cls(requests, endpoint, is_response=False)
                 docs = handler.get_docs_from_request(requests)
                 if item.binding.route == APPLICATION:
                     if params['payload'].get('ref_type') == 'agent_turn':
+                        if run:
+                            run.stage = 'session'
                         turn = await AgentTurn.load(
                             self.pool,
                             claim,
                             UUID(params['payload']['ref_id']),
                         )
+                        if run:
+                            run.logger.info(
+                                '[agent] Session %s history=%s',
+                                turn.thread,
+                                'restored' if turn.session != 'null' else 'new',
+                            )
                     schema = None
                     reports_usage = False
                     if item.binding.target.contract == 'repository_agent':
+                        run.stage = 'package'
                         target = item.binding.target
                         _, _, manifest = await asyncio.to_thread(
                             read_manifest,
@@ -689,6 +762,17 @@ class AttemptWorker:
                         output_contract = manifest.get('output', 'text')
                         if isinstance(output_contract, dict):
                             schema = output_contract['schema']
+                        kind = manifest.get('composition', {}).get('kind')
+                        run.logger.info(
+                            '[agent] Package verified type=%s model=%s tools=%d '
+                            'members=%d timeout_s=%g',
+                            kind if kind in ('graph', 'swarm') else 'single',
+                            manifest['modelId'],
+                            len(admitted),
+                            len(manifest.get('members', [])),
+                            item.binding.timeout_seconds,
+                        )
+                        run.stage = 'execution'
                     token = _CURRENT.set((item, turn, schema, reports_usage))
                     try:
                         if item.binding.target.contract == 'repository_agent':
@@ -702,6 +786,7 @@ class AttemptWorker:
                                     )
                                 except ReviewPending as pending:
                                     # Close the leased segment only after its cancellation monitor exits.
+                                    run.stage = 'review'
                                     result = await pending.review.suspend(
                                         pending.snapshot
                                     )
@@ -715,6 +800,13 @@ class AttemptWorker:
                     finally:
                         _CURRENT.reset(token)
                     waiting = isinstance(result, dict) and 'job_suspension' in result
+                    if run:
+                        run.stage = 'output'
+                        outcome = 'waiting_for_review' if waiting else 'completed'
+                        if not waiting and result and not isinstance(result, dict):
+                            status = getattr(result[0], 'tags', {}).get('status')
+                            if status in ('blocked', 'escalated'):
+                                outcome = status
                     if turn is not None and not waiting:
                         (turn_answer,) = result
                     if schema is not None and not waiting:
@@ -734,6 +826,8 @@ class AttemptWorker:
                     winner = {'on_complete': 'done', 'input_ref': result['input_ref']}
                 materialize = False
                 suspended = isinstance(result, dict) and 'job_suspension' in result
+                if run:
+                    run.stage = 'publication'
                 if not suspended:
                     async with self.pool.acquire() as tx, tx.transaction():
                         if not await self.lifecycle.store.commit_result(
@@ -772,11 +866,17 @@ class AttemptWorker:
                     job, requests, attributes, result, expected_attempt=expected
                 )
                 terminal = True
+                if run:
+                    run.finish(outcome)
                 handler._set_result(requests, result, docs)
                 request.add_executor(handler.deployment_name)
                 handler._setup_req_doc_array_cls(requests, endpoint, is_response=True)
                 return request
-            except Exception:
+            except asyncio.CancelledError:
+                if run:
+                    run.finish('interrupted')
+                raise
+            except Exception as exc:
                 if not committed:
                     if (
                         item.binding.target.contract == 'repository_agent'
@@ -788,7 +888,11 @@ class AttemptWorker:
                         )
                     ):
                         cancelled = True
+                        if run:
+                            run.finish('cancelled')
                         return request
+                    if run:
+                        run.finish('failed', exc)
                     await handler._record_failed_job(
                         job,
                         requests,
@@ -797,6 +901,8 @@ class AttemptWorker:
                         expected_attempt=expected,
                     )
                     terminal = True
+                elif run and not terminal:
+                    run.finish('failed', exc)
                 raise RuntimeError('Scheduled sandbox request failed') from None
             finally:
                 if not terminal:

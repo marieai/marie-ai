@@ -1,6 +1,6 @@
 # Marie Sandbox
 
-Set `uses.with.sandbox.release` to the name of an installed release. Each executor serves applications or plugins. A fresh environment belongs to the **attempt**, including retries. The worker controls its lifetime. The plugin daemon can serve multiple approved packages during that lifetime.
+For [saved agents](#run-a-saved-agent-repository-package), keep the existing AgentExecutor configuration. For dedicated sandbox workers, set `uses.with.sandbox.release` to the name of an installed release. Each executor serves applications or plugins. A fresh environment belongs to the **attempt**, including retries. The worker controls its lifetime. The plugin daemon can serve multiple approved packages during that lifetime.
 
 | Deployment | How the attempt starts | How it ends |
 | --- | --- | --- |
@@ -64,9 +64,16 @@ Install the build output at `/etc/marie/sandbox/releases/<name>.json` on each wo
 Configure the executor once in its Flow or Deployment. The Gateway needs ordinary credentials and discovery. Keep release files, plugin policy and cloud permissions on the workers. The scheduler needs no executor file paths.
 
 1. The Gateway authenticates the caller. The scheduler stores the verified `organization_id` on each job and in job history, reserves a ticket and activates the attempt.
-2. Worker discovery advertises an endpoint and whether it needs a claim. The dispatcher delivers to an eligible worker using the advertised protocol. Ordinary workers keep their existing delivery path. Use one protocol per deployment. A mixed pool is rejected.
+2. Discovery reports claim support per endpoint. The scheduler decides which jobs require claims on a shared endpoint. Dedicated workers still require claims for all scheduled work. An ordinary request cannot use a pool that mixes dedicated and ordinary workers on the same route.
 3. The worker uses `job.organization_id` as the sole owner, validates the task or document reference and resolves the installed release. A job without a verified owner cannot run. A submission can queue before these checks. Only a successful claim permits a guest launch.
 4. The first claim fixes the input and release for retries. A queued job that has never been claimed uses the release installed at first claim. A previously targeted job or a conversation turn cannot fall back to an ordinary worker.
+
+The gateway prepares the deployment's desired state in etcd before sending a
+direct request. A busy worker keeps its existing status and job ID. The worker
+publishes `SERVING` while busy and `NOT_SERVING` when idle. The gateway confirms
+admission only after the worker acknowledges the PostgreSQL claim. If status
+publication fails, check the desired state, owner and epoch in
+`/api/deployment-status` and check the job attempt before retrying.
 
 The node supervisor reconciles local guests. Cloud replicas recover abandoned resources for their installed runtime and image across organizations, even before receiving work. Keep at least one matching replica running until cleanup finishes. If every replica stops, reconciliation resumes when a matching worker returns.
 
@@ -94,18 +101,30 @@ Select `workloads: [default, invoice]` on a self-hosted release and set `input_r
 
 ### Run a saved Agent Repository package
 
-Use the [repository agent deployment](repository-agent-deployment.yml) to run Studio agents on a self-hosted worker. It uses port 52001 so a local gateway can keep its default gRPC port 52000. Install the signed release with a working model endpoint and [node supervisor](../firecracker/README.md#operate-the-supervisor) before starting the worker. Match the gateway's `llm_queue.fabric_group_id` to the Studio Runtime Fabric group ID. Verify the gateway lists an eligible `agent_executor` and complete a real model call before enabling the organization's rollout. A saved model ID alone does not configure an endpoint.
+Use your existing `agent_executor` and `/agent/execute` route. The [minimal deployment](repository-agent-deployment.yml) leaves out the `sandbox` block. One worker handles ordinary requests, chat, tools and scheduled saved agents. Explicit sandbox deployments remain restricted to their selected workloads.
 
-For an existing application worker, include the repository launcher when building the Firecracker release and enable it in the worker deployment.
+Provide the worker's scheduler PostgreSQL job store and match the gateway's `llm_queue.fabric_group_id` to the Studio Runtime Fabric group ID.
 
-```yaml
-sandbox:
-  release: sandbox-canary
-  workloads:
-    - default
-    - workload: repository-agent
-      contract: repository_agent
+**Single-user development host.** From the Marie-AI checkout, run the [local Firecracker installer](../firecracker/README.md#run-a-saved-agent-on-a-single-user-development-host) once as the worker user.
+
+```bash
+.venv/bin/python -m deploy.firecracker.install_local /mnt/data/marie-ai/sandbox/local-repository-agent
 ```
+
+Set `MARIE_LOCAL_FIRECRACKER_DIR` to that directory in the worker run configuration.
+Set `uses.with.backend_config.base_url` to the loopback model gateway, for example
+`http://127.0.0.1:4000/v1`. The relay requires a loopback endpoint that accepts
+unauthenticated requests. Restart only AgentExecutor for a worker configuration change.
+
+**Production host.** Install the application guest with the repository launcher, configure the [node supervisor](../firecracker/README.md#operate-the-supervisor) and run the worker and supervisor with the same stable system hostname. The worker reads `signed-application-guest.json` from `/etc/marie/sandbox/releases` or `MARIE_SANDBOX_RELEASE_DIR`. Leave `MARIE_LOCAL_FIRECRACKER_DIR` unset.
+
+**Verify startup.** Find `AgentExecutor sandbox configured` in the worker INFO log. Check the mode, host, provider, profile, workloads, timeout and image digest prefix. Local Firecracker also reports the resolved directory, supervisor socket and model relay. Check registration separately in the gateway's `/api/deployment-nodes` response. Confirm that `agent_executor` lists `supports_claim: true` for `/agent/execute`. Check that an ordinary request and a saved agent session both complete.
+
+**Follow a saved agent run.** Filter the AgentExecutor console by job ID and look for `[agent]`. Each attempt reports its agent ID, session history when applicable, selected model, tool and member counts, and Firecracker startup time. The local model relay logs each request and response. Tool calls and graph, swarm or specialist visits have their own start and finish lines. The final line reports elapsed time and any token counts the guest supplied. An HTTP 200 confirms one model response. Look for `Run completed` to confirm the worker finished the run.
+
+If the run pauses, look for `Run waiting_for_review` and check the Review Queue. On failure, use `stage` and `error` to locate the problem. For example, `stage=model error=HTTPStatusError http_status=503` points to the inference endpoint. These lines omit prompts, responses, tool arguments and exception messages.
+
+The worker checks the scheduler store and sandbox configuration before registration. If startup fails, inspect the worker log for the missing directory, release, inference URL or invalid asset. Saved packages never fall back to host execution. The installed workload contract selects the repository launcher. A job cannot select the guest image or enable other installed workloads.
 
 Give the scheduler and each eligible worker read-only access to the same organization store Studio writes. Set `MARIE_AGENT_PACKAGE_ROOT` to that mount, or use `MARIE_DEFAULT_MOUNT` (default `/mnt/data/marie-ai`). Install Studio’s `marie_runtime.agent_package_access` and `marie_runtime.agent_package_sessions` views in the runtime database. The package supplies the saved model ID. The qualification image serves the model fixture over loopback inside the VM. The current Firecracker release has no external network interface or model credential bridge. A deployment that needs an external model requires the scoped egress broker described in the [Firecracker deployment notes](../firecracker/README.md).
 
@@ -127,9 +146,9 @@ Set `MARIE_AGENT_SPECIALISTS_ENABLED=false` on the scheduler to block new specia
 
 ### Graphs and swarms
 
-Deploy the matching Studio generator, gateway, worker, Marie agent wheel and rebuilt self-hosted guest. Install the Studio migrations `20261216_agent_composition_rollout` and `20261216_agent_package_templates`. Set the fabric group's `metadata.agentAttemptSeconds` to the actual qualified worker deadline in whole seconds. The default is 60 and the maximum is 300. A worker also checks the requested swarm timeout against its own binding.
+Deploy the matching Studio generator, gateway, worker, Marie agent wheel and rebuilt self-hosted guest. Apply current Studio migrations after updating Studio and the scheduler. The cleanup migration removes obsolete enrollment data. Set the fabric group's `metadata.agentAttemptSeconds` to the actual qualified worker deadline in whole seconds. The default is 60 and the maximum is 300. A worker also checks the requested swarm timeout against its own binding.
 
-Keep the existing `single` approval for the organization and group. Add one row to `marie_runtime.agent_package_rollouts` for each capability qualified on the same self-hosted fleet. Use `graph` for authored graphs, `routes` for conditional or revision edges, `member_review` for approval before a graph visit, `swarm` for bounded handoffs, and `tool_review` for reviewed tools in either composition. Verify the assigned reviewer and event routes before enabling review. Withdraw individual rows to block new admissions and manual reruns. Retain the worker release, catalog and package files for admitted jobs, including those waiting for a decision.
+Users with execution permission and access to the agent can run single agents, graphs and swarms on enabled runtimes. No organization enrollment is required. Verify the assigned reviewer and event routes for agents that require human review. Retain the worker release, catalog and package files for admitted jobs, including those waiting for a decision.
 
 The worker coordinates visits within a leased VM. Two independent graph branches can run concurrently in separate Boxes when neither needs tools, delegation, review or a return edge. Other visits run sequentially. Each occurrence receives its saved task and active predecessor evidence. Only inputs receive the graph request. A return invalidates the target and its descendants while retaining independent results. The root checks the designated answer against its output schema.
 
@@ -257,7 +276,7 @@ The dispatcher skips a leaf that is unreachable during discovery, before any job
 
 Start with [the Flow](flow-canary.yml) for separate application and extraction pools, or [one standalone worker](worker-deployment.yml). Keep `replicas` and `shards` on the executor. The name supplies the route prefix. Leave the default one ticket per address. The node supervisor enforces local guest capacity until cleanup. Cloud providers enforce their own quotas. Pending cloud cleanup is tracked separately from etcd slots. There is no additional SQL quota pool.
 
-The worker borrows the existing job-store pool. For local guests, the node and worker must agree on `MARIE_FIRECRACKER_NODE` and the approved signed manifest. See [Firecracker setup](../firecracker/README.md). The host control socket is private to the node. No shared application process handles these requests.
+The worker borrows the existing job-store pool. For local guests, the node and worker must agree on the hostname and the manifest digest. See [Firecracker setup](../firecracker/README.md). The host control socket is private to the node. No shared application process handles these requests.
 
 Use a verified organization credential or registered event source. Supply a stable S3 `uri` and `asset_sha256` on the extraction child metadata. The worker verifies bounded bytes against the digest before sending a document. Only an explicit OCR request or a validated `not_extractable` response can select host OCR. The latter requires confirmed disposal. Storage keys include the attempt generation. The scheduler publishes only the winning reference. Reconcile unacknowledged downstream writes before repeating them.
 

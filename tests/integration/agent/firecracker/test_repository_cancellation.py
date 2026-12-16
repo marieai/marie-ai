@@ -12,9 +12,17 @@ from uuid import UUID, uuid4
 
 import grpc
 import pytest
+
+from deploy.firecracker import sandbox_channel
+from deploy.marie_sandbox.agent_package import sha256
+from marie.executor.agent import AgentExecutor
+from marie.executor.agent.sandbox_allocation import SandboxStore
 from marie.job.attempt_dispatch import dispatch
 from marie.job.dispatch_confirmation import DispatchAdmission, DispatchCallbacks
+from marie.organization_paths import organization_root
 from marie.proto import jina_pb2_grpc
+from marie.scheduler.agent_models import bind_agent_models
+from marie.scheduler.repository import JobRepository
 from marie.serve.discovery.etcd_client import EtcdClient
 from marie.serve.runtimes.gateway.marie.agent_run_commands import (
     request_agent_cancellation,
@@ -28,14 +36,6 @@ from tests.integration.agent.firecracker.test_claimed_sandbox import (
     Leaf,
     configure_claimed_node,
 )
-
-from deploy.firecracker import sandbox_channel
-from deploy.marie_sandbox.agent_package import sha256
-from marie.executor.agent import AgentExecutor
-from marie.executor.agent.sandbox_allocation import SandboxStore
-from marie.organization_paths import organization_root
-from marie.scheduler.agent_models import bind_agent_models
-from marie.scheduler.repository import JobRepository
 from tests.integration.agent.firecracker.test_repository_package import (
     catalog as catalog,
 )
@@ -67,11 +67,6 @@ async def test_cancel_selected_package(
         org, agent, _, _, digest = await install_specialists(
             pool, tmp_path, monkeypatch, swarm={} if stage == 'swarm' else None
         )
-        if stage == 'swarm':
-            await pool.execute(
-                "INSERT INTO marie_runtime.agent_package_rollouts VALUES (%s,'default','self_hosted','swarm')",
-                org,
-            )
     else:
         package = package_paths[0]
         raw = (package / 'manifest.json').read_bytes()
@@ -90,10 +85,6 @@ async def test_cancel_selected_package(
             org,
             digest,
         )
-    await pool.execute(
-        "INSERT INTO marie_runtime.agent_package_rollouts VALUES (%s,'default','self_hosted','single')",
-        org,
-    )
     dag, actor = uuid4(), uuid4()
     invocation_sent = asyncio.Event()
     publication_reached = asyncio.Event()
@@ -264,11 +255,10 @@ async def test_cancel_selected_package(
             25,
         )
         await pool.execute(
-            'DELETE FROM marie_runtime.agent_package_rollouts WHERE organization_id=%s',
-            org,
+            "UPDATE marie_runtime.fabric_groups SET is_enabled=false WHERE group_id='default'"
         )
         with pytest.raises(ValueError, match='unavailable'):
-            await dispatch_sibling('New submission during withdrawal')
+            await dispatch_sibling('New submission on a disabled runtime')
         receipt = await request_agent_cancellation(
             JobRepository({}, pool=pool),
             schema=store.schema,

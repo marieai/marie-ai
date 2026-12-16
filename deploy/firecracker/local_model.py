@@ -13,15 +13,27 @@ from deploy.marie_sandbox.protocol import MAX_WIRE_BYTES, decode_json, model_nam
 @dataclass(frozen=True)
 class LocalModel:
     port: int
-    model: str
-    alias: str | None = None
 
-    def __post_init__(self) -> None:
-        if type(self.port) is not int or not 0 < self.port <= 65535:
-            raise ValueError('Expected a local inference port')
-        model_name(self.model)
-        if self.alias is not None:
-            model_name(self.alias)
+    @classmethod
+    def from_base_url(cls, base_url: str | None) -> LocalModel:
+        """Restrict the worker's configured inference endpoint to host loopback."""
+        message = 'Local Firecracker requires backend_config.base_url on HTTP loopback with path /v1'
+        if not isinstance(base_url, str) or not base_url.strip():
+            raise ValueError(message)
+        try:
+            url = httpx.URL(base_url)
+        except httpx.InvalidURL as exc:
+            raise ValueError(message) from exc
+        if (
+            url.scheme != 'http'
+            or url.host not in {'localhost', '127.0.0.1'}
+            or url.raw_path not in {b'/v1', b'/v1/'}
+            or url.userinfo
+            or url.fragment
+            or (url.port is not None and not 1 <= url.port <= 65535)
+        ):
+            raise ValueError(message)
+        return cls(url.port or 80)
 
     async def __call__(self, selected: str, body: bytes) -> bytes:
         # The worker bounds the entire exchange by the remaining attempt deadline.
@@ -48,7 +60,6 @@ class LocalModel:
                 'response_format',
             }
             or data.get('model') != model_name(selected)
-            or selected not in (self.model, self.alias)
             or data.get('stream', False) is not False
             or not isinstance(data.get('messages'), list)
             or not data['messages']
@@ -74,7 +85,6 @@ class LocalModel:
                 for part in content
             ):
                 raise ValueError('Only text messages are supported')
-        data['model'] = self.model
         async with client.stream(
             'POST',
             f'http://127.0.0.1:{self.port}/v1/chat/completions',

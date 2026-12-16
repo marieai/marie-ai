@@ -161,6 +161,25 @@ def _handler(connection_state: ConnectionState) -> WorkerRequestHandler:
     return handler
 
 
+def test_missing_desired_state_is_distinct_from_an_ownership_conflict() -> None:
+    handler = _handler(ConnectionState.CONNECTED)
+    handler._desired_store.get.return_value = None
+    assert not WorkerRequestHandler._claim_and_mark_ready(handler)
+    handler.logger.warning.assert_not_called()
+    assert not WorkerRequestHandler._claim_and_mark_serving(handler)
+    handler._status_store.claim.assert_not_called()
+    handler.logger.warning.assert_called_once()
+    assert "missing desired state" in handler.logger.warning.call_args.args[0]
+
+    handler._desired_store.get.return_value = SimpleNamespace(phase="SCHEDULED", epoch=2)
+    handler._status_store.claim.return_value = False
+    handler._status_store.read.return_value = SimpleNamespace(owner="other", epoch=3)
+    assert not WorkerRequestHandler._claim_and_mark_serving(handler)
+    handler._status_store.set_serving.assert_not_called()
+    message = handler.logger.warning.call_args.args[0]
+    assert "desired_epoch=2 owner=other status_epoch=3" in message
+
+
 def test_stale_heartbeat_does_not_reclaim_a_newer_epoch() -> None:
     handler = _handler(ConnectionState.CONNECTED)
     handler._desired_store.get.return_value = SimpleNamespace(

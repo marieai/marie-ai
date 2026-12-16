@@ -10,16 +10,16 @@ from uuid import UUID, uuid4
 from zipfile import ZipFile
 
 import pytest
-from tests.integration.agent.firecracker.conftest import local_node as local_node
-from tests.integration.agent.firecracker.test_claimed_sandbox import (
-    run_claimed_application,
-)
 
 from deploy.marie_sandbox.agent_package import package_root, read_package, sha256
 from marie.organization_paths import organization_root
 from marie.scheduler.agent_models import bind_agent_models
 from tests.fixtures.agent_traces import agent_traces as agent_traces
 from tests.fixtures.agent_traces import export_attempts
+from tests.integration.agent.firecracker.conftest import local_node as local_node
+from tests.integration.agent.firecracker.test_claimed_sandbox import (
+    run_claimed_application,
+)
 from tests.integration.scheduler.test_sandbox_allocations import ROUTE
 from tests.integration.scheduler.test_sandbox_allocations import db as db
 
@@ -39,24 +39,14 @@ async def catalog(db):
     await pool.execute('CREATE SCHEMA marie_runtime')
     try:
         await pool.execute("""
-            CREATE TABLE marie_runtime.agent_package_rollouts (
-                organization_id uuid, runtime_group_id text, provider text, composition text,
-                PRIMARY KEY(organization_id, runtime_group_id, provider, composition));
+            CREATE TABLE marie_runtime.fabric_groups (group_id text PRIMARY KEY, is_enabled boolean);
+            INSERT INTO marie_runtime.fabric_groups VALUES ('default',true);
             CREATE FUNCTION marie_runtime.agent_composition_timeout(text)
                 RETURNS int LANGUAGE sql AS 'SELECT 60';
-            CREATE FUNCTION marie_runtime.agent_composition_enabled(org uuid, fabric text, kind text)
-                RETURNS boolean LANGUAGE sql AS $$
-                    SELECT EXISTS(SELECT FROM marie_runtime.agent_package_rollouts WHERE organization_id=org
-                      AND runtime_group_id=fabric AND provider='self_hosted' AND composition=kind FOR SHARE)
-                $$;
-            CREATE FUNCTION marie_runtime.single_agent_package_enabled(org uuid, fabric text)
-                RETURNS boolean LANGUAGE sql AS $$
-                    SELECT EXISTS(SELECT FROM marie_runtime.agent_package_rollouts WHERE organization_id=org
-                      AND runtime_group_id=fabric AND provider='self_hosted' AND composition='single' FOR SHARE)
-                $$;
             CREATE FUNCTION marie_runtime.agent_package_model_allowed(fabric text, model text, settings jsonb, output_kind text)
                 RETURNS boolean LANGUAGE sql AS $$
-                    SELECT output_kind='text' AND settings-'temperature'='{}'::jsonb
+                    SELECT EXISTS (SELECT FROM marie_runtime.fabric_groups WHERE group_id=fabric AND is_enabled)
+                      AND output_kind='text' AND settings-'temperature'='{}'::jsonb
                 $$;
             CREATE TABLE marie_runtime.agent_package_access (
                 id uuid, organization_id uuid, created_by_id uuid, visibility text, package_digest text);
@@ -127,14 +117,10 @@ async def test_repository_package(
         digest,
     )
     async with pool.acquire() as conn:
-        with pytest.raises(ValueError, match='unavailable'):
-            await bind_agent_models(conn, [job], fabric_group_id='default')
-        await conn.execute("INSERT INTO marie_runtime.agent_package_rollouts VALUES (%s,'default','self_hosted','single')", org)
         job['data']['metadata']['fabric_group_id'] = 'default'
         with pytest.raises(ValueError, match='unavailable'):
             await bind_agent_models(conn, [job], fabric_group_id='other')
         await bind_agent_models(conn, [job], fabric_group_id='default')
-        await conn.execute("DELETE FROM marie_runtime.agent_package_rollouts WHERE organization_id=%s", org)
     assert job['data']['metadata']['agent_package_digest'] == digest
     # A later Save must not change what this job executes.
     await pool.execute(
@@ -315,7 +301,6 @@ async def test_repository_session_grants_and_pin(
         org,
     )
     async with pool.acquire() as conn:
-        await conn.execute("INSERT INTO marie_runtime.agent_package_rollouts VALUES (%s,'default','self_hosted','single'),(%s,'other','self_hosted','single')", org, org)
         job = {'organization_id': org, 'data': {'metadata': deepcopy(metadata)}}
         with pytest.raises(PermissionError, match='unavailable'):
             await bind_agent_models(conn, [deepcopy(job)], agent_turn=True, fabric_group_id='other')
@@ -638,10 +623,6 @@ async def test_specialist_calls(
     org, agent, reader, occurrence, _ = await install_specialists(
         pool, tmp_path, monkeypatch
     )
-    await pool.execute(
-        "INSERT INTO marie_runtime.agent_package_rollouts VALUES (%s,'default','self_hosted','single')",
-        org,
-    )
     task = 'delegate canary ' + ['zero', 'once', 'twice'][count]
     job = {
         'organization_id': org,
@@ -734,22 +715,8 @@ async def test_swarm_stops_before_another_member(
             }
         },
     }
-    await pool.execute(
-        "INSERT INTO marie_runtime.agent_package_rollouts VALUES (%s,'default','self_hosted','single')",
-        org,
-    )
     async with pool.acquire() as conn:
-        with pytest.raises(ValueError, match='unavailable for swarm'):
-            await bind_agent_models(conn, [job], fabric_group_id='default')
-        await conn.execute(
-            "INSERT INTO marie_runtime.agent_package_rollouts VALUES (%s,'default','self_hosted','swarm')",
-            org,
-        )
         await bind_agent_models(conn, [job], fabric_group_id='default')
-        await conn.execute(
-            "DELETE FROM marie_runtime.agent_package_rollouts WHERE organization_id=%s AND composition='swarm'",
-            org,
-        )
     await run_claimed_application(
         db,
         local_node,

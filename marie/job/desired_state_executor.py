@@ -1,8 +1,10 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional, TypeVar
 
 from marie.state.state_store import DesiredDoc, DesiredStore
+
+_T = TypeVar("_T")
 
 
 class DesiredStateExecutor:
@@ -32,6 +34,31 @@ class DesiredStateExecutor:
         deployment: str,
         params: Optional[Dict[str, Any]] = None,
     ) -> DesiredDoc:
+        return await self._submit(
+            lambda: self._store.schedule_new_epoch(node, deployment, params)
+        )
+
+    async def prepare_target(self, node: str, deployment: str) -> int:
+        """Make the deployment visible before a direct RPC can reach the worker."""
+        desired = await self._submit(
+            lambda: self._store.ensure_scheduled(node, deployment)
+        )
+        return desired.epoch
+
+    async def record_claim(
+        self, node: str, deployment: str, epoch: int, job_id: str
+    ) -> DesiredDoc | None:
+        """Attach the job only after adoption, keeping the epoch the worker claimed."""
+        return await self._submit(
+            lambda: self._store.update_params(
+                node,
+                deployment,
+                lambda params: {**params, "job_id": job_id},
+                expected_epoch=epoch,
+            )
+        )
+
+    async def _submit(self, operation: Callable[[], _T]) -> _T:
         if self._closed:
             raise RuntimeError("Desired-state executor is closed")
 
@@ -42,13 +69,7 @@ class DesiredStateExecutor:
 
         loop = asyncio.get_running_loop()
         try:
-            future = loop.run_in_executor(
-                self._executor,
-                self._store.schedule_new_epoch,
-                node,
-                deployment,
-                params,
-            )
+            future = loop.run_in_executor(self._executor, operation)
         except Exception:
             self._slots.release()
             raise

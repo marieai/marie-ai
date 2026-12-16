@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 
 from .jailer import JailedRunner
-from .profile import load_profile
+from .profile import ASSETS, load_profile
 
 
 def trusted_path(path: Path) -> Path:
@@ -37,7 +37,7 @@ def trusted_path(path: Path) -> Path:
     return path
 
 
-def pin_profile(source: Path, state: Path, digest: str, public_key: str) -> Path:
+def pin_profile(source: Path, state: Path, digest: str) -> Path:
     """Publish a private verified generation before any jail uses its bytes."""
     if not re.fullmatch(r'[a-f0-9]{64}', digest):
         raise ValueError('invalid profile digest')
@@ -47,23 +47,16 @@ def pin_profile(source: Path, state: Path, digest: str, public_key: str) -> Path
     with (profiles / 'install.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if destination.exists():
-            load_profile(destination, digest, public_key)
+            load_profile(destination, digest)
             return destination
         with TemporaryDirectory(dir=profiles) as staging:
             pending = Path(staging) / 'image'
             pending.mkdir(mode=0o700)
-            for name in (
-                'firecracker',
-                'jailer',
-                'kernel',
-                'rootfs',
-                'profile.json',
-                'profile.sig',
-            ):
+            for name in (*ASSETS, 'profile.json'):
                 target = pending / name
                 shutil.copyfile(source / name, target)
                 target.chmod(0o555 if name in ('firecracker', 'jailer') else 0o444)
-            load_profile(pending, digest, public_key)
+            load_profile(pending, digest)
             pending.rename(destination)
     return destination
 
@@ -119,7 +112,6 @@ async def serve_supervisor(
     endpoint: Path,
     assets: Path,
     profile: str,
-    public_key: str,
     pool: AsyncPostgresConnectionPool,
     node: str,
 ) -> None:
@@ -136,16 +128,9 @@ async def serve_supervisor(
     state = trusted_path(args.state)
     trusted_path(endpoint.parent)
     assets = trusted_path(assets)
-    for name in (
-        'firecracker',
-        'jailer',
-        'rootfs',
-        'kernel',
-        'profile.json',
-        'profile.sig',
-    ):
+    for name in (*ASSETS, 'profile.json'):
         trusted_path(assets / name)
-    assets = pin_profile(assets, state, profile, public_key)
+    assets = pin_profile(assets, state, profile)
     runner = JailedRunner(
         assets, state, args.cgroup_parent, args.base_uid, args.base_gid
     )
@@ -156,7 +141,7 @@ async def serve_supervisor(
         raise ValueError(
             'CPU, memory and PID controllers must be enabled on the delegated cgroup'
         )
-    manifest = load_profile(assets, profile, public_key)
+    manifest = load_profile(assets, profile)
     from .sandbox_supervisor import SandboxSupervisor
 
     if endpoint != Path('/run/marie/sandbox.sock'):
@@ -207,11 +192,11 @@ async def serve(args: argparse.Namespace) -> None:
 
     pool = AsyncPostgresConnectionPool()
     await pool.initialize_dsn(os.environ['MARIE_FIRECRACKER_DSN'])
-    node = os.environ['MARIE_FIRECRACKER_NODE']
+    node = socket.gethostname()
     assets = Path(os.environ['MARIE_FIRECRACKER_PROFILE_DIR'])
     profile = os.environ.get('MARIE_FIRECRACKER_PROFILE')
     if profile is None:
-        # The scheduled worker pins this same signed manifest in its release.
+        # The scheduled worker pins this same manifest in its release.
         manifest = trusted_path(assets / 'profile.json').read_bytes()
         profile = hashlib.sha256(manifest).hexdigest()
     if not node.strip() or len(node.encode()) > 256:
@@ -223,7 +208,6 @@ async def serve(args: argparse.Namespace) -> None:
             endpoint=Path(os.environ['MARIE_FIRECRACKER_SUPERVISOR']),
             assets=assets,
             profile=profile,
-            public_key=os.environ['MARIE_FIRECRACKER_PROFILE_PUBLIC_KEY'],
             pool=pool,
             node=node,
         )

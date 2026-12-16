@@ -54,3 +54,4 @@ class DispatchCallbacks(NamedTuple):
     after_send: Callable | None
     on_failure: Callable
     admission: DispatchAdmission | None = None
+    prepare_target: Callable[[str, str], Awaitable[int]] | None = None

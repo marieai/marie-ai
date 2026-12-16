@@ -249,3 +249,6 @@ BEGIN
     GET DIAGNOSTICS deleted_count = ROW_COUNT;
     RETURN deleted_count;
 END $$;
+
+COMMENT ON FUNCTION {schema}.cleanup_old_events(INTEGER) IS
+    'Deletes non-bus event log entries older than the retention period.';

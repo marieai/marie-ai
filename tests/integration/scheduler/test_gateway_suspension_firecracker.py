@@ -22,24 +22,13 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from psycopg.rows import tuple_row
+
+from deploy.firecracker.runner import FirecrackerRunner
 from marie.auth.api_key_manager import APIKeyManager, KeyGenerator
 from marie.events.routing import EventRouter
 from marie.events.targets import SchedulerTargetDispatcher
 from marie.job.common import JobInfo, JobStatus
-from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
-from psycopg.rows import tuple_row
-from tests.events.runtime_identity import seed_runtime_key
-from tests.integration.scheduler._queue_consumer_harness import owned_database
-from tests.integration.scheduler.test_gateway_suspension_stress import (
-    Tickets,
-    WorkerBoundary,
-    eventually,
-)
-from tests.unit.serve.runtimes.gateway.test_marie_gateway_submission import (
-    build_gateway,
-)
-
-from deploy.firecracker.runner import FirecrackerRunner
 from marie.job.gateway_job_distributor import GatewayJobDistributor
 from marie.organization_paths import organization_root
 from marie.query_planner import mapper
@@ -51,11 +40,22 @@ from marie.query_planner.base import (
 )
 from marie.scheduler import planner_util, psql
 from marie.scheduler.repository import JobRepository
+from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
+from tests.events.runtime_identity import seed_runtime_key
 from tests.fixtures.agent_traces import agent_traces as agent_traces
 from tests.integration.agent.firecracker.invoice_sandbox import (
     forward_invoice,
     invoice_executor,
     invoice_node,
+)
+from tests.integration.scheduler._queue_consumer_harness import owned_database
+from tests.integration.scheduler.test_gateway_suspension_stress import (
+    Tickets,
+    WorkerBoundary,
+    eventually,
+)
+from tests.unit.serve.runtimes.gateway.test_marie_gateway_submission import (
+    build_gateway,
 )
 
 
@@ -200,14 +200,10 @@ async def saved_review_agent(pool, checkout, root, org, agent, review_all, gate=
 
     await pool.execute("CREATE SCHEMA marie_studio")
     await install_tool_catalog(pool, checkout / "packages/@marie/db/prisma/migrations")
-    # Model and rollout gates have their own qualification. Use the real tool catalog.
+    # Use the real tool catalog with a stub model and timeout.
     await pool.execute("""
-        CREATE FUNCTION marie_runtime.agent_composition_enabled(uuid,text,text)
-            RETURNS boolean LANGUAGE SQL AS 'SELECT true';
         CREATE FUNCTION marie_runtime.agent_composition_timeout(text)
             RETURNS int LANGUAGE SQL AS 'SELECT 60';
-        CREATE FUNCTION marie_runtime.single_agent_package_enabled(uuid,text)
-            RETURNS boolean LANGUAGE SQL AS 'SELECT true';
         CREATE FUNCTION marie_runtime.agent_package_model_allowed(text,text,jsonb,text)
             RETURNS boolean LANGUAGE SQL AS 'SELECT true';
     """)

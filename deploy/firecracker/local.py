@@ -13,17 +13,16 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from deploy.firecracker.jailer import JailedRunner, _sync_directory
-from deploy.firecracker.sandbox_supervisor import SandboxSupervisor
-from deploy.firecracker.service import sandbox_authority
-from deploy.firecracker.supervisor import SupervisorError
-from marie.executor.agent.sandbox_recovery import Lifecycle
-
 from deploy.firecracker.local_model import LocalModel
 from deploy.firecracker.profile import LOCAL_PROFILE, load_profile
 from deploy.firecracker.runner import FirecrackerRunner
 from deploy.firecracker.sandbox_channel import BOOT_SIZE
+from deploy.firecracker.sandbox_supervisor import SandboxSupervisor
+from deploy.firecracker.service import sandbox_authority
+from deploy.firecracker.supervisor import SupervisorError
 from marie.executor.agent.sandbox_contracts import AttemptDeployment
 from marie.executor.agent.sandbox_firecracker import FirecrackerProvider
+from marie.executor.agent.sandbox_recovery import Lifecycle
 
 
 class LocalRunner(JailedRunner):
@@ -73,24 +72,33 @@ class LocalRunner(JailedRunner):
 class LocalFirecracker(FirecrackerProvider):
     """Serve a development worker on a private user-owned Unix socket."""
 
-    def __init__(self, config: AttemptDeployment) -> None:
-        directory = Path(os.environ['MARIE_LOCAL_FIRECRACKER_DIR']).resolve(strict=True)
+    def __init__(self, config: AttemptDeployment, model_base_url: str | None) -> None:
+        directory = Path(os.environ.get('MARIE_LOCAL_FIRECRACKER_DIR', ''))
+        if not directory.is_absolute():
+            raise ValueError('Set MARIE_LOCAL_FIRECRACKER_DIR to an absolute directory')
+        directory = directory.resolve(strict=True)
         uid = os.getuid()
+        attrs = directory.stat()
+        if uid == 0 or attrs.st_uid != uid:
+            raise ValueError(
+                f'Run AgentExecutor as the non-root owner of {directory} or set '
+                'MARIE_LOCAL_FIRECRACKER_DIR to a directory owned by the worker user.'
+            )
+        if attrs.st_mode & 0o077:
+            raise ValueError(
+                f'Local Firecracker directory {directory} has mode {attrs.st_mode & 0o777:04o}. '
+                'Set its permissions to 0700 and restart AgentExecutor.'
+            )
         if (
-            uid == 0
-            or directory.stat().st_uid != uid
-            or directory.stat().st_mode & 0o077
-            or config.runtime.profile != LOCAL_PROFILE
+            config.runtime.profile != LOCAL_PROFILE
             or len(config.bindings) != 1
             or config.bindings[0].contract != 'repository_agent'
         ):
             raise ValueError(
-                'Local Firecracker requires a private development directory and repository launcher'
+                f'Install the {LOCAL_PROFILE} release with the repository launcher.'
             )
         self.manifest = load_profile(
-            directory / 'assets',
-            config.runtime.profile_digest,
-            os.environ['MARIE_LOCAL_FIRECRACKER_VERIFY'],
+            directory / 'assets', config.runtime.profile_digest
         )
         if (
             self.manifest['profile'] != LOCAL_PROFILE
@@ -104,11 +112,7 @@ class LocalFirecracker(FirecrackerProvider):
         super().__init__(
             directory / 'control.sock',
             uid,
-            complete=LocalModel(
-                int(os.environ['MARIE_LOCAL_MODEL_PORT']),
-                os.environ['MARIE_LOCAL_MODEL_ID'],
-                os.environ.get('MARIE_LOCAL_MODEL_ALIAS'),
-            ),
+            complete=LocalModel.from_base_url(model_base_url),
         )
 
     async def serve(self, lifecycle: Lifecycle, node: str) -> None:

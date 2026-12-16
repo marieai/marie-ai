@@ -54,11 +54,8 @@ def test_verified_pdf_image_and_digest(tmp_path: Path):
         invoice_image(source, 'a' * 64, tmp_path / 'second')
 
 
-def test_signed_profile_rejects_modified_asset(tmp_path):
-    import base64
+def test_profile_rejects_modified_asset(tmp_path):
     import json
-
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     from deploy.firecracker.profile import load_profile
 
@@ -67,12 +64,9 @@ def test_signed_profile_rejects_modified_asset(tmp_path):
         (tmp_path / asset).write_bytes(asset.encode())
         data[asset + '_sha256'] = hashlib.sha256(asset.encode()).hexdigest()
     raw = json.dumps(data).encode()
-    key = Ed25519PrivateKey.generate()
-    pub = base64.b64encode(key.public_key().public_bytes_raw()).decode()
     (tmp_path / 'profile.json').write_bytes(raw)
-    (tmp_path / 'profile.sig').write_bytes(base64.b64encode(key.sign(raw)))
     pin = hashlib.sha256(raw).hexdigest()
-    assert load_profile(tmp_path, pin, pub) == data
+    assert load_profile(tmp_path, pin) == data
     (tmp_path / 'kernel').write_bytes(b'changed')
     with pytest.raises(ValueError, match='kernel'):
-        load_profile(tmp_path, pin, pub)
+        load_profile(tmp_path, pin)

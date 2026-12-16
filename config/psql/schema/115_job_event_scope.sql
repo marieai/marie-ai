@@ -3,8 +3,7 @@ ALTER TABLE {schema}.dag
     ADD COLUMN IF NOT EXISTS event_organization_id uuid,
     ADD COLUMN IF NOT EXISTS event_depth integer NOT NULL DEFAULT 0;
 
--- The caller supplies only an admitted DAG and phase. Ownership and envelope
--- fields come from scheduler state; public publishing retains its own rate limit.
+-- Each DAG publishes one event per lifecycle phase.
 CREATE OR REPLACE FUNCTION {schema}.event_bus_publish_dag_phase(p_dag uuid, phase text)
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE

@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import os
+import shlex
 from pathlib import Path
 from typing import Annotated, Literal, Self, get_args
 from uuid import UUID, uuid5
 
 import yaml
-from deploy.marie_sandbox.workload_contract import contract_for, installed_contracts
-from marie.executor.agent.config import AgentCoreBox, SandboxAuthority
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -30,8 +29,10 @@ from deploy.marie_sandbox.protocol import (
     binding_digest,
     output_format,
 )
+from deploy.marie_sandbox.workload_contract import contract_for, installed_contracts
 from marie.executor.agent import AGENT_ENDPOINT as APPLICATION
 from marie.executor.agent import ApplicationRoute
+from marie.executor.agent.config import AgentCoreBox, SandboxAuthority
 
 Digest = Annotated[str, Field(pattern=r'^[0-9a-f]{64}$')]
 Name = Annotated[str, Field(pattern=r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$')]
@@ -219,6 +220,43 @@ class AttemptDeployment(SandboxAuthority, frozen=True):
         return options
 
     @classmethod
+    def for_saved_agents(cls) -> Self:
+        """Use only the repository launcher from the host's installed release."""
+        from deploy.firecracker.profile import APPLICATION_PROFILE, LOCAL_PROFILE
+
+        local = os.environ.get('MARIE_LOCAL_FIRECRACKER_DIR')
+        override = 'MARIE_SANDBOX_RELEASE_DIR' in os.environ
+        setup = (
+            'Set MARIE_LOCAL_FIRECRACKER_DIR to the absolute path of the private '
+            'directory containing assets/. See deploy/firecracker/README.md '
+            'under "Troubleshoot a missing local release".'
+        )
+        if local is not None and not Path(local).is_absolute():
+            raise ValueError(setup)
+        name = LOCAL_PROFILE if local else APPLICATION_PROFILE
+        directory = RELEASE_DIR
+        if local and not override:
+            directory = Path(local) / 'assets' / 'releases'
+        release_path = directory / f'{name}.json'
+        if not release_path.is_file():
+            if not local:
+                raise RuntimeError(f'No production release at {release_path}. {setup}')
+            hint = (
+                'Unset MARIE_SANDBOX_RELEASE_DIR to use the local assets/releases/ directory.'
+                if override
+                else 'Run from the Marie-AI checkout as the worker user:\n'
+                f'.venv/bin/python -m deploy.firecracker.install_local {shlex.quote(local)}\n'
+            )
+            raise FileNotFoundError(
+                f'Missing local Firecracker release at {release_path}. {hint} '
+                'Restart AgentExecutor. See deploy/firecracker/README.md '
+                'under "Troubleshoot a missing local release".'
+            )
+        return cls._resolve(
+            {'release': name, 'workloads': ['repository-agent']}, None, directory
+        )
+
+    @classmethod
     def from_config(
         cls, data: dict, plugins: list[dict] | None = None
     ) -> AttemptDeployment:
@@ -237,10 +275,12 @@ class AttemptDeployment(SandboxAuthority, frozen=True):
         return deployment
 
     @classmethod
-    def _resolve(cls, data: dict, plugins: list[dict] | None) -> AttemptDeployment:
+    def _resolve(
+        cls, data: dict, plugins: list[dict] | None, directory: Path | None = None
+    ) -> AttemptDeployment:
         options = dict(data)
         name = TypeAdapter(Name).validate_python(options.pop('release'))
-        path = RELEASE_DIR / f'{name}.json'
+        path = (directory or RELEASE_DIR) / f'{name}.json'
         release = Release.model_validate_json(path.read_bytes())
         if options.keys() & {'runtime', 'image_digest', 'bindings'}:
             raise ValueError('Sandbox release cannot be overridden')
@@ -253,13 +293,20 @@ class AttemptDeployment(SandboxAuthority, frozen=True):
                 options_for_target = (
                     {'workload': entry} if isinstance(entry, str) else dict(entry)
                 )
-                contract = options_for_target.pop('contract', 'application')
-                if contract not in ('application', 'repository_agent'):
-                    raise ValueError('Unsupported sandbox workload contract')
+                declared = options_for_target.pop('contract', None)
                 selection = WorkloadSelection.model_validate(options_for_target)
                 workload = selection.workload
                 if workload not in release.workloads:
                     raise ValueError(f'Unknown workload in sandbox release {name}')
+                contract = contract_for(workload).binding_kind
+                if (
+                    isinstance(entry, dict)
+                    and 'contract' in entry
+                    and declared != contract
+                ):
+                    raise ValueError(
+                        'Binding kind does not match the installed workload contract'
+                    )
                 targets.append(
                     (
                         RepositoryLauncher

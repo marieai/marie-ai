@@ -34,7 +34,7 @@ class _Active:
 
 
 class SandboxSupervisor:
-    """Use the signed sandbox profile only on a dedicated control listener."""
+    """Use the pinned sandbox profile only on a dedicated control listener."""
 
     def __init__(
         self,

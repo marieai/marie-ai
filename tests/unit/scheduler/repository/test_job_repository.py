@@ -9,20 +9,20 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from marie.query_planner.guardrail import GuardrailQueryDefinition
-from marie.scheduler.models import WorkInfo
-from marie.scheduler.state import WorkState
-from marie.serve.runtimes.gateway.marie.dispatch_policy import (
-    build_policy_generation_snapshot,
-)
-from tests.unit.serve.runtimes.gateway.test_dispatch_policy import persisted
 
 from marie.query_planner.base import Query, QueryPlan, QueryType
+from marie.query_planner.guardrail import GuardrailQueryDefinition
+from marie.scheduler.models import WorkInfo
 from marie.scheduler.repository import JobRepository
 from marie.scheduler.repository.async_job_repository import (
     SCHEDULER_SCHEMA_VERSION,
     _routing_digest,
 )
+from marie.scheduler.state import WorkState
+from marie.serve.runtimes.gateway.marie.dispatch_policy import (
+    build_policy_generation_snapshot,
+)
+from tests.unit.serve.runtimes.gateway.test_dispatch_policy import persisted
 
 
 class FakeTransaction:
@@ -320,7 +320,7 @@ async def test_release_expired_leases_uses_bounded_batch() -> None:
 
 @pytest.mark.asyncio
 async def test_create_tables_includes_gateway_runtime_tables() -> None:
-    connection = FakeConnection(fetchval=[True, False, True])
+    connection = FakeConnection(fetchval=[True, False, True, True])
     repository = build_repository(connection)
 
     await repository.create_tables()
@@ -422,7 +422,7 @@ async def test_create_tables_includes_gateway_runtime_tables() -> None:
 
 @pytest.mark.asyncio
 async def test_create_tables_bounds_each_operational_event_source() -> None:
-    connection = FakeConnection(fetchval=[True, False, True])
+    connection = FakeConnection(fetchval=[True, False, True, True])
     repository = build_repository(connection)
 
     await repository.create_tables()
@@ -458,7 +458,7 @@ async def test_create_tables_bounds_each_operational_event_source() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("schema", ["marie_scheduler", "scheduler_test"])
 async def test_create_tables_installs_single_pass_task_throughput(schema: str) -> None:
-    connection = FakeConnection(fetchval=[True, False, True])
+    connection = FakeConnection(fetchval=[True, False, True, True])
     repository = build_repository(connection)
 
     await repository.create_tables(schema)
@@ -501,7 +501,7 @@ async def test_create_tables_installs_single_pass_task_throughput(schema: str) -
 async def test_create_tables_installs_operational_attempt_event_indexes(
     schema: str,
 ) -> None:
-    connection = FakeConnection(fetchval=[True, False, True])
+    connection = FakeConnection(fetchval=[True, False, True, True])
     repository = build_repository(connection)
 
     await repository.create_tables(schema)
@@ -584,7 +584,7 @@ def test_operational_attention_index_uses_only_static_categories() -> None:
 
 @pytest.mark.asyncio
 async def test_create_tables_installs_logical_queue_deletion() -> None:
-    connection = FakeConnection(fetchval=[True, False, True])
+    connection = FakeConnection(fetchval=[True, False, True, True])
     repository = build_repository(connection)
 
     await repository.create_tables()
@@ -608,7 +608,7 @@ async def test_create_tables_installs_logical_queue_deletion() -> None:
 
 @pytest.mark.asyncio
 async def test_create_tables_commits_enum_before_dependent_seed() -> None:
-    connection = FakeConnection(fetchval=[True, False, True])
+    connection = FakeConnection(fetchval=[True, False, True, True])
     repository = build_repository(connection)
 
     await repository.create_tables()
@@ -1315,7 +1315,7 @@ def test_run_lease_renewal_and_recovery_share_attempt_fence() -> None:
         project_root / "config/psql/schema/lease/003_extend_run_lease.sql"
     ).read_text()
     recovery_sql = (
-        project_root / "config/psql/schema/lease/010_claim_expired_run_leases.sql"
+        project_root / "config/psql/schema/lease/019_queue_scoped_run_recovery.sql"
     ).read_text()
 
     assert "j.state = 'active'" in extension_sql

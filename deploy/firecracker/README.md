@@ -13,10 +13,8 @@ Configure the service manager with the following settings.
 | Variable | Value |
 | --- | --- |
 | `MARIE_FIRECRACKER_SUPERVISOR` | `/run/marie/sandbox.sock` |
-| `MARIE_FIRECRACKER_PROFILE_DIR` | Absolute path to the signed assets |
-| `MARIE_FIRECRACKER_PROFILE` | Optional pin for the signed release manifest. |
-| `MARIE_FIRECRACKER_PROFILE_PUBLIC_KEY` | Trusted base64 raw Ed25519 public key |
-| `MARIE_FIRECRACKER_NODE` | Stable unique execution-node identity |
+| `MARIE_FIRECRACKER_PROFILE_DIR` | Absolute path to the installed guest assets |
+| `MARIE_FIRECRACKER_PROFILE` | Optional SHA-256 pin for `profile.json`. |
 | `MARIE_FIRECRACKER_DSN` | Scheduler database connection from the service credential store |
 | `MARIE_FIRECRACKER_SCHEMA` | Scheduler schema, default `marie_scheduler` |
 
@@ -38,18 +36,22 @@ Use a dedicated node supervisor and a separate persistent inventory for schedule
 deploy/firecracker/build-image.sh /tmp/marie-sandbox-assets --sandbox marie-sandbox:amd64 signed-application-guest
 ```
 
+The release name `signed-application-guest` stays the same for existing deployments.
+The image needs no signing step. Plugin grants have their own verification.
 For mixed images, provide the grant signer's base64 raw Ed25519 **public** key
 in `MARIE_SANDBOX_PLUGIN_VERIFY_KEY` at build time. The private key stays on the
 authorized worker. The resulting guest has no external network interface. It
 can run local workloads and guest-local plugins. Production profiles requiring
 remote model access remain disabled until a scoped egress broker is available.
 
-Sign the generated `profile.json` and install the guest assets and detached signature on the supervisor as above. It derives the manifest identity from the trusted directory and verifies the signature and each asset. An existing explicit pin must still match. Deploy `/tmp/marie-sandbox-assets/releases/signed-application-guest.json` read-only at `/etc/marie/sandbox/releases/signed-application-guest.json` on each worker. Select `release: signed-application-guest` in the [Deployment](../marie_sandbox/worker-deployment.yml). Keep the release file under deployment control.
+Install the generated `profile.json`, `kernel`, `rootfs`, `firecracker` and `jailer` in the supervisor's root-owned asset directory. The supervisor checks each file against the manifest and keeps a private copy for the lifetime of the deployment. If configured, `MARIE_FIRECRACKER_PROFILE` must match the manifest's SHA-256 digest. The deployment process controls which artifacts are trusted. Checksums cannot identify the builder.
 
-Set the service's
-`MARIE_FIRECRACKER_SUPERVISOR` to `/run/marie/sandbox.sock` and provision
-matching `MARIE_FIRECRACKER_NODE` on the worker, supervisor, and node recovery
-service. Grant the supervisor access to revalidate the scheduler's existing
+Deploy `/tmp/marie-sandbox-assets/releases/signed-application-guest.json` read-only at `/etc/marie/sandbox/releases/signed-application-guest.json` on each worker. The standard AgentExecutor picks up saved agent support from that release automatically. The [dedicated application deployment](../marie_sandbox/worker-deployment.yml) selects other workloads explicitly. Keep the release file under deployment control.
+
+Set the service's `MARIE_FIRECRACKER_SUPERVISOR` to `/run/marie/sandbox.sock`.
+The worker and supervisor use the system hostname for claim ownership and recovery.
+Give them the same stable hostname on each node, unique across nodes.
+Grant the supervisor access to revalidate the scheduler's existing
 attempt and allocation, including the row locks taken by `SandboxStore`.
 
 The supervisor verifies peer UID and the committed claim, attaches a private
@@ -66,36 +68,63 @@ and leave cleanup active until all pending allocations have receipts.
 Use the `local-repository-agent` build profile only for trusted local testing.
 It runs one Firecracker VM under the worker's Unix account without the production
 jailer. The guest still runs generated code in Strands Box. The worker verifies
-the signed profile and asset hashes and checks the scheduler claim before launch.
+the manifest and asset hashes and checks the scheduler claim before launch.
 Keep the jailed supervisor for production and shared hosts.
 
-Build and sign the image as above with the profile name `local-repository-agent`.
-Use a private directory owned by the non-root worker account with mode `0700`.
-Install the signed image under its `assets/` subdirectory. Set these variables on
-the worker process only.
+From the Marie-AI checkout, run the installer once as the worker user. It needs
+the project virtual environment, Docker, curl and mksquashfs (squashfs-tools).
+The worker needs access to /dev/kvm.
 
-| Setting | Value |
-| --- | --- |
-| `MARIE_LOCAL_FIRECRACKER_DIR` | Absolute path to the private directory |
-| `MARIE_SANDBOX_RELEASE_DIR` | Absolute path to its `assets/releases` directory |
-| `MARIE_LOCAL_FIRECRACKER_VERIFY` | Base64 raw Ed25519 public key used to verify the profile |
-| `MARIE_FIRECRACKER_NODE` | Stable node identity |
-| `MARIE_LOCAL_MODEL_PORT` | Host loopback port of an OpenAI-compatible server |
-| `MARIE_LOCAL_MODEL_ID` | Model the local server serves |
-| `MARIE_LOCAL_MODEL_ALIAS` | Optional exact saved model ID mapping to the same model |
+```bash
+.venv/bin/python -m deploy.firecracker.install_local /mnt/data/marie-ai/sandbox/local-repository-agent
+```
 
-In the [AgentExecutor deployment](../marie_sandbox/repository-agent-deployment.yml)
-set `uses.with.sandbox.release` to `local-repository-agent`. Keep only the
-`repository-agent` workload. When several workers share an executor
-name, jobs requiring a scheduler claim go only to claim-capable workers. The
-gateway rejects contradictory registrations for one address and ordinary jobs
-in mixed pools.
+The installer builds the sandbox image, downloads the pinned Firecracker
+binaries and kernel, and verifies the guest before installing it. Running it
+again verifies the existing installation without rebuilding it.
+
+Set this in the **AgentExecutor** IDE run configuration and start the worker.
+
+```text
+MARIE_LOCAL_FIRECRACKER_DIR=/mnt/data/marie-ai/sandbox/local-repository-agent
+```
+
+If the variable is already exported in your shell, omit the path argument.
+Use a dedicated directory owned by the worker. The installer creates it with
+mode `0700` and keeps the guest assets under `assets/`.
+
+### Troubleshoot a missing local release
+
+Run the installer command printed by AgentExecutor. Use the same absolute
+path in the IDE and leave `MARIE_SANDBOX_RELEASE_DIR` unset. Restart only
+AgentExecutor. The worker checks the release and guest before registration.
+
+The installer leaves a damaged or incomplete installation intact. For a new
+build, choose a fresh directory and update the worker setting after the build
+succeeds. Keep the original directory until all attempts have finished.
+
+### Configure local inference
+
+The relay uses the same `backend_config.base_url` as the ordinary executor.
+Point it to an OpenAI-compatible HTTP loopback endpoint such as
+`http://127.0.0.1:4000/v1`. The local endpoint must accept requests without
+a credential. The worker forwards the model ID from each admitted package
+unchanged. The guest cannot change it or choose its own host.
+
+In Studio, choose the default model under **Settings → AI → Features → Chat assistant and agent execution**.
+Save the agent to pick up a changed model. A gateway alias can stay the same
+when its upstream deployment changes.
+
+Keep the existing [AgentExecutor](../marie_sandbox/repository-agent-deployment.yml)
+and its scheduler job store. With `MARIE_LOCAL_FIRECRACKER_DIR` set, the worker
+loads `local-repository-agent.json` from the release directory and verifies the
+manifest and guest asset hashes at startup. Without a local directory or an installed
+production release, startup fails before the worker registers. Leave `uses.with.sandbox` unset to keep
+chat, tools and ordinary workflow calls on the same worker. See the
+[discovery checks](../marie_sandbox/README.md#run-a-saved-agent-repository-package).
 
 The worker hosts a private supervisor at `control.sock`. The guest relays bounded
-non-streaming requests over its authenticated VM channel. Only the configured
-model on the host loopback chat completions endpoint is reachable. Generated code
-cannot select the host, port, or credentials. The worker keeps the package model
-ID intact when a local alias is used.
+non-streaming requests over its authenticated VM channel. The host forwards requests only to the configured chat completions endpoint.
 
 ### Run a disposable canary
 
@@ -111,13 +140,13 @@ MARIE_SANDBOX_TEST_KVM=/tmp/marie-canary .venv/bin/python -m pytest -q tests/int
 Set `MARIE_TEST_WORKER_KERNEL` to a readable Linux kernel matching the host
 modules to exercise the jailer inside a disposable nested KVM worker. Without
 that setting the test boots Firecracker directly. Both modes require KVM and
-exercise an unsigned local build. The node service always verifies the signed
-profile before admission.
+exercise a local build. The node service checks the manifest and asset hashes
+before admission.
 
 For the integrated claim test, also set `MARIE_SANDBOX_TEST_PG_PORT` and
 `MARIE_SUSPENSION_HA_ETCD_PORT` to disposable local instances. Run
 `.venv/bin/python -m pytest -q tests/integration/agent/firecracker/test_claimed_sandbox.py`.
-This test signs the release with a temporary test key, creates four or eight
+This test checks the guest assets, creates four or eight
 loopback workers and verifies one claim, one result and one confirmed disposal.
 Its scheduler callbacks and route membership are test fixtures. Qualify the
 deployed Flow and Gateway failover separately before enabling admission.

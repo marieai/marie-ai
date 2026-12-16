@@ -168,6 +168,19 @@ class DesiredStore(BaseStore):
         raw = self._get_raw(k)
         return DesiredDoc.from_json(raw) if raw else None
 
+    def ensure_scheduled(self, node: str, depl: str) -> DesiredDoc:
+        """Bootstrap deployment status without fencing a worker busy on another job."""
+        doc = self.get(node, depl)
+        if doc is None:
+            initial = DesiredDoc(phase="SCHEDULED", epoch=1, updated_at=_now_iso())
+            key = self._desired_key(node, depl)
+            if self.etcd.put_if_absent(key, json.dumps(asdict(initial))):
+                return initial
+            doc = self.get(node, depl)
+        if doc is None or doc.phase != "SCHEDULED":
+            raise RuntimeError(f"Deployment {node}/{depl} is not scheduled")
+        return doc
+
     def bump_epoch(self, node: str, depl: str) -> Optional[DesiredDoc]:
         """
         Strict atomic epoch++ without altering phase/params.
@@ -192,6 +205,8 @@ class DesiredStore(BaseStore):
         node: str,
         depl: str,
         updater: Callable[[Dict[str, Any]], Dict[str, Any]],
+        *,
+        expected_epoch: Optional[int] = None,
     ) -> Optional[DesiredDoc]:
         """
         CAS update for desired metadata. Keeps phase, epoch, and updated_at unchanged.
@@ -203,6 +218,10 @@ class DesiredStore(BaseStore):
                 return None
 
             cur = DesiredDoc.from_json(val)
+            if expected_epoch is not None and (
+                cur.epoch != expected_epoch or cur.phase != "SCHEDULED"
+            ):
+                return None
             cur.params = updater(dict(cur.params or {}))
 
             if self.etcd.update_if_unchanged(

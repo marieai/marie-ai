@@ -145,7 +145,7 @@ class JailedRunner:
             root = base / 'firecracker' / key / 'root'
             root.mkdir(mode=0o755, parents=True)
             for asset in ('kernel', 'rootfs'):
-                # Copy signed content into this jail. The jailed UID never owns the image.
+                # Copy pinned content into this jail. The jailed UID never owns the image.
                 shutil.copyfile(self.assets / asset, root / asset)
                 (root / asset).chmod(0o444)
             if input_fd is not None:

@@ -5,17 +5,17 @@ from typing import AsyncIterator, Dict, List, Optional, Tuple, Union
 from urllib.parse import urlparse
 
 from docarray import DocList
-from marie.api import ASSET_PAYLOAD_KEYS, AssetKeyDoc, parse_payload_to_docs
-from marie.excepts import ExecutorError, InternalNetworkError
 from marie.instrumentation.context import using_attributes
+
+from marie.api import ASSET_PAYLOAD_KEYS, AssetKeyDoc, parse_payload_to_docs
+from marie.constants import __default_endpoint__
+from marie.excepts import ExecutorError, InternalNetworkError
 from marie.job.common import RUNTIME_PARAMETER_KEYS, JobInfo, JobStatus
 from marie.job.dispatch_confirmation import DispatchCallbacks, DispatchRejected
 from marie.job.job_distributor import DocumentArray, JobDistributor, SendCb
 from marie.logging_core.logger import MarieLogger
 from marie.serve.runtimes.gateway.streamer import GatewayStreamer
 from marie.types_core.request.data import DataRequest, Request
-
-from marie.constants import __default_endpoint__
 
 
 class GatewayJobDistributor(JobDistributor):
@@ -152,13 +152,28 @@ class GatewayJobDistributor(JobDistributor):
             target_exec, endpoint = self._resolve_endpoint(
                 submission_id, job_info.entrypoint
             )
-            nodes = list(self.deployment_nodes[target_exec])
+            nodes = [
+                n
+                for n in self.deployment_nodes[target_exec]
+                if n["endpoint"] == endpoint
+            ]
             admission = (
                 send_callback.admission
                 if isinstance(send_callback, DispatchCallbacks)
                 else None
             )
-            protocols = {bool(n.get("requires_claim")) for n in nodes}
+
+            def uses_claim(node: dict) -> bool:
+                return bool(
+                    node.get("requires_claim")
+                    or (
+                        admission
+                        and admission.requires_claim
+                        and node.get("supports_claim")
+                    )
+                )
+
+            protocols = {uses_claim(n) for n in nodes}
             if len(protocols) != 1:
                 # Only scheduler-required claims can bypass ordinary load balancing.
                 # Never use a leaf with conflicting discovery records.
@@ -168,10 +183,10 @@ class GatewayJobDistributor(JobDistributor):
                 for node in nodes:
                     address = node.get("address") or ""
                     leaf = (urlparse(address).netloc or address).lower()
-                    protocol = bool(node.get("requires_claim"))
+                    protocol = uses_claim(node)
                     if not leaf or by_address.setdefault(leaf, protocol) != protocol:
                         raise DispatchRejected("Mixed worker admission protocols")
-                nodes = [n for n in nodes if n.get("requires_claim")]
+                nodes = [n for n in nodes if uses_claim(n)]
             claimed = True in protocols
             if claimed:
                 if not isinstance(send_callback, DispatchCallbacks):
@@ -181,6 +196,11 @@ class GatewayJobDistributor(JobDistributor):
                         "Claimed delivery requires an exact endpoint"
                     )
             elif admission and admission.requires_claim:
+                if any(n.get("supports_claim") is False for n in nodes):
+                    raise DispatchRejected(
+                        "Worker sandbox unavailable. Check the installed release, "
+                        "node identity and scheduler store on the worker."
+                    )
                 raise DispatchRejected("Job requires a claim-capable worker")
             parameters, asset_doc = await self._build_payload(
                 submission_id, job_info, preserve_reference=claimed
@@ -234,7 +254,11 @@ class GatewayJobDistributor(JobDistributor):
         target_exec, endpoint = self._resolve_endpoint(
             submission_id, job_info.entrypoint
         )
-        if any(n.get("requires_claim") for n in self.deployment_nodes[target_exec]) or (
+        if any(
+            n.get("requires_claim")
+            for n in self.deployment_nodes[target_exec]
+            if n["endpoint"] == endpoint
+        ) or (
             isinstance(send_callback, DispatchCallbacks)
             and send_callback.admission
             and send_callback.admission.requires_claim

@@ -5,12 +5,10 @@ import json
 import os
 from uuid import UUID
 
-from deploy.marie_sandbox.model_contract import model_selection
-from marie.scheduler.attempt_store import digest as content_digest
-from marie.storage.database.postgres_pool import AsyncPostgresConnection
 from psycopg.types.json import Jsonb
 
 from deploy.marie_sandbox.agent_package import WORKLOAD, package_root, read_package
+from deploy.marie_sandbox.model_contract import model_selection
 from deploy.marie_sandbox.protocol import bounded_text
 from deploy.marie_sandbox.tool_contract import (
     BOX_TOOLS,
@@ -18,10 +16,8 @@ from deploy.marie_sandbox.tool_contract import (
     step_ids,
     tool_id,
 )
-
-PACKAGE_UNAVAILABLE = (
-    'Saved agent runs are unavailable for this organization on the selected runtime.'
-)
+from marie.scheduler.attempt_store import digest as content_digest
+from marie.storage.database.postgres_pool import AsyncPostgresConnection
 
 
 async def authorized_package(
@@ -145,7 +141,10 @@ async def _admit_model(
         )
     else:
         # Older installations can still run their pre-capability text packages.
-        allowed = legacy
+        allowed = legacy and await conn.fetchval(
+            'SELECT true FROM marie_runtime.fabric_groups WHERE group_id=%s AND is_enabled FOR SHARE',
+            fabric_group_id,
+        )
     if not allowed:
         raise ValueError(
             'The saved model or output settings are unavailable on the selected runtime'
@@ -213,17 +212,8 @@ async def bind_repository_agent(
     ):
         raise ValueError('Invalid repository agent submission')
     bounded_text(op.get('task'))
-    if not fabric_group_id or not await conn.fetchval(
-        "SELECT to_regprocedure('marie_runtime.single_agent_package_enabled(uuid,text)') IS NOT NULL"
-    ):
-        raise ValueError(PACKAGE_UNAVAILABLE)
-    # Withdrawal must serialize with the transaction inserting this job.
-    if not await conn.fetchval(
-        'SELECT marie_runtime.single_agent_package_enabled(%s::uuid, %s::text)',
-        job['organization_id'],
-        fabric_group_id,
-    ):
-        raise ValueError(PACKAGE_UNAVAILABLE)
+    if not fabric_group_id:
+        raise ValueError('A runtime is required for saved agents')
     agent_id = UUID(str(agent))
     op['agent_id'] = str(agent_id)
     digest = await authorized_package(
@@ -402,34 +392,20 @@ async def _admit_members(
         from marie.agent_composition import build_composition
 
         spec = root['composition']
-        if root_grants or not await conn.fetchval(
-            "SELECT to_regprocedure('marie_runtime.agent_composition_enabled(uuid,text,text)') IS NOT NULL"
-        ):
-            raise ValueError(
-                'Composition requires a qualified runtime and member-only tools'
+        if root_grants:
+            raise ValueError('Composition tools must be assigned to members')
+        capacity = None
+        if spec['kind'] == 'swarm':
+            capacity = (
+                await conn.fetchval(
+                    'SELECT marie_runtime.agent_composition_timeout(%s::text)', group
+                )
+                or 0
             )
-        capacity = await conn.fetchval(
-            'SELECT marie_runtime.agent_composition_timeout(%s::text)', group
-        )
         outputs = {
             m['path'][0]: m['model']['output'] for m in members if len(m['path']) == 1
         }
-        build_composition(root['members'], spec, outputs=outputs, seconds=capacity or 0)
-        features = [spec['kind']]
-        if any('when' in edge for edge in spec.get('edges', [])):
-            features.append('routes')
-        if any(n.get('review') for n in spec.get('nodes', [])):
-            features.append('member_review')
-        if any(g.get('requireApproval') for m in members for g in m['grants']):
-            features.append('tool_review')
-        for feature in features:
-            if not await conn.fetchval(
-                'SELECT marie_runtime.agent_composition_enabled(%s::uuid,%s::text,%s::text)',
-                org,
-                group,
-                feature,
-            ):
-                raise ValueError(f'Runtime unavailable for {feature}')
+        build_composition(root['members'], spec, outputs=outputs, seconds=capacity)
         body['composition'] = spec
     return {**body, 'digest': content_digest(body)}
 

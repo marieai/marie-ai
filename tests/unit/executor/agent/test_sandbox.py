@@ -14,14 +14,14 @@ import httpx
 import pytest
 from botocore.response import StreamingBody
 from botocore.stub import Stubber
-from deploy.marie_sandbox.service import agentcore_app, create_app, self_hosted_app
-from marie.executor.agent.box_runtime import AgentCoreRuntime
-from marie.executor.agent.config import AgentConfig, AgentCoreBox
-from marie.serve.executors import __dry_run_endpoint__
 from pydantic import ValidationError
 
 from deploy.marie_sandbox.protocol import MAX_TEXT_BYTES, invocation
+from deploy.marie_sandbox.service import agentcore_app, create_app, self_hosted_app
 from marie.executor.agent import AgentExecutor
+from marie.executor.agent.box_runtime import AgentCoreRuntime
+from marie.executor.agent.config import AgentConfig, AgentCoreBox
+from marie.serve.executors import __dry_run_endpoint__
 
 
 def test_continuation_counts_towards_the_application_limit() -> None:
@@ -42,7 +42,6 @@ def test_box_worker_registration(tmp_path: Path, monkeypatch) -> None:
     from tests.unit.executor.agent.test_sandbox_bindings import FIXTURES
 
     config = AgentConfig(sandbox=yaml.safe_load((FIXTURES / 'application.yml').read_text())['sandbox'])
-    monkeypatch.setenv('MARIE_FIRECRACKER_NODE', 'test-node')
     path = tmp_path / 'agent.yaml'
     config.to_yaml(path)
     assert AgentConfig(strands_box=config.sandbox).sandbox == config.sandbox

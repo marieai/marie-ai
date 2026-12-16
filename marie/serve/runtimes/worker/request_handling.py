@@ -231,6 +231,9 @@ class WorkerRequestHandler:
         self._job_info_client = self._init_job_info_client(
             getattr(self.args, "kv_store_kwargs", None)
         )
+        configure_attempt = getattr(self._executor, 'configure_attempt_worker', None)
+        if configure_attempt is not None:
+            configure_attempt()
         if (
             getattr(self._executor, "_attempt_worker", None) is not None
             and self._job_info_client is None
@@ -1379,10 +1382,14 @@ class WorkerRequestHandler:
                 inner_dict["output"]["model"] = inner_dict["output"]["model"].schema()
                 inner_dict["parameters"] = {}
         attempt = getattr(self._executor, '_attempt_worker', None)
-        if attempt is not None and context is not None:
-            context.set_trailing_metadata(
-                (('marie-attempt-v1', str(attempt.incarnation)),)
-            )
+        optional = getattr(self._executor, 'optional_claim_endpoint', None)
+        metadata = []
+        if optional:
+            metadata.append(('marie-claim-endpoint', optional))
+        if attempt is not None:
+            metadata.append(('marie-attempt-v1', str(attempt.incarnation)))
+        if metadata and context is not None:
+            context.set_trailing_metadata(tuple(metadata))
         json_format.ParseDict(schemas, endpoints_proto.schemas)
         return endpoints_proto
 
@@ -1431,7 +1438,21 @@ class WorkerRequestHandler:
                     tracing_context = None
 
                 attempt = getattr(self._executor, '_attempt_worker', None)
-                if attempt is not None and not self.is_dry_run(requests):
+                optional = getattr(self._executor, 'optional_claim_endpoint', None)
+                if optional and context is not None:
+                    headers = dict(context.invocation_metadata())
+                    if 'marie-proof' in headers or 'marie-worker' in headers:
+                        if (
+                            attempt is None
+                            or requests[0].header.exec_endpoint != optional
+                        ):
+                            raise PermissionError('Claim unavailable for this endpoint')
+                        return await attempt.handle(self, requests, context)
+                if (
+                    attempt is not None
+                    and not optional
+                    and not self.is_dry_run(requests)
+                ):
                     return await attempt.handle(self, requests, context)
                 if len(requests) == 1:
                     job_id = (requests[0].parameters or {}).get("job_id")
@@ -2164,9 +2185,7 @@ class WorkerRequestHandler:
         try:
             if status == health_pb2.HealthCheckResponse.ServingStatus.SERVING:
                 # Busy: ensure claim exists with SERVING semantics
-                if not self._claim_and_mark_serving():
-                    self.logger.warning("Could not claim/set SERVING; another owner?")
-                    raise RuntimeError("Could not claim/set SERVING; another owner?")
+                self._claim_and_mark_serving()
             elif status in (
                 health_pb2.HealthCheckResponse.ServingStatus.NOT_SERVING,
                 health_pb2.HealthCheckResponse.ServingStatus.SERVICE_UNKNOWN,
@@ -2444,7 +2463,12 @@ class WorkerRequestHandler:
 
         d = self._desired_store.get(self._node, self._deployment)
         if not d or d.phase != "SCHEDULED":
-            self.logger.debug("No scheduled deployment; cannot claim /status")
+            # Missing intent is normal on boot, before the first dispatch.
+            if initial_status == HealthCheckResponse.ServingStatus.SERVING:
+                reason = f"phase={d.phase}" if d else "missing desired state"
+                self.logger.warning(
+                    f"Cannot publish SERVING for {self._node}/{self._deployment}: {reason}"
+                )
             return False
 
         # Attempt to claim with the provided initial status.
@@ -2469,12 +2493,24 @@ class WorkerRequestHandler:
                 if applied:
                     with self._status_epoch_lock:
                         self._status_epoch = max(self._status_epoch or 0, d.epoch)
+                else:
+                    self.logger.warning(
+                        f"Status update rejected for {self._worker_id} "
+                        f"action={log_action} epoch={d.epoch}"
+                    )
                 return applied
             except Exception as e:
-                # Keep this soft; the caller may decide to retry or just log.
-                self.logger.debug(f"final_apply error after claim ({log_action}): {e}")
+                self.logger.warning(
+                    f"Status update failed for {self._worker_id} "
+                    f"action={log_action} epoch={d.epoch}: {e}"
+                )
                 return False
 
+        self.logger.warning(
+            f"Status claim rejected for {self._worker_id} action={log_action} "
+            f"desired_epoch={d.epoch} owner={st.owner if st else None} "
+            f"status_epoch={st.epoch if st else None}"
+        )
         return False
 
     def _safe_deployment_status_details(self) -> Dict[str, Any]:

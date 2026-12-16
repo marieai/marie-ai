@@ -7,10 +7,10 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 
 from marie.executor.agent.sandbox_allocation import SandboxStore, sandbox_pin, snapshot
 from marie.executor.agent.sandbox_contracts import Binding, ClaimInput
+from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 
 SQL = Path(__file__).resolve().parents[3] / 'config/psql/schema'
 ROUTE = 'agent_executor://agent/execute'
@@ -19,7 +19,7 @@ DATA = {'metadata': {'on': ROUTE, 'op_params': TASK}}
 
 
 def test_bundle_parity():
-    for revision in ('005', '006', '088', '130', '132', '133', '134', '135', '136'):
+    for revision in ('005', '006', '130', '132', '133', '134', '135', '136'):
         (path,) = SQL.glob(revision + '*.sql')
         assert (
             path.read_bytes()
@@ -113,9 +113,7 @@ async def test_upgrade_history_records_authenticated_organization(db) -> None:
     schema = store.schema
     for path in ('006_job_history.sql', 'lease/012_job_update_trigger_function.sql'):
         await pool.execute((SQL / path).read_text().replace('{schema}', schema))
-    await pool.execute(f"""ALTER TABLE {schema}.job_history DROP COLUMN organization_id;
-        CREATE TRIGGER audit_insert AFTER INSERT ON {schema}.job
-        FOR EACH ROW EXECUTE FUNCTION {schema}.job_update_trigger_function()""")
+    await pool.execute(f"ALTER TABLE {schema}.job_history DROP COLUMN organization_id")
     migration = (SQL / '136_job_history_organization.sql').read_text()
     for _ in range(2):
         await pool.execute(migration.replace('{schema}', schema))

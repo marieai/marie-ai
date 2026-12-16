@@ -1,4 +1,4 @@
-"""Withdraw a package cohort while an admitted job retries and resumes."""
+"""Disable a runtime or model while an admitted job retries and resumes."""
 
 import json
 import os
@@ -8,25 +8,25 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from marie.scheduler.models import WorkInfo
-from marie.scheduler.state import WorkState
-from marie.scheduler.suspension import SuspensionStore
-from tests.integration.scheduler._queue_consumer_harness import owned_database
 
 from deploy.marie_sandbox.agent_package import read_package, sha256
 from marie.organization_paths import organization_root
 from marie.query_planner.base import AgentQueryDefinition, Query, QueryPlan
+from marie.scheduler.models import WorkInfo
+from marie.scheduler.state import WorkState
+from marie.scheduler.suspension import SuspensionStore
+from tests.integration.scheduler._queue_consumer_harness import owned_database
 from tests.integration.scheduler.test_durable_suspension import activate, request, wake
 
 
-@pytest.mark.parametrize('withdraw', ['rollout', 'model'])
+@pytest.mark.parametrize('withdraw', ['runtime', 'model'])
 async def test_withdrawal_preserves_admitted_attempts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, withdraw: str
 ) -> None:
     studio = os.getenv('MARIE_STUDIO_TEST_CHECKOUT')
     packages = os.getenv('MARIE_TEST_BUILT_PACKAGES')
     if not studio or not packages:
-        pytest.skip('requires Studio rollout migration and a built package')
+        pytest.skip('requires Studio model migration and a built package')
     pkg = Path(packages.split(os.pathsep)[0])
     raw = (pkg / 'manifest.json').read_bytes()
     manifest = json.loads(raw)
@@ -35,17 +35,13 @@ async def test_withdrawal_preserves_admitted_attempts(
         pkg, organization_root(org, tmp_path) / '.agent-packages' / agent / digest
     )
     monkeypatch.setenv('MARIE_AGENT_PACKAGE_ROOT', str(tmp_path))
-    migration = (
-        Path(studio)
-        / 'packages/@marie/db/prisma/migrations/20261215_agent_packages_rollout/migration.sql'
-    )
     endpoint = 'agent_executor://agent/execute'
     async with owned_database() as (repo, conn, _):
-        await conn.execute(migration.read_text())
         await conn.execute('CREATE SCHEMA marie_studio')
         await conn.execute('CREATE TABLE marie_studio.agent_definitions (id uuid)')
         settings_migration = (
-            migration.parents[1] / '20261215_agent_packages_settings/migration.sql'
+            Path(studio)
+            / 'packages/@marie/db/prisma/migrations/20261215_agent_packages_settings/migration.sql'
         )
         await conn.execute(settings_migration.read_text())
         await conn.execute(
@@ -55,7 +51,7 @@ async def test_withdrawal_preserves_admitted_attempts(
             uuid4(),
         )
         await conn.execute(
-            "INSERT INTO marie_runtime.fabric_groups(group_id,name) VALUES ('rollout','Rollout')"
+            "INSERT INTO marie_runtime.fabric_groups(group_id,name) VALUES ('runtime-test','Runtime test')"
         )
         await conn.execute(
             'CREATE TABLE marie_runtime.agent_package_access (id uuid, organization_id uuid, visibility text, package_digest text)'
@@ -76,7 +72,7 @@ async def test_withdrawal_preserves_admitted_attempts(
 
         async def configure(model: dict) -> None:
             await conn.execute(
-                "UPDATE marie_runtime.fabric_groups SET metadata=%s::jsonb WHERE group_id='rollout'",
+                "UPDATE marie_runtime.fabric_groups SET metadata=%s::jsonb WHERE group_id='runtime-test'",
                 json.dumps(
                     {'agentModels': {'defaultModelId': model['id'], 'models': [model]}}
                 ),
@@ -91,7 +87,7 @@ async def test_withdrawal_preserves_admitted_attempts(
                 id=str(uuid4()),
                 dag_id=dag,
                 name='agent',
-                routing_fabric_group_id='rollout',
+                routing_fabric_group_id='runtime-test',
                 data={
                     'metadata': {
                         'on': endpoint,
@@ -127,8 +123,6 @@ async def test_withdrawal_preserves_admitted_attempts(
             )
             return node.id
 
-        enable = "INSERT INTO marie_runtime.agent_package_rollouts VALUES (%s,'rollout','self_hosted','single')"
-        await conn.execute(enable, org)
         if (
             manifest.get('output', 'text') != 'text'
             or manifest.get('modelSettings')
@@ -145,8 +139,7 @@ async def test_withdrawal_preserves_admitted_attempts(
             await configure({'id': 'replacement'})
         else:
             await conn.execute(
-                "DELETE FROM marie_runtime.agent_package_rollouts WHERE organization_id=%s",
-                org,
+                "UPDATE marie_runtime.fabric_groups SET is_enabled=false WHERE group_id='runtime-test'"
             )
         rejected = str(uuid4())
         with pytest.raises(ValueError, match='unavailable'):
@@ -187,5 +180,7 @@ async def test_withdrawal_preserves_admitted_attempts(
         if withdraw == 'model':
             await configure(capabilities)
         else:
-            await conn.execute(enable, org)
+            await conn.execute(
+                "UPDATE marie_runtime.fabric_groups SET is_enabled=true WHERE group_id='runtime-test'"
+            )
         assert await submit(rejected) != job
