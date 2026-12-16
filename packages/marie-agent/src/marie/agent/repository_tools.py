@@ -30,19 +30,59 @@ def _exchange(request: dict) -> dict:
     return reply
 
 
+class _SpecialistTool(AgentTool):
+    """Expose only the result returned for this occurrence's suspended call."""
+
+    def __init__(self, member: dict) -> None:
+        self._metadata = ToolMetadata(
+            name="ask_" + member["id"].replace("-", ""),
+            description=member["name"] + ". " + member["description"],
+            parameters={
+                "type": "object",
+                "properties": {"task": {"type": "string", "minLength": 1}},
+                "required": ["task"],
+                "additionalProperties": False,
+            },
+        )
+        self.evidence: str | None = None
+
+    @property
+    def metadata(self) -> ToolMetadata:
+        return self._metadata
+
+    def call(self, task: str) -> ToolOutput:
+        evidence, self.evidence = self.evidence, None
+        if not isinstance(evidence, str) or not evidence.strip():
+            raise ValueError("Missing specialist result")
+        return ToolOutput(tool_name=self.name, content=evidence)
+
+
 class RepositoryHooks(HookProvider):
     """Pause before a reviewed call and report usage for this turn."""
 
     def __init__(self, descriptors: list[dict]) -> None:
+        self.swarm = any(d["name"] == "handoff_to_agent" for d in descriptors)
         self.reviewed = {d["name"] for d in descriptors if d.get("requireApproval")}
         self.usage: dict[str, int] = {}
+        self.delegates: dict[str, _SpecialistTool] = {}
+
+    def specialists(self, members: list[dict]) -> list[AgentTool]:
+        """Build one model-facing tool for each direct, saved occurrence."""
+        tools = [_SpecialistTool(member) for member in members]
+        self.delegates = {tool.name: tool for tool in tools}
+        return list(self.delegates.values())
 
     def register_hooks(self, registry: HookRegistry) -> None:
         registry.add_callback(BeforeToolCallEvent, self.before_tool)
         registry.add_callback(AfterInvocationEvent, self.after_turn)
 
     def before_tool(self, event: BeforeToolCallEvent) -> None:
-        if event.tool_use["name"] in self.reviewed:
+        delegate = self.delegates.get(event.tool_use["name"])
+        if self.swarm and event.tool_use["name"] == "handoff_to_agent":
+            event.interrupt("marie:handoff")
+        elif delegate:
+            delegate.evidence = event.interrupt("marie:specialist")
+        elif event.tool_use["name"] in self.reviewed:
             if event.interrupt("marie:tool-review") is not True:
                 event.cancel_tool = "The reviewer rejected this tool call."
 
@@ -59,7 +99,7 @@ class RepositoryHooks(HookProvider):
 def repository_options(observer: RepositoryHooks) -> dict:
     """Keep one pending decision at a time for reviewed agents."""
     options = {"hooks": [observer]}
-    if observer.reviewed:
+    if observer.reviewed or observer.delegates or observer.swarm:
         options["tool_executor"] = SequentialToolExecutor()
     return options
 
@@ -87,7 +127,9 @@ def resume_agent(agent: Any, continuation: dict) -> Any:
             {
                 "interruptResponse": {
                     "interruptId": continuation["interruptId"],
-                    "response": continuation["approved"],
+                    "response": continuation["evidence"]
+                    if "evidence" in continuation
+                    else continuation["approved"],
                 }
             }
         ]
@@ -190,7 +232,11 @@ def repository_tools(
     if (
         len(ids) != len(descriptors)
         or len({entry["name"] for entry in descriptors}) != len(descriptors)
-        or not all(policy.get(ident, allow_step_tools) for ident in ids)
+        or not all(
+            policy.get(d["toolId"], allow_step_tools)
+            or (d["name"] == "handoff_to_agent" and d["toolId"] not in policy)
+            for d in descriptors
+        )
         or any(enabled and ident not in ids for ident, enabled in policy.items())
     ):
         raise ValueError("Tool grant differs from the saved agent policy")

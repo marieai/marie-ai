@@ -4,16 +4,16 @@ from uuid import UUID, uuid4
 
 import psycopg
 import pytest
-
 from marie.excepts import RuntimeFailToStart
 from marie.scheduler.memory_frontier import MemoryFrontier
 from marie.scheduler.psql import PostgreSQLJobScheduler
-from marie.scheduler.repository import JobRepository, async_job_repository
-from marie.scheduler.repository.plans import cancel_jobs
-from marie.scheduler.services.dag_management_service import DAGManagementService
 from marie.scheduler.services.job_lease_reconciler import JobLeaseReconciler
 from marie.storage.database.postgres_pool import AsyncPostgresConnection
 from tests.integration.scheduler._queue_consumer_harness import owned_database, seed_dag
+
+from marie.scheduler.repository import JobRepository, async_job_repository
+from marie.scheduler.repository.plans import cancel_jobs
+from marie.scheduler.services.dag_management_service import DAGManagementService
 
 
 async def test_peer_lease_collapses_claims_and_allows_early_takeover() -> None:
@@ -293,21 +293,19 @@ async def test_fresh_database_installs_current_activation_signatures() -> None:
         await repo.validate_durable_scheduler_schema()
 
 
-async def test_fresh_install_supports_mixed_gateway_revisions(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async with owned_database() as (repo, conn, _):
+async def test_fresh_install_records_only_current_schema_version() -> None:
+    async with owned_database() as (repo, conn, config):
         index = await conn.fetchrow(
             "SELECT to_regclass('marie_scheduler.job_u_routing_pending_idx') IS NOT NULL"
         )
         assert index[0]
-        assert await repo.is_installed()
-        for revision in (123, 124, 125):
-            monkeypatch.setattr(async_job_repository, "SCHEDULER_SCHEMA_VERSION", revision)
-            assert await repo.is_installed()
+        versions = await conn.fetch("SELECT version FROM marie_scheduler.version")
+        assert versions == [(async_job_repository.SCHEDULER_SCHEMA_VERSION,)]
+        restarted = JobRepository(config=config, pool=repo._pool)
+        assert await restarted.is_installed()
 
 
-async def test_failed_fresh_install_leaves_no_version_markers(
+async def test_failed_fresh_install_leaves_no_version(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     load_sql = async_job_repository.create_sql_from_file

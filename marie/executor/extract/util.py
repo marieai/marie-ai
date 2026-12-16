@@ -2,10 +2,11 @@ import os
 from pathlib import Path
 from typing import Optional
 
-from omegaconf import OmegaConf
-
 from marie.logging_core.predefined import default_logger as logger
 from marie.utils.utils import ensure_exists
+from omegaconf import OmegaConf
+
+from marie.organization_paths import layout_directory
 
 
 def _safe_relative_config_path(raw_path: str) -> str:
@@ -93,7 +94,7 @@ def load_layout_config(base_dir: str, layout_dir: str, debug_config=False) -> Om
 def layout_config(root_config_dir: str, layout_id: str) -> OmegaConf:
     base_dir = os.path.expanduser(os.path.join(root_config_dir, "base"))
     layout_dir = os.path.expanduser(
-        os.path.join(root_config_dir, f"TID-{layout_id}/annotator")
+        os.path.join(root_config_dir, layout_directory(layout_id), "annotator")
     )
 
     logger.info(f"Layout ID : {layout_id}")

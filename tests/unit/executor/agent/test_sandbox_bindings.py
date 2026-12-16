@@ -11,10 +11,10 @@ from uuid import UUID, uuid4
 
 import pytest
 import yaml
+from marie.executor.agent.config import AgentConfig
 from pydantic import ValidationError
 
 from deploy.marie_sandbox.protocol import MAX_TEXT_BYTES, invocation, result_text
-from marie.executor.agent.config import AgentConfig
 from marie.executor.agent.sandbox_contracts import (
     Claim,
     ClaimInput,
@@ -361,6 +361,15 @@ def test_duplicate_yaml_key_is_rejected() -> None:
         load_deployment(source + 'firecracker: {}\n')
 
 
+def test_plugin_route_rejects_a_different_granted_action() -> None:
+    data = config()
+    entry = 'marie/validator:validate'
+    data['bindings'][0]['entry'] = entry
+    deployment = parse_deployment(data)
+    with pytest.raises(ValueError, match='Plugin entry'):
+        resolve_binding(deployment, EXTRACT, entry, organization_id=ORG)
+
+
 def test_plugin_requires_installed_image() -> None:
     binding = resolve_binding(
         parse_deployment(config()), EXTRACT, ENTRY, organization_id=ORG
@@ -434,9 +443,10 @@ def test_build_measures_installed_packages_and_policies(tmp_path: Path) -> None:
 def test_cloud_build_resolves_image_and_profiles(
     tmp_path: Path, monkeypatch, provider: str
 ) -> None:
+    from marie.executor.agent.sandbox_gce import GCEConfig
+
     from deploy.marie_sandbox import release
     from marie.executor.agent import sandbox_contracts
-    from marie.executor.agent.sandbox_gce import GCEConfig
 
     root = Path('deploy/marie_sandbox')
     output = tmp_path / 'canary.json'

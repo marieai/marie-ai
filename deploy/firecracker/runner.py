@@ -145,7 +145,11 @@ class FirecrackerRunner:
 
     @contextmanager
     def open(
-        self, timeout: float, *, input_image: Path | None = None
+        self,
+        timeout: float,
+        *,
+        input_image: Path | None = None,
+        owner_fd: int | None = None,
     ) -> Iterator[socket.socket]:
         """Cold boot one VM and reap it on deadline, context exit or parent loss."""
         with tempfile.TemporaryDirectory(prefix='fc-', dir=self.work_dir) as directory:
@@ -162,5 +166,5 @@ class FirecrackerRunner:
                 '--config-file',
                 'config.json',
             ]
-            with running_vm(command, run, timeout) as connection:
+            with running_vm(command, run, timeout, owner_fd=owner_fd) as connection:
                 yield connection

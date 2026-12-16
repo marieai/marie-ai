@@ -34,7 +34,7 @@ executor:
 
 gitea:
   image:
-    digest: sha256:fd917399b5bbde18348d52eda18b3690d75ae1c108630c6dc3a2bf10a3e0c353
+    digest: sha256:1565a01ff935d56156285149acfce48ecc19c5d4e8ed278bebcf06f44e148295
 
 postgresql:
   image:

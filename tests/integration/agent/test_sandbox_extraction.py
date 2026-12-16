@@ -11,16 +11,16 @@ from uuid import uuid4
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from marie.executor.agent.sandbox_recovery import Lifecycle
+from tests.integration.scheduler.test_sandbox_recovery import FixtureProvider
+from tests.unit.plugins.test_sandbox_artifacts import signed as signed
 
-from marie.executor.agent import sandbox_extraction as extraction
 from marie.executor.agent.sandbox_allocation import sandbox_pin, snapshot
 from marie.executor.agent.sandbox_contracts import ClaimInput
 from marie.executor.agent.sandbox_provider import Observation
-from marie.executor.agent.sandbox_recovery import Lifecycle
+from marie.extraction import sandbox as extraction
 from tests.integration.scheduler.test_sandbox_allocations import claim
 from tests.integration.scheduler.test_sandbox_allocations import db as db
-from tests.integration.scheduler.test_sandbox_recovery import FixtureProvider
-from tests.unit.plugins.test_sandbox_artifacts import signed as signed
 
 
 @pytest.mark.parametrize(

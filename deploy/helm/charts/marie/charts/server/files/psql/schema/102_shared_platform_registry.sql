@@ -5,7 +5,7 @@ DECLARE item RECORD;
 BEGIN
     FOR item IN SELECT * FROM (VALUES
         ('tenant_status', '''active'', ''suspended'', ''archived'''),
-        ('repository_asset_type', '''prompt'', ''query_plan'', ''processor'', ''workflow'', ''code'', ''webapp'''),
+        ('repository_asset_type', '''prompt'', ''query_plan'', ''processor'', ''workflow'', ''code'', ''webapp'', ''skill'', ''config'''),
         ('git_provider_type', '''github'', ''gitlab'', ''gitea'''),
         ('git_sync_status', '''synced'', ''ahead'', ''behind'', ''diverged'', ''error''')
     ) AS types(name,labels)
@@ -16,6 +16,8 @@ BEGIN
         END IF;
     END LOOP;
 END $$;
+ALTER TYPE marie_runtime.repository_asset_type ADD VALUE IF NOT EXISTS 'skill';
+ALTER TYPE marie_runtime.repository_asset_type ADD VALUE IF NOT EXISTS 'config';
 
 CREATE TABLE IF NOT EXISTS marie_runtime.organization (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -27,7 +29,9 @@ CREATE TABLE IF NOT EXISTS marie_runtime.organization (
     settings JSONB,
     sso_provider_url VARCHAR(500),
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    -- The all-zero directory belongs to shared platform defaults.
+    CONSTRAINT organization_nonzero_id CHECK (id <> '00000000-0000-0000-0000-000000000000'::uuid)
 );
 CREATE INDEX IF NOT EXISTS organization_owner_id_idx ON marie_runtime.organization(owner_id);
 CREATE INDEX IF NOT EXISTS organization_is_default_idx ON marie_runtime.organization(is_default);

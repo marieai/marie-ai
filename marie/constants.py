@@ -3,6 +3,8 @@ import os as _os
 import sys as _sys
 from pathlib import Path as _Path
 
+from marie.organization_paths import DEFAULT_TENANT_UUID as DEFAULT_TENANT_UUID
+
 # Internal kv namespaces
 KV_NAMESPACE_DASHBOARD = b"dashboard"
 KV_NAMESPACE_SESSION = b"session"
@@ -104,9 +106,6 @@ DEPLOYMENT_STATUS_PREFIX = "deployments/status"
 # agent-side PluginDaemonClient.
 DEFAULT_DAEMON_ADDR = "127.0.0.1:8099"
 DEFAULT_DAEMON_BIN = _Path("/opt/marie/bin/marie-plugin-daemon")
-# Execution-time fallback when the job/request context carries no tenant yet.
-# Kept out of saved node definitions; daemon install + invoke must share it.
-DEFAULT_TENANT_UUID = "00000000-0000-0000-0000-000000000000"
 
 # default directories
 __default_extract_dir__ = _os.path.join(__config_dir__, "extract")

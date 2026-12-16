@@ -37,12 +37,12 @@ Gitea image
 */}}
 {{- define "gitea.image" -}}
 {{- $registry := .Values.global.imageRegistry | default "" -}}
-{{- $repository := .Values.image.repository | default "gitea/gitea" -}}
-{{- $tag := .Values.image.tag | default "latest" -}}
+{{- $repository := .Values.image.repository | default "docker.gitea.com/gitea" -}}
+{{- $tag := .Values.image.tag | default "28.4.0" -}}
 {{- $digest := .Values.image.digest | default "" -}}
 {{- $image := $repository -}}
 {{- if $registry }}
-{{- $image = printf "%s/%s" $registry $repository -}}
+{{- $image = printf "%s/%s" $registry (trimPrefix "docker.gitea.com/" $repository) -}}
 {{- end }}
 {{- if $digest }}
 {{- printf "%s@%s" $image $digest -}}

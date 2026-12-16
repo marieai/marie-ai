@@ -150,8 +150,8 @@ gitea:
   enabled: true
   progressDeadlineSeconds: 1800
   image:
-    repository: docker.io/gitea/gitea
-    tag: "1.25.4"
+    repository: docker.gitea.com/gitea
+    tag: "28.4.0"
     pullPolicy: IfNotPresent
   # The standard image initializes /data as root before dropping to USER_UID.
   securityContext:

@@ -7,23 +7,27 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
-
-from deploy.marie_sandbox.agent_package import package_root, read_package, sha256
 from marie.query_planner.agent_turn import plan_agent_turn
-from marie.query_planner.base import PlannerInfo, QueryPlan
-from marie.query_planner.mapper import JobMetadata
-from marie.scheduler.agent_models import bind_agent_models
 from marie.scheduler.models import WorkInfo
-from marie.scheduler.planner_util import query_plan_work_items
 from marie.scheduler.state import WorkState
 from tests.integration.agent.firecracker.conftest import local_node as local_node
 from tests.integration.agent.firecracker.test_claimed_sandbox import (
     run_claimed_application,
 )
+
+from deploy.marie_sandbox.agent_package import package_root, read_package, sha256
+from marie.query_planner.base import PlannerInfo, QueryPlan
+from marie.query_planner.mapper import JobMetadata
+from marie.scheduler.agent_models import bind_agent_models
+from marie.scheduler.planner_util import query_plan_work_items
+from tests.fixtures.agent_traces import agent_traces as agent_traces
+from tests.fixtures.agent_traces import export_attempts
 from tests.integration.scheduler.test_sandbox_allocations import db as db
 
 
-async def test_studio_saved_package(db, local_node, tmp_path, monkeypatch):
+async def test_studio_saved_package(
+    db, local_node, tmp_path, monkeypatch, agent_traces
+):
     source = os.getenv('MARIE_TEST_STUDIO_AGENT_TURN')
     if not source:
         pytest.skip('launched by the Studio package Save engine test')
@@ -76,7 +80,21 @@ async def test_studio_saved_package(db, local_node, tmp_path, monkeypatch):
     selection = {key: manifest[key] for key in ('modelId', 'modelSettings', 'output')}
     assert metadata['agent_model_selection'] == selection
     structured = selection['output'] != 'text'
-    if 'workspace canary' in metadata['op_params']['task']:
+    spec = manifest.get('composition')
+    specialist = bool(manifest.get('members')) and not spec
+    scratch = 'scratch canary' in metadata['op_params']['task']
+    if spec:
+        assert metadata['agent_member_bundle']['composition'] == spec
+    elif scratch:
+        (member,) = metadata['agent_member_bundle']['members']
+        assert [g['binding'] for g in member['grants']] == ['file_read']
+    elif specialist:
+        (member,) = metadata['agent_member_bundle']['members']
+        assert not metadata.get('agent_tool_grants')
+        assert [g['binding'] for g in member['grants']] == (
+            [] if session else ['get_node_defaults']
+        )
+    elif 'workspace canary' in metadata['op_params']['task']:
         assert session
         expected = {'file_read', 'file_write', 'file_edit'}
         if 'without shell' not in metadata['op_params']['task']:
@@ -102,12 +120,18 @@ async def test_studio_saved_package(db, local_node, tmp_path, monkeypatch):
         task=metadata['op_params']['task'],
         expected_text='{"count":4294967297,"status":null}'
         if structured
+        else 'Workspace preserved'
+        if scratch
+        else (
+            'Parent received evidence 1' if session else 'Parent received canary passed'
+        )
+        if specialist
         else 'canary passed',
         package_job=job,
         expect_failure=fixture['expectFailure'],
     )
     admitted = await pool.fetchrow(
-        f"""SELECT j.dag_id, j.output->'structured' AS structured,
+        f"""SELECT j.dag_id, j.id, r.run_attempt_id, j.output->'structured' AS structured,
                    r.binding#>>'{{target,manifest_digest}}' AS manifest_digest
             FROM {store.schema}.job j
             JOIN {store.schema}.execution_resource r ON r.job_id=j.id
@@ -121,4 +145,84 @@ async def test_studio_saved_package(db, local_node, tmp_path, monkeypatch):
         if structured and not fixture['expectFailure']
         else None
     )
+    spans = agent_traces.get_finished_spans()
+    (root,) = [s for s in spans if s.name == 'agent.invoke']
+    tools = [s for s in spans if s.name == 'agent.tool.dispatch']
+    parent = root
+    if spec and fixture['expectFailure']:
+        expected = (
+            'failed'
+            if spec['kind'] == 'graph'
+            else 'invalidOutput'
+            if structured
+            else 'maxTransfers'
+        )
+        assert root.attributes['marie.stop_reason'] == expected
+        visits = [s for s in spans if s.name == 'agent.member']
+        assert len(visits) == (2 if spec['kind'] == 'graph' else 1)
+        assert all(s.attributes['marie.specialist'] != 'Join' for s in visits)
+    elif spec:
+        summary = await pool.fetchval(
+            f"SELECT data#>'{{metadata,agent_composition_run}}' FROM {store.schema}.job WHERE id=%s",
+            admitted['id'],
+        )
+        assert summary['stopReason'] == 'completed'
+        expected = (
+            ['Left', 'Right', 'Join']
+            if spec['kind'] == 'graph'
+            else ['Researcher', 'Coder', 'Researcher']
+        )
+        assert [v['name'] for v in summary['visits']] == expected
+        visits = sorted(
+            [s for s in spans if s.name == 'agent.member'], key=lambda s: s.start_time
+        )
+        assert [s.attributes['marie.visit_id'] for s in visits] == [
+            v['visitId'] for v in summary['visits']
+        ]
+        assert all(s.parent.span_id == root.context.span_id for s in visits)
+        if spec['kind'] == 'swarm':
+            assert summary['transfers'] == 2 and summary['limits'] == spec
+        else:
+            assert visits[1].start_time < visits[0].end_time < visits[2].start_time
+    if specialist:
+        (parent,) = [s for s in spans if s.name == 'agent.specialist']
+        assert parent.parent.span_id == root.context.span_id
+        assert parent.attributes['marie.specialist'] == 'Reader'
+        assert len(tools) == (3 if scratch else 0 if session else 1)
+    for span in [root, *tools]:
+        assert span.attributes['marie.organization_id'] == str(organization)
+        is_child = bool(span.attributes.get('marie.visit_id'))
+        assert span.attributes['marie.agent_id'] == (
+            member['agentId'] if is_child else fixture['agentId']
+        )
+        assert span.attributes['marie.job_id'] == str(admitted['id'])
+        assert span.attributes['marie.run_attempt_id'] == str(
+            admitted['run_attempt_id']
+        )
+        assert span.attributes['session.id'] == str(admitted['dag_id'])
+        assert span.attributes['marie.dag_id'] == str(admitted['dag_id'])
+        assert span.end_time > span.start_time
+        assert metadata['op_params']['task'] not in span.to_json()
+    if fixture['expectFailure']:
+        assert root.status.status_code.name == 'ERROR'
+    else:
+        assert root.status.status_code.name == 'OK'
+        assert root.attributes['llm.token_count.total'] > 0
+        assert tools or specialist or spec
+    for tool in tools:
+        assert tool.context.trace_id == root.context.trace_id
+        assert (
+            tool.parent.span_id
+            == (
+                parent if tool.attributes.get('marie.visit_id') else root
+            ).context.span_id
+        )
+        proposal, decision, *calls, result = tool.events
+        assert proposal.name == 'agent.tool.proposed'
+        assert decision.name == 'agent.tool.decision'
+        assert result.name == 'agent.tool.result'
+        assert [e.name for e in calls] == (
+            ['agent.tool.call'] if decision.attributes['decision'] == 'allow' else []
+        )
     request.with_suffix('.receipt').write_text(str(admitted['dag_id']))
+    export_attempts(agent_traces)

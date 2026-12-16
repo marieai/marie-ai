@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Any
+import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from opentelemetry import trace
-from opentelemetry.trace import StatusCode
+from opentelemetry.context import Context
+from opentelemetry.trace import Span, StatusCode
 
 from marie.executor.agent.repository_review import (
     ReviewPending,
@@ -17,27 +20,55 @@ from marie.executor.agent.sandbox_provider import Allocation
 
 def run_attributes(item: Allocation) -> dict[str, str]:
     claim = item.claim.claim_input
-    return {
+    attributes = {
         'marie.organization_id': str(claim.organization_id),
         'marie.job_id': str(claim.job_id),
         'marie.run_attempt_id': str(claim.run_attempt_id),
         'marie.agent_id': str(item.binding.target.agent_id),
     }
+    if item.dag_id:
+        attributes['marie.dag_id'] = item.dag_id
+        attributes['session.id'] = item.dag_id
+    return attributes
+
+
+@contextmanager
+def invocation_span(item: Allocation) -> Iterator[Span]:
+    """Keep each leased attempt independent, linking any enclosing transport span."""
+    parent = trace.get_current_span().get_span_context()
+    with trace.get_tracer('marie.agent.runtime').start_as_current_span(
+        'agent.invoke',
+        context=Context(),
+        links=[trace.Link(parent)] if parent.is_valid else [],
+        attributes={**run_attributes(item), 'openinference.span.kind': 'AGENT'},
+        record_exception=False,
+        set_status_on_exception=False,
+    ) as span:
+        span.add_event('agent.invocation.start')
+        try:
+            yield span
+        except (Exception, asyncio.CancelledError) as exc:
+            span.add_event('agent.invocation.failed')
+            span.set_status(StatusCode.ERROR, type(exc).__name__)
+            raise
 
 
 class ToolActivity:
     def __init__(self, item: Allocation, review: ToolReview | None) -> None:
         self.review = review
         self.attributes = run_attributes(item)
-        self.pending: tuple[str, Any] | None = None
+        self.invocation = trace.get_current_span()
+        self.pending: tuple[str, Span] | None = None
         self.seen: set[str] = set()
+        self.usage: dict[str, int] = {}
 
-    def begin(self, call_id: str, identity: str) -> Any:
+    def begin(self, call_id: str, identity: str) -> Span:
         if self.pending or call_id in self.seen:
             raise PermissionError('Repeated call or missing Box receipt')
         self.seen.add(call_id)
         span = trace.get_tracer('marie.agent.tools').start_span(
             'agent.tool.dispatch',
+            context=trace.set_span_in_context(self.invocation),
             attributes={
                 'openinference.span.kind': 'TOOL',
                 **self.attributes,
@@ -48,12 +79,25 @@ class ToolActivity:
         if (
             self.review
             and self.review.call
+            and self.review.approved_visit == self.review.visit_id
             and self.review.call['tool_use_id'] == call_id
+            and self.review.call['tool_id'] == identity
         ):
             span.add_event('agent.tool.resumed')
         else:
             span.add_event('agent.tool.proposed')
         return span
+
+    def reject(self) -> None:
+        """Record the review outcome even though Strands skips the tool callback."""
+        if not self.review or not self.review.call:
+            raise PermissionError('Missing reviewed tool call')
+        call = self.review.call
+        span = self.begin(call['tool_use_id'], call['tool_id'])
+        span.set_attribute('tool.name', call['name'])
+        span.add_event('agent.tool.decision', {'decision': 'reject'})
+        span.add_event('agent.tool.result', {'status': 'rejected'})
+        span.end()
 
     def observe(self, event: dict) -> None:
         if 'receipt' in event:
@@ -63,14 +107,16 @@ class ToolActivity:
             return
         if self.pending:
             raise PermissionError('Missing Box receipt')
-        span = trace.get_current_span()
         for key, attr in (
             ('inputTokens', 'prompt'),
             ('outputTokens', 'completion'),
             ('totalTokens', 'total'),
         ):
             if key in event['usage']:
-                span.set_attribute(f'llm.token_count.{attr}', event['usage'][key])
+                self.usage[key] = self.usage.get(key, 0) + event['usage'][key]
+                self.invocation.set_attribute(
+                    f'llm.token_count.{attr}', self.usage[key]
+                )
         if 'checkpoint' in event:
             if self.review is None:
                 raise PermissionError('Unexpected agent interruption')

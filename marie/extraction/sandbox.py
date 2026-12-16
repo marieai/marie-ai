@@ -15,15 +15,16 @@ from marie.executor.agent.sandbox_artifacts import (
     build_plugin_request,
     validate_plugin_response,
 )
+from marie.extraction.artifacts import saved_extraction_reference
+from marie.storage import StorageManager
+from marie.utils.docs import get_document_type, supports_ocr_input
+
 from marie.executor.agent.sandbox_provider import Allocation
 from marie.extraction import (
     NotExtractable,
     build_extraction_metadata,
     write_extraction_metadata,
 )
-from marie.extraction.artifacts import saved_extraction_reference
-from marie.storage import StorageManager
-from marie.utils.docs import get_document_type, supports_ocr_input
 
 
 class _Document(io.BytesIO):

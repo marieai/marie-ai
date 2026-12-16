@@ -9,20 +9,20 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-
-from marie.query_planner.base import Query, QueryPlan, QueryType
 from marie.query_planner.guardrail import GuardrailQueryDefinition
 from marie.scheduler.models import WorkInfo
-from marie.scheduler.repository import JobRepository
-from marie.scheduler.repository.async_job_repository import (
-    SCHEDULER_SCHEMA_VERSION,
-    _routing_digest,
-)
 from marie.scheduler.state import WorkState
 from marie.serve.runtimes.gateway.marie.dispatch_policy import (
     build_policy_generation_snapshot,
 )
 from tests.unit.serve.runtimes.gateway.test_dispatch_policy import persisted
+
+from marie.query_planner.base import Query, QueryPlan, QueryType
+from marie.scheduler.repository import JobRepository
+from marie.scheduler.repository.async_job_repository import (
+    SCHEDULER_SCHEMA_VERSION,
+    _routing_digest,
+)
 
 
 class FakeTransaction:
@@ -334,6 +334,7 @@ async def test_create_tables_includes_gateway_runtime_tables() -> None:
         in schema_query
     )
     assert "CREATE TABLE IF NOT EXISTS marie_scheduler.job_attempt" in schema_query
+    assert "CONSTRAINT organization_nonzero_id CHECK" in schema_query
     assert (
         "CREATE TABLE IF NOT EXISTS marie_scheduler.resource_workflow_binding"
         in schema_query
@@ -631,7 +632,7 @@ async def test_create_tables_commits_enum_before_dependent_seed() -> None:
     assert enum_index < seed_index
     assert "INSERT INTO marie_scheduler.version" in migration_queries[-1]
     assert "default_llm_dispatch.sql" in migration_queries[-2]
-    # The seed and the version markers share the final installation transaction.
+    # The seed and the current version share the final installation transaction.
     assert len(connection.transactions) == len(migration_queries) + 2
 
 

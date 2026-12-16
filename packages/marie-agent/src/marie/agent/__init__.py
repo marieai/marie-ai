@@ -6,6 +6,7 @@ from marie.agent.tools import (
     ToolMetadata,
     ToolOutput,
 )
+from marie.agent_composition import build_composition, swarm_options
 from strands import Agent, tool
 from strands.types.content import Message
 
@@ -15,6 +16,8 @@ __all__ = [
     "Message",
     "ToolMetadata",
     "ToolOutput",
+    "build_composition",
+    "swarm_options",
     "openai_model",
     "tool",
 ]

@@ -1,11 +1,13 @@
 """Bind an agent's model to its scheduled job when admitting the workflow."""
 
+import os
 from uuid import UUID
 
-from deploy.marie_sandbox.protocol import model_name
 from deploy.marie_sandbox.workload_contract import contract_for
-from marie.scheduler.repository_agents import bind_repository_agent
 from marie.storage.database.postgres_pool import AsyncPostgresConnection
+
+from deploy.marie_sandbox.protocol import model_name
+from marie.scheduler.repository_agents import bind_repository_agent
 
 
 async def bind_agent_models(
@@ -18,6 +20,8 @@ async def bind_agent_models(
     pending = []
     for job in jobs:
         meta = (job.get('data') or {}).get('metadata') or {}
+        meta.pop('agent_member_bundle', None)
+        meta.pop('agent_composition_run', None)
         op = meta.get('op_params')
         if (
             isinstance(op, dict)
@@ -34,11 +38,27 @@ async def bind_agent_models(
                 fabric_group_id=fabric_group_id,
             )
         ):
+            if 'agent_member_bundle' in meta:
+                bundle = meta['agent_member_bundle']
+                specialists = 'composition' not in bundle or any(
+                    len(m['path']) > 1 for m in bundle['members']
+                )
+                if specialists and os.getenv(
+                    'MARIE_AGENT_SPECIALISTS_ENABLED', 'true'
+                ).strip().lower() not in ('true', '1', 'yes', 'on'):
+                    raise ValueError('Specialist admission is disabled')
+                if any(
+                    not row['description']
+                    for row in meta['agent_member_bundle']['members']
+                ):
+                    raise ValueError(
+                        'Describe when to call each specialist before running'
+                    )
             continue
         meta.pop('agent_tool_grants', None)
         if (
             isinstance(op, dict)
-            and 'step_tool_ids' in op
+            and ('step_tool_ids' in op or 'member_tool_ids' in op)
             and meta.get('on')
             in (
                 'agent_executor://agent/execute',

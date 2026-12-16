@@ -9,12 +9,11 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Type
 
-from pydantic import BaseModel, Field, field_validator
-
 from marie.logging_core.predefined import default_logger as logger
 from marie.query_planner.model import QueryPlannersConf
 from marie.utils.types import strtobool
 from marie.wheel_manager import PipWheelManager, WheelDirectoryWatcher
+from pydantic import BaseModel, Field, field_validator
 
 DEFAULT_NAME = "query_plan_tool"
 
@@ -183,6 +182,7 @@ class QueryPlanRegistry:
             plan_definition = None
             try:
                 from marie.job.job_manager import generate_job_id
+
                 from marie.query_planner.base import PlannerInfo
 
                 # Create dummy PlannerInfo to extract plan structure
@@ -905,6 +905,7 @@ class AgentQueryDefinition(ExecutorEndpointQueryDefinition):
     params: dict = Field(default_factory=dict)
     agent_id: str | None = None
     task_description: str | None = None
+    member_tool_ids: list[dict] = Field(default_factory=list, max_length=32)
     step_tool_ids: list[str] = Field(default_factory=list, max_length=32)
 
 

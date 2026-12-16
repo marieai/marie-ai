@@ -9,11 +9,19 @@ import json
 import os
 import socket
 import struct
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, field
+from threading import Lock
 
 from deploy.marie_sandbox.agent_package import MANIFEST_LIMIT, WHEEL_LIMIT
-from deploy.marie_sandbox.protocol import MAX_TEXT_BYTES, decode_json, wire_limit
+from deploy.marie_sandbox.protocol import (
+    MAX_TEXT_BYTES,
+    MAX_WIRE_BYTES,
+    decode_json,
+    wire_limit,
+)
 from deploy.marie_sandbox.tool_contract import (
     MAX_TOOL_CALLS,
     MAX_TOOL_FRAMES,
@@ -147,6 +155,11 @@ def exchange(
     return _receive(sock, key, b'result', boot.limit('output'))
 
 
+def _event_index(sequence: int) -> bytes:
+    # Preserve the existing event tags for older single-agent guests.
+    return bytes([sequence]) if sequence < 256 else struct.pack('!I', sequence)
+
+
 async def exchange_tools(
     sock: socket.socket,
     key: bytes,
@@ -154,39 +167,97 @@ async def exchange_tools(
     payload: bytes,
     package: tuple[bytes, bytes],
     dispatch: ToolChannel,
+    *,
+    complete: Callable[[bytes], Awaitable[bytes]] | None = None,
 ) -> bytes:
     """Handle repository tool calls on the worker loop until the signed guest result arrives."""
     if boot.binding['target']['contract'] != 'repository_agent':
         raise ProtocolError('Unexpected tool channel')
-    await asyncio.to_thread(_send_invocation, sock, key, boot, payload, package)
+    if dispatch.initial_package:
+        package = dispatch.initial_package
+
+    async def send(data: bytes, files: tuple[bytes, bytes]) -> None:
+        await asyncio.to_thread(_send_invocation, sock, key, boot, data, files)
+        if dispatch.sibling and (peer := dispatch.sibling()):
+            await asyncio.to_thread(
+                _send_invocation, sock, _proof(key, b'sibling'), boot, *peer
+            )
+
+    def timeout() -> asyncio.Timeout:
+        left = dispatch.remaining() if dispatch.remaining else None
+        if left is not None and left <= 0:
+            raise TimeoutError('Member budget exhausted')
+        return asyncio.timeout(left)
+
+    async with timeout():
+        await send(payload, package)
     seen: set[str] = set()
-    for sequence in range(MAX_TOOL_FRAMES + 1):
-        index = bytes([sequence])
-        event = await asyncio.to_thread(
-            _receive, sock, key, b'event' + index, boot.limit('output') + 1
-        )
-        if event[:1] == b'R':
+    calls = 0
+    completions = 0
+    limit = MAX_TOOL_FRAMES + (2000 if dispatch.advance else 0)
+    for sequence in range(limit + 1):
+        index = _event_index(sequence)
+        async with timeout():
+            event = await asyncio.to_thread(
+                _receive, sock, key, b'event' + index, boot.limit('output') + 1
+            )
+        if event[:1] == b'M':
+            if (
+                complete is None
+                or dispatch.advance
+                or completions >= 16
+                or sequence == limit
+            ):
+                raise ProtocolError('Model relay unavailable')
+            completions += 1
+            async with timeout():
+                response = await complete(event[1:])
+                await asyncio.to_thread(
+                    _send, sock, key, b'model-reply' + index, response, MAX_WIRE_BYTES
+                )
+            continue
+        completed = event[:1] == b'R'
+        if completed and dispatch.advance is None:
             return event[1:]
-        if event[:1] != b'C' or sequence == MAX_TOOL_FRAMES:
-            raise ProtocolError('Unexpected tool dispatch')
         request = decode_json(event[1:])
-        if (
-            not isinstance(request, dict)
-            or not valid_tool_frame(request)
-            or ('checkpoint' not in request and len(event) > MAX_TEXT_BYTES + 1)
+        if not isinstance(request, dict) or (
+            not completed
+            and (
+                event[:1] != b'C'
+                or sequence == limit
+                or not valid_tool_frame(request)
+                or ('checkpoint' not in request and len(event) > MAX_TEXT_BYTES + 1)
+            )
         ):
             raise ProtocolError('Invalid tool dispatch')
+        if dispatch.advance and (completed or 'checkpoint' in request):
+            if sequence == limit and not completed:
+                raise ProtocolError('Too many participant frames')
+            async with timeout():
+                following = await dispatch.advance(request)
+            if following is None:
+                if not completed:
+                    raise ProtocolError('Missing continuation')
+                return dispatch.complete() if dispatch.complete else event[1:]
+            # Each newly selected package gets a distinct authenticated channel.
+            key = _proof(key, b'next')
+            async with timeout():
+                await send(*following)
+            seen.clear()
+            continue
         if 'callId' in request:
             call_id = request['callId']
-            if call_id in seen or len(seen) >= MAX_TOOL_CALLS:
+            calls += 1
+            if call_id in seen or calls > MAX_TOOL_CALLS:
                 raise ProtocolError('Repeated or excessive tool call')
             seen.add(call_id)
             try:
-                response = {
-                    'result': await dispatch.dispatch(
-                        call_id, request['toolId'], request['arguments']
-                    )
-                }
+                async with timeout():
+                    response = {
+                        'result': await dispatch.dispatch(
+                            call_id, request['toolId'], request['arguments']
+                        )
+                    }
             except InvalidToolArguments as exc:
                 response = {'error': str(exc)}
         else:
@@ -202,6 +273,46 @@ async def exchange_tools(
             _send, sock, key, b'tool-reply' + index, reply, MAX_TEXT_BYTES
         )
     raise ProtocolError('Too many tool calls')
+
+
+class _Interrupted(Exception):
+    pass
+
+
+def _parallel_results(
+    sock: socket.socket,
+    key: bytes,
+    boot: Boot,
+    handler: Callable[..., bytes],
+    data: bytes,
+    package: tuple[bytes, bytes],
+) -> bytes:
+    peer = _proof(key, b'sibling')
+    files = (
+        _receive(sock, peer, b'manifest', MANIFEST_LIMIT),
+        _receive(sock, peer, b'wheel', WHEEL_LIMIT),
+    )
+    payload = _receive(sock, peer, b'request', boot.limit('input'))
+
+    def branch(request: bytes, sources: tuple[bytes, bytes]) -> dict:
+        counters = {}
+
+        def observe(raw: bytes) -> bytes:
+            event = decode_json(raw)
+            if event.keys() != {'usage'} or not valid_tool_frame(event):
+                raise ProtocolError('Unexpected parallel tool request')
+            counters.update(event)
+            return b'{"result":null}'
+
+        result = handler(
+            boot.binding, boot.attempt, request, package=sources, tool_dispatch=observe
+        )
+        return {**decode_json(result), **counters}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(branch, data, package)
+        second = pool.submit(branch, payload, files)
+        return json.dumps({'branches': [first.result(), second.result()]}).encode()
 
 
 def serve_guest(sock: socket.socket, boot: Boot, handler: Callable[..., bytes]) -> None:
@@ -222,29 +333,76 @@ def serve_guest(sock: socket.socket, boot: Boot, handler: Callable[..., bytes]) 
         )
     data = _receive(sock, key, b'request', boot.limit('input'))
     request = decode_json(data) if package is not None else None
-    if isinstance(request, dict) and request.get('tools'):
+    if isinstance(request, dict) and 'tools' in request:
         sequence = 0
+        limit = MAX_TOOL_FRAMES + (2000 if "participant" in request else 0)
 
-        def dispatch(request: bytes) -> bytes:
+        channel_lock = Lock()
+
+        def dispatch(request: bytes, *, model: bool = False) -> bytes:
+            with channel_lock:
+                return exchange_frame(request, model)
+
+        def exchange_frame(request: bytes, model: bool) -> bytes:
             nonlocal sequence
-            if sequence >= MAX_TOOL_FRAMES:
+            if sequence >= limit:
                 raise ProtocolError('Too many tool calls')
-            index = bytes([sequence])
+            index = _event_index(sequence)
             sequence += 1
+            if model:
+                _send(sock, key, b'event' + index, b'M' + request, MAX_WIRE_BYTES + 1)
+                return _receive(sock, key, b'model-reply' + index, MAX_WIRE_BYTES)
             _send(sock, key, b'event' + index, b'C' + request, boot.limit('output') + 1)
+            if participant is not None and 'checkpoint' in decode_json(request):
+                # Unwind and dispose the Box before opening the next participant.
+                raise _Interrupted
             return _receive(sock, key, b'tool-reply' + index, MAX_TEXT_BYTES)
 
-        result = handler(
-            boot.binding, boot.attempt, data, package=package, tool_dispatch=dispatch
-        )
-        _send(
-            sock,
-            key,
-            b'event' + bytes([sequence]),
-            b'R' + result,
-            boot.limit('output') + 1,
-        )
-        return
+        while sequence <= limit:
+            participant = request.get('participant')
+            try:
+                if participant and participant.get('parallel') == 'yes':
+                    result = _parallel_results(sock, key, boot, handler, data, package)
+                else:
+                    relay = nullcontext()
+                    if (
+                        boot.binding.get('runtime', {}).get('profile')
+                        == 'local-repository-agent'
+                    ):
+                        from deploy.firecracker.model_relay import model_relay
+
+                        relay = model_relay(lambda body: dispatch(body, model=True))
+                    with relay:
+                        result = handler(
+                            boot.binding,
+                            boot.attempt,
+                            data,
+                            package=package,
+                            tool_dispatch=dispatch,
+                        )
+            except _Interrupted:
+                pass
+            else:
+                _send(
+                    sock,
+                    key,
+                    b'event' + _event_index(sequence),
+                    b'R' + result,
+                    boot.limit('output') + 1,
+                )
+                if not participant or not participant['visit']:
+                    return
+                sequence += 1
+            key = _proof(key, b'next')
+            package = (
+                _receive(sock, key, b'manifest', MANIFEST_LIMIT),
+                _receive(sock, key, b'wheel', WHEEL_LIMIT),
+            )
+            data = _receive(sock, key, b'request', boot.limit('input'))
+            request = decode_json(data)
+            if not isinstance(request, dict) or 'participant' not in request:
+                raise ProtocolError('Missing specialist participant')
+        raise ProtocolError('Too many tool frames')
     result = (
         handler(boot.binding, boot.attempt, data, package=package)
         if package is not None

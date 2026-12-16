@@ -5,21 +5,21 @@ from __future__ import annotations
 import re
 from uuid import UUID
 
+from deploy.marie_sandbox.workload_contract import contract_for
+from marie.scheduler.attempt_store import AttemptStore, digest
+from marie.storage.database.postgres_pool import AsyncPostgresConnection as Tx
 from psycopg.types.json import Jsonb
 
+from deploy.marie_sandbox import plugin_handler
 from deploy.marie_sandbox.protocol import model_name
 from deploy.marie_sandbox.tool_contract import step_ids
-from deploy.marie_sandbox.workload_contract import contract_for
 from marie.executor.agent.sandbox_contracts import (
     APPLICATION,
-    EXTRACT,
     ROUTES,
     Binding,
     Claim,
     ClaimInput,
 )
-from marie.scheduler.attempt_store import AttemptStore, digest
-from marie.storage.database.postgres_pool import AsyncPostgresConnection as Tx
 
 
 class Busy(Exception):
@@ -53,8 +53,16 @@ def snapshot(data: dict) -> tuple[str, str]:
                         'agent_id',
                         'store_response',
                         'step_tool_ids',
+                        'member_tool_ids',
                     }
-                    or (session is not None and 'step_tool_ids' in op)
+                    or (
+                        session is not None
+                        and ('step_tool_ids' in op or 'member_tool_ids' in op)
+                    )
+                    or (
+                        'member_tool_ids' in op
+                        and 'agent_member_bundle' not in metadata
+                    )
                     or type(store) is not bool
                     or not isinstance(op['task'], str)
                     or not isinstance(manifest, str)
@@ -80,6 +88,20 @@ def snapshot(data: dict) -> tuple[str, str]:
                         step_ids(op.get('step_tool_ids', [])),
                         metadata.get('agent_tool_grants', []),
                     ]
+                )
+            if 'agent_member_bundle' in metadata:
+                bundle = metadata['agent_member_bundle']
+                if (
+                    not isinstance(bundle, dict)
+                    or bundle.get('rootDigest') != manifest
+                    or bundle.get('runtimeGroup') != metadata.get('fabric_group_id')
+                    or bundle.get('rootGrants') != metadata.get('agent_tool_grants', [])
+                    or bundle.get('digest')
+                    != digest({k: v for k, v in bundle.items() if k != 'digest'})
+                ):
+                    raise ValueError('Invalid scheduled member bundle')
+                fields.extend(
+                    ['specialists', bundle['digest'], op.get('member_tool_ids', [])]
                 )
             return selector, digest(fields)
         contract = contract_for(selector)
@@ -109,41 +131,8 @@ def snapshot(data: dict) -> tuple[str, str]:
                 raise ValueError('agent turns require the default agent')
             fields.append(str(UUID(metadata['ref_id'])))
     else:
-        selector = EXTRACT
-        sha = metadata.get('asset_sha256')
-        if not isinstance(sha, str) or not re.fullmatch('[a-f0-9]{64}', sha):
-            raise ValueError('Sandbox document requires a verified SHA256')
-        uri = metadata.get('uri', metadata.get('srcUrl'))
-        if (
-            not isinstance(uri, str)
-            or not re.fullmatch(r's3://[^/?#]+/[^?#]+', uri)
-            or metadata.keys() & {'data', 'srcData', 'srcBase64', 'srcFile'}
-            or ('uri' in metadata and 'srcUrl' in metadata)
-        ):
-            raise ValueError('Expected one stable S3 document location')
-        fields = [
-            selector,
-            sha,
-            uri,
-            op,
-            {
-                key: metadata.get(key)
-                for key in (
-                    'ref_id',
-                    'ref_type',
-                    'pages',
-                    'parse_mode',
-                    'return_ocr',
-                    'args',
-                    'run_params',
-                    'regions',
-                    'mode',
-                    'format',
-                    'features',
-                    'queue_id',
-                )
-            },
-        ]
+        selector = plugin_handler.ENTRY
+        fields = plugin_handler.input_fields(metadata, op)
     return selector, digest([1, route, fields])
 
 

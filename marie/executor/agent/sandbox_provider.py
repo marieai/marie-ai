@@ -27,6 +27,7 @@ class Allocation:
     deadline: datetime
     provider_data: dict
     remember: Callable[[dict], Awaitable[None]]
+    dag_id: str | None = None
 
 
 class CleanupProvider(Protocol):

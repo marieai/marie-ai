@@ -2,10 +2,10 @@ import asyncio
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-
 from marie.serve.runtimes.gateway.marie.llm_dispatch_runtime import (  # noqa: F401
     GatewayLlmDispatchRuntime,
 )
+
 from marie.serve.runtimes.servers.marie_gateway import MarieServerGateway
 
 
@@ -89,11 +89,10 @@ def test_node_observations_use_executor_and_address_labels() -> None:
     }
 
 
-@pytest.mark.asyncio
-async def test_capacity_event_logs_slot_table_every_ten_seconds(
-    monkeypatch,
-) -> None:
+@pytest.fixture
+def capacity_gateway() -> MarieServerGateway:
     gateway = object.__new__(MarieServerGateway)
+    gateway._missing_required_executors = ()
     rows = [("executor", 40, 40, 25, 15, 25, "")]
     totals = {
         "capacity": 40,
@@ -113,15 +112,25 @@ async def test_capacity_event_logs_slot_table_every_ten_seconds(
     gateway._slot_observations = {"capacity": {}, "used": {}, "available": {}}
     gateway._last_capacity_info_log_at = 0.0
     gateway.logger = Mock()
+    gateway._capacity_event_lock = asyncio.Lock()
+    gateway._capacity_exhausted = None
+    gateway._publish_platform_event = AsyncMock(return_value=True)
+    return gateway
 
+
+@pytest.mark.asyncio
+async def test_capacity_event_logs_slot_table_every_ten_seconds(
+    monkeypatch,
+    capacity_gateway: MarieServerGateway,
+) -> None:
+    gateway = capacity_gateway
+    _, totals, _ = gateway.capacity_manager.refresh_from_nodes.return_value
+    notify = gateway._publish_platform_event
     now = [10.0]
     monkeypatch.setattr(
         "marie.serve.runtimes.servers.marie_gateway.time.monotonic",
         lambda: now[0],
     )
-    gateway._capacity_event_lock = asyncio.Lock()
-    gateway._capacity_exhausted = None
-    notify = gateway._publish_platform_event = AsyncMock(return_value=True)
 
     await gateway._publish_capacity_event()
     now[0] = 15.0
@@ -147,5 +156,54 @@ async def test_capacity_event_logs_slot_table_every_ten_seconds(
     totals["available"] = 5
     await gateway._publish_capacity_event()
     assert [call.args[0] for call in notify.await_args_list] == [
-        "gateway.capacity.exhausted", "gateway.capacity.restored",
+        "gateway.capacity.exhausted",
+        "gateway.capacity.restored",
     ]
+
+
+@pytest.mark.asyncio
+async def test_required_executor_warning_tracks_routable_capacity(
+    capacity_gateway: MarieServerGateway,
+) -> None:
+    gateway = capacity_gateway
+    rows, _, _ = gateway.capacity_manager.refresh_from_nodes.return_value
+    nodes = gateway._routable_deployment_nodes.return_value
+    nodes["agent_executor"] = [{"address": "worker:1"}]
+    # A fully occupied agent is running. The plugin has never registered.
+    rows[:] = [("agent_executor", 1, 1, 1, 0, 1, "")]
+    await gateway._publish_capacity_event()
+    await gateway._publish_capacity_event()
+    warning = gateway.logger.warning
+    warning.assert_called_once()
+    message = warning.call_args.args[0]
+    assert "Required executors" in message
+    assert "agent_executor [active]" in message
+    assert "Start and enable plugin_daemon_executor" in message
+
+    # Discovery can retain a positive slot entry after the route disappears.
+    nodes.clear()
+    await gateway._publish_capacity_event()
+    message = warning.call_args.args[0]
+    assert "Start and enable agent_executor and plugin_daemon_executor" in message
+
+    nodes.update(
+        agent_executor=[{"address": "worker:1"}],
+        plugin_daemon_executor=[{"address": "worker:2"}],
+    )
+    rows.append(("plugin_daemon_executor", 1, 1, 0, 1, 0, ""))
+    await gateway._publish_capacity_event()
+    assert warning.call_count == 2
+    assert "restored" in gateway.logger.info.call_args.args[0]
+
+    rows[-1] = ("plugin_daemon_executor", 0, 0, 0, 0, 0, "")
+    await gateway._publish_capacity_event()
+    assert warning.call_count == 3
+    assert "Start and enable plugin_daemon_executor." in warning.call_args.args[0]
+
+    # A disabled executor may still have a slot held by a draining job.
+    rows[-1] = ("plugin_daemon_executor", 1, 1, 1, 0, 1, "")
+    rows[0] = ("agent_executor", 1, 0, 1, 0, 1, "CLAMPED")
+    await gateway._publish_capacity_event()
+    assert warning.call_count == 4
+    assert "Start and enable agent_executor." in warning.call_args.args[0]
+    gateway.logger.error.assert_not_called()

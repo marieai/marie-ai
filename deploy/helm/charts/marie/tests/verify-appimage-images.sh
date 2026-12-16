@@ -17,7 +17,7 @@ verify_scheduler_sql() {
     printf '%s\n' cron_job_init.sql
     find "${source_dir}/schema" -maxdepth 1 -type f -name '[0-9][0-9][0-9]_*.sql' -printf 'schema/%f\n'
     find "${source_dir}/schema/lease" -maxdepth 1 -type f -name '*.sql' -printf 'schema/lease/%f\n'
-    printf '%s\n' schema/monitoring/throughput_analysis.sql
+    printf '%s\n' schema/bootstrap/default_llm_dispatch.sql schema/monitoring/throughput_analysis.sql
   } | sort >"${expected}"
   find "${packaged_dir}" -type f -printf '%P\n' | sort >"${actual}"
 
@@ -54,7 +54,7 @@ verify_platform() {
 docker.hyperdx.io/hyperdx/hyperdx@sha256:0f88ad527e43f8352f7decc44381c8741c4d5e0122429e95986e14340b98f3dc
 docker.io/clickhouse/clickhouse-server@sha256:c67cd26ea87301f3115e5fa7822905bcbb89cbd81e52bdd1ab7a938d1d5b77d8
 docker.io/coollabsio/minio@sha256:4f75fd76598afa23919555d1363e1fb13c632d9bcd4ce8edcf21d3cca2ed0579
-docker.io/gitea/gitea@sha256:fd917399b5bbde18348d52eda18b3690d75ae1c108630c6dc3a2bf10a3e0c353
+docker.gitea.com/gitea@sha256:1565a01ff935d56156285149acfce48ecc19c5d4e8ed278bebcf06f44e148295
 docker.io/library/rabbitmq@sha256:3c498e636fd64462480c5f9ff842eb224ab84160a8ada1ded5375e9569e9230c
 docker.io/marieai/marie-gateway@sha256:e65a1a3b2b7f3e2999229f2b1c898d0b83fa2a1f61d19af642daf4c9d21fa997
 docker.io/marieai/marie@sha256:adce03b5acd2fd3dda279ccee8eaa6e92bca859e1e8ac461839f391271262000

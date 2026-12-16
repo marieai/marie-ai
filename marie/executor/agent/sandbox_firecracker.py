@@ -6,24 +6,27 @@ import asyncio
 import json
 import os
 import socket
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from uuid import UUID
 
-from deploy.firecracker.sandbox_channel import (
-    Boot,
-    connect_guest,
-    exchange,
-    exchange_tools,
-)
 from deploy.firecracker.supervisor import (
     REAP_TIMEOUT_SECONDS,
     SupervisorError,
     _peer_uid,
     _receive,
     _send,
+)
+
+from deploy.firecracker.sandbox_channel import (
+    Boot,
+    connect_guest,
+    exchange,
+    exchange_tools,
 )
 from deploy.marie_sandbox.agent_package import package_root, read_package
 from deploy.marie_sandbox.protocol import invocation
@@ -107,8 +110,13 @@ class FirecrackerProvider:
     """Acquire only on the node owning the stored attempt handle."""
 
     def __init__(
-        self, endpoint: Path = Path('/run/marie/sandbox.sock'), expected_uid: int = 0
+        self,
+        endpoint: Path = Path('/run/marie/sandbox.sock'),
+        expected_uid: int = 0,
+        *,
+        complete: Callable[[str, bytes], Awaitable[bytes]] | None = None,
     ) -> None:
+        self.complete = complete
         self.endpoint = endpoint
         self.expected_uid = expected_uid
         self.sessions: dict[UUID, _Session] = {}
@@ -191,9 +199,13 @@ class FirecrackerProvider:
         try:
             async with asyncio.timeout(_remaining(allocation)):
                 if binding.target.contract == 'repository_agent':
-                    if request.get('tools'):
+                    if 'tools' in request:
                         if tool_dispatch is None or session.package is None:
                             raise ValueError('Missing repository tool dispatcher')
+                        complete = None
+                        if self.complete:
+                            selected = json.loads(session.package[0])['modelId']
+                            complete = partial(self.complete, selected)
                         raw = await exchange_tools(
                             session.guest,
                             session.key,
@@ -201,6 +213,7 @@ class FirecrackerProvider:
                             payload,
                             session.package,
                             tool_dispatch,
+                            complete=complete,
                         )
                     else:
                         raw = await asyncio.to_thread(

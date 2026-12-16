@@ -121,7 +121,151 @@ class SyntheticHandler(BaseHTTPRequestHandler):
         prompts = str(
             [m.get('content') for m in body['messages'] if m['role'] == 'user']
         )
-        if 'workspace canary' in prompts:
+        if 'revision canary' in prompts:
+            if body['model'] == 'structured-canary':
+                count = 2 if 'corrected draft' in prompts else 1
+                choice['message']['content'] = json.dumps(
+                    {'count': count, 'status': None}
+                )
+            else:
+                choice['message']['content'] = (
+                    'corrected draft' if 'count' in prompts else 'initial draft'
+                )
+        elif 'parallel canary' in prompts:
+            if 'slow branch' in prompts:
+                time.sleep(0.6)
+                choice['message']['content'] = 'first finding'
+            elif 'fast branch' in prompts:
+                choice['message']['content'] = 'second finding'
+            elif 'first finding' not in prompts or 'second finding' not in prompts:
+                self.send_error(422)
+                return
+        elif 'swarm canary' in prompts:
+            if 'returned findings' not in prompts:
+                back = 'initial handoff' in prompts
+                choice.update(
+                    finish_reason='tool_calls',
+                    message={
+                        'role': 'assistant',
+                        'content': None,
+                        'tool_calls': [
+                            {
+                                'id': 'handoff',
+                                'type': 'function',
+                                'function': {
+                                    'name': 'handoff_to_agent',
+                                    'arguments': json.dumps(
+                                        {
+                                            'agent_name': 'Researcher'
+                                            if back
+                                            else 'Coder',
+                                            'message': 'returned findings'
+                                            if back
+                                            else 'initial handoff',
+                                        }
+                                    ),
+                                },
+                            }
+                        ],
+                    },
+                )
+        elif 'scratch canary' in prompts:
+            replies = [m['content'] for m in body['messages'] if m['role'] == 'tool']
+            names = {t['function']['name'] for t in body.get('tools', [])}
+            child = 'scratch canary child' in prompts
+            path = {'path': 'private.txt'}
+            if child:
+                if names != {'file_read'} or 'parent-only' in str(body['messages']):
+                    self.send_error(422)
+                    return
+                steps = [('file_read', path)]
+                checks = ['File not found']
+            else:
+                (delegate,) = names - {'file_write', 'file_read'}
+                steps = [
+                    ('file_write', {**path, 'content': 'parent-only'}),
+                    (delegate, {'task': 'scratch canary child'}),
+                    ('file_read', path),
+                ]
+                checks = ['bytes_written', 'isolated', 'parent-only']
+            if any(checks[i] not in str(reply) for i, reply in enumerate(replies)):
+                self.send_error(422)
+                return
+            if len(replies) == len(steps):
+                choice['message']['content'] = (
+                    'isolated' if child else 'Workspace preserved'
+                )
+            else:
+                name, args = steps[len(replies)]
+                choice.update(
+                    finish_reason='tool_calls',
+                    message={
+                        'role': 'assistant',
+                        'content': None,
+                        'tool_calls': [
+                            {
+                                'type': 'function',
+                                'id': f'scratch_{len(replies)}',
+                                'function': {
+                                    'name': name,
+                                    'arguments': json.dumps(args),
+                                },
+                            }
+                        ],
+                    },
+                )
+        elif 'delegate canary' in prompts:
+            tools = [t['function'] for t in body.get('tools', [])]
+            if (
+                len(tools) != 1
+                or not tools[0]['name'].startswith('ask_')
+                or 'Look up receiving records' not in tools[0]['description']
+            ):
+                self.send_error(422)
+                return
+            replies = [m['content'] for m in body['messages'] if m['role'] == 'tool']
+            count = 0 if 'zero' in prompts else 2 if 'twice' in prompts else 1
+            reviewing = 'review canary' in prompts
+            expected = ['canary passed'] if reviewing else ['evidence 1', 'evidence 2']
+            if replies != expected[: len(replies)]:
+                self.send_error(422)
+                return
+            if len(replies) < count:
+                number = len(replies) + 1
+                task = (
+                    'library canary approve review canary'
+                    if reviewing
+                    else f'lookup canary {number}'
+                )
+                if 'cancel child' in prompts:
+                    task = 'Hold this canary model call for cancellation'
+                choice['finish_reason'] = 'tool_calls'
+                choice['message'] = {
+                    'role': 'assistant',
+                    'content': None,
+                    'tool_calls': [
+                        {
+                            'type': 'function',
+                            'id': f'visit_{number}',
+                            'function': {
+                                'name': tools[0]['name'],
+                                'arguments': json.dumps({'task': task}),
+                            },
+                        }
+                    ],
+                }
+            else:
+                choice['message']['content'] = (
+                    'Parent received ' + ', '.join(replies) if replies else 'No lookup'
+                )
+        elif 'lookup canary' in prompts:
+            if body.get('tools') or 'private parent' in str(body['messages']):
+                self.send_error(422)
+                return
+            choice['message']['content'] = (
+                'evidence 2' if 'lookup canary 2' in prompts else 'evidence 1'
+            )
+        elif 'workspace canary' in prompts:
             path = {'path': 'report.txt'}
             steps = [
                 ('file_write', {**path, 'content': 'before'}, {'bytes_written': 6}),
@@ -174,10 +318,17 @@ class SyntheticHandler(BaseHTTPRequestHandler):
                     ],
                 }
         elif 'library canary' in prompts:
+            if 'private parent' in str(body['messages']):
+                self.send_error(422)
+                return
             list_types = 'list node types' in prompts
             name = 'get_node_types' if list_types else 'get_node_defaults'
             arguments = {} if list_types else {'method': 'BRANCH'}
-            if [item['function']['name'] for item in body.get('tools', [])] != [name]:
+            if [
+                item['function']['name']
+                for item in body.get('tools', [])
+                if item['function']['name'] != 'handoff_to_agent'
+            ] != [name]:
                 self.send_error(422)
                 return
             replies = [m for m in body['messages'] if m['role'] == 'tool']
@@ -187,8 +338,16 @@ class SyntheticHandler(BaseHTTPRequestHandler):
                 and len(replies) == 1
                 and 'Invalid arguments' in str(replies[0]['content'])
             )
-            if not replies or correct_retry:
-                invalid = not list_types and not replies
+            changed = 'change review canary' in prompts and len(replies) == 1
+            if changed:
+                if 'reviewer rejected' not in str(replies[0]['content']):
+                    self.send_error(422)
+                    return
+                arguments = {'method': 'NOOP'}
+            if not replies or correct_retry or changed:
+                invalid = (
+                    not list_types and not replies and 'review canary' not in prompts
+                )
                 choice = {
                     'index': 0,
                     'finish_reason': 'tool_calls',
@@ -198,7 +357,9 @@ class SyntheticHandler(BaseHTTPRequestHandler):
                         'tool_calls': [
                             {
                                 'type': 'function',
-                                'id': 'canary_bad_input' if invalid else 'canary_call',
+                                'id': 'changed_call'
+                                if changed
+                                else ('canary_bad_input' if invalid else 'canary_call'),
                                 'function': {
                                     'name': name,
                                     'arguments': json.dumps(
@@ -209,6 +370,14 @@ class SyntheticHandler(BaseHTTPRequestHandler):
                         ],
                     },
                 }
+            elif 'change review canary' in prompts:
+                if 'noop' not in str(replies[-1]['content']):
+                    self.send_error(422)
+                    return
+            elif 'reject review canary' in prompts:
+                if 'reviewer rejected' not in str(replies[-1]['content']):
+                    self.send_error(422)
+                    return
             elif ('START_END' if list_types else 'first_match') not in str(
                 replies[-1]['content']
             ):

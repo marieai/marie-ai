@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/marieai/marie-ai/packages/marie-plugin-daemon/internal/core/pluginpaths"
+
 	"github.com/marieai/marie-ai/packages/marie-plugin-daemon/internal/marie/decoder"
 )
 
@@ -100,7 +102,7 @@ func (m *Manager) Prepare(tenant string, archive []byte) (Install, error) {
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return Install{}, err
 	}
-	if err := os.MkdirAll(m.tenantDir(tenant), 0o755); err != nil {
+	if err := os.MkdirAll(m.tenantDir(tenant), 0o700); err != nil {
 		return Install{}, err
 	}
 	stagingDir, err := os.MkdirTemp(m.tenantDir(tenant), ".stage-")
@@ -227,15 +229,22 @@ func (m *Manager) Count() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	entries, err := os.ReadDir(filepath.Join(m.root, pluginRuntimeDir))
-	if err != nil {
-		return 0
-	}
-	total := 0
+	tenants := map[string]bool{}
+	entries, _ := os.ReadDir(filepath.Join(m.root, pluginRuntimeDir))
 	for _, entry := range entries {
 		if entry.IsDir() {
-			total += len(m.list(entry.Name()))
+			tenants[entry.Name()] = true
 		}
+	}
+	orgs, _ := os.ReadDir(filepath.Join(m.root, "organizations"))
+	for _, org := range orgs {
+		if org.IsDir() && pluginpaths.IsOrganization(org.Name()) {
+			tenants[org.Name()+pluginpaths.OrganizationSuffix] = true
+		}
+	}
+	total := 0
+	for tenant := range tenants {
+		total += len(m.list(tenant))
 	}
 	return total
 }
@@ -293,7 +302,7 @@ func (m *Manager) get(tenant, packageRef string) (Install, bool) {
 }
 
 func (m *Manager) tenantDir(tenant string) string {
-	return filepath.Join(m.root, pluginRuntimeDir, tenant)
+	return pluginpaths.TenantDir(m.root, tenant, pluginRuntimeDir)
 }
 
 func (m *Manager) installPath(tenant, packageRef string) string {

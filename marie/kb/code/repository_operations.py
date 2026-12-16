@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
 from contextlib import contextmanager, nullcontext
@@ -16,7 +17,6 @@ from urllib.parse import quote, urlparse
 from uuid import UUID
 
 import httpx
-
 from marie.kb.item_state import StaleIndexingRun, scheduler_execution
 from marie.secret_store.resolver import CredentialResolver
 
@@ -45,6 +45,42 @@ def clean_url(value: str) -> str:
     return value.rstrip('/')
 
 
+def _managed_token(connection: dict[str, Any]) -> str:
+    org = str(UUID(str(connection['organization_id'])))
+    port = int(os.getenv('GITEA_HTTP_PORT') or 3001)
+    url = f'http://localhost:{port}'
+    if (
+        connection.get('user_id')
+        or connection['provider'] != 'gitea'
+        or connection['provider_url'] != url
+        or connection['secret_ref'] != f'managed:{org}'
+        or connection['provider_username'] != f'svc-{org}'
+    ):
+        raise PermissionError('Invalid managed Git binding')
+    root = Path(
+        os.getenv('GITEA_SECURITY_DIR')
+        or Path(os.getenv('DATA_DIR') or '/mnt/data/marie-ai') / 'security' / 'gitea'
+    )
+    path = root / 'repositories' / f'{org}.json'
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW)) as file:
+        info = os.fstat(file.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+            or info.st_size > 8192
+        ):
+            raise PermissionError('Invalid managed Git credential permissions')
+        data = json.load(file)
+    if (
+        data.get('organizationId') != org
+        or data.get('url') != url
+        or not data.get('token')
+    ):
+        raise PermissionError('Managed Git credential does not match connection')
+    return data['token']
+
+
 def normalize_repository(
     connection: dict[str, Any], row: dict[str, Any]
 ) -> dict[str, Any]:
@@ -62,6 +98,12 @@ def normalize_repository(
     full_name = row['path_with_namespace' if gitlab else 'full_name']
     if not isinstance(full_name, str) or '/' not in full_name or not row.get('id'):
         raise ValueError('Provider returned an invalid repository identity')
+    if connection.get('connection_key') == 'managed-gitea' and (
+        full_name.split('/')[0] != f"org-{connection['organization_id']}"
+        or remote != f'{instance}/{full_name}.git'
+        or not row.get('private')
+    ):
+        raise PermissionError('Repository outside managed Git organization')
     return {
         'id': str(row['id']),
         'name': row.get('name') or full_name.rsplit('/', 1)[-1],
@@ -325,6 +367,11 @@ async def import_branch(
         raise ValueError('Import requires a valid System Git destination')
     if branch.startswith('-') or '\x00' in branch or not branch:
         raise ValueError('Import requires a valid source branch')
+    if (
+        destination.get('connection_key') == 'managed-gitea'
+        and owner != f"org-{destination['organization_id']}"
+    ):
+        raise PermissionError('Import outside managed Git organization')
     base = api_base(destination)
     endpoint = f'{base}/repos/{quote(owner, safe="")}/{quote(name, safe="")}'
     marker = f'Marie repository import {registration_id}'
@@ -520,6 +567,10 @@ class RepositoryOperations:
             )
         if result['user_id'] and not result['provider_url']:
             result['provider_url'] = scope['system_git_url']
+        if result.get('connection_key') == 'managed-gitea':
+            if result['secret_ref'] != f'managed:{organization_id}':
+                raise PermissionError('Invalid managed Git reference')
+            return result
         if not result['user_id'] and not re.fullmatch(
             r'env:(?://)?[A-Za-z_][A-Za-z0-9_]*', result['secret_ref'] or ''
         ):
@@ -529,6 +580,8 @@ class RepositoryOperations:
         return result
 
     def token(self, connection: dict[str, Any]) -> str:
+        if connection.get('connection_key') == 'managed-gitea':
+            return _managed_token(connection)
         value = (
             self.credentials.resolve_ref(connection['secret_ref'])
             if connection['secret_ref']
@@ -756,10 +809,12 @@ class RepositoryOperations:
     ) -> dict[str, Any]:
         row = await db.fetchrow(
             '''SELECT * FROM marie_runtime.git_provider_connections WHERE id=$1
-            AND user_id=$2 AND organization_id IS NULL AND connection_key='default'
+            AND ((user_id=$2 AND organization_id IS NULL AND connection_key='default')
+              OR (organization_id=$3 AND user_id IS NULL AND connection_key='managed-gitea'))
             AND is_enabled AND is_valid FOR SHARE''',
             UUID(scope['destination_connection_id']),
             UUID(scope['user_id']),
+            UUID(scope['organization_id']),
         )
         if (
             row is None
@@ -792,11 +847,7 @@ class RepositoryOperations:
             or registered['metadata'].get('upstreamImport') != scope['import_source']
         ):
             raise PermissionError('Import destination registration changed')
-        token = (
-            self.credentials.resolve_ref(destination['secret_ref'])
-            if destination['secret_ref']
-            else destination['access_token']
-        )
+        token = self.token(destination)
         if not token:
             raise ValueError('System Git account requires reconnection in Integrations')
         source_info = scope['import_source']

@@ -74,10 +74,36 @@ target-qualification steps.
 go run ./cmd/server --addr 127.0.0.1:8099
 ```
 
-Runtime packages and Python environments default to `/mnt/data/marie-ai/plugin-runtime`.
-Set `MARIE_DEFAULT_MOUNT` or `MARIE_PLUGIN_STORAGE_ROOT` to change the data root;
-the daemon appends `plugin-runtime/<organization>__<workspace>/` to that root.
-Studio keeps uploaded ZIPs separately in `/mnt/data/marie-ai/plugin-packages`.
+Studio and the worker use `MARIE_DEFAULT_MOUNT` (default `/mnt/data/marie-ai`).
+New organization installations use this layout, created on first use.
+
+```text
+organizations/<organization-uuid>/00000000-0000-0000-0000-000000000000/plugins/
+  packages/<source-sha256>.zip
+  runtime/<package-ref>.json
+  runtime/<package-ref>@<digest>/
+  kv/<package-ref>/<key-sha256>.bin
+```
+
+Studio writes the ZIP. Workers need read access to it. The daemon owns the
+runtime selection, extracted files, Python environment and plugin key-value
+data. Give each service access to its own directories. The signed daemon key
+is still `<organization-uuid>__00000000-0000-0000-0000-000000000000`.
+The organization ID must be real. Studio stores a null workspace.
+Reserve the all-zero organization and all-zero workspace for published files.
+Studio and workers can read shared ZIPs under that directory's `plugins/packages/`.
+They still require an organization install. Runtime and KV stay with the organization.
+
+- `MARIE_PLUGIN_STORAGE_ROOT` or `--storage-root` changes the daemon root.
+- Set `MARIE_EXTENSION_PACKAGE_STORE` identically in Studio and the worker to
+  use a dedicated archive root with `<organization-uuid>/<zero-uuid>/<source-sha256>.zip`.
+- With the default layout, readers also check the same organization's old
+  `plugin-packages/<organization-uuid>/` and `organizations/<organization-uuid>/plugins/packages/` directories. Existing tenant runtime
+  and KV directories remain in place under `plugin-runtime/<tenant>/` and
+  `kv/<tenant>/`. Existing paths can be embedded in virtual environments.
+  Workspace and embedded installations retain their existing paths.
+- Deploy the updated readers before enabling new uploads. Redeploy a plugin
+  when changing storage roots. Keep old data until the new deployment is verified.
 
 Endpoints:
 

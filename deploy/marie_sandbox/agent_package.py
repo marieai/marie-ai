@@ -8,13 +8,16 @@ import json
 import os
 import re
 import stat
+import unicodedata
 import zipfile
 from email.parser import BytesParser
 from pathlib import Path
 from uuid import UUID
 
+from marie.organization_paths import default_mount, organization_root
+
 from .model_contract import model_selection
-from .tool_contract import assigned_tools
+from .tool_contract import assigned_tools, step_ids
 
 WORKLOAD = 'repository-agent'
 MANIFEST_LIMIT = 64 * 1024
@@ -46,10 +49,56 @@ def _object(pairs: list) -> dict:
     return value
 
 
+def _validate_members(members: object) -> None:
+    if not isinstance(members, list) or not 1 <= len(members) <= 32:
+        raise ValueError('Invalid agent member roster')
+    ids = set()
+    names = set()
+    for member in members:
+        if not isinstance(member, dict) or member.keys() - {'description'} != {
+            'id',
+            'agentId',
+            'name',
+            'toolIds',
+        }:
+            raise ValueError('Invalid member fields')
+        for key in ('id', 'agentId'):
+            if (
+                not isinstance(member[key], str)
+                or str(UUID(member[key])) != member[key]
+            ):
+                raise ValueError('Expected canonical member IDs')
+        if 'description' in member:
+            description = member['description']
+            if (
+                not isinstance(description, str)
+                or not description.strip()
+                or len(description) > 1024
+                or '\0' in description
+            ):
+                raise ValueError('Invalid specialist description')
+        name = member['name']
+        if (
+            not isinstance(name, str)
+            or not 1 <= len(name) <= 100
+            or name.strip() != name
+            or '/' in name
+            or any(unicodedata.category(c).startswith('C') for c in name)
+            or name.lower() in names
+            or member['id'] in ids
+        ):
+            raise ValueError('Invalid or duplicate member name or ID')
+        step_ids(member['toolIds'])
+        ids.add(member['id'])
+        names.add(name.lower())
+
+
 def validate_manifest(raw: bytes, org: str, agent: str, digest: str) -> dict:
     """Accept only the recipient and runtime contract covered by the admitted digest."""
     if not 0 < len(raw) <= MANIFEST_LIMIT or sha256(raw) != digest:
         raise ValueError('Package manifest digest mismatch')
+    if not UUID(org).int:
+        raise ValueError('An organization ID is required')
     identity = json.dumps([str(UUID(org)), str(UUID(agent))], separators=(',', ':'))
     module = 'studio_agent_' + sha256(identity.encode())
     try:
@@ -72,9 +121,18 @@ def validate_manifest(raw: bytes, org: str, agent: str, digest: str) -> dict:
     if (
         type(manifest.get('schemaVersion')) is not int
         or manifest.keys()
-        - {'modelSettings', 'output', 'allowStepTools', 'reviewAllTools'}
+        - {
+            'modelSettings',
+            'output',
+            'allowStepTools',
+            'reviewAllTools',
+            'reportsUsage',
+            'members',
+            'composition',
+        }
         != expected.keys()
         | {'modelId', 'wheel', 'sourceFiles', 'sourceDigest', 'tools'}
+        or type(manifest.get('reportsUsage', False)) is not bool
         or any(manifest[k] != v for k, v in expected.items())
     ):
         raise ValueError('Unsupported agent package or wrong recipient')
@@ -83,6 +141,12 @@ def validate_manifest(raw: bytes, org: str, agent: str, digest: str) -> dict:
     model_name(manifest['modelId'])
     model_selection(manifest)
     assigned_tools(manifest)
+    if 'composition' in manifest and (
+        not isinstance(manifest['composition'], dict) or not manifest.get('members')
+    ):
+        raise ValueError('Invalid composition manifest')
+    if 'members' in manifest:
+        _validate_members(manifest['members'])
     sources = manifest['sourceFiles']
     if (
         not isinstance(sources, dict)
@@ -111,11 +175,8 @@ def validate_manifest(raw: bytes, org: str, agent: str, digest: str) -> dict:
 
 def package_root() -> Path:
     """Resolve the Studio organization store shared with the scheduler and workers."""
-    return Path(
-        os.getenv('MARIE_AGENT_PACKAGE_ROOT')
-        or os.getenv('MARIE_DEFAULT_MOUNT')
-        or '/mnt/data/marie-ai'
-    )
+    override = os.getenv('MARIE_AGENT_PACKAGE_ROOT', '').strip()
+    return Path(override) if override else default_mount()
 
 
 def read_manifest(
@@ -124,14 +185,12 @@ def read_manifest(
     """Read and validate the manifest pinned to the scheduled package identity."""
     if not re.fullmatch('[a-f0-9]{64}', digest):
         raise ValueError('Invalid manifest digest')
+    mount = root.resolve()
     folder = (
-        root
-        / 'organizations'
-        / str(UUID(org))
-        / '.agent-packages'
-        / str(UUID(agent))
-        / digest
+        organization_root(org, mount) / '.agent-packages' / str(UUID(agent)) / digest
     )
+    if folder.resolve() != folder:
+        raise ValueError('Agent package directories cannot contain symlinks')
     raw = _read_file(folder / 'manifest.json', MANIFEST_LIMIT)
     manifest = validate_manifest(raw, org, agent, digest)
     return folder, raw, manifest
@@ -158,12 +217,16 @@ def _archive_file(archive: zipfile.ZipFile, name: str) -> bytes:
     return data
 
 
-def package_sources(raw: bytes, wheel: bytes, binding: dict) -> dict[str, bytes]:
+def package_sources(
+    raw: bytes, wheel: bytes, binding: dict, *, delegation: bool = False
+) -> dict[str, bytes]:
     """Extract only approved module sources after verifying the manifest and wheel."""
     target = binding['target']
     manifest = validate_manifest(
         raw, binding['organization_id'], target['agent_id'], target['manifest_digest']
     )
+    if manifest.get('members') and not delegation:
+        raise ValueError('Single-agent launcher cannot run a member composition')
     descriptor = manifest['wheel']
     if len(wheel) != descriptor['size'] or sha256(wheel) != descriptor['sha256']:
         raise ValueError('Package wheel digest mismatch')

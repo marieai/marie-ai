@@ -1,4 +1,3 @@
-import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -9,13 +8,14 @@ from marie.scheduler.services.dag_management_service import DAGManagementService
 
 @pytest.mark.asyncio
 async def test_hydrated_dag_activation_failure_logs_database_reason() -> None:
-    service = DAGManagementService.__new__(DAGManagementService)
-    service.subscribed_queues = None
-    service._admission_lock = asyncio.Lock()
-    service.active_dags = {}
-    service.max_active_dags = 10
+    service = DAGManagementService(
+        repository=MagicMock(),
+        frontier=MagicMock(),
+        active_dags={},
+        max_active_dags=10,
+        subscribed_queues=None,
+    )
     service._admission_gate = AsyncMock(return_value=(True, set()))
-    service.repository = MagicMock()
     service.repository.mark_dag_as_active = AsyncMock(return_value=False)
     service.repository.diagnose_dag_activation_failure = AsyncMock(
         return_value={
@@ -36,7 +36,6 @@ async def test_hydrated_dag_activation_failure_logs_database_reason() -> None:
             "dag_state_history": [{"state": "failed", "changed_on": "now"}],
         }
     )
-    service.frontier = MagicMock()
     service.logger = MagicMock()
 
     admitted, reason = await service._admit_hydrated_dag(

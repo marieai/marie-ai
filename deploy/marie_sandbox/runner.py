@@ -23,6 +23,7 @@ async def run_workload(
     *,
     max_output_bytes: int = MAX_TEXT_BYTES,
     package_files: dict[str, bytes] | None = None,
+    workspace: Path | None = None,
     tool_dispatch: Callable[[bytes], bytes] | None = None,
 ) -> str:
     """Run a validated invocation with the output budget supplied by its caller."""
@@ -36,8 +37,8 @@ async def run_workload(
         raise ValueError('Unknown Box workload')
     with TemporaryDirectory(prefix='marie-sandbox-', dir='/tmp') as directory:
         root = Path(directory)
-        workspace = root / 'workspace'
-        workspace.mkdir(mode=0o700)
+        workspace = workspace or root / 'workspace'
+        workspace.mkdir(mode=0o700, exist_ok=True)
         if package_files is not None:
             # File names are derived from the authenticated module and a fixed allowlist.
             for filename, content in package_files.items():
@@ -46,7 +47,7 @@ async def run_workload(
                 path.write_bytes(content)
                 path.chmod(0o444)
         # Only substitute paths from the deployment. Job data travels over stdin.
-        template = profile.read_text()
+        template = profile.read_text().replace('{{run_dir}}/workspace', str(workspace))
         rendered = template.replace('{{run_dir}}', directory).replace(
             '{{profile_dir}}', json.dumps(str(profile.parent), ensure_ascii=False)[1:-1]
         )
@@ -70,10 +71,10 @@ async def run_workload(
             + b'\n'
         )
         if tool_dispatch is not None and (
-            package_files is None or not request.get('tools')
+            package_files is None or 'tools' not in request
         ):
             raise ValueError('Unexpected tool channel')
-        # Plain workloads get a private input file. Only a tool-enabled package
+        # Plain workloads get a private input file. Only an instrumented package
         # receives a pipe for the replies to its calls.
         input_file = root / 'input'
         input_file.write_bytes(payload)

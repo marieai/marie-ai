@@ -5,10 +5,8 @@ import os
 from collections.abc import Awaitable, Callable
 
 from marie.engine.llm_queue.config import llm_queue_enabled
-
 from marie.logging_core.logger import MarieLogger
 from marie.messaging.publisher import publish_job_event
-from marie.query_planner.base import QueryPlan
 from marie.scheduler.llm_routing import (
     PlannedLlmRoute,
     RoutingSubmissionError,
@@ -19,11 +17,13 @@ from marie.scheduler.llm_routing import (
     reject_external_routing_selectors,
 )
 from marie.scheduler.models import ExistingWorkPolicy, WorkInfo
-from marie.scheduler.planner_util import query_plan_work_items
-from marie.scheduler.repository import JobRepository
 from marie.storage.database.postgres_pool import AsyncPostgresConnection
 from marie.storage.submission.types import SubmissionDocument
 from marie.utils.scheduler_trace import scheduler_trace
+
+from marie.query_planner.base import QueryPlan
+from marie.scheduler.planner_util import query_plan_work_items
+from marie.scheduler.repository import JobRepository
 
 
 def _default_routing_page_count() -> int:
@@ -202,10 +202,14 @@ class DagSubmissionService:
                 'Please use a different submission_id.'
             )
 
+        # A follow-up has a new job but returns the session's original DAG.
+        is_turn = work_info.data.get('metadata', {}).get('ref_type') == 'agent_turn'
+        dag_id = new_dag_key if is_turn and new_dag_key else submission_id
+        job_id = dag_nodes[0].id if is_turn else submission_id
         scheduler_trace(
             'dag_persisted',
-            job_id=submission_id,
-            dag_id=submission_id,
+            job_id=job_id,
+            dag_id=dag_id,
             job_name=work_info.name,
             job_count=len(dag_nodes),
             new_dag_key=new_dag_key,
@@ -214,22 +218,22 @@ class DagSubmissionService:
             await self._dag_admission_callback('submission')
             scheduler_trace(
                 'dag_admission_requested',
-                job_id=submission_id,
-                dag_id=submission_id,
+                job_id=job_id,
+                dag_id=dag_id,
                 job_name=work_info.name,
                 job_count=len(dag_nodes),
             )
         except Exception as error:
             self.logger.error(
-                f'Failed to request admission for durable DAG {submission_id}: {error}'
+                f'Failed to request admission for durable DAG {dag_id}: {error}'
             )
         try:
             await self._notify_callback()
         except Exception as error:
             self.logger.error(
-                f'Failed to notify scheduler for durable DAG {submission_id}: {error}'
+                f'Failed to notify scheduler for durable DAG {dag_id}: {error}'
             )
-        return submission_id
+        return dag_id
 
     async def _plan_llm_routes(
         self,

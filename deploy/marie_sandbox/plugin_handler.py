@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
+from typing import Literal, get_args
 from uuid import UUID
 
 from cryptography.exceptions import InvalidSignature
@@ -23,7 +24,10 @@ from .protocol import _unique_fields, binding_digest, check_plugin_deadline, plu
 _MAX_META = 65536
 _spent: dict[str, int] = {}
 _lock = Lock()
-_ENTRY = 'marie/document-extraction:extract'
+Route = Literal['extract_t://document/extract', 'extract_executor://document/extract']
+Action = Literal['marie/document-extraction:extract']
+(ENTRY,) = get_args(Action)
+PACKAGE, ACTION = ENTRY.split(':')
 _CORRELATION = (
     'organizationId',
     'requestId',
@@ -33,6 +37,44 @@ _CORRELATION = (
     'bindingDigest',
     'action',
 )
+
+
+def input_fields(metadata: dict, op: dict) -> list:
+    """Bind the extraction source, digest and options to the scheduler claim."""
+    sha = metadata.get('asset_sha256')
+    if not isinstance(sha, str) or not re.fullmatch('[a-f0-9]{64}', sha):
+        raise ValueError('Sandbox document requires a verified SHA256')
+    uri = metadata.get('uri', metadata.get('srcUrl'))
+    if (
+        not isinstance(uri, str)
+        or not re.fullmatch(r's3://[^/?#]+/[^?#]+', uri)
+        or metadata.keys() & {'data', 'srcData', 'srcBase64', 'srcFile'}
+        or ('uri' in metadata and 'srcUrl' in metadata)
+    ):
+        raise ValueError('Expected one stable S3 document location')
+    return [
+        ENTRY,
+        sha,
+        uri,
+        op,
+        {
+            key: metadata.get(key)
+            for key in (
+                'ref_id',
+                'ref_type',
+                'pages',
+                'parse_mode',
+                'return_ocr',
+                'args',
+                'run_params',
+                'regions',
+                'mode',
+                'format',
+                'features',
+                'queue_id',
+            )
+        },
+    ]
 
 
 def wire_limit(limit: int) -> int:
@@ -93,7 +135,7 @@ def check_plugin(binding: dict) -> None:
     target = binding['target']
     if (
         target['contract'] != 'plugin'
-        or target['entry'] != _ENTRY
+        or target['entry'] != ENTRY
         or not root.is_absolute()
     ):
         raise ValueError('Unsupported plugin binding')
@@ -156,7 +198,7 @@ def verify_request(binding: dict, attempt_id: str, payload: bytes) -> dict:
     if (
         len(body) > _MAX_META - 512
         or binding['target']['contract'] != 'plugin'
-        or expected['action'] != _ENTRY
+        or expected['action'] != ENTRY
         or grant.keys()
         != expected.keys()
         | {

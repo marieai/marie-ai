@@ -2249,8 +2249,8 @@ gitea:
   enabled: true
 
   image:
-    repository: gitea/gitea
-    tag: "latest"
+    repository: docker.gitea.com/gitea
+    tag: "28.4.0"
 
   service:
     type: ClusterIP

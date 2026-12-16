@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
+from marie.scheduler.state import WorkState
 from psycopg.errors import CheckViolation
 from psycopg.types.json import Jsonb
-
-from marie.scheduler.state import WorkState
 from tests.integration.scheduler._queue_consumer_harness import owned_database, seed_dag
 
 
@@ -332,9 +332,8 @@ async def test_expiration_is_limited_to_the_requested_queues() -> None:
 
 @pytest.mark.parametrize('state', ['retry', 'active', 'completed'])
 async def test_suspended_job_rejects_unfenced_state_changes(state: str) -> None:
-    from psycopg.errors import ObjectNotInPrerequisiteState
-
     from marie.scheduler.suspension import SuspensionStore
+    from psycopg.errors import ObjectNotInPrerequisiteState
 
     async with owned_database() as (repo, conn, _):
         job, _, _, attempt, _ = await seed_active(repo, conn)
@@ -346,9 +345,8 @@ async def test_suspended_job_rejects_unfenced_state_changes(state: str) -> None:
 
 
 async def test_reset_requires_cleanup_and_invalidates_old_session() -> None:
-    from psycopg.errors import ObjectNotInPrerequisiteState
-
     from marie.scheduler.suspension import SuspensionConflict, SuspensionStore
+    from psycopg.errors import ObjectNotInPrerequisiteState
 
     async with owned_database() as (repo, conn, _):
         job, _, _, attempt, scope = await seed_active(repo, conn)
@@ -560,3 +558,50 @@ async def test_next_attempt_replaces_wait_and_reset_allows_bulk_pause() -> None:
             )
             == 2
         )
+
+
+@pytest.mark.parametrize('expire', [False, True])
+async def test_close_only_current_agent_tool_review(expire: bool) -> None:
+    from marie.scheduler.suspension import SuspensionStore
+
+    async with owned_database() as (repo, conn, _):
+        job, dag, _, attempt, scope = await seed_active(repo, conn)
+        store = SuspensionStore(repo._pool)
+        data = request(job, attempt)
+        data.update(reason='human_approval', proposal={'kind': 'agent_tool'})
+        wait = await store.suspend(**data)
+        for ident in (wait['id'], str(uuid4())):
+            await conn.execute(
+                """INSERT INTO marie_runtime.hitl_request
+                   (id,job_id,dag_id,node_task_id,request_type,status,title,context_data)
+                   VALUES (%s,%s,%s,%s,'approval','in_review','Check call',%s)""",
+                uuid4(),
+                job,
+                dag,
+                job,
+                Jsonb(dict(scope, kind='agent_tool', suspension_id=ident)),
+            )
+        revision = Path(__file__).parents[3] / 'config/psql/schema/135_agent_tool_review.sql'
+        await conn.execute(revision.read_text().format(schema='marie_scheduler'))
+        assert await conn.fetchval(
+            """SELECT count(*) FROM marie_runtime.hitl_request r
+               JOIN marie_scheduler.job_suspension s ON r.context_data->>'suspension_id'=s.id::text
+               WHERE r.job_id=%s AND r.timeout_at=s.expires_at""",
+            job,
+        ) == 1
+        if expire:
+            await conn.execute(
+                "UPDATE marie_scheduler.job_suspension SET expires_at=now()-interval '1 second' WHERE id=%s",
+                wait['id'],
+            )
+            assert await store.expire() == 1
+        else:
+            await conn.execute(
+                "UPDATE marie_scheduler.job SET state='cancelled' WHERE id=%s", job
+            )
+        assert await conn.fetch(
+            """SELECT status::text FROM marie_runtime.hitl_request WHERE job_id=%s
+               ORDER BY (context_data->>'suspension_id'=%s) DESC""",
+            job,
+            wait['id'],
+        ) == [('timeout' if expire else 'cancelled',), ('in_review',)]

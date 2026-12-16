@@ -8,7 +8,6 @@ from typing import Any, Optional, Union
 import numpy as np
 import torch
 from docarray import DocList
-
 from marie.api import value_from_payload_or_args
 from marie.api.docs import AssetKeyDoc, StorageDoc
 from marie.boxes import PSMode
@@ -19,15 +18,6 @@ from marie.executor.request_util import (
     get_frames_from_file,
     get_payload_features,
     parse_parameters,
-)
-from marie.extraction import (
-    ExtractionSuccess,
-    FormatRouter,
-    NotExtractable,
-    build_extraction_metadata,
-    parse_extraction_result,
-    read_extraction_artifact,
-    write_extraction_metadata,
 )
 from marie.extraction.artifacts import saved_extraction_reference
 from marie.logging_core.logger import MarieLogger
@@ -40,7 +30,6 @@ from marie.models.utils import (
 )
 from marie.ocr import CoordinateFormat
 from marie.pipe import ExtractPipeline
-from marie.plugins import EmbeddedPlugins
 from marie.runtime import Executor, requests, safely_encoded
 from marie.storage import StorageManager
 from marie.utils.docs import (
@@ -52,6 +41,18 @@ from marie.utils.docs import (
 from marie.utils.image_utils import hash_frames_fast
 from marie.utils.network import get_ip_address
 from marie.utils.types import strtobool
+
+from deploy.marie_sandbox.plugin_handler import PACKAGE as EXTRACTION_PACKAGE
+from marie.extraction import (
+    ExtractionSuccess,
+    FormatRouter,
+    NotExtractable,
+    build_extraction_metadata,
+    parse_extraction_result,
+    read_extraction_artifact,
+    write_extraction_metadata,
+)
+from marie.plugins import EmbeddedPlugins
 
 
 class TextExtractionExecutor(MarieExecutor, StorageMixin):
@@ -194,7 +195,7 @@ class TextExtractionExecutor(MarieExecutor, StorageMixin):
         extraction_config = document_extraction or {}
         logger.info(f"Document extraction config: {extraction_config}")
         self._document_extraction_enabled = bool(extraction_config.get("enabled", True))
-        self._document_extraction_package = "marie/document-extraction"
+        self._document_extraction_package = EXTRACTION_PACKAGE
         self._capabilities_loaded = False
         self._capability_generation: int | None = None
         self._document_extraction_gate_warned = False
@@ -211,11 +212,11 @@ class TextExtractionExecutor(MarieExecutor, StorageMixin):
             await self._attempt_worker.aclose()
         await super().aclose()
 
-    async def extract_attempt(
+    async def execute_plugin_attempt(
         self, item: Any, docs: DocList[AssetKeyDoc], parameters: dict
     ) -> dict:
         """Dispatch through the admitted guest without host plugin discovery."""
-        from marie.executor.agent.sandbox_extraction import extract
+        from marie.extraction.sandbox import extract
 
         return await extract(self, item, docs, parameters)
 

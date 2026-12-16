@@ -22,14 +22,26 @@ from uuid import uuid4
 
 import psycopg
 import pytest
-from psycopg.rows import tuple_row
-
-from deploy.firecracker.runner import FirecrackerRunner
 from marie.auth.api_key_manager import APIKeyManager, KeyGenerator
 from marie.events.routing import EventRouter
 from marie.events.targets import SchedulerTargetDispatcher
 from marie.job.common import JobInfo, JobStatus
+from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
+from psycopg.rows import tuple_row
+from tests.events.runtime_identity import seed_runtime_key
+from tests.integration.scheduler._queue_consumer_harness import owned_database
+from tests.integration.scheduler.test_gateway_suspension_stress import (
+    Tickets,
+    WorkerBoundary,
+    eventually,
+)
+from tests.unit.serve.runtimes.gateway.test_marie_gateway_submission import (
+    build_gateway,
+)
+
+from deploy.firecracker.runner import FirecrackerRunner
 from marie.job.gateway_job_distributor import GatewayJobDistributor
+from marie.organization_paths import organization_root
 from marie.query_planner import mapper
 from marie.query_planner.base import (
     ExecutorEndpointQueryDefinition,
@@ -39,21 +51,11 @@ from marie.query_planner.base import (
 )
 from marie.scheduler import planner_util, psql
 from marie.scheduler.repository import JobRepository
-from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
-from tests.events.runtime_identity import seed_runtime_key
+from tests.fixtures.agent_traces import agent_traces as agent_traces
 from tests.integration.agent.firecracker.invoice_sandbox import (
     forward_invoice,
     invoice_executor,
     invoice_node,
-)
-from tests.integration.scheduler._queue_consumer_harness import owned_database
-from tests.integration.scheduler.test_gateway_suspension_stress import (
-    Tickets,
-    WorkerBoundary,
-    eventually,
-)
-from tests.unit.serve.runtimes.gateway.test_marie_gateway_submission import (
-    build_gateway,
 )
 
 
@@ -110,6 +112,23 @@ class AgentBoundary(WorkerBoundary):
                 outcome = await self.distributor.send(
                     job, pending, send_callback=lambda: None
                 )
+            except RuntimeError:
+                if not self.shared.get("expect_rejection"):
+                    raise
+                reason = await self.pool.fetchval(
+                    "SELECT data#>>'{metadata,agent_composition_run,stopReason}' FROM marie_scheduler.job WHERE id=%s",
+                    job,
+                )
+                assert reason == "rejected"
+                await self.publish(
+                    job, info, JobStatus.FAILED, {"error": "Member start rejected"}
+                )
+                await self.event_publisher.join()
+                self.tickets.release(
+                    "agent_executor", job, run_attempt_id=info.run_attempt_id
+                )
+                self.shared["rejected"] = True
+                return
             except InjectedReceiptLoss:
                 await self.publish(
                     job,
@@ -122,7 +141,14 @@ class AgentBoundary(WorkerBoundary):
                     "agent_executor", job, run_attempt_id=info.run_attempt_id
                 )
                 return
-            assert isinstance(outcome, dict), outcome
+            if not isinstance(outcome, dict):
+                (answer,) = outcome
+                assert answer.text == (
+                    "Parent received canary passed"
+                    if self.shared["specialist"]
+                    else "canary passed"
+                )
+                outcome = {"job_output": {"text": answer.text}}
         else:
             outcome = {"job_output": {"done": True}}
         status = (
@@ -169,18 +195,142 @@ async def studio_vote(
     assert process.returncode == 0, (stdout + stderr).decode()
 
 
+async def saved_review_agent(pool, checkout, root, org, agent, review_all, gate=False):
+    from tests.integration.agent.test_repository_tool_grants import install_tool_catalog
+
+    await pool.execute("CREATE SCHEMA marie_studio")
+    await install_tool_catalog(pool, checkout / "packages/@marie/db/prisma/migrations")
+    # Model and rollout gates have their own qualification. Use the real tool catalog.
+    await pool.execute("""
+        CREATE FUNCTION marie_runtime.agent_composition_enabled(uuid,text,text)
+            RETURNS boolean LANGUAGE SQL AS 'SELECT true';
+        CREATE FUNCTION marie_runtime.agent_composition_timeout(text)
+            RETURNS int LANGUAGE SQL AS 'SELECT 60';
+        CREATE FUNCTION marie_runtime.single_agent_package_enabled(uuid,text)
+            RETURNS boolean LANGUAGE SQL AS 'SELECT true';
+        CREATE FUNCTION marie_runtime.agent_package_model_allowed(text,text,jsonb,text)
+            RETURNS boolean LANGUAGE SQL AS 'SELECT true';
+    """)
+    tool = await pool.fetchval(
+        "SELECT tool_id FROM marie_studio.agent_package_tool_bindings WHERE binding='get_node_defaults'"
+    )
+    definition = dict(
+        organizationId=str(org),
+        agentId=str(agent),
+        name="Review lookup",
+        kind="single",
+        output="text",
+        modelId="deployment-model",
+        role="Planner",
+        goal="Check the defaults.",
+        reviewAllTools=review_all,
+        tools=[]
+        if gate
+        else [dict(toolId=str(tool), enabled=True, requireApproval=not review_all)],
+    )
+    return await save_package(pool, checkout, root, org, agent, definition)
+
+
+async def save_package(pool, checkout, root, org, agent, definition):
+    source = root / "definition.json"
+    source.write_text(json.dumps(definition))
+    output = root / "package"
+    api = checkout / "packages/api"
+    process = await asyncio.create_subprocess_exec(
+        str(api / "node_modules/.bin/tsx"),
+        "scripts/render-agent-package.ts",
+        "--build",
+        str(source),
+        str(output),
+        cwd=api,
+    )
+    assert await process.wait() == 0
+    digest = hashlib.sha256((output / "manifest.json").read_bytes()).hexdigest()
+    folder = organization_root(org, root) / ".agent-packages" / str(agent)
+    folder.mkdir(parents=True)
+    output.rename(folder / digest)
+    await pool.execute(
+        "INSERT INTO marie_studio.agent_definitions (id,purpose,visibility,organization_id,package_definition,package_digest) "
+        "VALUES (%s,'agent','organization',%s,%s::jsonb,%s)",
+        agent,
+        org,
+        json.dumps(definition),
+        digest,
+    )
+    return digest
+
+
+def probe_approval(monkeypatch, pool, calls):
+    from marie.executor.agent.repository_activity import ToolActivity
+    from marie.executor.agent.sandbox_worker import AttemptWorker
+
+    dispatch = AttemptWorker._dispatch_repository_tool
+
+    async def exercise(worker, item, call_id, tool_id, arguments, *, activity):
+        async def attempt(args):
+            return await dispatch(
+                worker,
+                item,
+                call_id,
+                tool_id,
+                args,
+                activity=ToolActivity(item, activity.review),
+            )
+
+        with pytest.raises(PermissionError, match="exact approved proposal"):
+            await attempt({"method": "NOOP"})
+        await pool.execute(
+            "UPDATE marie_studio.tool_definitions SET is_enabled=false WHERE id=%s",
+            tool_id,
+        )
+        with pytest.raises(PermissionError, match="unavailable"):
+            await attempt(arguments)
+        await pool.execute(
+            "UPDATE marie_studio.tool_definitions SET is_enabled=true WHERE id=%s",
+            tool_id,
+        )
+        assert not calls
+        result = await dispatch(
+            worker, item, call_id, tool_id, arguments, activity=activity
+        )
+        # A fresh local activity cannot bypass the database consumption marker.
+        with pytest.raises(PermissionError, match="already consumed"):
+            await attempt(arguments)
+        return result
+
+    monkeypatch.setattr(AttemptWorker, "_dispatch_repository_tool", exercise)
+
+
 @pytest.mark.timeout(240)
 @pytest.mark.parametrize(
-    ("decisions", "lose_receipt"),
+    ("decisions", "lose_receipt", "repository"),
     [
-        (("approve", "approve"), False),
-        (("reject", "approve"), False),
-        (("approve", "approve"), True),
+        (("approve", "approve"), False, False),
+        (("reject", "approve"), False, False),
+        (("approve", "approve"), True, False),
+        pytest.param(("approve",), False, True, id="repository-approve"),
+        pytest.param(("reject",), False, True, id="repository-reject"),
+        pytest.param(("reject", "approve"), False, True, id="repository-change"),
+        pytest.param(("cancel",), False, True, id="repository-cancel"),
+        pytest.param(("approve", "approve"), False, "graph", id="graph-revise"),
+        pytest.param(("approve",), False, "graph", id="graph-approve"),
+        pytest.param(("reject",), False, "graph", id="graph-reject"),
+        pytest.param(("cancel",), False, "graph", id="graph-cancel"),
+        pytest.param(("approve",), False, "swarm", id="swarm-approve"),
+        pytest.param(("approve",), False, "specialist", id="specialist-approve"),
+        pytest.param(("cancel",), False, "specialist", id="specialist-cancel"),
     ],
 )
 async def test_gateway_agent_native_multicycle_review(
-    monkeypatch, tmp_path, decisions, lose_receipt
+    monkeypatch, tmp_path, decisions, lose_receipt, repository, agent_traces
 ):
+    specialist = repository == "specialist"
+    gate = repository == "graph"
+    gate_visits = []
+    revise = gate and len(decisions) > 1
+    composed = gate or repository == "swarm"
+    child = specialist or composed
+    member, occurrence = uuid4(), uuid4()
     assets = os.environ.get("MARIE_SANDBOX_TEST_KVM")
     checkout = os.environ.get("MARIE_STUDIO_TEST_CHECKOUT")
     if not assets or not checkout:
@@ -189,7 +339,13 @@ async def test_gateway_agent_native_multicycle_review(
 
     assets, checkout = Path(assets), Path(checkout)
     started = time.monotonic()
-    shared = dict(infos={}, errors=[], dispatches=[])
+    shared = dict(
+        infos={},
+        errors=[],
+        dispatches=[],
+        specialist=specialist,
+        expect_rejection=gate and decisions[0] == "reject",
+    )
     lost_effects = []
     from marie_workflow_examples.invoice import notes
 
@@ -239,21 +395,7 @@ async def test_gateway_agent_native_multicycle_review(
                     dependencies=[] if i == 0 else [ids[i - 1]],
                     definition=ExecutorEndpointQueryDefinition(
                         endpoint=endpoint,
-                        params=(
-                            dict(
-                                task="Review both proposed invoice notes.",
-                                workload="invoice",
-                                model="invoice-test",
-                                document_id="invoice-17",
-                                document_revision=1,
-                                input_path="invoice.pdf",
-                                input_sha256=hashlib.sha256(
-                                    pdf.read_bytes()
-                                ).hexdigest(),
-                            )
-                            if role == "agent"
-                            else {}
-                        ),
+                        params=operation if role == "agent" else {},
                     ),
                 )
                 for i, (ident, role, endpoint) in enumerate(
@@ -276,6 +418,39 @@ async def test_gateway_agent_native_multicycle_review(
     canvas = Canvas(str(pdf))
     canvas.drawString(72, 720, "Invoice total 119.25")
     canvas.save()
+    agent = uuid4()
+    calls = []
+    if repository:
+        from marie.executor.agent import sandbox_worker
+
+        handler = sandbox_worker.call_repository_tool
+
+        def counted(name, arguments):
+            calls.append((name, arguments))
+            return handler(name, arguments)
+
+        monkeypatch.setattr(sandbox_worker, "call_repository_tool", counted)
+        monkeypatch.setenv("MARIE_AGENT_PACKAGE_ROOT", str(tmp_path))
+        scenario = "change" if len(decisions) > 1 else decisions[0]
+        operation = dict(
+            task="graph canary"
+            if gate
+            else "delegate canary private parent review canary"
+            if specialist
+            else f"library canary {scenario} review canary",
+            workload="repository-agent",
+            agent_id=str(agent),
+        )
+    else:
+        operation = dict(
+            task="Review both proposed invoice notes.",
+            workload="invoice",
+            model="invoice-test",
+            document_id="invoice-17",
+            document_revision=1,
+            input_path="invoice.pdf",
+            input_sha256=hashlib.sha256(pdf.read_bytes()).hexdigest(),
+        )
     runs = tmp_path / "runs"
     runs.mkdir()
     launches, live = [], set()
@@ -323,13 +498,157 @@ async def test_gateway_agent_native_multicycle_review(
         )
         with psycopg.connect(dsn) as studio:
             _, _, reviewer = seed_runtime_key(studio, org)
+        if repository:
+            digest = await saved_review_agent(
+                pool,
+                checkout,
+                tmp_path,
+                org,
+                member if child else agent,
+                decisions[0] == "reject",
+                gate,
+            )
+            if child:
+                key = str(occurrence)
+                composition = (
+                    dict(
+                        kind="graph",
+                        inputs=[key],
+                        result=key,
+                        edges=[],
+                        nodes=[dict(id=key, join="all", review=True, x=0, y=0)],
+                    )
+                    if gate
+                    else dict(
+                        kind="swarm",
+                        entry=key,
+                        maxTransfers=0,
+                        maxTurns=1,
+                        timeout=20,
+                        memberTimeout=15,
+                        window=0,
+                        minUnique=0,
+                    )
+                )
+                members = [
+                    dict(
+                        id=key,
+                        agentId=str(member),
+                        name="Reader",
+                        description="revision canary"
+                        if revise
+                        else "Look up receiving records",
+                        toolIds=[],
+                    )
+                ]
+                if revise:
+                    judge, verdict, final = uuid4(), str(uuid4()), str(uuid4())
+                    await save_package(
+                        pool,
+                        checkout,
+                        tmp_path,
+                        org,
+                        judge,
+                        dict(
+                            organizationId=str(org),
+                            agentId=str(judge),
+                            name="Verdict",
+                            kind="single",
+                            modelId="structured-canary",
+                            role="Reviewer",
+                            goal="Check draft",
+                            modelSettings=dict(reasoningEffort="low", verbosity="high"),
+                            output=dict(
+                                name="ReceiptCount",
+                                schema=dict(
+                                    type="object",
+                                    required=["count", "status"],
+                                    properties=dict(
+                                        count=dict(type="integer"),
+                                        status=dict(
+                                            type=["string", "null"],
+                                            enum=["ready", None],
+                                        ),
+                                    ),
+                                    additionalProperties=False,
+                                ),
+                            ),
+                        ),
+                    )
+                    members.extend(
+                        [
+                            dict(
+                                id=verdict,
+                                agentId=str(judge),
+                                name="Judge",
+                                description="revision canary",
+                                toolIds=[],
+                            ),
+                            dict(
+                                id=final,
+                                agentId=str(member),
+                                name="Publish",
+                                description="publish canary",
+                                toolIds=[],
+                            ),
+                        ]
+                    )
+                    composition["result"] = final
+                    composition["nodes"].extend(
+                        [dict(id=k, x=1, y=0, join="all") for k in (verdict, final)]
+                    )
+                    composition["edges"] = [
+                        {"from": key, "to": verdict},
+                        {
+                            "from": verdict,
+                            "to": key,
+                            "when": {"field": "count", "equals": 1},
+                            "maxReturns": 1,
+                        },
+                        {
+                            "from": verdict,
+                            "to": final,
+                            "when": {"field": "count", "equals": 2},
+                        },
+                    ]
+                await save_package(
+                    pool,
+                    checkout,
+                    tmp_path,
+                    org,
+                    agent,
+                    dict(
+                        organizationId=str(org),
+                        agentId=str(agent),
+                        name="Reviewer",
+                        kind="single",
+                        output="text",
+                        modelId="deployment-model",
+                        role="Parent",
+                        goal="private parent",
+                        **({"composition": composition} if composed else {}),
+                        members=members,
+                    ),
+                )
+            if scenario == "approve":
+                probe_approval(monkeypatch, pool, calls)
+                environment["MARIE_TEST_REVIEW_ROLLBACK"] = "1"
         path = tmp_path / 'control'
         supervisor = invoice_node(
             pool, assets, tmp_path, 'native-test', launch, monkeypatch
         )
-        worker = invoice_executor(
-            assets, tmp_path, path, 'native-test', 'MARIE_TEST_INVOICE_DATABASE'
-        )
+
+        def new_worker():
+            return invoice_executor(
+                assets,
+                tmp_path,
+                path,
+                'native-test',
+                'MARIE_TEST_INVOICE_DATABASE',
+                repository=bool(repository),
+            )
+
+        worker = new_worker()
         manager = AgentBoundary(pool, tickets, shared, worker)
         scheduler = psql.PostgreSQLJobScheduler(
             dict(
@@ -432,24 +751,14 @@ async def test_gateway_agent_native_multicycle_review(
                             ref_type="test",
                             ref_id="invoice",
                             planner=planner_name,
-                            op_params=dict(
-                                task="Review both proposed invoice notes.",
-                                workload="invoice",
-                                model="invoice-test",
-                                document_id="invoice-17",
-                                document_revision=1,
-                                input_path="invoice.pdf",
-                                input_sha256=hashlib.sha256(
-                                    pdf.read_bytes()
-                                ).hexdigest(),
-                            ),
+                            op_params=operation,
                         ),
                     )
                 )
                 assert response.parameters["status"] == "ok", response.parameters
                 dag = response.parameters["job_id"]
                 session = None
-                for decision in decisions:
+                for cycle, decision in enumerate(decisions):
 
                     async def waiting():
                         return await pool.fetchrow(
@@ -487,6 +796,65 @@ async def test_gateway_agent_native_multicycle_review(
                     await router_task
                     router_task = None
                     await scheduler.stop()
+                    await worker._isolated_execution.aclose()
+                    if repository:
+                        assert calls == []
+                        proposal, interrupt, has_deadline = await pool.fetchrow(
+                            """SELECT r.request_payload,s.interrupt,r.timeout_at=s.expires_at
+                               FROM marie_runtime.hitl_request r JOIN marie_scheduler.job_suspension s
+                                 ON s.id=(r.context_data->>'suspension_id')::uuid WHERE r.id=%s""",
+                            review,
+                        )
+                        assert has_deadline
+                        assert interrupt["package_digest"] == digest and interrupt[
+                            "member_path"
+                        ] == ([str(occurrence)] if child else [])
+                        if child:
+                            assert proposal["specialist"] == "Reader"
+                            assert proposal["agent_id"] == str(member)
+                            assert proposal["visit_id"] == interrupt["visit_id"]
+                            assert proposal["member_path"] == [str(occurrence)]
+                        if gate:
+                            assert proposal["member_start"] and len(launches) == cycle
+                            assert proposal["visit_id"] not in gate_visits
+                            gate_visits.append(proposal["visit_id"])
+                        assert proposal["tool"] == (
+                            "start_member" if gate else "get_node_defaults"
+                        )
+                        method = "NOOP" if cycle else "BRANCH"
+                        assert proposal["arguments"] == (
+                            {} if gate else {"method": method}
+                        )
+                        encoded = json.dumps(
+                            proposal["arguments"], separators=(",", ":")
+                        ).encode()
+                        assert (
+                            proposal["arguments_sha256"]
+                            == hashlib.sha256(encoded).hexdigest()
+                        )
+                        assert proposal["job_id"] == ids[1]
+                        monkeypatch.setenv("MARIE_AGENT_TOOL_REVIEW_ENABLED", "false")
+                        if not cycle:
+                            from marie.scheduler.repository_agents import (
+                                bind_repository_agent,
+                            )
+
+                            with pytest.raises(
+                                ValueError, match="requiring tool review are disabled"
+                            ):
+                                await bind_repository_agent(
+                                    pool,
+                                    scope,
+                                    {"on": "agent_executor://agent/execute"},
+                                    dict(operation),
+                                    agent_turn=False,
+                                    fabric_group_id="native",
+                                )
+                        # Advance the current Save pointer while keeping the admitted files.
+                        await pool.execute(
+                            "UPDATE marie_studio.agent_definitions SET package_digest=repeat('f',64) WHERE id=%s",
+                            member if child else agent,
+                        )
                     await studio_vote(
                         checkout,
                         environment,
@@ -496,6 +864,23 @@ async def test_gateway_agent_native_multicycle_review(
                         str(org),
                     )
                     assert not live and list(runs.iterdir()) == []
+                    if repository and decision == "cancel":
+                        assert not calls and len(launches) == int(not gate)
+                        assert (
+                            await pool.fetchval(
+                                "SELECT status::text FROM marie_runtime.hitl_request WHERE id=%s",
+                                review,
+                            )
+                            == "cancelled"
+                        )
+                        assert (
+                            await pool.fetchval(
+                                "SELECT state FROM marie_scheduler.job_suspension WHERE job_id=%s",
+                                ids[1],
+                            )
+                            == "cancelled"
+                        )
+                        return
                     assert (
                         await pool.fetchval(
                             "SELECT state::text FROM marie_scheduler.job WHERE id=%s",
@@ -503,10 +888,27 @@ async def test_gateway_agent_native_multicycle_review(
                         )
                         == "suspended"
                     )
-                    await worker._isolated_execution.aclose()
+                    manager.worker = worker = new_worker()
                     await scheduler.start()
                     router = EventRouter(pool, dispatch, poll_seconds=0.02)
                     router_task = asyncio.create_task(router.run())
+
+                if shared["expect_rejection"]:
+
+                    async def rejected():
+                        return shared.get("rejected") and not tickets.holders
+
+                    await eventually(rejected, shared)
+                    assert not calls and not launches and not live
+                    assert not any(
+                        s.name == "agent.member"
+                        for s in agent_traces.get_finished_spans()
+                    )
+                    assert not await pool.fetchval(
+                        "SELECT count(*) FROM marie_scheduler.job_suspension WHERE job_id=%s AND interrupt ? 'dispatch_attempt'",
+                        ids[1],
+                    )
+                    return
 
                 async def completed():
                     return (
@@ -530,23 +932,72 @@ async def test_gateway_agent_native_multicycle_review(
                     for row in rows
                 )
                 assert next(row[1] for row in rows if str(row[0]) == ids[1]) == session
-                assert len(launches) == len(set(launches)) == 3 + int(lose_receipt)
-                assert len(shared["dispatches"]) == 5 + int(lose_receipt)
+                assert (
+                    len(launches)
+                    == len(set(launches))
+                    == int(not gate) + len(decisions) + int(lose_receipt)
+                )
+                assert len(shared["dispatches"]) == 3 + len(decisions) + int(
+                    lose_receipt
+                )
                 assert await pool.fetchval(
                     "SELECT count(*) FROM marie_scheduler.job_attempt WHERE dag_id=%s",
                     dag,
-                ) == 5 + int(lose_receipt)
-                assert (
-                    await pool.fetchval(
-                        "SELECT count(*) FROM marie_scheduler.job_attempt WHERE dag_id=%s AND attempt_state='suspended'",
-                        dag,
-                    )
-                    == 2
-                )
+                ) == 3 + len(decisions) + int(lose_receipt)
                 assert await pool.fetchval(
-                    "SELECT count(*) FROM marie_workflow_examples.invoice_note WHERE job_id=%s",
-                    ids[1],
-                ) == decisions.count("approve")
+                    "SELECT count(*) FROM marie_scheduler.job_attempt WHERE dag_id=%s AND attempt_state='suspended'",
+                    dag,
+                ) == len(decisions)
+                if composed:
+                    visits = [
+                        s
+                        for s in agent_traces.get_finished_spans()
+                        if s.name == 'agent.member'
+                    ]
+                    assert len(visits) == (5 if revise else 1 if gate else 2)
+                    assert {
+                        s.attributes['marie.visit_id']
+                        for s in visits
+                        if s.attributes['marie.specialist'] == 'Reader'
+                    } == set(gate_visits or [proposal['visit_id']])
+                    summary = await pool.fetchval(
+                        "SELECT data#>'{metadata,agent_composition_run}' FROM marie_scheduler.job WHERE id=%s",
+                        ids[1],
+                    )
+                    assert (
+                        summary['stopReason'] == 'completed'
+                        and len(summary['visits']) == (5 if revise else 1)
+                        and summary['transfers'] == 0
+                    )
+                if specialist:
+                    spans = agent_traces.get_finished_spans()
+                    visits = [s for s in spans if s.name == 'agent.specialist']
+                    assert len(visits) == 2
+                    assert {s.attributes['marie.visit_id'] for s in visits} == {
+                        proposal['visit_id']
+                    }
+                    assert (
+                        len({s.attributes['marie.run_attempt_id'] for s in visits}) == 2
+                    )
+                    assert (
+                        sum(
+                            e.name == 'agent.tool.call' for s in spans for e in s.events
+                        )
+                        == 1
+                    )
+                if repository:
+                    assert calls == [("get_node_defaults", {"method": method})] * (
+                        0 if gate else decisions.count("approve")
+                    )
+                    assert await pool.fetchval(
+                        "SELECT count(*) FROM marie_scheduler.job_suspension WHERE job_id=%s AND interrupt ? 'dispatch_attempt'",
+                        ids[1],
+                    ) == decisions.count("approve")
+                else:
+                    assert await pool.fetchval(
+                        "SELECT count(*) FROM marie_workflow_examples.invoice_note WHERE job_id=%s",
+                        ids[1],
+                    ) == decisions.count("approve")
                 assert len(lost_effects) == int(lose_receipt)
                 if lost_effects:
                     assert (
@@ -557,18 +1008,12 @@ async def test_gateway_agent_native_multicycle_review(
                         )
                         == 1
                     )
-                assert (
-                    await pool.fetchval(
-                        "SELECT count(*) FROM marie_runtime.hitl_response"
-                    )
-                    == 2
-                )
-                assert (
-                    await pool.fetchval(
-                        "SELECT count(*) FROM marie_scheduler.event_log WHERE payload->>'type'='ai.marie.review.completed.v1'"
-                    )
-                    == 2
-                )
+                assert await pool.fetchval(
+                    "SELECT count(*) FROM marie_runtime.hitl_response"
+                ) == len(decisions)
+                assert await pool.fetchval(
+                    "SELECT count(*) FROM marie_scheduler.event_log WHERE payload->>'type'='ai.marie.review.completed.v1'"
+                ) == len(decisions)
                 assert not live and list(runs.iterdir()) == []
                 print(
                     "NATIVE_SUSPENSION "
@@ -577,7 +1022,7 @@ async def test_gateway_agent_native_multicycle_review(
                             decisions=decisions,
                             vms=len(launches),
                             attempts=len(shared["dispatches"]),
-                            waits=2,
+                            waits=len(decisions),
                             effects=decisions.count("approve"),
                             final_tickets=len(tickets.holders),
                             receipt_losses=len(lost_effects),

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/marieai/marie-ai/packages/marie-plugin-daemon/internal/core/pluginpaths"
 )
 
 var (
@@ -18,8 +20,7 @@ var (
 
 const maxStorageValueBytes = 1 << 20
 
-// Storage is a per-tenant, per-package key-value store backed by files under
-// <root>/kv/<tenant>/<packageRef>/<sha256hex(key)>.bin.
+// Storage is a per-tenant, per-package key-value store backed by files.
 type Storage struct {
 	root string
 	mu   sync.Mutex
@@ -112,7 +113,7 @@ func (s *Storage) path(tenant, packageRef, key string) (string, error) {
 		return "", err
 	}
 	digest := sha256.Sum256([]byte(key))
-	return filepath.Join(s.root, "kv", tenant, packageRef, hex.EncodeToString(digest[:])+".bin"), nil
+	return filepath.Join(pluginpaths.TenantDir(s.root, tenant, "kv"), packageRef, hex.EncodeToString(digest[:])+".bin"), nil
 }
 
 // validateStorageName mirrors plugins.validateName: tenant and packageRef were

@@ -4,12 +4,7 @@ from typing import Any, Optional, Union
 
 import torch
 from docarray import DocList
-
 from marie.api.docs import AssetKeyDoc
-from marie.executor.extract.document_annotator_executor import (
-    DocumentAnnotatorExecutor,
-)
-from marie.executor.extract.util import layout_config
 from marie.extract.registry import component_registry
 from marie.extract.registry.loader import initialize_components_from_config
 from marie.extract.results.result_parser import parse_results
@@ -19,6 +14,12 @@ from marie.runtime import requests
 from marie.utils.asset_util import prepare_asset_directory, store_assets
 from marie.utils.docs import docs_from_asset, frames_from_docs
 from marie.utils.json import load_json_file
+
+from marie.executor.extract.document_annotator_executor import (
+    DocumentAnnotatorExecutor,
+)
+from marie.executor.extract.util import layout_config
+from marie.organization_paths import extract_root
 
 
 class DocumentAnnotatorParserExecutor(DocumentAnnotatorExecutor):
@@ -91,7 +92,7 @@ class DocumentAnnotatorParserExecutor(DocumentAnnotatorExecutor):
         self.logger.info(f"Extracted op_key: {op_key}")
         self.logger.info(f"Extracted op_layout: {op_layout}")
 
-        conf = layout_config(self.root_config_dir, op_layout)
+        conf = layout_config(extract_root(parameters, self.root_config_dir), op_layout)
 
         # load documents from specified document asset key
         doc: AssetKeyDoc = docs[0]

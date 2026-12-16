@@ -14,23 +14,23 @@ from uuid import uuid4
 
 import pytest
 import yaml
+from marie.executor.agent.agent_turn import CHECKPOINT_LIMIT, AgentTurn, _messages
+from marie.query_planner.agent_turn import plan_agent_turn
 from strands import Agent, tool
 from strands.types import Snapshot
-
-from deploy.marie_sandbox.protocol import invocation
-from marie.executor.agent.agent_turn import CHECKPOINT_LIMIT, AgentTurn, _messages
-from marie.executor.agent.sandbox_allocation import digest
-from marie.executor.agent.sandbox_contracts import AttemptDeployment
-from marie.executor.agent.sandbox_worker import _CURRENT, AttemptWorker
-from marie.query_planner.agent_turn import plan_agent_turn
-from marie.query_planner.base import PlannerInfo, QueryPlanRegistry
-from marie.scheduler.planner_util import query_plan_work_items
 from tests.agent.reply_model import ReplyModel
 from tests.events.runtime_identity import SEED_MEMBER
 from tests.integration.agent.test_scheduled_agent_workflows import submission
 from tests.integration.scheduler._queue_consumer_harness import owned_database
-from tests.integration.scheduler.test_durable_suspension import activate
 from tests.integration.scheduler.test_sandbox_recovery import FixtureProvider
+
+from deploy.marie_sandbox.protocol import invocation
+from marie.executor.agent.sandbox_allocation import digest
+from marie.executor.agent.sandbox_contracts import AttemptDeployment
+from marie.executor.agent.sandbox_worker import _CURRENT, AttemptWorker
+from marie.query_planner.base import PlannerInfo, QueryPlanRegistry
+from marie.scheduler.planner_util import query_plan_work_items
+from tests.integration.scheduler.test_durable_suspension import activate
 
 NAME = 'agent_turn'
 ROOT = Path('deploy/marie_sandbox')
@@ -131,6 +131,7 @@ async def test_agent_continuity_across_workers(monkeypatch, sandbox_releases):
         await tx.execute("INSERT INTO marie_runtime.agent_model_overrides VALUES (%s,'agent-choice','personal',%s,%s)",
                          assistant, org, user)
         await tx.execute('UPDATE marie_runtime.agent_thread SET assistant_id=%s WHERE id=%s', assistant, thread)
+        session_dag = None
         for index, task in enumerate(('Look up demo', 'Confirm receipt')):
             message = uuid4()
             await tx.execute(
@@ -164,8 +165,13 @@ async def test_agent_continuity_across_workers(monkeypatch, sandbox_releases):
                 await tx.execute(
                     'UPDATE marie_runtime.agent_thread SET pending_turn_id=%s', message
                 )
-            assert (await repo.create_dag_with_jobs(work.dag_id, plan, jobs, work))[0]
+            created, admitted = await repo.create_dag_with_jobs(work.dag_id, plan, jobs, work)
+            assert created
+            if session_dag is None:
+                session_dag = admitted
+            assert admitted == session_dag
             job = await repo.get_job_by_id(jobs[0].id)
+            assert job.dag_id == session_dag
             assert job.data['metadata']['op_params']['model'] == 'agent-choice'
             attempt = await activate(tx, job.id)
             worker = AttemptWorker(deployment, 'application')
@@ -249,7 +255,7 @@ async def test_agent_continuity_across_workers(monkeypatch, sandbox_releases):
                         )
                         == 4
                     )
-                token = _CURRENT.set((item, turn, None))
+                token = _CURRENT.set((item, turn, None, False))
                 try:
                     answer = await worker.execute(
                         task,
@@ -322,6 +328,16 @@ async def test_agent_continuity_across_workers(monkeypatch, sandbox_releases):
                 )
             finally:
                 await worker.aclose()
+            # The fixture drives the worker directly. Simulate the gateway's terminal write.
+            await tx.execute(
+                "UPDATE marie_scheduler.job SET state='completed',completed_on=now() WHERE id=%s",
+                job.id,
+            )
+            assert await repo.resolve_dag_state(session_dag) == 'completed'
+        assert await tx.fetchrow(
+            "SELECT task_count,jsonb_array_length(serialized_dag->'nodes') FROM marie_scheduler.dag WHERE id=%s",
+            session_dag,
+        ) == (2, 2)
         records = await tx.fetch(
             "SELECT role,content,tool_call_id,tool_name,tool_success,turn_id,job_id,run_attempt_id FROM marie_runtime.agent_message ORDER BY created_at"
         )

@@ -61,6 +61,42 @@ absolute deadline ends the jail. A failed reaper leaves a slot quarantined.
 Keep the inventory across restarts, drain admission before changing profiles
 and leave cleanup active until all pending allocations have receipts.
 
+### Run a saved agent on a single-user development host
+
+Use the `local-repository-agent` build profile only for trusted local testing.
+It runs one Firecracker VM under the worker's Unix account without the production
+jailer. The guest still runs generated code in Strands Box. The worker verifies
+the signed profile and asset hashes and checks the scheduler claim before launch.
+Keep the jailed supervisor for production and shared hosts.
+
+Build and sign the image as above with the profile name `local-repository-agent`.
+Use a private directory owned by the non-root worker account with mode `0700`.
+Install the signed image under its `assets/` subdirectory. Set these variables on
+the worker process only.
+
+| Setting | Value |
+| --- | --- |
+| `MARIE_LOCAL_FIRECRACKER_DIR` | Absolute path to the private directory |
+| `MARIE_SANDBOX_RELEASE_DIR` | Absolute path to its `assets/releases` directory |
+| `MARIE_LOCAL_FIRECRACKER_VERIFY` | Base64 raw Ed25519 public key used to verify the profile |
+| `MARIE_FIRECRACKER_NODE` | Stable node identity |
+| `MARIE_LOCAL_MODEL_PORT` | Host loopback port of an OpenAI-compatible server |
+| `MARIE_LOCAL_MODEL_ID` | Model the local server serves |
+| `MARIE_LOCAL_MODEL_ALIAS` | Optional exact saved model ID mapping to the same model |
+
+In the [AgentExecutor deployment](../marie_sandbox/repository-agent-deployment.yml)
+set `uses.with.sandbox.release` to `local-repository-agent`. Keep only the
+`repository-agent` workload. When several workers share an executor
+name, jobs requiring a scheduler claim go only to claim-capable workers. The
+gateway rejects contradictory registrations for one address and ordinary jobs
+in mixed pools.
+
+The worker hosts a private supervisor at `control.sock`. The guest relays bounded
+non-streaming requests over its authenticated VM channel. Only the configured
+model on the host loopback chat completions endpoint is reachable. Generated code
+cannot select the host, port, or credentials. The worker keeps the package model
+ID intact when a local alias is used.
+
 ### Run a disposable canary
 
 The reserved `sandbox-canary` build profile adds loopback-only synthetic

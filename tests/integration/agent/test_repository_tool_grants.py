@@ -3,18 +3,51 @@
 import asyncio
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-
-from marie.executor.agent.repository_activity import ToolActivity
-from marie.executor.agent.sandbox_contracts import Binding
 from marie.executor.agent.sandbox_recovery import Lifecycle
+from opentelemetry import trace
+
+from marie.executor.agent.repository_activity import ToolActivity, invocation_span
+from marie.executor.agent.sandbox_contracts import Binding
 from marie.executor.agent.sandbox_worker import AttemptWorker
 from marie.scheduler.repository_agents import _admit_tools
+from tests.fixtures.agent_traces import agent_traces as agent_traces
+from tests.fixtures.agent_traces import export_attempts
 from tests.integration.scheduler.test_sandbox_allocations import db as db
 from tests.integration.scheduler.test_sandbox_allocations import prepare
+
+
+async def install_tool_catalog(pool, migrations: Path) -> None:
+    await pool.execute("""
+        CREATE TABLE IF NOT EXISTS marie_runtime.fabric_groups (
+            group_id text PRIMARY KEY, is_enabled boolean DEFAULT true, metadata jsonb);
+        CREATE TABLE marie_studio.agent_categories (
+            id uuid DEFAULT gen_random_uuid(), name text UNIQUE, label text,
+            description text, icon text, is_builtin boolean, sort_order int);
+        CREATE TABLE marie_studio.tool_definitions (
+            category_id uuid, icon text, color text,
+            id uuid PRIMARY KEY,name text,slug text UNIQUE,description text,type text,
+            visibility text,organization_id uuid,created_by_id uuid,is_builtin boolean,
+            is_enabled boolean,input_schema jsonb,updated_at timestamptz);
+        CREATE TABLE marie_studio.agent_definitions (
+            id uuid PRIMARY KEY,purpose text,visibility text,organization_id uuid,
+            created_by_id uuid,package_definition jsonb,package_digest text);
+        CREATE VIEW marie_runtime.agent_package_access AS
+            SELECT id,purpose,visibility,organization_id,created_by_id,package_digest
+            FROM marie_studio.agent_definitions;
+    """)
+    await pool.execute(
+        (migrations / '20261215_agent_packages_tools/migration.sql').read_text()
+    )
+    await pool.execute(
+        (migrations / '20261215_agent_system_tools/migration.sql').read_text()
+    )
 
 
 @pytest.fixture
@@ -27,30 +60,7 @@ async def tools_catalog(db):
     # This fixture only runs on the explicitly provided disposable PostgreSQL server.
     await pool.execute('CREATE SCHEMA marie_studio; CREATE SCHEMA marie_runtime')
     try:
-        await pool.execute("""
-            CREATE TABLE marie_runtime.fabric_groups (
-                group_id text PRIMARY KEY, is_enabled boolean DEFAULT true, metadata jsonb);
-            CREATE TABLE marie_studio.agent_categories (
-                id uuid DEFAULT gen_random_uuid(), name text UNIQUE, label text,
-                description text, icon text, is_builtin boolean, sort_order int);
-            CREATE TABLE marie_studio.tool_definitions (
-                category_id uuid, icon text, color text,
-                id uuid PRIMARY KEY,name text,slug text UNIQUE,description text,type text,
-                visibility text,organization_id uuid,created_by_id uuid,is_builtin boolean,
-                is_enabled boolean,input_schema jsonb,updated_at timestamptz);
-            CREATE TABLE marie_studio.agent_definitions (
-                id uuid PRIMARY KEY,purpose text,visibility text,organization_id uuid,
-                created_by_id uuid,package_definition jsonb,package_digest text);
-            CREATE VIEW marie_runtime.agent_package_access AS
-                SELECT id,purpose,visibility,organization_id,created_by_id,package_digest
-                FROM marie_studio.agent_definitions;
-        """)
-        await pool.execute(
-            (migrations / '20261215_agent_packages_tools/migration.sql').read_text()
-        )
-        await pool.execute(
-            (migrations / '20261215_agent_system_tools/migration.sql').read_text()
-        )
+        await install_tool_catalog(pool, migrations)
         rows = await pool.fetch(
             'SELECT tool_id,binding FROM marie_studio.agent_package_tool_bindings'
         )
@@ -61,8 +71,9 @@ async def tools_catalog(db):
         )
 
 
-async def test_admission_and_live_tool_call(db, tools_catalog):
-    pool, store = db
+@pytest.fixture
+async def admitted_tools(db, tools_catalog):
+    pool, _ = db
     org, agent = uuid4(), uuid4()
     defaults, types = (
         tools_catalog['get_node_defaults'],
@@ -113,6 +124,13 @@ async def test_admission_and_live_tool_call(db, tools_catalog):
             'op_params': op,
         }
     }
+    return org, agent, data, manifest
+
+
+async def claim_attempt(db, admitted_tools):
+    org, agent, data, _ = admitted_tools
+    digest = data['metadata']['agent_package_digest']
+    pool, store = db
     claim_input, installed = await prepare(db, organization_id=org, data=data)
     binding = Binding.model_validate(
         {
@@ -135,6 +153,120 @@ async def test_admission_and_live_tool_call(db, tools_catalog):
     async with pool.acquire() as tx, tx.transaction():
         claim, row = await store.claim_and_record(tx, claim_input, binding)
         item = worker.lifecycle.restore(row, claim)
+        dag = await tx.fetchval(
+            f'SELECT dag_id FROM {store.schema}.job WHERE id=%s', claim_input.job_id
+        )
+    return worker, replace(item, dag_id=str(dag))
+
+
+async def test_concurrent_attempts_with_same_call_id(
+    db, admitted_tools, tools_catalog, agent_traces
+):
+    tool_id = tools_catalog['get_node_defaults']
+    barrier = asyncio.Barrier(2)
+
+    async def invoke(tokens: int) -> str:
+        worker, item = await claim_attempt(db, admitted_tools)
+        for phase in ('launching', 'ready', 'running'):
+            await worker.lifecycle.check(item.claim, phase)
+        with invocation_span(item) as span:
+            activity = ToolActivity(item, None)
+            await asyncio.wait_for(barrier.wait(), 10)
+            arguments = {'method': 'BRANCH'}
+            result = await worker._dispatch_repository_tool(
+                item, 'same', tool_id, arguments, activity=activity
+            )
+            assert result['evaluation_mode'] == 'first_match'
+            with pytest.raises(PermissionError, match='Repeated'):
+                await worker._dispatch_repository_tool(
+                    item, 'same', tool_id, arguments, activity=activity
+                )
+            activity.observe(
+                {
+                    'usage': {
+                        'inputTokens': tokens,
+                        'outputTokens': 1,
+                        'totalTokens': tokens + 1,
+                    }
+                }
+            )
+            span.add_event('agent.invocation.result')
+            span.set_status(trace.StatusCode.OK)
+        return str(item.claim.claim_input.job_id)
+
+    with trace.get_tracer('test').start_as_current_span('shared transport') as parent:
+        jobs = await asyncio.gather(invoke(10), invoke(20))
+    spans = agent_traces.get_finished_spans()
+    roots = [s for s in spans if s.name == 'agent.invoke']
+    tools = [s for s in spans if s.name == 'agent.tool.dispatch']
+    assert len(roots) == len(tools) == len({s.context.trace_id for s in roots}) == 2
+    for root in roots:
+        (tool,) = [s for s in tools if s.context.trace_id == root.context.trace_id]
+        assert root.parent is None
+        assert root.links[0].context == parent.get_span_context()
+        assert tool.parent.span_id == root.context.span_id
+        for key in ('marie.job_id', 'marie.run_attempt_id', 'marie.dag_id'):
+            assert root.attributes[key] == tool.attributes[key]
+        assert (
+            root.attributes['llm.token_count.prompt']
+            == (10, 20)[jobs.index(root.attributes['marie.job_id'])]
+        )
+        assert [e.name for e in tool.events] == [
+            'agent.tool.proposed',
+            'agent.tool.decision',
+            'agent.tool.call',
+            'agent.tool.result',
+        ]
+        assert 'BRANCH' not in tool.to_json()
+    export_attempts(agent_traces)
+
+
+async def test_expired_during_approval_cannot_dispatch(
+    db, admitted_tools, tools_catalog, monkeypatch
+):
+    _, store = db
+    _, _, data, _ = admitted_tools
+    tool_id = tools_catalog['get_node_defaults']
+    grant = next(
+        g for g in data['metadata']['agent_tool_grants'] if g['toolId'] == tool_id
+    )
+    grant['requireApproval'] = True
+    worker, item = await claim_attempt(db, admitted_tools)
+    for phase in ('launching', 'ready', 'running'):
+        await worker.lifecycle.check(item.claim, phase)
+
+    async def consume(tx, *args):
+        await tx.execute(
+            f'UPDATE {store.schema}.job SET run_lease_expires_at=clock_timestamp() WHERE id=%s',
+            item.claim.claim_input.job_id,
+        )
+
+    handler = Mock()
+    monkeypatch.setattr(
+        'marie.executor.agent.sandbox_worker.call_repository_tool', handler
+    )
+    activity = ToolActivity(item, SimpleNamespace(call=None, member=None, consume=consume))
+    with pytest.raises(PermissionError, match='Expired'):
+        await worker._dispatch_repository_tool(
+            item, 'lookup', tool_id, {'method': 'BRANCH'}, activity=activity
+        )
+    handler.assert_not_called()
+
+
+async def test_admission_and_live_tool_call(
+    db, tools_catalog, admitted_tools, agent_traces
+):
+    pool, store = db
+    _, agent, _, manifest = admitted_tools
+    (assigned,) = manifest['tools']
+    defaults, types = (
+        tools_catalog['get_node_defaults'],
+        tools_catalog['get_node_types'],
+    )
+    read, write = tools_catalog['file_read'], tools_catalog['file_write']
+    worker, item = await claim_attempt(db, admitted_tools)
+    claim = item.claim
+    claim_input = claim.claim_input
     activity = ToolActivity(item, None)
 
     async def call(item, ident, arguments):
@@ -162,7 +294,14 @@ async def test_admission_and_live_tool_call(db, tools_catalog):
     )
     with pytest.raises(PermissionError, match='unavailable'):
         await call(item, write, {'path': 'report.txt', 'content': 'blocked'})
-    assert await call(item, read, {'path': 'report.txt'}) == {'executeInBox': 'file_read'}
+    denied = agent_traces.get_finished_spans()[-1]
+    assert denied.attributes['marie.tool_id'] == write
+    assert denied.events[1].attributes['decision'] == 'deny'
+    assert all(e.name != 'agent.tool.call' for e in denied.events)
+    assert 'blocked' not in denied.to_json()
+    assert await call(item, read, {'path': 'report.txt'}) == {
+        'executeInBox': 'file_read'
+    }
     activity.finish('success')
 
     async def save(**changes):

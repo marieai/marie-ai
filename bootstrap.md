@@ -30,6 +30,49 @@ The Marie-AI System Bootstrap script (`bootstrap-marie.sh`) is a comprehensive d
 
 ---
 
+## Provision local Gitea for Forge
+
+Compose and Helm use the official [Gitea 28.4.0 image](https://docs.gitea.com/installation/install-with-docker/). The AMD64 desktop bundle pins its platform digest. The `--gitea-only` command provisions a running process and leaves its image unchanged.
+
+### Upgrade an existing Compose service
+
+Read the [Gitea upgrade guide](https://docs.gitea.com/installation/upgrade-from-gitea/) and [release notes](https://blog.gitea.com/release-of-28.4.0/). Schedule downtime and stop Gitea before backing up its database, configuration, persistent data and external storage. Keep Studio's Gitea credential directory with the backup. New versions can migrate the database at startup. A rollback may require restoring the whole backup.
+
+For an existing `marie-infrastructure` installation, run the following from the Marie AI root after backup. Use the same environment file and project name as the original deployment. The command recreates only the Gitea service and retains its named volume.
+
+```bash
+GITEA_INSTALL_LOCK=true docker compose --project-name marie-infrastructure \
+  --project-directory . --env-file "${ENV_FILE:-./config/.env.dev}" \
+  -f Dockerfiles/docker-compose.gitea.yml up -d --no-deps --wait gitea
+docker exec -u git marie-gitea gitea --version
+./bootstrap-marie.sh --gitea-only --verify
+```
+
+### Provision the administrator and repositories
+
+The Compose bootstrap provisions the Gitea administrator, a confidential OAuth application and the private `marie-platform` organization. It creates one empty private `marie-platform/config` repository. Each managed Studio organization gets its own private `org-<organizationId>/config` repository. It leaves historical user repositories untouched. Review any existing public repositories separately. To run just this step against an already running `marie-gitea`, use the following commands from the project root.
+
+```bash
+./bootstrap-marie.sh --gitea-only
+./bootstrap-marie.sh --gitea-only --verify
+```
+
+The second command only checks administrator access. Both commands use exported settings and leave the other services running.
+
+Sign in at <http://localhost:3001/user/login> as `marie` or the configured `GITEA_ADMIN_USER`. On an empty instance, bootstrap generates a password in `/mnt/data/marie-ai/security/gitea/admin-password` unless you supply `GITEA_ADMIN_PASSWORD`. It never resets an existing password. For a preexisting account without a generated password file, supply its current password through the environment.
+
+The local Forge wizard imports `studio/oauth.json` from the same directory after the Forge administrator exists. The API must run as the file owner. Set `GITEA_SECURITY_DIR` on both processes to override the default `${DATA_DIR:-/mnt/data/marie-ai}/security/gitea`. Keep credential files private (mode `0600`). The wizard checks the local Gitea port and requires `GITEA_OAUTH_REDIRECT_URI` to match its callback exactly. The default is `http://localhost:5173/api/auth/gitea/connect/callback`.
+
+Reruns reuse the existing app and repositories. If a preexisting app has no matching credential file, configure it manually in Forge. Bootstrap will not rotate its secret or take ownership of unregistered Git directories.
+
+The local wizard also checks `studio/managed.json`. Protect this file as an administrator credential. It contains a Gitea token with `write:admin` scope that Studio uses to create service users. Keep the `studio/` directory accessible only to the local Studio API and bootstrap operator. Studio writes a separate file under `repositories/<organizationId>.json` for each organization. Give a local repository worker read access only to the `repositories/` directory, with the same numeric file owner and `GITEA_HTTP_PORT`. Both processes must reach the same local Gitea at `http://localhost:<port>`. Set the Gitea root URL to match.
+
+On a fresh installation use the full runtime schema including the `skill` repository type in revision 102. For an installation that already applied the older schema, the database owner can add just this enum value before enabling managed Gitea.
+
+```sql
+ALTER TYPE marie_runtime.repository_asset_type ADD VALUE IF NOT EXISTS 'skill';
+```
+
 ## Prerequisites
 
 ### System Requirements

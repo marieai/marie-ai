@@ -10,9 +10,6 @@ from uuid import uuid4
 import grpc
 import pytest
 import yaml
-
-from marie.executor.agent.sandbox_allocation import APPLICATION, snapshot
-from marie.executor.agent.sandbox_contracts import AttemptDeployment
 from marie.job.attempt_dispatch import dispatch
 from marie.job.common import JobInfo, JobStatus
 from marie.job.dispatch_confirmation import (
@@ -21,12 +18,15 @@ from marie.job.dispatch_confirmation import (
     DispatchRejected,
     DispatchUnresolved,
 )
-from marie.job.gateway_job_distributor import GatewayJobDistributor
 from marie.orchestrate.flow.base import Flow
-from marie.plugins.sandbox_artifacts import check_plugin_metadata
 from marie.proto import jina_pb2, jina_pb2_grpc
 from marie.state.slot_capacity_manager import SlotCapacityManager
 from marie.types_core.request.data import DataRequest
+
+from marie.executor.agent.sandbox_allocation import APPLICATION, snapshot
+from marie.executor.agent.sandbox_contracts import AttemptDeployment
+from marie.job.gateway_job_distributor import GatewayJobDistributor
+from marie.plugins.sandbox_artifacts import check_plugin_metadata
 
 ROOT = Path(__file__).resolve().parents[3] / 'deploy/marie_sandbox'
 ENDPOINT = '/agent/execute'
@@ -271,6 +271,7 @@ async def test_gateway_discovers_claim_protocol_on_leaf_without_route_configurat
 
     from marie.serve.discovery import JsonAddress
     from marie.serve.runtimes.gateway.marie import MarieGateway
+
     from marie.serve.runtimes.servers import marie_gateway
 
     monkeypatch.setattr(
@@ -314,6 +315,19 @@ async def test_gateway_discovers_claim_protocol_on_leaf_without_route_configurat
         await distributor.send(str(uuid4()), info, callbacks)
         assert worker.calls == 1
         reserve.assert_awaited_once()
+
+        legacy = {'address': 'grpc://control.invalid:5000', 'endpoint': ENDPOINT}
+        gateway.deployment_nodes['custom_executor'].append(legacy)
+        strict = callbacks._replace(admission=DispatchAdmission(True, reserve))
+        await distributor.send(str(uuid4()), info, strict)
+        assert worker.calls == 2
+        assert worker.probes >= 2
+        with pytest.raises(DispatchRejected, match='Mixed'):
+            await distributor.send(str(uuid4()), info, callbacks)
+        legacy['address'] = address.removeprefix('grpc://')
+        with pytest.raises(DispatchRejected, match='Mixed'):
+            await distributor.send(str(uuid4()), info, strict)
+        assert worker.calls == 2
         streamer.process_single_data.assert_not_called()
     finally:
         await server.stop(0)

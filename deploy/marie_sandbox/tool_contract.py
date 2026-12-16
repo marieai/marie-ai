@@ -104,6 +104,13 @@ def validate_descriptors(value: object) -> None:
 class ToolChannel:
     dispatch: Callable[[str, str, dict], Awaitable[object]]
     observe: Callable[[dict], None]
+    advance: (
+        Callable[[dict], Awaitable[tuple[bytes, tuple[bytes, bytes]] | None]] | None
+    ) = None
+    initial_package: tuple[bytes, bytes] | None = None
+    complete: Callable[[], bytes] | None = None
+    sibling: Callable[[], tuple[bytes, tuple[bytes, bytes]] | None] | None = None
+    remaining: Callable[[], float] | None = None
 
 
 def valid_tool_frame(event: dict) -> bool:

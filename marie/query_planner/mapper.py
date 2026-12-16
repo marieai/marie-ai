@@ -6,13 +6,14 @@ from functools import lru_cache
 from io import StringIO
 from typing import Any, Dict, Optional
 
+from marie.query_planner.guardrail import GuardrailQueryDefinition
+from marie.query_planner.hitl import HITL_DEFINITIONS, hitl_route
 from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel, Field
 
 from marie.constants import __default_extract_dir__
+from marie.organization_paths import layout_directory
 from marie.query_planner.base import Query
-from marie.query_planner.guardrail import GuardrailQueryDefinition
-from marie.query_planner.hitl import HITL_DEFINITIONS, hitl_route
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
@@ -100,7 +101,9 @@ def has_mapper_config(base_dir: str, layout_name: str) -> bool:
     :param layout_name: The identifier for the layout configuration.
     :return: True if the configuration file exists, False otherwise.
     """
-    layout_cfg_path = os.path.join(base_dir, f"TID-{layout_name}", "mapper.yml")
+    layout_cfg_path = os.path.join(
+        base_dir, layout_directory(layout_name), "mapper.yml"
+    )
     return os.path.exists(layout_cfg_path)
 
 
@@ -137,7 +140,9 @@ def get_mapper_config(base_dir: str, layout_name: str) -> DictConfig:
     :return: A read-only merged configuration as a DictConfig.
     """
     base_cfg_path = os.path.join(base_dir, "base", "mapper.yml")
-    layout_cfg_path = os.path.join(base_dir, f"TID-{layout_name}", "mapper.yml")
+    layout_cfg_path = os.path.join(
+        base_dir, layout_directory(layout_name), "mapper.yml"
+    )
 
     try:
         with open(base_cfg_path, encoding="utf-8") as file:
@@ -182,7 +187,7 @@ class JobMetadata(BaseModel):
     action_type: str = "command"
 
     @classmethod
-    def from_task(cls, task: Query, layout: str):
+    def from_task(cls, task: Query, layout: str, *, extract_dir: str | None = None):
         """
         Construct a JobMetadata instance from a given Query task object.
 
@@ -213,16 +218,7 @@ class JobMetadata(BaseModel):
         if not task_type:
             raise ValueError("Node type is not defined in the task.")
 
-        if not os.path.exists(__default_extract_dir__):
-            raise FileNotFoundError(
-                f"Base directory does not exist: {__default_extract_dir__}. "
-                "Ensure the configuration files are correctly set up."
-            )
-
-        layout_conf = get_mapper_config(__default_extract_dir__, layout)
-        logger.debug(
-            f"Loaded layout config: {layout_conf}",
-        )
+        extract_dir = extract_dir or __default_extract_dir__
         logger.debug(f"Task Type: {task_type}, Method: {method}, Params: {params}")
 
         has_executor = "://" in endpoint
@@ -236,6 +232,10 @@ class JobMetadata(BaseModel):
                 params['task'] = task_definition.task_description
             if task_definition.agent_id:
                 params['agent_id'] = task_definition.agent_id
+            if 'member_tool_ids' in params:
+                raise ValueError('Set member_tool_ids on the agent step definition')
+            if task_definition.member_tool_ids:
+                params['member_tool_ids'] = task_definition.member_tool_ids
             if 'step_tool_ids' in params:
                 raise ValueError('Set step_tool_ids on the agent step definition')
             if task_definition.step_tool_ids:
@@ -243,13 +243,15 @@ class JobMetadata(BaseModel):
             if not isinstance(params.get('task'), str) or not params['task'].strip():
                 raise ValueError('An agent node requires a task description')
         elif method == "PYTHON_FUNCTION":
-            serverless_exec = layout_conf.serverless_executor or "default"
             if has_executor:
                 executor_endpoint = (
                     endpoint  # Use original endpoint if it has an executor
                 )
             else:
-                # Normalize the endpoint path by removing leading slashes
+                serverless_exec = (
+                    get_mapper_config(extract_dir, layout).serverless_executor
+                    or "default"
+                )
                 endpoint_path = endpoint.lstrip('/')
                 executor_endpoint = f"{serverless_exec}://{endpoint_path}"
         elif method == "LLM":
@@ -259,6 +261,7 @@ class JobMetadata(BaseModel):
             if has_executor:
                 executor_endpoint = endpoint  # Use the original endpoint as-is
             else:
+                layout_conf = get_mapper_config(extract_dir, layout)
                 executor = layout_conf.model_executors.get(model_name)
                 if not executor:
                     available = (
@@ -270,7 +273,7 @@ class JobMetadata(BaseModel):
                         f"Executor not found for model '{model_name}' in layout '{layout}'.\n"
                         f"  Available model executors: {available}\n"
                         f"  Task: {task.task_id} ({task.query_str})\n"
-                        f"  Config directory: {__default_extract_dir__}\n"
+                        f"  Config directory: {extract_dir}\n"
                         f"  To fix: Add '{model_name}' to 'model_executors' in your mapper config, e.g.:\n"
                         f"    model_executors:\n"
                         f"      {model_name}: exec_annotator_{model_name}_default"

@@ -6,7 +6,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -15,10 +15,6 @@ from docarray.documents import TextDoc
 from jsonschema.exceptions import SchemaError
 from jsonschema.exceptions import ValidationError as SchemaValidationError
 from jsonschema.validators import validator_for
-from referencing import Registry
-from referencing.exceptions import Unresolvable
-
-from marie.constants import DEFAULT_DAEMON_ADDR, DEFAULT_TENANT_UUID
 from marie.executor.marie_executor import MarieExecutor
 from marie.logging_core.logger import MarieLogger
 from marie.plugin_daemon import (
@@ -32,6 +28,13 @@ from marie.plugin_daemon.envelope import verify_envelope
 from marie.plugin_daemon.frames import now_utc
 from marie.plugins.daemon_client import PluginDaemonClient, PluginDaemonHTTPError
 from marie.runtime import requests
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+
+from marie.constants import DEFAULT_DAEMON_ADDR, DEFAULT_TENANT_UUID
+
+if TYPE_CHECKING:
+    from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 
 
 class MariePluginDaemonExecutor(MarieExecutor):
@@ -127,7 +130,7 @@ class MariePluginDaemonExecutor(MarieExecutor):
 
         Routed here by the fixed endpoint ``plugin_daemon_executor://execute``.
         Scheduled settings come from ``payload.op_params``; direct requests use
-        top-level parameters. Legacy tools retain the nil-tenant fallback;
+        top-level parameters. Organization tools require a current job lease;
         datasources require explicit organization, workspace and source identity.
         """
         execution_params = parameters or {}
@@ -145,6 +148,8 @@ class MariePluginDaemonExecutor(MarieExecutor):
             return frames_to_docs(
                 await self._invoke_datasource(params['invocation_envelope'], request_id)
             )
+        if 'run_attempt_id' in execution_params or 'run_owner' in execution_params:
+            return await self._organization_tool(execution_params, params, request_id)
         try:
             plugin = params.get('plugin') or {}
             if not isinstance(plugin, dict):
@@ -180,6 +185,13 @@ class MariePluginDaemonExecutor(MarieExecutor):
             if params.get('type') == 'datasource':
                 raise ValueError(
                     'Datasource payload requires signed saved-binding admission'
+                )
+            if organization_id and str(workspace_id or '').strip() in (
+                '',
+                DEFAULT_TENANT_UUID,
+            ):
+                raise ValueError(
+                    'Organization tools require a current scheduler execution'
                 )
             runtime_policy = params.get('runtime_policy')
             if runtime_policy is not None and not isinstance(runtime_policy, dict):
@@ -222,34 +234,70 @@ class MariePluginDaemonExecutor(MarieExecutor):
         )
         return frames_to_docs(frames)
 
-    async def _sync_datasource(self, parameters: dict[str, Any]) -> DocList[TextDoc]:
-        from marie.kb.datasource import admit_datasource_items
-        from marie.plugins.datasource import load_datasource_binding
+    async def _plugin_pool(self) -> 'AsyncPostgresConnectionPool':
         from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 
-        if not self._datasource_bucket:
-            raise ValueError(
-                'Datasource sync requires the existing storage.s3.bucket_name'
-            )
         if self._datasource_pool is None:
             async with self._datasource_pool_lock:
                 if self._datasource_pool is None:
                     storage = getattr(self, 'storage_conf', None)
                     if not storage:
                         raise ValueError(
-                            'Datasource sync requires the existing storage.psql configuration'
+                            'Plugin execution requires the existing storage.psql configuration'
                         )
                     pool = AsyncPostgresConnectionPool()
                     await pool.initialize(storage, autocommit=True)
                     self._datasource_pool = pool
-        root = Path(
-            self._env.get('MARIE_EXTENSION_PACKAGE_STORE')
-            or str(
-                Path(self._env.get('MARIE_DEFAULT_MOUNT', '/mnt/data/marie-ai'))
-                / 'plugin-packages'
+        return self._datasource_pool
+
+    def _package_paths(self) -> tuple[Path | None, Path]:
+        root = self._env.get('MARIE_EXTENSION_PACKAGE_STORE', '').strip()
+        mount = self._env.get('MARIE_DEFAULT_MOUNT', '').strip() or '/mnt/data/marie-ai'
+        return Path(root) if root else None, Path(mount)
+
+    async def _organization_tool(
+        self, parameters: dict[str, Any], params: dict[str, Any], request_id: str
+    ) -> DocList[TextDoc]:
+        from marie.plugins.organization import resolve_organization_tool
+
+        try:
+            org, user, spec, payload = await resolve_organization_tool(
+                await self._plugin_pool(), parameters, params, *self._package_paths()
             )
+            frames = await asyncio.to_thread(
+                self._invoke_daemon,
+                spec,
+                payload,
+                request_id,
+                organization_id=org,
+                workspace_id=DEFAULT_TENANT_UUID,
+                user_id=user,
+                runtime_policy=None,
+                redact_output=True,
+            )
+        except (ValueError, TypeError, OSError):
+            # A resolver exception can include the credential reference or a local path.
+            frames = [
+                runtime_error_frame(
+                    request_id,
+                    'Organization tool or credential unavailable',
+                    'tool_unavailable',
+                )
+            ]
+        return frames_to_docs(frames)
+
+    async def _sync_datasource(self, parameters: dict[str, Any]) -> DocList[TextDoc]:
+        from marie.kb.datasource import admit_datasource_items
+
+        from marie.plugins.datasource import load_datasource_binding
+
+        if not self._datasource_bucket:
+            raise ValueError(
+                'Datasource sync requires the existing storage.s3.bucket_name'
+            )
+        binding = await load_datasource_binding(
+            await self._plugin_pool(), parameters, *self._package_paths()
         )
-        binding = await load_datasource_binding(self._datasource_pool, parameters, root)
         binding['bucket_name'] = self._datasource_bucket
         spec = PluginInvocationSpec(
             action_type='datasource',

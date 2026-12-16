@@ -6,19 +6,19 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from docarray import DocList
-
 from deploy.marie_sandbox.model_contract import model_selection
-from marie.executor.agent.agent_executor import AgentResponseDoc
+from docarray import DocList
 from marie.executor.agent.agent_turn import SNAPSHOT_HEADER, AgentTurn
+from marie.serve.runtimes.worker.request_handling import WorkerRequestHandler
+from marie.types_core.request.data import DataRequest
+
+from marie.executor.agent.agent_executor import AgentResponseDoc
 from marie.executor.agent.sandbox_worker import (
     _CURRENT,
     AttemptWorker,
     _publishable_answer,
     _structured_answer,
 )
-from marie.serve.runtimes.worker.request_handling import WorkerRequestHandler
-from marie.types_core.request.data import DataRequest
 
 SCHEMA = {
     'type': 'object',
@@ -236,7 +236,7 @@ async def test_worker_checks_actual_reply_and_guarded_result(
             }
         },
     }
-    token = _CURRENT.set((item, turn, SCHEMA))
+    token = _CURRENT.set((item, turn, SCHEMA, False))
     try:
         operation = worker.execute(task, 'Review', params, submitted_task=task)
         if not valid:

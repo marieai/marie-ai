@@ -5,17 +5,8 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Optional, Tuple
 
-from marie.constants import (
-    __default_extract_dir__,
-)
 from marie.logging_core.predefined import default_logger as logger
-from marie.query_planner.base import (
-    NoopQueryDefinition,
-    Query,
-    QueryPlan,
-)
 from marie.query_planner.hitl import HITL_DEFINITIONS
-from marie.query_planner.mapper import JobMetadata, has_mapper_config
 from marie.query_planner.planner import (
     PlannerInfo,
     compute_job_levels,
@@ -26,6 +17,17 @@ from marie.query_planner.planner import (
 from marie.scheduler.memory_frontier import MemoryFrontier
 from marie.scheduler.models import WorkInfo
 from marie.utils.types import to_bool
+
+from marie.constants import (
+    __default_extract_dir__,
+)
+from marie.organization_paths import organization_root
+from marie.query_planner.base import (
+    NoopQueryDefinition,
+    Query,
+    QueryPlan,
+)
+from marie.query_planner.mapper import JobMetadata, has_mapper_config
 
 _mapper_warnings_shown = set()
 
@@ -61,6 +63,12 @@ def query_plan_work_items(work_info: WorkInfo) -> tuple[QueryPlan, list[WorkInfo
         "planner", work_info.name
     )
 
+    extract_dir = __default_extract_dir__
+    if work_info._organization_id:
+        extract_dir = str(
+            organization_root(work_info._organization_id) / 'config' / 'extract'
+        )
+
     planner_info = PlannerInfo(
         name=query_planner_name,
         base_id=work_info.id,
@@ -94,7 +102,7 @@ def query_plan_work_items(work_info: WorkInfo) -> tuple[QueryPlan, list[WorkInfo
         wi.job_level = job_levels[task_id]
 
         # Always use mapper config - will fall back to base config if layout-specific doesn't exist
-        meta = JobMetadata.from_task(node, query_planner_name)
+        meta = JobMetadata.from_task(node, query_planner_name, extract_dir=extract_dir)
         meta_dict = meta.model_dump()  # need plain dict
         metadata = meta_dict["metadata"]
         # Studio resolves private agent selections with the submitting user's permissions.
@@ -136,7 +144,7 @@ def query_plan_work_items(work_info: WorkInfo) -> tuple[QueryPlan, list[WorkInfo
 
         # Log info about mapper config usage (only once per planner)
         if query_planner_name not in _mapper_warnings_shown:
-            if has_mapper_config(__default_extract_dir__, query_planner_name):
+            if has_mapper_config(extract_dir, query_planner_name):
                 logger.debug(
                     f"Using layout-specific mapper configuration for {query_planner_name}"
                 )

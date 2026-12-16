@@ -75,7 +75,12 @@ The unreleased KB SQL is consolidated into its final definitions:
 | `102_shared_platform_registry.sql` | Shared organization, tenant hierarchy and repository registry. |
 | `103_kb_code_navigation.sql` | Capture-scoped code navigation artifacts. |
 
-The current scheduler schema version is **103**. `indexing_dag_id` and
+Run the same gateway release on every instance that shares the database.
+A fresh install records only `SCHEDULER_SCHEMA_VERSION` from
+`marie/scheduler/repository/async_job_repository.py` in `marie_scheduler.version`.
+An older gateway can replay its own SQL if it cannot find its version.
+
+`indexing_dag_id` and
 `indexed_dag_id` are created directly. There is no rename-only schema100,
 separate workflow-input schema098, dynamic view replay guard or duplicate
 Studio KB migration chain. Use the complete matching SQL bundle: retaining
@@ -356,7 +361,7 @@ can reproduce the original startup failure.
 
 On the first successful schema installation, the scheduler provisions the `default` fabric
 and four dispatch pools after creating its tables and functions. It commits the seed
-and the first schema version markers together. The policy uses DRR with four shared
+and the current schema version together. The policy uses DRR with four shared
 slots, the `primary` endpoint group at revision `r1`, and a local OpenAI-compatible
 replica at `http://127.0.0.1:4010/v1`. The pools are `default` (catch-all),
 `document-small`, `document-medium`, and `document-large`.

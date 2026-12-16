@@ -285,7 +285,7 @@ services:
 
   # --------------- Gitea Git Service ---------------
   gitea:
-    image: gitea/gitea:latest
+    image: docker.gitea.com/gitea:28.4.0
     container_name: marie-gitea
     init: true
     restart: unless-stopped

@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 from marie.kb.item_state import scheduler_execution
-from marie.plugins.embedded import inspect_archive
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
+
+from marie.plugins.organization import inspect_installed_archive
 
 
 async def datasource_job(
@@ -36,7 +36,8 @@ async def datasource_job(
 async def load_datasource_binding(
     pool: AsyncPostgresConnectionPool,
     parameters: dict[str, Any],
-    package_root: Path,
+    package_root: Path | None,
+    mount: Path = Path('/mnt/data/marie-ai'),
 ) -> dict[str, Any]:
     """Resolve installed configuration and credential references once for this run."""
     execution = scheduler_execution(parameters)
@@ -114,11 +115,13 @@ async def load_datasource_binding(
             binding['index_id'],
             binding['tenant_id'],
         )
-    digest = binding['source_digest']
-    if not re.fullmatch(r'[a-f0-9]{64}', digest):
-        raise ValueError('Datasource package archive digest is invalid')
-    archive = package_root / str(binding['organization_id']) / f'{digest}.zip'
-    package_ref, package_digest = await asyncio.to_thread(inspect_archive, str(archive))
+    package_ref, package_digest = await asyncio.to_thread(
+        inspect_installed_archive,
+        binding['organization_id'],
+        binding['source_digest'],
+        package_root,
+        mount,
+    )
     if package_ref != binding['package_ref']:
         raise ValueError('Datasource package archive does not match its installation')
     return {

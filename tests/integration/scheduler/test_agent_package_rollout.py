@@ -8,13 +8,14 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-
-from deploy.marie_sandbox.agent_package import read_package, sha256
-from marie.query_planner.base import AgentQueryDefinition, Query, QueryPlan
 from marie.scheduler.models import WorkInfo
 from marie.scheduler.state import WorkState
 from marie.scheduler.suspension import SuspensionStore
 from tests.integration.scheduler._queue_consumer_harness import owned_database
+
+from deploy.marie_sandbox.agent_package import read_package, sha256
+from marie.organization_paths import organization_root
+from marie.query_planner.base import AgentQueryDefinition, Query, QueryPlan
 from tests.integration.scheduler.test_durable_suspension import activate, request, wake
 
 
@@ -31,7 +32,7 @@ async def test_withdrawal_preserves_admitted_attempts(
     manifest = json.loads(raw)
     org, agent, digest = manifest['organizationId'], manifest['agentId'], sha256(raw)
     shutil.copytree(
-        pkg, tmp_path / 'organizations' / org / '.agent-packages' / agent / digest
+        pkg, organization_root(org, tmp_path) / '.agent-packages' / agent / digest
     )
     monkeypatch.setenv('MARIE_AGENT_PACKAGE_ROOT', str(tmp_path))
     migration = (

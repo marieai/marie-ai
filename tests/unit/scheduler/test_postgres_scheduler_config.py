@@ -5,7 +5,6 @@ from pathlib import Path
 
 import pytest
 import yaml
-
 from marie.excepts import BadConfigSource
 from marie.jaml import JAML
 from marie.scheduler.postgres_scheduler_config import PostgreSQLSchedulerConfig
@@ -155,7 +154,11 @@ def test_shipped_gateway_config_is_valid_and_uses_ten_kv_connections(
         content = path.read_text()
     document = JAML.load_no_tags(StringIO(content))
 
-    PostgreSQLSchedulerConfig.from_dict(document['with']['job_scheduler_kwargs'])
+    scheduler = PostgreSQLSchedulerConfig.from_dict(
+        document['with']['job_scheduler_kwargs']
+    )
+    if path.name != 'marie-mock-scheduler-test.yml':
+        assert 'agent_turn' in scheduler.queue_names
     kv_store = document['with']['kv_store_kwargs']
     assert kv_store['max_pool_size'] == 10
     assert kv_store['max_connections'] == 10

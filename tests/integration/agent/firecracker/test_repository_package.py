@@ -10,13 +10,16 @@ from uuid import UUID, uuid4
 from zipfile import ZipFile
 
 import pytest
-
-from deploy.marie_sandbox.agent_package import sha256
-from marie.scheduler.agent_models import bind_agent_models
 from tests.integration.agent.firecracker.conftest import local_node as local_node
 from tests.integration.agent.firecracker.test_claimed_sandbox import (
     run_claimed_application,
 )
+
+from deploy.marie_sandbox.agent_package import package_root, read_package, sha256
+from marie.organization_paths import organization_root
+from marie.scheduler.agent_models import bind_agent_models
+from tests.fixtures.agent_traces import agent_traces as agent_traces
+from tests.fixtures.agent_traces import export_attempts
 from tests.integration.scheduler.test_sandbox_allocations import ROUTE
 from tests.integration.scheduler.test_sandbox_allocations import db as db
 
@@ -39,6 +42,13 @@ async def catalog(db):
             CREATE TABLE marie_runtime.agent_package_rollouts (
                 organization_id uuid, runtime_group_id text, provider text, composition text,
                 PRIMARY KEY(organization_id, runtime_group_id, provider, composition));
+            CREATE FUNCTION marie_runtime.agent_composition_timeout(text)
+                RETURNS int LANGUAGE sql AS 'SELECT 60';
+            CREATE FUNCTION marie_runtime.agent_composition_enabled(org uuid, fabric text, kind text)
+                RETURNS boolean LANGUAGE sql AS $$
+                    SELECT EXISTS(SELECT FROM marie_runtime.agent_package_rollouts WHERE organization_id=org
+                      AND runtime_group_id=fabric AND provider='self_hosted' AND composition=kind FOR SHARE)
+                $$;
             CREATE FUNCTION marie_runtime.single_agent_package_enabled(org uuid, fabric text)
                 RETURNS boolean LANGUAGE sql AS $$
                     SELECT EXISTS(SELECT FROM marie_runtime.agent_package_rollouts WHERE organization_id=org
@@ -83,7 +93,7 @@ def test_repository_launcher_requires_bound_package():
 
 @pytest.mark.parametrize('index', [0, 1])
 async def test_repository_package(
-    db, catalog, local_node, tmp_path, monkeypatch, index, package_paths
+    db, catalog, local_node, tmp_path, monkeypatch, index, package_paths, agent_traces
 ):
     package = package_paths[index]
     raw = (package / 'manifest.json').read_bytes()
@@ -91,7 +101,7 @@ async def test_repository_package(
     digest = sha256(raw)
     org, agent = UUID(manifest['organizationId']), UUID(manifest['agentId'])
     root = tmp_path / 'store'
-    dest = root / 'organizations' / str(org) / '.agent-packages' / str(agent) / digest
+    dest = organization_root(org, root) / '.agent-packages' / str(agent) / digest
     shutil.copytree(package, dest)
     monkeypatch.setenv('MARIE_AGENT_PACKAGE_ROOT', str(root))
     pool, _ = db
@@ -141,6 +151,58 @@ async def test_repository_package(
         expected_text='canary passed',
         package_job=job,
     )
+
+    (span,) = [s for s in agent_traces.get_finished_spans() if s.name == 'agent.invoke']
+    assert span.attributes['llm.token_count.total'] == 3
+    assert span.attributes['marie.agent_id'] == str(agent)
+    assert span.attributes['session.id'] == span.attributes['marie.dag_id']
+    export_attempts(agent_traces)
+
+
+def test_only_read_pinned_private_objects(
+    package_paths: list[Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = (package_paths[0] / 'manifest.json').read_bytes()
+    manifest = json.loads(raw)
+    org, agent, digest = manifest['organizationId'], manifest['agentId'], sha256(raw)
+    zero = str(UUID(int=0))
+    mount = tmp_path / 'custom'
+    monkeypatch.setenv('MARIE_DEFAULT_MOUNT', str(tmp_path))
+    monkeypatch.delenv('MARIE_AGENT_PACKAGE_ROOT', raising=False)
+    assert package_root() == tmp_path
+    monkeypatch.setenv('MARIE_AGENT_PACKAGE_ROOT', str(mount))
+    assert package_root() == mount
+    tenant = mount / 'organizations' / org
+    suffix = Path('.agent-packages') / agent / digest
+    shared = mount / 'organizations' / zero / zero
+    for base in (tenant, shared, tenant / str(uuid4())):
+        shutil.copytree(package_paths[0], base / suffix)
+    current = tenant / zero / 'agents' / agent
+    current.parent.mkdir(parents=True)
+    current.symlink_to(shared / suffix)
+    with pytest.raises(FileNotFoundError):
+        read_package(package_root(), org, agent, digest)
+    with pytest.raises(ValueError, match='organization'):
+        read_package(mount, zero, agent, digest)
+    for invalid in ('../escape', 'not-an-id'):
+        with pytest.raises(ValueError):
+            read_package(mount, invalid, agent, digest)
+        with pytest.raises(ValueError):
+            read_package(mount, org, invalid, digest)
+    with pytest.raises(ValueError, match='digest'):
+        read_package(mount, org, agent, '../escape')
+    folder = tenant / zero / suffix
+    folder.parent.mkdir(parents=True)
+    folder.symlink_to(shared / suffix)
+    with pytest.raises(ValueError, match='symlinks'):
+        read_package(mount, org, agent, digest)
+    folder.unlink()
+    shutil.copytree(package_paths[0], folder)
+    assert read_package(mount, org, agent, digest)[0] == raw
+    other = str(uuid4())
+    shutil.copytree(package_paths[0], organization_root(other, mount) / suffix)
+    with pytest.raises(ValueError, match='recipient'):
+        read_package(mount, other, agent, digest)
 
 
 def test_reject_mismatched_or_unsupported_artifacts(package_paths):
@@ -208,7 +270,7 @@ async def test_repository_session_grants_and_pin(
     actor, thread, message, job_id = (uuid4() for _ in range(4))
     digest = sha256(raw)
     root = tmp_path / 'store'
-    dest = root / 'organizations' / str(org) / '.agent-packages' / str(agent) / digest
+    dest = organization_root(org, root) / '.agent-packages' / str(agent) / digest
     shutil.copytree(package, dest)
     monkeypatch.setenv('MARIE_AGENT_PACKAGE_ROOT', str(root))
     pool, _ = db
@@ -412,7 +474,7 @@ async def test_package_transfer_cancellation_and_concurrency(
         raw = (path / 'manifest.json').read_bytes()
         manifest = json.loads(raw)
         org, agent = manifest['organizationId'], manifest['agentId']
-        dest = store / 'organizations' / org / '.agent-packages' / agent / sha256(raw)
+        dest = organization_root(org, store) / '.agent-packages' / agent / sha256(raw)
         shutil.copytree(path, dest)
         seed = allocate()
         target = {
@@ -487,3 +549,226 @@ async def test_package_transfer_cancellation_and_concurrency(
 
     assert await asyncio.gather(*(retry(item) for item in allocations)) == modules
     assert await provider.available() and not provider.sessions and not service.active
+
+
+async def install_specialists(
+    pool, tmp_path: Path, monkeypatch, *, swarm: dict | None = None
+) -> tuple[UUID, UUID, UUID, UUID, str]:
+    import asyncio
+
+    checkout = os.getenv('MARIE_STUDIO_TEST_CHECKOUT')
+    if not checkout:
+        pytest.skip('requires a Studio package builder')
+    api = Path(checkout) / 'packages/api'
+    org, agent, reader, occurrence = (uuid4() for _ in range(4))
+    monkeypatch.setenv('MARIE_AGENT_PACKAGE_ROOT', str(tmp_path))
+    for ident in (reader, agent):
+        definition = dict(
+            organizationId=str(org),
+            agentId=str(ident),
+            kind='single',
+            output='text',
+            modelId='deployment-model',
+            name='Test',
+            role='Clerk',
+            goal='Check records',
+        )
+        if ident == agent:
+            definition.update(
+                goal='private parent',
+                members=[
+                    {
+                        'id': str(occurrence),
+                        'agentId': str(reader),
+                        'toolIds': [],
+                        'name': 'Reader',
+                        'description': 'Look up receiving records',
+                    }
+                ],
+            )
+            if swarm is not None:
+                peer = definition['members'][0]
+                peer.update(name='Researcher', description='Check records')
+                definition['members'].insert(
+                    0, dict(peer, id=str(uuid4()), name='Coder')
+                )
+                definition['composition'] = (
+                    dict(
+                        kind='swarm',
+                        entry=str(occurrence),
+                        maxTransfers=4,
+                        maxTurns=5,
+                        timeout=20,
+                        memberTimeout=10,
+                        window=0,
+                        minUnique=0,
+                    )
+                    | swarm
+                )
+        source = tmp_path / 'definition.json'
+        source.write_text(json.dumps(definition))
+        output = tmp_path / 'package'
+        process = await asyncio.create_subprocess_exec(
+            str(api / 'node_modules/.bin/tsx'),
+            'scripts/render-agent-package.ts',
+            '--build',
+            str(source),
+            str(output),
+            cwd=api,
+        )
+        assert await process.wait() == 0
+        digest = sha256((output / 'manifest.json').read_bytes())
+        folder = organization_root(org, tmp_path) / '.agent-packages' / str(ident)
+        folder.mkdir(parents=True)
+        output.rename(folder / digest)
+        await pool.execute(
+            "INSERT INTO marie_runtime.agent_package_access (id,organization_id,visibility,package_digest) VALUES (%s,%s,'organization',%s)",
+            ident,
+            org,
+            digest,
+        )
+    return org, agent, reader, occurrence, digest
+
+
+@pytest.mark.parametrize('count', [0, 1, 2])
+async def test_specialist_calls(
+    db, catalog, local_node, tmp_path, monkeypatch, agent_traces, count
+):
+    pool, _ = db
+    org, agent, reader, occurrence, _ = await install_specialists(
+        pool, tmp_path, monkeypatch
+    )
+    await pool.execute(
+        "INSERT INTO marie_runtime.agent_package_rollouts VALUES (%s,'default','self_hosted','single')",
+        org,
+    )
+    task = 'delegate canary ' + ['zero', 'once', 'twice'][count]
+    job = {
+        'organization_id': org,
+        'data': {
+            'metadata': {
+                'on': ROUTE,
+                'op_params': {
+                    'workload': 'repository-agent',
+                    'task': task,
+                    'agent_id': str(agent),
+                    'store_response': True,
+                },
+            }
+        },
+    }
+    async with pool.acquire() as conn:
+        monkeypatch.setenv('MARIE_AGENT_SPECIALISTS_ENABLED', 'false')
+        with pytest.raises(ValueError, match='Specialist admission is disabled'):
+            await bind_agent_models(conn, [job], fabric_group_id='default')
+        monkeypatch.setenv('MARIE_AGENT_SPECIALISTS_ENABLED', 'true')
+        await bind_agent_models(conn, [job], fabric_group_id='default')
+        monkeypatch.setenv('MARIE_AGENT_SPECIALISTS_ENABLED', 'false')
+        await conn.execute(
+            "UPDATE marie_runtime.agent_package_access SET package_digest=repeat('0',64) WHERE id=%s",
+            reader,
+        )
+    await run_claimed_application(
+        db,
+        local_node,
+        tmp_path,
+        monkeypatch,
+        count=2,
+        workload={'workload': 'repository-agent', 'contract': 'repository_agent'},
+        task=task,
+        package_job=job,
+        expected_text=[
+            'No lookup',
+            'Parent received evidence 1',
+            'Parent received evidence 1, evidence 2',
+        ][count],
+    )
+    spans = agent_traces.get_finished_spans()
+    (parent,) = [s for s in spans if s.name == 'agent.invoke']
+    children = [s for s in spans if s.name == 'agent.specialist']
+    assert (
+        len(children)
+        == len({s.attributes['marie.visit_id'] for s in children})
+        == count
+    )
+    assert parent.attributes['llm.token_count.total'] == 3 * (count + 1)
+    for child in children:
+        assert child.parent.span_id == parent.context.span_id
+        assert child.attributes['marie.agent_id'] == str(reader)
+        assert child.attributes['marie.member_path'] == str(occurrence)
+        assert child.attributes['llm.token_count.total'] == 3
+        assert child.status.is_ok
+    export_attempts(agent_traces)
+
+
+@pytest.mark.parametrize(
+    ('limits', 'reason', 'count'),
+    [
+        ({'maxTransfers': 0}, 'maxTransfers', 1),
+        ({'maxTurns': 2}, 'maxTurns', 2),
+        ({'memberTimeout': 1}, 'memberTimeout', 1),
+        ({'memberTimeout': 1, 'timeout': 1}, 'timeout', 1),
+    ],
+)
+async def test_swarm_stops_before_another_member(
+    db, catalog, local_node, tmp_path, monkeypatch, agent_traces, limits, reason, count
+):
+    pool, store = db
+    org, agent, _, _, _ = await install_specialists(
+        pool, tmp_path, monkeypatch, swarm=limits
+    )
+    task = 'swarm canary'
+    if 'memberTimeout' in limits:
+        task += ' Hold this canary model call for cancellation'
+    job = {
+        'organization_id': org,
+        'data': {
+            'metadata': {
+                'on': ROUTE,
+                'op_params': {
+                    'workload': 'repository-agent',
+                    'task': task,
+                    'agent_id': str(agent),
+                    'store_response': True,
+                },
+            }
+        },
+    }
+    await pool.execute(
+        "INSERT INTO marie_runtime.agent_package_rollouts VALUES (%s,'default','self_hosted','single')",
+        org,
+    )
+    async with pool.acquire() as conn:
+        with pytest.raises(ValueError, match='unavailable for swarm'):
+            await bind_agent_models(conn, [job], fabric_group_id='default')
+        await conn.execute(
+            "INSERT INTO marie_runtime.agent_package_rollouts VALUES (%s,'default','self_hosted','swarm')",
+            org,
+        )
+        await bind_agent_models(conn, [job], fabric_group_id='default')
+        await conn.execute(
+            "DELETE FROM marie_runtime.agent_package_rollouts WHERE organization_id=%s AND composition='swarm'",
+            org,
+        )
+    await run_claimed_application(
+        db,
+        local_node,
+        tmp_path,
+        monkeypatch,
+        count=1,
+        workload={'workload': 'repository-agent', 'contract': 'repository_agent'},
+        task=task,
+        package_job=job,
+        expected_text='',
+        expect_failure=True,
+    )
+    (root,) = [s for s in agent_traces.get_finished_spans() if s.name == 'agent.invoke']
+    assert root.attributes['marie.stop_reason'] == reason
+    summary = await pool.fetchval(
+        f"""SELECT a.metadata->'agent_composition_run'
+        FROM {store.schema}.job_attempt a JOIN {store.schema}.job j ON j.id=a.job_id
+        WHERE j.organization_id=%s AND j.data#>'{{metadata,agent_composition_run}}'=a.metadata->'agent_composition_run'""",
+        org,
+    )
+    assert summary['stopReason'] == reason
+    assert len(summary['visits']) == count and summary['transfers'] == count - 1

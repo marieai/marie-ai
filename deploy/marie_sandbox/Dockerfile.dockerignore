@@ -1,4 +1,7 @@
 **
+!marie
+marie/**
+!marie/organization_paths.py
 !deploy
 !deploy/marie_sandbox
 !deploy/marie_sandbox/*.py

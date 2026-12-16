@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Annotated, Literal, Self, get_args
 from uuid import UUID, uuid5
 
 import yaml
+from deploy.marie_sandbox.workload_contract import contract_for, installed_contracts
+from marie.executor.agent.config import AgentCoreBox, SandboxAuthority
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -18,6 +21,7 @@ from pydantic import (
     model_validator,
 )
 
+from deploy.marie_sandbox import plugin_handler
 from deploy.marie_sandbox.protocol import (
     MAX_JSON_BYTES,
     MAX_TEXT_BYTES,
@@ -26,20 +30,14 @@ from deploy.marie_sandbox.protocol import (
     binding_digest,
     output_format,
 )
-from deploy.marie_sandbox.workload_contract import contract_for, installed_contracts
 from marie.executor.agent import AGENT_ENDPOINT as APPLICATION
 from marie.executor.agent import ApplicationRoute
-from marie.executor.agent.config import AgentCoreBox, SandboxAuthority
 
 Digest = Annotated[str, Field(pattern=r'^[0-9a-f]{64}$')]
 Name = Annotated[str, Field(pattern=r'^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$')]
 ByteLimit = Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]
-ExtractionRoute = Literal[
-    'extract_t://document/extract', 'extract_executor://document/extract'
-]
-Route = ApplicationRoute | ExtractionRoute
-ROUTES = frozenset((APPLICATION, *get_args(ExtractionRoute)))
-EXTRACT = 'marie/document-extraction:extract'
+Route = ApplicationRoute | plugin_handler.Route
+ROUTES = frozenset((APPLICATION, *get_args(plugin_handler.Route)))
 
 
 def _nonzero(value: UUID) -> UUID:
@@ -173,7 +171,9 @@ DeploymentTarget = Annotated[
 ]
 
 
-RELEASE_DIR = Path('/etc/marie/sandbox/releases')
+RELEASE_DIR = Path(
+    os.environ.get('MARIE_SANDBOX_RELEASE_DIR', '/etc/marie/sandbox/releases')
+)
 
 
 class Release(_Frozen):
@@ -304,7 +304,11 @@ class AttemptDeployment(SandboxAuthority, frozen=True):
                     )
                 )
             targets = [
-                PluginProgram(contract='plugin', entry=EXTRACT, packages=tuple(grants))
+                PluginProgram(
+                    contract='plugin',
+                    entry=plugin_handler.ENTRY,
+                    packages=tuple(grants),
+                )
             ]
             limits = 8 * 1024 * 1024, 1024 * 1024
         options.setdefault('max_input_bytes', limits[0])
@@ -406,8 +410,11 @@ class Binding(_Frozen):
         if self.route == APPLICATION:
             if not isinstance(self.target, ApplicationProfile):
                 raise ValueError('Expected a standalone application')
-        elif not isinstance(self.target, PluginProgram) or self.target.entry != EXTRACT:
-            raise ValueError('Expected a document extraction plugin')
+        elif (
+            not isinstance(self.target, PluginProgram)
+            or self.target.entry != plugin_handler.ENTRY
+        ):
+            raise ValueError('Plugin entry does not match the registered route')
         return self
 
     @property

@@ -6,13 +6,12 @@
     <option name="INTERPRETER_OPTIONS" value="" />
     <option name="PARENT_ENVS" value="true" />
     <envs>
-      <env name="PYTHONUNBUFFERED" value="1" />
       <env name="COLUMNS" value="180" />
       <env name="CUDA_VISIBLE_DEVICES" value="0" />
       <env name="GRPC_VERBOSITY" value="debug" />
       <env name="JINA_MP_START_METHOD" value="spawn" />
       <env name="LLM_QUEUE_ENABLED" value="true" />
-      <env name="LLM_QUEUE_VALKEY_URL" value="redis://localhost:6379/0" />
+      <env name="LLM_QUEUE_VALKEY_URL" value="u-zv-mHnU5Zk2ljok0sMzFfhIgMbkGrFsUVQohkADkvLS4xWc5mo9paBwyd33XZa" />
       <env name="MARIE_CACHE_LOCK_TIMEOUT" value="10" />
       <env name="MARIE_DEBUG" value="0" />
       <env name="MARIE_DEBUG_PORT" value="5678" />
@@ -22,9 +21,10 @@
       <env name="MARIE_SCHEDULER_TRACE_PROFILE" value="full" />
       <env name="OPENAI_API_BASE" value="http://0.0.0.0:4000" />
       <env name="OPENAI_API_KEY" value="EMPTY" />
+      <env name="PYTHONUNBUFFERED" value="1" />
     </envs>
     <option name="SDK_HOME" value="" />
-    <option name="SDK_NAME" value="Python 3.12 (marie-ai)" />
+    <option name="SDK_NAME" value="Python 3.12 virtualenv at ~/dev/marieai/marie-ai/.venv" />
     <option name="WORKING_DIRECTORY" value="$PROJECT_DIR$/" />
     <option name="IS_MODULE_SDK" value="false" />
     <option name="ADD_CONTENT_ROOTS" value="false" />

@@ -19,25 +19,15 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 if TYPE_CHECKING:
     from marie.agent.guardrails.chain import GuardrailChain
     from marie.agent.memory import Mem0Store
-    from strands.vended_plugins.skills import Skill
-
     from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
+    from strands.vended_plugins.skills import Skill
 
 from docarray import DocList
 from docarray.documents import TextDoc
 from marie.agent.guardrails.tool_hook import ToolGuardrails
 from marie.agent.runtime import openai_model
-from marie.engine.output_parser import parse_json_markdown
-from strands import Agent
-from strands.models import Model
-from strands.tools.executors import SequentialToolExecutor
-from strands.types.content import ContentBlock, Message
-from strands.types.tools import AgentTool
-from strands.vended_interventions.hitl import HumanInTheLoop
-
-from deploy.marie_sandbox.protocol import model_name
 from marie.api import AssetKeyDoc
-from marie.constants import DEFAULT_DAEMON_ADDR
+from marie.engine.output_parser import parse_json_markdown
 from marie.executor.agent.config import AgentConfig
 from marie.executor.agent.conversation import (
     ConversationStore,
@@ -58,6 +48,16 @@ from marie.logging_core.logger import MarieLogger
 from marie.plugins.embedded import EmbeddedPlugins
 from marie.runtime import requests
 from marie.serve.executors import __dry_run_endpoint__
+from strands import Agent
+from strands.models import Model
+from strands.tools.executors import SequentialToolExecutor
+from strands.types.content import ContentBlock, Message
+from strands.types.tools import AgentTool
+from strands.vended_interventions.hitl import HumanInTheLoop
+
+from deploy.marie_sandbox.protocol import model_name
+from marie.constants import DEFAULT_DAEMON_ADDR
+from marie.organization_paths import skill_roots
 
 logger = MarieLogger("marie.executor.agent.agent_executor")
 
@@ -175,7 +175,6 @@ class AgentExecutor(MarieExecutor):
 
         # Guardrail configuration is resolved after tool registration.
         self._config = config
-        self._skills: dict[str, Skill] = {}
 
         if backend != "openai":
             raise ValueError(
@@ -360,7 +359,7 @@ class AgentExecutor(MarieExecutor):
             await super().aclose()
 
     def _ensure_initialized(self) -> None:
-        """Load the executor’s trusted tools, skills, and guardrail configuration."""
+        """Load the executor’s trusted tools and guardrail configuration."""
         if self._initialized:
             return
 
@@ -378,26 +377,6 @@ class AgentExecutor(MarieExecutor):
                     if memory.type == "chat_buffer"
                     else None
                 )
-            skills = self._config.skills
-            if skills.enabled and self._isolated_execution is None:
-                from strands.vended_plugins.skills import Skill
-
-                paths = [Path(path) for path in skills.skill_paths]
-                if not paths:
-                    default_path = Path(
-                        os.environ.get("MARIE_SKILLS_PATH", "config/skills")
-                    )
-                    if default_path.is_dir():
-                        paths.append(default_path)
-                for path in paths:
-                    if not path.is_dir():
-                        raise ValueError(f"Skill directory does not exist: {path}")
-                    loaded = (
-                        [Skill.from_file(path)]
-                        if (path / "SKILL.md").is_file()
-                        else Skill.from_directory(path)
-                    )
-                    self._skills.update((skill.name, skill) for skill in loaded)
 
         # Initialize tools
         if self._tool_specs:
@@ -464,6 +443,56 @@ class AgentExecutor(MarieExecutor):
         """Use the worker's job store for requests without an admitted model selection."""
         self._agent_catalog = connection_pool
 
+    def _request_skills(self, parameters: dict[str, Any]) -> dict[str, "Skill"]:
+        if (
+            not self._config
+            or not self._config.skills.enabled
+            or self._isolated_execution is not None
+        ):
+            return {}
+        from strands.vended_plugins.skills import Skill
+
+        skills: dict[str, Skill] = {}
+        org = parameters.get("organization_id")
+        if org is not None:
+            for root in skill_roots(org):
+                if not root.is_dir():
+                    continue
+                for directory in sorted(root.iterdir()):
+                    file = directory / "SKILL.md"
+                    if (
+                        directory.is_symlink()
+                        or file.is_symlink()
+                        or not file.is_file()
+                    ):
+                        continue
+                    try:
+                        skill = Skill.from_file(file)
+                    except (ValueError, FileNotFoundError):
+                        logger.warning("Skipping invalid skill at %s", file)
+                        continue
+                    skills[skill.name] = skill
+            return skills
+
+        if parameters.get("run_attempt_id") or parameters.get("run_owner"):
+            return {}
+        # Standalone executors can still point at an explicit local skill library.
+        paths = [Path(path) for path in self._config.skills.skill_paths]
+        if not paths:
+            default = Path(os.environ.get("MARIE_SKILLS_PATH", "config/skills"))
+            if default.is_dir():
+                paths.append(default)
+        for path in paths:
+            if not path.is_dir():
+                raise ValueError(f"Skill directory does not exist: {path}")
+            loaded = (
+                [Skill.from_file(path)]
+                if (path / "SKILL.md").is_file()
+                else Skill.from_directory(path)
+            )
+            skills.update((skill.name, skill) for skill in loaded)
+        return skills
+
     async def _create_agent(
         self,
         parameters: dict[str, Any],
@@ -525,20 +554,21 @@ class AgentExecutor(MarieExecutor):
             if self._config and self._config.skills.enabled
             else []
         )
+        skills = await asyncio.to_thread(self._request_skills, parameters)
         required = list(default_names)
         if parameters.get("skill_name"):
             required.append(parameters["skill_name"])
         for name in dict.fromkeys(required):
-            if name not in self._skills:
+            if name not in skills:
                 raise ValueError(f"Unknown configured skill: {name}")
-            system_prompt += f"\n\nSkill {name}\n{self._skills[name].instructions}"
+            system_prompt += f"\n\nSkill {name}\n{skills[name].instructions}"
         plugins = []
-        if self._skills:
+        if skills:
             from strands.vended_plugins.skills import AgentSkills
 
             available = [
                 skill
-                for name, skill in self._skills.items()
+                for name, skill in skills.items()
                 if name not in required and self._config.skills.auto_match
             ]
             if available:
@@ -664,8 +694,9 @@ class AgentExecutor(MarieExecutor):
     async def _execute_isolated_task(
         self, docs: DocList[TextDoc], parameters: dict[str, Any]
     ) -> DocList[AgentResponseDoc]:
-        from deploy.marie_sandbox.protocol import bounded_text
         from deploy.marie_sandbox.workload_contract import contract_for
+
+        from deploy.marie_sandbox.protocol import bounded_text
 
         payload = parameters.get('payload')
         op_params = payload.get('op_params') if isinstance(payload, dict) else None
@@ -680,8 +711,10 @@ class AgentExecutor(MarieExecutor):
         if isinstance(op_params, dict) and 'model' in op_params and contract.model:
             model_name(op_params['model'])
             allowed_fields.add('model')
-        if contract.binding_kind == 'repository_agent' and 'step_tool_ids' in op_params:
-            allowed_fields.add('step_tool_ids')
+        if contract.binding_kind == 'repository_agent' and isinstance(op_params, dict):
+            allowed_fields.update(
+                op_params.keys() & {'step_tool_ids', 'member_tool_ids'}
+            )
         allowed_fields.update(contract.task_fields)
         if (
             docs

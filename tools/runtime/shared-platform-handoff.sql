@@ -60,6 +60,8 @@ BEGIN
         EXECUTE format('ALTER TABLE marie_studio.%I SET SCHEMA marie_runtime',table_name);
     END LOOP;
     ALTER TYPE marie_runtime.repository_asset_type ADD VALUE IF NOT EXISTS 'code' BEFORE 'webapp';
+    ALTER TYPE marie_runtime.repository_asset_type ADD VALUE IF NOT EXISTS 'skill';
+    ALTER TYPE marie_runtime.repository_asset_type ADD VALUE IF NOT EXISTS 'config';
     IF NOT EXISTS(SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace
                   WHERE n.nspname='marie_runtime' AND t.typname='connection_visibility') THEN
         CREATE TYPE marie_runtime.connection_visibility AS ENUM ('system','organization','personal');

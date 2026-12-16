@@ -8,7 +8,9 @@ import json
 import os
 import socket
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .agent_package import package_sources
 from .protocol import WORKLOAD_NAME, invocation, output_format
@@ -46,6 +48,7 @@ def invoke_handler(
     payload: bytes,
     *,
     package: tuple[bytes, bytes] | None = None,
+    workspaces: Path | None = None,
     tool_dispatch: Callable[[bytes], bytes] | None = None,
 ) -> bytes:
     """Dispatch only the bound contract after bootstrap authentication."""
@@ -61,16 +64,34 @@ def invoke_handler(
         configured_output=binding['target'].get('output_format'),
     )
     files = None
+    workspace = None
     if binding['target']['contract'] == 'repository_agent':
         if package is None:
             raise ValueError('Missing admitted package')
-        files = package_sources(*package, binding)
+        participant = request.pop('participant', None)
+        if participant is not None:
+            if tool_dispatch is None:
+                raise ValueError('Missing specialist channel')
+            target = binding['target']
+            if not participant['visit'] and any(
+                participant[k] != target[k] for k in ('agent_id', 'manifest_digest')
+            ):
+                raise ValueError('Unexpected root agent')
+            binding = {**binding, 'target': {**target, **participant}}
+            if workspaces is not None:
+                # Reopen only this visit's scratch files after its child returns.
+                workspace = (
+                    workspaces
+                    / hashlib.sha256(participant['visit'].encode()).hexdigest()
+                )
+        files = package_sources(*package, binding, delegation=participant is not None)
     text = asyncio.run(
         run_workload(
             BINARY,
             PROFILES,
             request,
             max_output_bytes=binding['max_output_bytes'],
+            **({'workspace': workspace} if workspace is not None else {}),
             **({'package_files': files} if files is not None else {}),
             **({'tool_dispatch': tool_dispatch} if tool_dispatch is not None else {}),
         )
@@ -99,7 +120,8 @@ def main() -> None:
         conn, _ = listener.accept()
     with conn:
         conn.settimeout(boot.binding['timeout_seconds'])
-        serve_guest(conn, boot, invoke_handler)
+        with TemporaryDirectory(prefix='marie-visits-', dir='/tmp') as workspace:
+            serve_guest(conn, boot, partial(invoke_handler, workspaces=Path(workspace)))
         # PID 1 must remain alive while the VMM drains the reply.
         conn.shutdown(socket.SHUT_WR)
         conn.recv(1)

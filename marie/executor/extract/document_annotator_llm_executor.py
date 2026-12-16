@@ -13,15 +13,8 @@ import torch
 from docarray import DocList
 from jsonschema import SchemaError
 from jsonschema.validators import validator_for
-from marie.engine.llm_queue.config import llm_queue_enabled
-from omegaconf import OmegaConf
-
 from marie.api.docs import DOC_KEY_PAGE_NUMBER, AssetKeyDoc
-from marie.executor.extract import document_annotator_executor as annotation_runtime
-from marie.executor.extract.document_annotator_executor import (
-    DocumentAnnotatorExecutor,
-)
-from marie.executor.extract.util import layout_config
+from marie.engine.llm_queue.config import llm_queue_enabled
 from marie.extract.annotators.llm_annotator import LLMAnnotator
 from marie.extract.annotators.refinement_provider import ProcessingKey
 from marie.extract.readers.meta_reader.meta_reader import MetaReader
@@ -36,6 +29,14 @@ from marie.storage import StorageManager
 from marie.utils.asset_util import prepare_asset_directory, s3_asset_path
 from marie.utils.docs import docs_from_asset, frames_from_docs
 from marie.utils.json import load_json_file
+from omegaconf import OmegaConf
+
+from marie.executor.extract import document_annotator_executor as annotation_runtime
+from marie.executor.extract.document_annotator_executor import (
+    DocumentAnnotatorExecutor,
+)
+from marie.executor.extract.util import layout_config
+from marie.organization_paths import extract_root
 
 _SCHEMA_PLACEHOLDER = re.compile(r'{{\s*EXTRACTOR_SCHEMA\s*}}')
 _SCHEMA_SECTION = (
@@ -231,9 +232,8 @@ class DocumentAnnotatorLLMExecutor(DocumentAnnotatorExecutor):
                     'Schema extraction accepts only saved layout/key operator parameters'
                 )
             layout, key = op_params.get('layout'), op_params.get('key')
-            conf, prompt, schema = _load_schema_definition(
-                self.root_config_dir, layout, key
-            )
+            root = extract_root(parameters, self.root_config_dir)
+            conf, prompt, schema = _load_schema_definition(root, layout, key)
             source_doc = docs[0]
             source_docs, local_path = docs_from_asset(
                 source_doc.asset_key, source_doc.pages, return_file_path=True
@@ -281,9 +281,7 @@ class DocumentAnnotatorLLMExecutor(DocumentAnnotatorExecutor):
                 annotator = LLMAnnotator(
                     working_dir=root_asset_dir,
                     output_dir=str(output_dir),
-                    prompt_dir=str(
-                        Path(self.root_config_dir) / f'TID-{layout}' / 'annotator'
-                    ),
+                    prompt_dir=str(Path(root) / f'TID-{layout}' / 'annotator'),
                     prompt_template=prompt,
                     annotator_conf=conf,
                     layout_conf={'layout_id': layout},

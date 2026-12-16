@@ -3,13 +3,7 @@ from typing import Any, Optional, Union
 
 import torch
 from docarray import DocList
-from omegaconf import OmegaConf
-
 from marie.api.docs import AssetKeyDoc
-from marie.executor.extract.document_annotator_executor import (
-    DocumentAnnotatorExecutor,
-)
-from marie.executor.extract.util import layout_config, setup_table_directories
 from marie.extract.readers.meta_reader.meta_reader import MetaReader
 from marie.extract.results.core.core_parsers import parse_tables
 from marie.extract.results.result_parser import extract_tables, highlight_tables
@@ -22,6 +16,13 @@ from marie.utils.asset_util import (
 )
 from marie.utils.docs import docs_from_asset, frames_from_docs
 from marie.utils.json import load_json_file
+from omegaconf import OmegaConf
+
+from marie.executor.extract.document_annotator_executor import (
+    DocumentAnnotatorExecutor,
+)
+from marie.executor.extract.util import layout_config, setup_table_directories
+from marie.organization_paths import extract_root
 
 
 class DocumentAnnotatorTableParserExecutor(DocumentAnnotatorExecutor):
@@ -80,7 +81,7 @@ class DocumentAnnotatorTableParserExecutor(DocumentAnnotatorExecutor):
         self.logger.info(f"Extracted op_key: {op_key}")
         self.logger.info(f"Extracted op_layout: {op_layout}")
 
-        conf = layout_config(self.root_config_dir, op_layout)
+        conf = layout_config(extract_root(parameters, self.root_config_dir), op_layout)
 
         # load documents from specified document asset key
         doc: AssetKeyDoc = docs[0]

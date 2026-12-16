@@ -78,13 +78,25 @@ The node supervisor reconciles local guests. Cloud replicas recover abandoned re
 | `job_attempt.metadata` | Target and claim for this dispatch. |
 | `execution_resource` | Recovery handle per claimed attempt. Keep it until cleanup succeeds even if job history expires. |
 
+### Saved agent tool review
+
+Apply the scheduler bundle through [revision 135](../../config/psql/schema/135_agent_tool_review.sql) and deploy the matching Studio and worker versions. For a self-hosted single agent, select **Require approval** on a tool or **Review every tool call** in Composition. The latter also covers additions in Query Plans.
+
+Configure the organization's [review and resume bindings](../firecracker/durable-suspension.md) for the job queue and runtime group. Assign an active reviewer. Route `ai.marie.job.suspended.v1` with `data.kind=agent_tool` to that review binding. Route both approval and rejection on `ai.marie.review.completed.v1` to its resume binding. Pass `$.data` unchanged. Restrict access to these events, review rows and checkpoints because the proposal includes full tool arguments.
+
+A wait releases the guest and ticket. The deadline is the earlier of 24 hours and the job's hard SLA. Cancellation or expiry closes the outstanding review. The new attempt uses the admitted package and rechecks live grants before dispatch. The approval covers only the recorded call. Keep destination-side idempotency for external writes.
+
+To pause new gated submissions, set `MARIE_AGENT_TOOL_REVIEW_ENABLED=false` on every admitting gateway and restart them. Leave the event routes, package store, scheduler and workers available to settle existing waits. Unset the flag to restore admission.
+
 ### Durable invoice review
 
 Select `workloads: [default, invoice]` on a self-hosted release and set `input_roots: {invoice: /var/lib/marie/invoices}` to the worker’s document directory. Both workloads use the same worker and VM provider. A native Strands interrupt pauses the invoice job. A fresh guest receives the review decision and resumes under the same job ID. [Invoice deployment and review](../firecracker/durable-suspension.md)
 
 ### Run a saved Agent Repository package
 
-A self-hosted application worker can execute a Single agent saved by Studio. Include the repository launcher when building the Firecracker release and enable it in the worker deployment.
+Use the [repository agent deployment](repository-agent-deployment.yml) to run Studio agents on a self-hosted worker. It uses port 52001 so a local gateway can keep its default gRPC port 52000. Install the signed release with a working model endpoint and [node supervisor](../firecracker/README.md#operate-the-supervisor) before starting the worker. Match the gateway's `llm_queue.fabric_group_id` to the Studio Runtime Fabric group ID. Verify the gateway lists an eligible `agent_executor` and complete a real model call before enabling the organization's rollout. A saved model ID alone does not configure an endpoint.
+
+For an existing application worker, include the repository launcher when building the Firecracker release and enable it in the worker deployment.
 
 ```yaml
 sandbox:
@@ -97,13 +109,31 @@ sandbox:
 
 Give the scheduler and each eligible worker read-only access to the same organization store Studio writes. Set `MARIE_AGENT_PACKAGE_ROOT` to that mount, or use `MARIE_DEFAULT_MOUNT` (default `/mnt/data/marie-ai`). Install Studio’s `marie_runtime.agent_package_access` and `marie_runtime.agent_package_sessions` views in the runtime database. The package supplies the saved model ID. The qualification image serves the model fixture over loopback inside the VM. The current Firecracker release has no external network interface or model credential bridge. A deployment that needs an external model requires the scoped egress broker described in the [Firecracker deployment notes](../firecracker/README.md).
 
+Studio exposes one current package through the relative link `organizations/<organization-id>/00000000-0000-0000-0000-000000000000/agents/<agent-id>`. Main and draft workspaces see the same current package. The worker reads `.agent-packages/<agent-id>/<manifest-sha256>/` under that same organization directory. Executable packages have no shared, Git workspace or legacy path fallback. Reserve the all-zero organization for shared assets.
+
 When Studio submits a DAG, the scheduler looks up its authorized organization agent and pins the manifest digest. A conversation uses the digest reserved on its Studio thread and checks the thread owner’s current access on every turn. Save can replace the active definition during a run. Retries and subsequent turns use the immutable directory recorded at admission. Retain those directories while jobs or sessions refer to them.
 
 Install Studio’s `20261215_agent_packages_settings` migration to admit packages with model settings or a named output schema. At admission the scheduler checks the selected fabric’s enabled model and capabilities and saves `job.data.metadata.agent_model_selection` with the model ID, settings and output contract. Withdrawn settings prevent new admissions. A retry uses its pinned package.
 
 A named schema requires a JSON object. The worker validates the model reply and the output of any guardrail that modifies it. Successful runs store the accepted reply in `job.output.text` and its parsed object in `job.output.structured`. Conversation runs also retain the accepted text in the transcript and checkpoint. A malformed reply fails before publication. For a guardrail block, a conversation records the guardrail notice and a workflow node requiring a structured result fails.
 
-The worker and guest independently verify the manifest and wheel. Package frames have separate limits of 64 KiB for the manifest and 4 MiB for the wheel. The guest accepts the three generated Python modules and checks their source digests before launching Python inside Box. A missing file, a digest mismatch, or an unsupported package contract fails the run. The launcher currently accepts Python 3.12 Single agents with empty tool and skill lists on self-hosted Firecracker.
+The worker and guest independently verify the manifest and wheel. Package frames have separate limits of 64 KiB for the manifest and 4 MiB for the wheel. The guest accepts the three generated Python modules and checks their source digests before launching Python inside Box. A missing file, a digest mismatch, or an unsupported package contract fails the run. The launcher accepts Python 3.12 single agents with supported tools and an empty skill list on self-hosted Firecracker.
+
+For named specialists, deploy the updated Studio generator, scheduler, worker and a rebuilt self-hosted Firecracker guest together. Give each saved member a call description. The scheduler pins the package digest and tool grants for every occurrence in `agent_member_bundle` and includes the bundle digest in the attempt input. Retain the referenced directories until all active and suspended jobs have finished.
+
+The parent calls one specialist at a time. The worker selects each package from the admitted path, rechecks current access and sends a separate signed request to the same guest. Each visit runs in its own Box workspace. A parent can reopen its workspace when a child returns in the same attempt. Human review preserves the pending Strands snapshots across attempts. Scratch files disappear when the VM stops.
+
+Set `MARIE_AGENT_SPECIALISTS_ENABLED=false` on the scheduler to block new specialist admissions while keeping standalone agents and previously admitted jobs available. Set it before upgrading a mixed fleet. Enable admission once all eligible workers and guests support delegation.
+
+### Graphs and swarms
+
+Deploy the matching Studio generator, gateway, worker, Marie agent wheel and rebuilt self-hosted guest. Install the Studio migrations `20261216_agent_composition_rollout` and `20261216_agent_package_templates`. Set the fabric group's `metadata.agentAttemptSeconds` to the actual qualified worker deadline in whole seconds. The default is 60 and the maximum is 300. A worker also checks the requested swarm timeout against its own binding.
+
+Keep the existing `single` approval for the organization and group. Add one row to `marie_runtime.agent_package_rollouts` for each capability qualified on the same self-hosted fleet. Use `graph` for authored graphs, `routes` for conditional or revision edges, `member_review` for approval before a graph visit, `swarm` for bounded handoffs, and `tool_review` for reviewed tools in either composition. Verify the assigned reviewer and event routes before enabling review. Withdraw individual rows to block new admissions and manual reruns. Retain the worker release, catalog and package files for admitted jobs, including those waiting for a decision.
+
+The worker coordinates visits within a leased VM. Two independent graph branches can run concurrently in separate Boxes when neither needs tools, delegation, review or a return edge. Other visits run sequentially. Each occurrence receives its saved task and active predecessor evidence. Only inputs receive the graph request. A return invalidates the target and its descendants while retaining independent results. The root checks the designated answer against its output schema.
+
+Swarm members can transfer to a different admitted peer. The entry counts as a visit. A paused tool resumes in the same visit, with the time spent waiting for a reviewer excluded from the active budgets. The attempt deadline still applies to the host and guest. View the recorded visit sequence, effective limits and stop reason in Runs or the DAG job detail. The worker records these facts in `agent_composition_run` on job and attempt metadata. Checkpoints also carry private execution state and stay subject to the existing suspension size limit.
 
 Use two distinct outputs of Studio’s `agent:build` command to exercise real deliveries through a local scheduler and VM. Set the existing test ports `MARIE_SANDBOX_TEST_PG_PORT` and `MARIE_SUSPENSION_HA_ETCD_PORT` to disposable services, and `MARIE_SANDBOX_TEST_KVM` to the built sandbox-canary guest directory.
 
@@ -234,7 +264,7 @@ Use a verified organization credential or registered event source. Supply a stab
 ## Qualify, drain and roll back
 
 1. Pause new submissions and drain existing work before switching versions. If the prototype schema (128/129) was installed, finish or cancel old jobs, reconcile unconfirmed writes, close all old routes (`accepting=false`) and confirm guest cleanup. Stop old Gateways before applying the migration. Revision 130 refuses an open prototype route, outstanding isolated job, pending allocation or unreconciled write. It preserves old tables for review.
-2. Apply the **full** scheduler schema or matching Helm bundle, including [130](../../config/psql/schema/130_execution_resource.sql), [131](../../config/psql/schema/131_job_organization.sql), [132](../../config/psql/schema/132_agent_conversations.sql) and the history trigger. Reapply 130 when upgrading the earlier `job.execution` prototype. It moves the verified owner to `organization_id` and renames the remaining JSON to `sandbox`. Revision 131 backfills active table rows from verified DAG events or a current suspension. Historical rows without verified attribution stay NULL. Resolve conflicting records before restarting. Older binaries that read `job.execution` require a coordinated database rollback. Remove the obsolete `sandbox_flows` setting from `job_scheduler_kwargs` before restarting. Remove `uses.with.sandbox.organizations` from older worker configurations. Keep access control at ingress.
+2. Apply the **full** scheduler schema or matching Helm bundle, including [130](../../config/psql/schema/130_execution_resource.sql), [132](../../config/psql/schema/132_agent_conversations.sql) and the history trigger. Reapply 130 when upgrading the earlier `job.execution` prototype. It moves the verified owner to `organization_id` and renames the remaining JSON to `sandbox`. Fresh installs declare organization ownership in [job](../../config/psql/schema/005_job.sql) and [job history](../../config/psql/schema/006_job_history.sql). For an older database, verify both columns and reconcile missing or conflicting owners before restarting. The bootstrap does not backfill owners from DAG events or suspensions. Older binaries that read `job.execution` require a coordinated database rollback. Remove the obsolete `sandbox_flows` setting from `job_scheduler_kwargs` before restarting. Remove `uses.with.sandbox.organizations` from older worker configurations. Keep access control at ingress.
 3. Install the generated release on the workers. Test each provider in isolation with synthetic data, including failure, retry and teardown. Confirm the expected leaf addresses in etcd. Resume submissions after worker discovery and cleanup are healthy.
 4. To roll back a configuration, pause submissions, drain, restore the previous qualified YAML and images together, then restart. Keep the original worker release and cloud permissions until all resources have settled. A retry pinned to an earlier release needs its original approved deployment or cancellation and fresh submission.
 

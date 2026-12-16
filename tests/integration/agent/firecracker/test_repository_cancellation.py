@@ -12,16 +12,9 @@ from uuid import UUID, uuid4
 
 import grpc
 import pytest
-
-from deploy.firecracker import sandbox_channel
-from deploy.marie_sandbox.agent_package import sha256
-from marie.executor.agent import AgentExecutor
-from marie.executor.agent.sandbox_allocation import SandboxStore
 from marie.job.attempt_dispatch import dispatch
 from marie.job.dispatch_confirmation import DispatchAdmission, DispatchCallbacks
 from marie.proto import jina_pb2_grpc
-from marie.scheduler.agent_models import bind_agent_models
-from marie.scheduler.repository import JobRepository
 from marie.serve.discovery.etcd_client import EtcdClient
 from marie.serve.runtimes.gateway.marie.agent_run_commands import (
     request_agent_cancellation,
@@ -35,8 +28,19 @@ from tests.integration.agent.firecracker.test_claimed_sandbox import (
     Leaf,
     configure_claimed_node,
 )
+
+from deploy.firecracker import sandbox_channel
+from deploy.marie_sandbox.agent_package import sha256
+from marie.executor.agent import AgentExecutor
+from marie.executor.agent.sandbox_allocation import SandboxStore
+from marie.organization_paths import organization_root
+from marie.scheduler.agent_models import bind_agent_models
+from marie.scheduler.repository import JobRepository
 from tests.integration.agent.firecracker.test_repository_package import (
     catalog as catalog,
+)
+from tests.integration.agent.firecracker.test_repository_package import (
+    install_specialists,
 )
 from tests.integration.agent.firecracker.test_repository_package import (
     package_paths as package_paths,
@@ -45,7 +49,9 @@ from tests.integration.scheduler.test_sandbox_allocations import ROUTE, SQL, pre
 from tests.integration.scheduler.test_sandbox_allocations import db as db
 
 
-@pytest.mark.parametrize('stage', ['running', 'guardrail', 'publication'])
+@pytest.mark.parametrize(
+    'stage', ['running', 'guardrail', 'publication', 'specialist', 'swarm']
+)
 async def test_cancel_selected_package(
     db, catalog, local_node, tmp_path, monkeypatch, package_paths, stage
 ):
@@ -57,23 +63,33 @@ async def test_cancel_selected_package(
     release = configure_claimed_node(db, local_node, tmp_path, monkeypatch)
     provider, supervisor, boots, _ = local_node
     supervisor.slots.add(1)
-    package = package_paths[0]
-    raw = (package / 'manifest.json').read_bytes()
-    digest = sha256(raw)
-    manifest = json.loads(raw)
-    org, agent = UUID(manifest['organizationId']), UUID(manifest['agentId'])
-    root = tmp_path / 'store'
-    shutil.copytree(
-        package,
-        root / 'organizations' / str(org) / '.agent-packages' / str(agent) / digest,
-    )
-    monkeypatch.setenv('MARIE_AGENT_PACKAGE_ROOT', str(root))
-    await pool.execute(
-        "INSERT INTO marie_runtime.agent_package_access(id,organization_id,visibility,package_digest) VALUES (%s,%s,'organization',%s)",
-        agent,
-        org,
-        digest,
-    )
+    if stage in ('specialist', 'swarm'):
+        org, agent, _, _, digest = await install_specialists(
+            pool, tmp_path, monkeypatch, swarm={} if stage == 'swarm' else None
+        )
+        if stage == 'swarm':
+            await pool.execute(
+                "INSERT INTO marie_runtime.agent_package_rollouts VALUES (%s,'default','self_hosted','swarm')",
+                org,
+            )
+    else:
+        package = package_paths[0]
+        raw = (package / 'manifest.json').read_bytes()
+        digest = sha256(raw)
+        manifest = json.loads(raw)
+        org, agent = UUID(manifest['organizationId']), UUID(manifest['agentId'])
+        root = tmp_path / 'store'
+        shutil.copytree(
+            package,
+            organization_root(org, root) / '.agent-packages' / str(agent) / digest,
+        )
+        monkeypatch.setenv('MARIE_AGENT_PACKAGE_ROOT', str(root))
+        await pool.execute(
+            "INSERT INTO marie_runtime.agent_package_access(id,organization_id,visibility,package_digest) VALUES (%s,%s,'organization',%s)",
+            agent,
+            org,
+            digest,
+        )
     await pool.execute(
         "INSERT INTO marie_runtime.agent_package_rollouts VALUES (%s,'default','self_hosted','single')",
         org,
@@ -88,12 +104,24 @@ async def test_cancel_selected_package(
         if stage != 'running'
         else 'Hold this canary model call for cancellation'
     )
+    if stage == 'specialist':
+        selected_task = 'delegate canary cancel child'
+    if stage == 'swarm':
+        selected_task = 'swarm canary'
     send = sandbox_channel._send
 
     def observe_request(sock, key, role, data, limit):
         send(sock, key, role, data, limit)
-        if role == b'request' and selected_task in json.loads(data)['task']:
-            loop.call_soon_threadsafe(invocation_sent.set)
+        if role == b'request':
+            request = json.loads(data)
+            if stage == 'specialist':
+                if request.get('participant', {}).get('visit'):
+                    loop.call_soon_threadsafe(invocation_sent.set)
+            elif stage == 'swarm':
+                if 'initial handoff' in request['task']:
+                    loop.call_soon_threadsafe(invocation_sent.set)
+            elif selected_task in request['task']:
+                loop.call_soon_threadsafe(invocation_sent.set)
 
     monkeypatch.setattr(sandbox_channel, '_send', observe_request)
     etcd = EtcdClient(
@@ -228,7 +256,12 @@ async def test_cancel_selected_package(
             )
         await dispatch_sibling('Complete the sibling canary')
         await asyncio.wait_for(
-            (publication_reached if stage != 'running' else invocation_sent).wait(), 25
+            (
+                publication_reached
+                if stage in ('publication', 'guardrail')
+                else invocation_sent
+            ).wait(),
+            25,
         )
         await pool.execute(
             'DELETE FROM marie_runtime.agent_package_rollouts WHERE organization_id=%s',

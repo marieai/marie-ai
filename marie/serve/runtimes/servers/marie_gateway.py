@@ -14,33 +14,22 @@ from typing import Any, AsyncGenerator, AsyncIterator, Dict, Literal, Optional
 from urllib.parse import urlparse
 
 import grpc
+import marie.helper
 from docarray import DocList
 from docarray.documents import TextDoc
 from fastapi import FastAPI, Request
 from grpc_health.v1.health_pb2 import HealthCheckResponse
-from marie.engine.llm_queue.config import resolve_fabric_id
-from marie.engine.llm_queue.registry import SnapshotUnavailable
-from marie.instrumentation import set_span_input
-from marie.registry.model_registry import ModelRegistry
-from opentelemetry import trace
-from rich.traceback import install
-
-import marie.helper
 from marie._core.definitions.metadata import JsonMetadataValue
 from marie.auth.api_key_manager import APIKeyManager
 from marie.auth.auth_bearer import TokenBearer
-from marie.constants import (
-    __cache_path__,
-    __config_dir__,
-    __marie_home__,
-    __model_path__,
-)
+from marie.engine.llm_queue.config import resolve_fabric_id
+from marie.engine.llm_queue.registry import SnapshotUnavailable
 from marie.events.publish import publish_platform
 from marie.excepts import BadConfigSource, RuntimeFailToStart
 from marie.helper import get_or_reuse_loop
+from marie.instrumentation import set_span_input
 from marie.jaml import JAML
 from marie.job.attempt_dispatch import discover_worker
-from marie.job.gateway_job_distributor import GatewayJobDistributor
 from marie.job.job_manager import JobManager
 from marie.kb.catalog_routes import register_kb_catalog_routes
 from marie.kb.gateway_routes import register_kb_routes
@@ -60,8 +49,8 @@ from marie.messaging.publisher import (
     publish_job_event,
 )
 from marie.proto import jina_pb2
+from marie.registry.model_registry import ModelRegistry
 from marie.sandbox.blueprints.gateway_routes import register_blueprint_routes
-from marie.scheduler import PostgreSQLJobScheduler
 from marie.scheduler.llm_routing import (
     RoutingSubmissionError,
     TrustedRoutingOverride,
@@ -117,6 +106,17 @@ from marie.utils.server_runtime import (
     setup_storage,
 )
 from marie.utils.types import strtobool
+from opentelemetry import trace
+from rich.traceback import install
+
+from marie.constants import (
+    __cache_path__,
+    __config_dir__,
+    __marie_home__,
+    __model_path__,
+)
+from marie.job.gateway_job_distributor import GatewayJobDistributor
+from marie.scheduler import PostgreSQLJobScheduler
 
 ROOT = "deployments/"
 
@@ -133,6 +133,7 @@ STATUS_DEGRADED_LIVE_MISSING = "live_node_missing_status"
 SERVICE_SNAPSHOT_COMPLETE = "snapshot_complete"
 DEFAULT_SERVICE_EVENT_WORKERS = 32
 CAPACITY_INFO_LOG_INTERVAL_SECONDS = 10.0
+REQUIRED_EXECUTORS = ("agent_executor", "plugin_daemon_executor")
 
 
 class EventKind(str, Enum):
@@ -372,6 +373,7 @@ class MarieServerGateway(CompositeServer):
         self._runtime_snapshot_unavailable = False
         self._platform_rules_ready = False
         self._last_capacity_info_log_at = 0.0
+        self._missing_required_executors: tuple[str, ...] = ()
         self.desired_map: Dict[tuple[str, str], DesiredDoc] = {}
         self.status_map: Dict[tuple[str, str], StatusDoc] = {}
 
@@ -1534,6 +1536,7 @@ class MarieServerGateway(CompositeServer):
                 )
                 try:
                     from marie.extract.registry import component_registry
+
                     from marie.query_planner.base import QueryPlanRegistry
 
                     registry_data = component_registry.get_registry_info()
@@ -1581,12 +1584,11 @@ class MarieServerGateway(CompositeServer):
         marie.helper.extend_rest_interface = _extend_rest_function
 
     def _setup_infrastructure_metrics(self) -> None:
-        from opentelemetry.metrics import Observation
-
         from marie.serve.runtimes.gateway.marie.infrastructure_metrics import (
             configured_metric_fabric,
             gateway_metric_attributes,
         )
+        from opentelemetry.metrics import Observation
 
         queue_config = self.args.get("llm_queue") or {}
         scheduler_config = queue_config.get("scheduler") or {}
@@ -2504,12 +2506,39 @@ class MarieServerGateway(CompositeServer):
             )
         return True
 
+    def _log_required_executor_capacity(
+        self, nodes: dict[str, list[dict[str, Any]]], rows: list[tuple]
+    ) -> None:
+        # Busy slots still count. A draining slot or a stale store entry does not.
+        active = {
+            slot
+            for slot, capacity, target, *_ in rows
+            if capacity > 0 and target > 0 and nodes.get(slot)
+        }
+        missing = tuple(name for name in REQUIRED_EXECUTORS if name not in active)
+        if missing == self._missing_required_executors:
+            return
+
+        self._missing_required_executors = missing
+        if not missing:
+            self.logger.info("[capacity] Required executor capacity restored.")
+            return
+
+        status = " | ".join(
+            f"{name} [{'no capacity' if name in missing else 'active'}]"
+            for name in REQUIRED_EXECUTORS
+        )
+        self.logger.warning(
+            f"[capacity] Required executors  {status}\n"
+            f"  Start and enable {' and '.join(missing)}. "
+            "Check gateway registration and set slots_per_node to at least 1."
+        )
+
     async def _publish_capacity_event(self) -> None:
         """Publish current capacity state as an event."""
         try:
-            rows, totals, summary = self.capacity_manager.refresh_from_nodes(
-                self._routable_deployment_nodes()
-            )
+            nodes = self._routable_deployment_nodes()
+            rows, totals, summary = self.capacity_manager.refresh_from_nodes(nodes)
             now = time.monotonic()
             if (
                 now - self._last_capacity_info_log_at
@@ -2519,6 +2548,7 @@ class MarieServerGateway(CompositeServer):
                 self._last_capacity_info_log_at = now
             else:
                 self.logger.debug(summary)
+            self._log_required_executor_capacity(nodes, rows)
 
             if getattr(self, '_infrastructure_metrics_enabled', False):
                 try:

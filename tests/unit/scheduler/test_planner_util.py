@@ -2,6 +2,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+from marie.scheduler.models import WorkInfo
+from marie.scheduler.state import WorkState
 
 import marie.query_planner.mapper as mapper_module
 import marie.scheduler.planner_util as planner_util
@@ -11,8 +13,6 @@ from marie.query_planner.base import (
     Query,
     QueryPlan,
 )
-from marie.scheduler.models import WorkInfo
-from marie.scheduler.state import WorkState
 
 
 def test_query_plan_work_items_preserves_submission_input(
@@ -99,6 +99,7 @@ def test_package_binding_reaches_each_selected_agent_job(
     monkeypatch.setattr(planner_util, '__default_extract_dir__', str(extract_dir))
     agent_id = '2365274e-4adb-4523-80e8-aff47fae7f66'
     additions = {'first': ['98907955-aad9-4565-8b7c-c3bc9cec57b2'], 'second': []}
+    member_tools = [{'path': ['fa29a710-9705-41ff-a623-5aa105561c14'], 'toolIds': additions['first']}]
     nodes = [
         Query(
             task_id=step,
@@ -106,6 +107,7 @@ def test_package_binding_reaches_each_selected_agent_job(
             definition=AgentQueryDefinition(
                 agent_id=agent_id, task_description=step, params={'model': 'unused'},
                 step_tool_ids=additions[step],
+                member_tool_ids=member_tools if step == 'second' else [],
             ),
         )
         for step in ['first', 'second']
@@ -128,6 +130,7 @@ def test_package_binding_reaches_each_selected_agent_job(
             'agent_id': agent_id, 'task': job.id,
             'workload': 'repository-agent', 'store_response': True,
             **({'step_tool_ids': additions[job.id]} if additions[job.id] else {}),
+            **({'member_tool_ids': member_tools} if job.id == 'second' else {}),
         }
         assert 'agent_packages' not in meta
     assert work.data['metadata']['agent_packages'] == [agent_id]

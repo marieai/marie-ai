@@ -54,6 +54,7 @@ CMD ["/opt/runtime/bin/uvicorn", "marie_sandbox.service:agentcore_app", "--facto
 # and Kubernetes runner continue to use the application-only target below.
 FROM ${APP_BASE} AS scheduled
 USER root
+COPY marie/organization_paths.py /app/marie/organization_paths.py
 COPY deploy/marie_sandbox/service.py deploy/marie_sandbox/guest.py deploy/marie_sandbox/agent_package.py deploy/marie_sandbox/model_contract.py deploy/marie_sandbox/runner.py deploy/marie_sandbox/protocol.py deploy/marie_sandbox/workload_contract.py deploy/marie_sandbox/tool_contract.py /app/marie_sandbox/
 # Keep the scheduled wire protocol and its default agent in sync on a reused base.
 COPY deploy/marie_sandbox/profiles/default /opt/workloads/default
@@ -64,7 +65,7 @@ COPY packages/marie-workflow-examples/src/marie_workflow_examples/invoice/extrac
 RUN /opt/agent/bin/python -m pip install --no-deps pypdf==7.2.0
 COPY deploy/marie_sandbox/gce/channel.py /app/marie_sandbox/gce/
 RUN echo '/opt/agent/lib/python3.12/site-packages' > /opt/runtime/lib/python3.12/site-packages/agent.pth \
-    && /opt/runtime/bin/python -c 'import cryptography, marie_sandbox.gce.channel'
+    && /opt/runtime/bin/python -c 'import cryptography, marie_sandbox.agent_package, marie_sandbox.gce.channel'
 USER ubuntu
 CMD ["/opt/runtime/bin/uvicorn", "marie_sandbox.service:scheduled_agentcore_app", "--factory", "--workers", "1", "--host", "0.0.0.0", "--port", "8080", "--timeout-graceful-shutdown", "3", "--no-access-log"]
 

@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from marie.job.job_manager import JobManager
     from marie.logging_core.logger import MarieLogger
     from marie.scheduler.models import WorkInfo
+
     from marie.scheduler.repository import JobRepository
 
 
@@ -67,6 +68,11 @@ class AttemptHandoff:
                 "gateway_dispatch_start", entrypoint=entrypoint, is_retry=is_retry
             )
             metadata = self.job.data.copy()
+            if self.job._organization_id is not None:
+                metadata['metadata'] = {
+                    **metadata['metadata'],
+                    'organization_id': str(self.job._organization_id),
+                }
             if self.job.dag_id:
                 metadata.update(dag_id=self.job.dag_id, node_task_id=self.job.id)
             if self.run_owner:

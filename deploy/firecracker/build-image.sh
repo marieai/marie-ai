@@ -65,6 +65,7 @@ test -d "$root/opt/runtime"
 test -f "$root/opt/workloads/wasm/node.wasm"
 mkdir -p "$root"/{mnt/work,app/deploy/firecracker,app/deploy/marie_sandbox}
 cp "$src/sandbox_channel.py" "$root/app/deploy/firecracker/"
+install -D -m 444 "$repo/marie/organization_paths.py" "$root/app/marie/organization_paths.py"
 cp "$src"/../marie_sandbox/{guest.py,protocol.py,workload_contract.py,runner.py,agent_package.py,model_contract.py,tool_contract.py} "$root/app/deploy/marie_sandbox/"
 if [[ -f "$root/usr/local/bin/marie-plugin-daemon" ]]; then
     test -d "$root/opt/marie/plugins"
@@ -77,6 +78,8 @@ if [[ -f "$root/usr/local/bin/marie-plugin-daemon" ]]; then
     fi
     chmod 444 "$root/opt/marie/plugin-verification.pub"
 fi
+install -m 644 "$repo/packages/marie-agent/src/marie/agent_composition.py" "$root/opt/agent/lib/python3.12/site-packages/marie/"
+install -m 644 "$repo/packages/marie-agent/src/marie/agent/__init__.py" "$root/opt/agent/lib/python3.12/site-packages/marie/agent/"
 install -m 644 "$repo/packages/marie-agent/src/marie/agent/repository_tools.py" \
     "$root/opt/agent/lib/python3.12/site-packages/marie/agent/repository_tools.py"
 install -m 644 "$repo"/packages/marie-agent/src/marie/agent/tools/filesystem/{file_edit,file_read,file_write,shell}.py \
@@ -88,7 +91,17 @@ for contract in "$src"/../marie_sandbox/profiles/*/contract.py; do
     install -D -m 444 "$contract" "$root/app/deploy/marie_sandbox/profiles/$module_dir/contract.py"
 done
 install -m 755 "$src/sandbox-init" "$root/init"
-if [[ "$profile" == sandbox-canary ]]; then
+if [[ "$profile" == local-repository-agent ]]; then
+    install -m 444 "$src/model_relay.py" "$root/app/deploy/firecracker/"
+    # Box intercepts the virtual hostname. Only the request body crosses vsock.
+    config="$root/opt/workloads/repository-agent/box.toml"
+    sed -i 's|model.example.org/v1/chat/completions|model.example.org|; /^secret.ref/d; /^\[agent.env\]/a OPENAI_API_KEY = "local-relay"' "$config"
+    cat >> "$config" <<'TOML'
+
+[[egress.model.backends]]
+url = "http://127.0.0.1:8765"
+TOML
+elif [[ "$profile" == sandbox-canary ]]; then
     cp "$repo/tests/integration/agent/firecracker/sandbox_canary.py" "$root/app/deploy/"
     sed -i 's/deploy.marie_sandbox.guest/deploy.sandbox_canary/' "$root/init"
     for workload in default invoice repository-agent; do

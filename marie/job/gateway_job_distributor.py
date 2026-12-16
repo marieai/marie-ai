@@ -2,19 +2,20 @@ import asyncio
 from collections import defaultdict
 from itertools import count
 from typing import AsyncIterator, Dict, List, Optional, Tuple, Union
+from urllib.parse import urlparse
 
 from docarray import DocList
-from marie.instrumentation.context import using_attributes
-
 from marie.api import ASSET_PAYLOAD_KEYS, AssetKeyDoc, parse_payload_to_docs
-from marie.constants import __default_endpoint__
 from marie.excepts import ExecutorError, InternalNetworkError
+from marie.instrumentation.context import using_attributes
 from marie.job.common import RUNTIME_PARAMETER_KEYS, JobInfo, JobStatus
 from marie.job.dispatch_confirmation import DispatchCallbacks, DispatchRejected
 from marie.job.job_distributor import DocumentArray, JobDistributor, SendCb
 from marie.logging_core.logger import MarieLogger
 from marie.serve.runtimes.gateway.streamer import GatewayStreamer
 from marie.types_core.request.data import DataRequest, Request
+
+from marie.constants import __default_endpoint__
 
 
 class GatewayJobDistributor(JobDistributor):
@@ -151,16 +152,27 @@ class GatewayJobDistributor(JobDistributor):
             target_exec, endpoint = self._resolve_endpoint(
                 submission_id, job_info.entrypoint
             )
-            nodes = self.deployment_nodes[target_exec]
-            protocols = {bool(n.get("requires_claim")) for n in nodes}
-            if len(protocols) != 1:
-                raise DispatchRejected("Mixed worker admission protocols")
-            claimed = True in protocols
+            nodes = list(self.deployment_nodes[target_exec])
             admission = (
                 send_callback.admission
                 if isinstance(send_callback, DispatchCallbacks)
                 else None
             )
+            protocols = {bool(n.get("requires_claim")) for n in nodes}
+            if len(protocols) != 1:
+                # Only scheduler-required claims can bypass ordinary load balancing.
+                # Never use a leaf with conflicting discovery records.
+                if not nodes or not admission or not admission.requires_claim:
+                    raise DispatchRejected("Mixed worker admission protocols")
+                by_address: dict[str, bool] = {}
+                for node in nodes:
+                    address = node.get("address") or ""
+                    leaf = (urlparse(address).netloc or address).lower()
+                    protocol = bool(node.get("requires_claim"))
+                    if not leaf or by_address.setdefault(leaf, protocol) != protocol:
+                        raise DispatchRejected("Mixed worker admission protocols")
+                nodes = [n for n in nodes if n.get("requires_claim")]
+            claimed = True in protocols
             if claimed:
                 if not isinstance(send_callback, DispatchCallbacks):
                     raise DispatchRejected("Scheduled worker admission required")

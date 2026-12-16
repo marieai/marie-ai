@@ -4,8 +4,9 @@ import asyncio
 from contextlib import AsyncExitStack
 from uuid import uuid4
 
-from marie.scheduler.repository import JobRepository
 from tests.integration.scheduler._queue_consumer_harness import owned_database, seed_dag
+
+from marie.scheduler.repository import JobRepository
 
 
 async def test_one_dag_owner_fences_leases_dispatch_and_takeover() -> None:
@@ -69,6 +70,15 @@ async def test_one_dag_owner_fences_leases_dispatch_and_takeover() -> None:
         ]
         admission = await first.dispatch_admission(root, a, root_attempt)
         assert admission and not admission.requires_claim
+        await conn.execute(
+            '''UPDATE marie_scheduler.job SET data=jsonb_set(data, '{metadata,op_params}',
+                '{"workload":"repository-agent"}') WHERE id=%s''',
+            root,
+        )
+        assert (await first.dispatch_admission(root, a, root_attempt)).requires_claim
+        await conn.execute(
+            "UPDATE marie_scheduler.job SET data=data #- '{metadata,op_params}' WHERE id=%s", root
+        )
         await conn.execute(
             """UPDATE marie_scheduler.job SET data=jsonb_set(data, '{metadata,ref_type}', '"agent_turn"')
                WHERE id=%s""",

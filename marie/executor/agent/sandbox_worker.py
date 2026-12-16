@@ -10,18 +10,28 @@ import os
 import socket
 from contextlib import AsyncExitStack
 from contextvars import ContextVar
+from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from functools import partial
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+from deploy.marie_sandbox.model_contract import valid_json_text
+from deploy.marie_sandbox.workload_contract import contract_for
 from jsonschema import Draft202012Validator
-from opentelemetry import trace
+from marie.executor.agent.agent_turn import AgentTurn
+from marie.executor.agent.repository_tools import (
+    call_repository_tool,
+    tool_descriptors,
+    validate_repository_tool_arguments,
+)
+from marie.executor.agent.sandbox_recovery import Lifecycle
+from marie.logging_core.mdc import MDC
+from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 from opentelemetry.trace import StatusCode
 
 from deploy.marie_sandbox.agent_package import package_root, read_manifest
-from deploy.marie_sandbox.model_contract import valid_json_text
 from deploy.marie_sandbox.protocol import (
     MAX_TEXT_BYTES,
     application_result,
@@ -34,15 +44,9 @@ from deploy.marie_sandbox.tool_contract import (
     effective_tool_ids,
     tool_id,
 )
-from deploy.marie_sandbox.workload_contract import contract_for
-from marie.executor.agent.agent_turn import AgentTurn
-from marie.executor.agent.repository_activity import ToolActivity, run_attributes
+from marie.executor.agent.repository_activity import ToolActivity, invocation_span
 from marie.executor.agent.repository_review import ReviewPending, ToolReview
-from marie.executor.agent.repository_tools import (
-    call_repository_tool,
-    tool_descriptors,
-    validate_repository_tool_arguments,
-)
+from marie.executor.agent.repository_specialists import SpecialistRun
 from marie.executor.agent.sandbox_allocation import APPLICATION, Busy, digest, snapshot
 from marie.executor.agent.sandbox_contracts import (
     AttemptDeployment,
@@ -50,14 +54,11 @@ from marie.executor.agent.sandbox_contracts import (
     resolve_binding,
 )
 from marie.executor.agent.sandbox_provider import Allocation, Provider
-from marie.executor.agent.sandbox_recovery import Lifecycle
-from marie.logging_core.mdc import MDC
 from marie.scheduler.repository_agents import authorized_package, current_tool_binding
-from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 
 _LOG = logging.getLogger(__name__)
-_CURRENT: ContextVar[tuple[Allocation, AgentTurn | None, dict | None]] = ContextVar(
-    'marie_attempt'
+_CURRENT: ContextVar[tuple[Allocation, AgentTurn | None, dict | None, bool]] = (
+    ContextVar('marie_attempt')
 )
 
 
@@ -123,6 +124,12 @@ def _publishable_answer(
 def configured_provider(config: AttemptDeployment) -> Provider:
     """Construct the provider selected by uses.with.sandbox."""
     if config.runtime.provider == 'self_hosted':
+        from deploy.firecracker.profile import LOCAL_PROFILE
+
+        if config.runtime.profile == LOCAL_PROFILE:
+            from deploy.firecracker.local import LocalFirecracker
+
+            return LocalFirecracker(config)
         from marie.executor.agent.sandbox_firecracker import FirecrackerProvider
 
         return FirecrackerProvider()
@@ -173,13 +180,19 @@ class AttemptWorker:
 
     def start_recovery(self, handler: Any) -> None:
         """Recover abandoned cloud attempts even before this replica gets traffic."""
-        if self.config.runtime.provider != 'self_hosted' and self._recovery is None:
+        if self._recovery is None and (
+            self.config.runtime.provider != 'self_hosted'
+            or hasattr(self.provider, 'serve')
+        ):
             self._recovery = asyncio.create_task(self._recover(handler))
 
     async def _recover(self, handler: Any) -> None:
         while True:
             try:
                 await self._connect(handler)
+                if self.config.runtime.provider == 'self_hosted':
+                    await self.provider.serve(self.lifecycle, self.host_id)
+                    return
                 await self.lifecycle.recover(cloud=self.config, provider=self.provider)
             except Exception as error:
                 _LOG.warning(
@@ -198,7 +211,7 @@ class AttemptWorker:
         self, task: str, system_message: str, parameters: dict, *, submitted_task: str
     ) -> str | dict:
         """Run the deployment-selected workload after worker admission."""
-        item, turn, schema = _CURRENT.get((None, None, None))
+        item, turn, schema, reports_usage = _CURRENT.get((None, None, None, False))
         if (
             item is None
             or item.claim.claim_input.worker_incarnation != self.incarnation
@@ -253,46 +266,96 @@ class AttemptWorker:
         grants = parameters['payload'].get('agent_tool_grants', [])
         dispatch = None
         activity = None
-        if grants:
+        # An empty descriptor list opens the usage channel without granting tools.
+        bundle = parameters['payload'].get('agent_member_bundle')
+        specialists = None
+        composition = None
+        if grants or reports_usage or bundle:
             if item.binding.target.contract != 'repository_agent':
                 raise PermissionError('Only a saved agent can invoke library tools')
             request['tools'] = tool_descriptors(grants)
             review = None
-            if any(grant.get('requireApproval') for grant in grants):
+            continuation = None
+            reviewed = any(grant.get('requireApproval') for grant in grants)
+            if bundle:
+                if not reports_usage or item.binding.runtime.provider != 'self_hosted':
+                    raise PermissionError(
+                        'Specialists require the self-hosted repository guest'
+                    )
+                reviewed |= any(
+                    n.get('review')
+                    for n in bundle.get('composition', {}).get('nodes', [])
+                )
+                reviewed |= any(
+                    g.get('requireApproval')
+                    for row in bundle['members']
+                    for g in row['grants']
+                )
+            if reviewed or bundle:
                 from marie.scheduler.suspension import SuspensionStore
 
-                if self.lifecycle.s != 'marie_scheduler':
+                if reviewed and self.lifecycle.s != 'marie_scheduler':
                     raise PermissionError(
                         'Agent approval requires scheduler review routing'
                     )
-                review = ToolReview(item, grants, SuspensionStore(self.pool))
-                continuation = await review.continuation()
+                review = ToolReview(item, grants, SuspensionStore(self.pool), bundle)
+                if reviewed:
+                    continuation = await review.continuation()
+            if bundle and 'composition' in bundle:
+                from marie.executor.agent.repository_composition import CompositionRun
+
+                composition = specialists = CompositionRun(
+                    self, review, request, parameters['payload']
+                )
+            elif bundle:
+                specialists = SpecialistRun(
+                    self, review, request, parameters['payload']
+                )
+            else:
+                activity = ToolActivity(item, review)
                 if continuation:
                     request['continuation'] = continuation
                     if not continuation['approved']:
-                        trace.get_current_span().add_event(
-                            'agent.tool.decision',
-                            {
-                                'decision': 'reject',
-                                'marie.tool_call_id': review.call['tool_use_id'],
-                            },
-                        )
-            activity = ToolActivity(item, review)
-            dispatch = ToolChannel(
-                partial(self._dispatch_repository_tool, item, activity=activity),
-                activity.observe,
-            )
+                        activity.reject()
+                dispatch = ToolChannel(
+                    partial(self._dispatch_repository_tool, item, activity=activity),
+                    activity.observe,
+                )
         try:
+            if specialists:
+                payload, dispatch = await specialists.start(continuation)
+            else:
+                payload = json.dumps(
+                    request, ensure_ascii=False, allow_nan=False
+                ).encode()
             result = await self.lifecycle.run_claimed(
                 item,
                 self.provider,
-                json.dumps(request, ensure_ascii=False, allow_nan=False).encode(),
+                payload,
                 monitor=item.binding.target.contract != 'repository_agent',
                 tool_dispatch=dispatch,
             )
             if activity and activity.pending:
                 raise ValueError('Missing Box tool result')
+        except ReviewPending:
+            if specialists:
+                specialists.suspended = True
+            if composition:
+                await composition.finish('waiting')
+            raise
+        except (Exception, asyncio.CancelledError) as exc:
+            if composition:
+                await composition.finish(
+                    'timeout'
+                    if isinstance(exc, TimeoutError)
+                    else 'cancelled'
+                    if isinstance(exc, asyncio.CancelledError)
+                    else 'failed'
+                )
+            raise
         finally:
+            if specialists:
+                specialists.close()
             if activity:
                 activity.finish('interrupted')
         answer = application_result(
@@ -302,8 +365,23 @@ class AttemptWorker:
             # Output guardrails consume text for ordinary structured responses.
             answer = result.decode('utf-8')
         answer = turn.accept(answer, task) if turn else answer
+        if turn and bundle:
+            names = {
+                'ask_' + m['path'][0].replace('-', ''): m['name']
+                for m in bundle['members']
+                if len(m['path']) == 1
+            }
+            for call in turn.calls:
+                call['tool_name'] = names.get(call['tool_name'], call['tool_name'])
         if schema is not None:
-            _structured_answer(schema, answer)
+            try:
+                _structured_answer(schema, answer)
+            except ValueError:
+                if composition:
+                    await composition.finish('invalidOutput')
+                raise
+        if composition:
+            await composition.finish('completed')
         return answer
 
     async def _dispatch_repository_tool(
@@ -331,12 +409,21 @@ class AttemptWorker:
                 if current is None:
                     raise PermissionError('Expired repository tool attempt')
                 _, metadata = current
+                agent_id = target.agent_id
+                grants = metadata.get('agent_tool_grants', [])
+                if activity.review and activity.review.member:
+                    member = activity.review.member
+                    bundle = metadata['agent_member_bundle']
+                    if bundle['digest'] != activity.review.bundle['digest']:
+                        raise PermissionError('Unexpected specialist grant scope')
+                    path = member['path']
+                    for entry in bundle['members']:
+                        if path[: len(entry['path'])] == entry['path']:
+                            await authorized_package(tx, org, UUID(entry['agentId']))
+                    agent_id = UUID(member['agentId'])
+                    grants = member['grants']
                 grant = next(
-                    (
-                        g
-                        for g in metadata.get('agent_tool_grants', [])
-                        if g['toolId'] == identity
-                    ),
+                    (g for g in grants if g['toolId'] == identity),
                     None,
                 )
                 if grant is None:
@@ -344,7 +431,7 @@ class AttemptWorker:
                 binding = await current_tool_binding(
                     tx,
                     org,
-                    target.agent_id,
+                    agent_id,
                     identity,
                     grant['fromStep'],
                     metadata.get('fabric_group_id'),
@@ -382,6 +469,13 @@ class AttemptWorker:
                     if activity.review is None:
                         raise PermissionError('Missing tool approval')
                     await activity.review.consume(tx, call_id, identity, arguments)
+                    if (
+                        await self.lifecycle.store.revalidate(
+                            tx, claim, phase='running'
+                        )
+                        is None
+                    ):
+                        raise PermissionError('Expired repository tool attempt')
                 span.set_attribute('tool.name', binding)
                 authorized = True
                 span.add_event('agent.tool.decision', {'decision': 'allow'})
@@ -425,7 +519,6 @@ class AttemptWorker:
             raise PermissionError('Unexpected sandbox route')
         if payload.get('ref_type') == 'agent_turn' and route != APPLICATION:
             raise PermissionError('Agent turns require the scheduled agent endpoint')
-        selector, identity = snapshot({'metadata': payload})
         valid = await asyncio.to_thread(
             handler._semaphore.validate_holder,
             handler._deployment,
@@ -439,16 +532,25 @@ class AttemptWorker:
         if not await self.provider.available():
             raise Busy()
         async with self.pool.acquire() as tx, tx.transaction():
-            org = await tx.fetchval(
-                f"""SELECT j.organization_id FROM {self.lifecycle.s}.job j
+            job_row = await tx.fetchrow(
+                f"""SELECT j.organization_id, j.dag_id,
+                j.data#>'{{metadata,agent_member_bundle}}' AS bundle FROM {self.lifecycle.s}.job j
                JOIN {self.lifecycle.s}.job_attempt a ON a.job_id=j.id WHERE j.id=%s
                AND a.run_attempt_id=%s AND a.metadata->'sandbox'->>'proof'=%s""",
                 job,
                 attempt,
                 digest(headers['marie-proof']),
             )
-            if org is None:
+            if not job_row or job_row['organization_id'] is None:
                 raise PermissionError('Missing sandbox authority')
+            # Protobuf Struct represents integral counters and coordinates as doubles.
+            # Use the authoritative typed bundle, verified again under the claim lock.
+            if job_row['bundle'] is not None:
+                if payload.get('agent_member_bundle') != job_row['bundle']:
+                    raise PermissionError('Unexpected member bundle')
+                payload['agent_member_bundle'] = job_row['bundle']
+            selector, identity = snapshot({'metadata': payload})
+            org = job_row['organization_id']
             repository = None
             if selector == 'repository-agent':
                 agent = UUID(payload['op_params']['agent_id'])
@@ -484,7 +586,9 @@ class AttemptWorker:
                 input_digest=identity,
             )
             claim, row = await self.lifecycle.store.claim_and_record(tx, c, binding)
-        return self.lifecycle.restore(row, claim)
+        return replace(
+            self.lifecycle.restore(row, claim), dag_id=str(job_row['dag_id'])
+        )
 
     async def handle(self, handler: Any, requests: list, context: Any) -> Any:
         """Hold the process permit from preclaim to worker terminal handling."""
@@ -517,7 +621,7 @@ class AttemptWorker:
             job = params['job_id']
             log_scope.enter_context(MDC.request_scope(str(claim.claim_input.job_id)))
             expected = (params['run_owner'], params['run_attempt_id'])
-            attributes = {'dag_id': params.get('dag_id')}
+            attributes = {'dag_id': item.dag_id}
             turn = None
             committed = False
             terminal = False
@@ -535,6 +639,7 @@ class AttemptWorker:
                             UUID(params['payload']['ref_id']),
                         )
                     schema = None
+                    reports_usage = False
                     if item.binding.target.contract == 'repository_agent':
                         target = item.binding.target
                         _, _, manifest = await asyncio.to_thread(
@@ -544,7 +649,17 @@ class AttemptWorker:
                             str(target.agent_id),
                             target.manifest_digest,
                         )
+                        reports_usage = (
+                            manifest.get('reportsUsage', False)
+                            and item.binding.runtime.provider == 'self_hosted'
+                        )
                         metadata = params['payload']
+                        if bool(manifest.get('members')) != bool(
+                            metadata.get('agent_member_bundle')
+                        ):
+                            raise PermissionError(
+                                'Member roster differs from the pinned package'
+                            )
                         expected_tools = effective_tool_ids(
                             manifest, metadata['op_params'].get('step_tool_ids', [])
                         )
@@ -574,21 +689,10 @@ class AttemptWorker:
                         output_contract = manifest.get('output', 'text')
                         if isinstance(output_contract, dict):
                             schema = output_contract['schema']
-                    token = _CURRENT.set((item, turn, schema))
+                    token = _CURRENT.set((item, turn, schema, reports_usage))
                     try:
                         if item.binding.target.contract == 'repository_agent':
-                            with trace.get_tracer(
-                                'marie.agent.runtime'
-                            ).start_as_current_span(
-                                'agent.invoke',
-                                attributes={
-                                    **run_attributes(item),
-                                    'openinference.span.kind': 'AGENT',
-                                },
-                                record_exception=False,
-                                set_status_on_exception=False,
-                            ) as agent_span:
-                                agent_span.add_event('agent.invocation.start')
+                            with invocation_span(item) as agent_span:
                                 try:
                                     result = await self.lifecycle.while_authorized(
                                         item,
@@ -602,11 +706,6 @@ class AttemptWorker:
                                         pending.snapshot
                                     )
                                     agent_span.add_event('agent.invocation.suspended')
-                                except (Exception, asyncio.CancelledError) as exc:
-                                    agent_span.set_status(
-                                        StatusCode.ERROR, type(exc).__name__
-                                    )
-                                    raise
                                 else:
                                     agent_span.add_event('agent.invocation.result')
                                     agent_span.set_status(StatusCode.OK)
@@ -629,7 +728,9 @@ class AttemptWorker:
                     if output is not None:
                         winner.update(output)
                 else:
-                    result = await handler._executor.extract_attempt(item, docs, params)
+                    result = await handler._executor.execute_plugin_attempt(
+                        item, docs, params
+                    )
                     winner = {'on_complete': 'done', 'input_ref': result['input_ref']}
                 materialize = False
                 suspended = isinstance(result, dict) and 'job_suspension' in result

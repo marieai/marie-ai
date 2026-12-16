@@ -8,19 +8,20 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
-
-from marie.executor.agent.sandbox_contracts import (
-    AttemptDeployment,
-    Digest,
-    PackageGrant,
-    PluginProgram,
-)
 from marie.extraction.artifacts import MAX_ARTIFACT_BYTES, SUPPORTED_MEDIA_TYPES
 from marie.extraction.models import (
     CapabilitySnapshot,
     ExtractionResult,
     ExtractionSuccess,
+)
+from pydantic import BaseModel, ConfigDict, Field
+
+from deploy.marie_sandbox import plugin_handler
+from marie.executor.agent.sandbox_contracts import (
+    AttemptDeployment,
+    Digest,
+    PackageGrant,
+    PluginProgram,
 )
 
 
@@ -33,7 +34,7 @@ class _Correlation(_WireModel):
     attemptId: str
     requestId: str
     bindingDigest: Digest
-    action: Literal['marie/document-extraction:extract']
+    action: plugin_handler.Action
     inputGeneration: Digest
     outputId: str
 
@@ -104,8 +105,8 @@ def check_plugin_metadata(plugins: list[dict], deployment: AttemptDeployment) ->
         if not isinstance(actions, list) or sorted(actions) != sorted(grant.actions):
             raise ValueError('Guest actions do not match deployment')
         required = (
-            {'capabilities', 'extract'}
-            if name == 'marie/document-extraction'
+            {'capabilities', plugin_handler.ACTION}
+            if name == plugin_handler.PACKAGE
             else {'validate'}
         )
         if not required.issubset(grant.actions):

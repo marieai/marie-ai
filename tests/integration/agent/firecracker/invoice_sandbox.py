@@ -3,7 +3,7 @@
 import hashlib
 import json
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,9 +12,10 @@ from uuid import uuid4
 from deploy.firecracker.jailer import JailedRunner
 from deploy.firecracker.sandbox_supervisor import SandboxSupervisor
 from deploy.firecracker.service import sandbox_authority
+from tests.integration.agent.firecracker.test_claimed_sandbox import Leaf
+
 from marie.executor.agent import AgentExecutor, sandbox_contracts
 from marie.executor.agent.sandbox_firecracker import FirecrackerProvider
-from tests.integration.agent.firecracker.test_claimed_sandbox import Leaf
 
 
 def invoice_node(pool, assets, directory, node, launch, monkeypatch):
@@ -23,9 +24,12 @@ def invoice_node(pool, assets, directory, node, launch, monkeypatch):
 
     @contextmanager
     def boot(command, root, seconds, **options):
+        image = root / 'input'
         with (
-            (root / 'input').open('rb') as drive,
-            launch(root.parent.name, 0, seconds, drive.fileno()) as stream,
+            image.open('rb') if image.exists() else nullcontext() as drive,
+            launch(
+                root.parent.name, 0, seconds, drive.fileno() if drive else None
+            ) as stream,
         ):
             yield stream
 
@@ -41,7 +45,8 @@ def invoice_node(pool, assets, directory, node, launch, monkeypatch):
     )
 
 
-def invoice_executor(assets, directory, endpoint, node, dsn_env):
+def invoice_executor(assets, directory, endpoint, node, dsn_env, *, repository=False):
+    workload = 'repository-agent' if repository else 'invoice'
     os.environ['MARIE_FIRECRACKER_NODE'] = node
     release = json.loads((Path(assets) / 'releases/sandbox-canary.json').read_text())
     config = sandbox_contracts.Release.model_validate(release)
@@ -51,13 +56,13 @@ def invoice_executor(assets, directory, endpoint, node, dsn_env):
             image_digest=config.image_digest,
             bindings=[
                 dict(
-                    contract='application',
-                    workload='invoice',
+                    contract='repository_agent' if repository else 'application',
+                    workload=workload,
                     policy='box',
-                    profile_digest=config.workloads['invoice'],
+                    profile_digest=config.workloads[workload],
                 )
             ],
-            input_roots={'invoice': str(directory)},
+            input_roots={} if repository else {'invoice': str(directory)},
             database_dsn_env=dsn_env,
             timeout_seconds=45,
             max_input_bytes=12 << 20,

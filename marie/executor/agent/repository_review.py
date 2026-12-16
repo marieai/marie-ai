@@ -8,11 +8,12 @@ import re
 from datetime import datetime, timedelta, timezone
 from uuid import NAMESPACE_OID, uuid5
 
-from deploy.marie_sandbox.protocol import MAX_WIRE_BYTES, decode_json
 from marie.executor.agent.repository_tools import validate_repository_tool_arguments
-from marie.executor.agent.sandbox_provider import Allocation
 from marie.scheduler.suspension import SuspensionStore, suspension_id_for_attempt
 from marie.storage.database.postgres_pool import AsyncPostgresConnection
+
+from deploy.marie_sandbox.protocol import MAX_WIRE_BYTES, bounded_text, decode_json
+from marie.executor.agent.sandbox_provider import Allocation
 
 
 def _encode(value: object) -> bytes:
@@ -29,7 +30,7 @@ def _digest(value: object) -> str:
     return hashlib.sha256(_encode(value)).hexdigest()
 
 
-def pending_call(snapshot: dict, grants: list[dict]) -> dict:
+def _pending(snapshot: dict, kind: str) -> tuple[str, dict]:
     """Identify the first incomplete call of the sequential tool executor."""
     data = snapshot['data']
     state = data['interrupt_state']
@@ -46,12 +47,11 @@ def pending_call(snapshot: dict, grants: list[dict]) -> dict:
         snapshot['scope'] != 'agent'
         or snapshot['schema_version'] != '1.0'
         or state['activated'] is not True
-        or interrupt['name'] != 'marie:tool-review'
+        or interrupt['name'] != kind
         or interrupt['id'] != interrupt_id
         or interrupt['response'] is not None
         or not re.fullmatch(r'[\w.:-]{1,256}', ident)
-        or interrupt_id
-        != f'v1:before_tool_call:{ident}:{uuid5(NAMESPACE_OID, "marie:tool-review")}'
+        or interrupt_id != f'v1:before_tool_call:{ident}:{uuid5(NAMESPACE_OID, kind)}'
         or message['role'] != 'assistant'
         or message != data['messages'][-1]
         or len(set(ids)) != len(ids)
@@ -59,6 +59,13 @@ def pending_call(snapshot: dict, grants: list[dict]) -> dict:
         or not isinstance(call['input'], dict)
     ):
         raise ValueError('Invalid pending tool review')
+    return interrupt_id, call
+
+
+def pending_call(snapshot: dict, grants: list[dict]) -> dict:
+    """Bind the sequential executor's interrupt to one reviewable grant."""
+    interrupt_id, call = _pending(snapshot, 'marie:tool-review')
+    ident = call['toolUseId']
     (grant,) = [
         g for g in grants if g['binding'] == call['name'] and g.get('requireApproval')
     ]
@@ -73,6 +80,24 @@ def pending_call(snapshot: dict, grants: list[dict]) -> dict:
     }
 
 
+def specialist_call(snapshot: dict, bundle: dict, path: list[str]) -> dict:
+    """Resolve the proposed wrapper exclusively among direct children."""
+    interrupt_id, call = _pending(snapshot, 'marie:specialist')
+    if call['input'].keys() != {'task'}:
+        raise ValueError('Expected a specialist task')
+    task = bounded_text(call['input']['task'])
+    for member in bundle['members']:
+        wrapper = 'ask_' + member['path'][-1].replace('-', '')
+        if member['path'][:-1] == path and call['name'] == wrapper:
+            return {
+                'member': member,
+                'task': task,
+                'call': call['toolUseId'],
+                'interruptId': interrupt_id,
+            }
+    raise PermissionError('Unadmitted specialist')
+
+
 class ReviewPending(Exception):
     """Stop the monitored execution before closing its lease."""
 
@@ -84,16 +109,59 @@ class ReviewPending(Exception):
 
 class ToolReview:
     def __init__(
-        self, item: Allocation, grants: list[dict], store: SuspensionStore
+        self,
+        item: Allocation,
+        grants: list[dict],
+        store: SuspensionStore,
+        bundle: dict | None = None,
     ) -> None:
         self.item = item
-        self.grants = grants
+        self.root_grants = grants
+        self.bundle = bundle
+        self.visits: list[dict] = []
+        self.composition: dict | None = None
+        self.approved_visit = ''
         self.store = store
         self.claim = item.claim.claim_input
         self.wait: dict | None = None
         self.call: dict | None = None
 
+    @property
+    def member(self) -> dict | None:
+        return self.visits[-1]['member'] if self.visits else None
+
+    @property
+    def grants(self) -> list[dict]:
+        return self.member['grants'] if self.member else self.root_grants
+
+    @property
+    def visit_id(self) -> str:
+        return self.visits[-1]['id'] if self.visits else ''
+
+    def enter(self, snapshot: dict) -> None:
+        if not self.bundle:
+            raise PermissionError('Missing specialist bundle')
+        path = self.member['path'] if self.member else []
+        visit = specialist_call(snapshot, self.bundle, path)
+        visit['id'] = str(
+            uuid5(
+                self.claim.job_id,
+                _digest([self.visit_id, visit['member']['path'], visit['call']]),
+            )
+        )
+        visit['snapshot'] = snapshot
+        self.visits.append(visit)
+
     def _identity(self) -> dict:
+        if self.member:
+            return {
+                'agent_id': self.member['agentId'],
+                'member_path': self.member['path'],
+                'visit_id': self.visit_id,
+                'package_digest': self.member['manifestDigest'],
+                'input_digest': self.claim.input_digest,
+                'binding_digest': self.item.claim.binding_digest,
+            }
         return {
             'agent_id': str(self.item.binding.target.agent_id),
             'member_path': [],
@@ -102,11 +170,48 @@ class ToolReview:
             'binding_digest': self.item.claim.binding_digest,
         }
 
+    def restore_member(self) -> None:
+        active = self.composition['active']
+        (member,) = [
+            m for m in self.bundle['members'] if m['path'] == [active['memberId']]
+        ]
+        self.visits.append({**active, 'member': member})
+
+    def _proposal(self, snapshot: dict) -> dict:
+        if 'memberStart' not in snapshot:
+            return pending_call(snapshot, self.grants)
+        if (
+            not self.composition
+            or len(self.visits) != 1
+            or snapshot != {'memberStart': self.visit_id}
+            or not any(
+                n['id'] == self.member['path'][0] and n.get('review')
+                for n in self.bundle['composition']['nodes']
+            )
+        ):
+            raise PermissionError('Invalid member start decision')
+        return {
+            'interrupt_id': 'member:' + self.visit_id,
+            'tool_use_id': self.visit_id,
+            'tool_id': self.member['path'][0],
+            'name': 'start_member',
+            'arguments_sha256': _digest({}),
+            'arguments': {},
+        }
+
     async def suspend(self, snapshot: dict) -> dict:
         """Persist the exact request and emit the existing human approval event."""
         c = self.claim
-        call = pending_call(snapshot, self.grants)
-        checkpoint = _encode(snapshot)
+        call = self._proposal(snapshot)
+        checkpoint = _encode(
+            {
+                'parents': [v['snapshot'] for v in self.visits if 'snapshot' in v],
+                **({'composition': self.composition} if self.composition else {}),
+                'snapshot': snapshot,
+            }
+            if self.visits
+            else snapshot
+        )
         # Leave room for the task, session and descriptors in the continuation.
         if len(checkpoint) > MAX_WIRE_BYTES // 2:
             raise ValueError('Review snapshot exceeds the continuation budget')
@@ -125,6 +230,14 @@ class ToolReview:
             'arguments_sha256': call['arguments_sha256'],
             'proposal_sha256': _digest(evidence),
         }
+        if 'memberStart' in snapshot:
+            proposal['member_start'] = True
+        if self.member:
+            proposal.update(
+                member_path=self.member['path'],
+                specialist=self.member['name'],
+                visit_id=self.visit_id,
+            )
         wait = await self.store.suspend(
             job_id=str(c.job_id),
             run_owner=c.run_owner,
@@ -157,7 +270,14 @@ class ToolReview:
             run_attempt_id=str(c.run_attempt_id),
         )
         snapshot = decode_json(raw)
-        call = pending_call(snapshot, self.grants)
+        if self.bundle and 'composition' in self.bundle:
+            self.composition = snapshot['composition']
+            self.restore_member()
+        if 'parents' in snapshot:
+            for parent in snapshot['parents']:
+                self.enter(parent)
+            snapshot = snapshot['snapshot']
+        call = self._proposal(snapshot)
         evidence = {
             **self._identity(),
             **call,
@@ -177,6 +297,7 @@ class ToolReview:
         ):
             raise PermissionError('Review does not match this tool continuation')
         self.wait, self.call = record, call
+        self.approved_visit = self.visit_id
         return {
             'snapshot': snapshot,
             'interruptId': call['interrupt_id'],
@@ -190,6 +311,7 @@ class ToolReview:
         wait, call = self.wait, self.call
         if (
             not wait
+            or self.approved_visit != self.visit_id
             or not call
             or wait['resume_event']['data']['decision'] != 'approve'
             or call_id != call['tool_use_id']

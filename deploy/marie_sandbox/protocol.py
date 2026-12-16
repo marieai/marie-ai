@@ -138,6 +138,7 @@ def invocation(
         'model',
         'tools',
         'continuation',
+        'participant',
     } != {
         'task',
         'workload',
@@ -155,13 +156,33 @@ def invocation(
         if declared.binding_kind != 'repository_agent':
             raise ValueError('Only saved agents accept granted tools')
         validate_descriptors(value['tools'])
+    if 'participant' in value:
+        participant = value['participant']
+        if (
+            'tools' not in value
+            or not isinstance(participant, dict)
+            or participant.get('parallel', 'no') not in ('yes', 'no')
+            or participant.keys() - {'parallel'}
+            != {'agent_id', 'manifest_digest', 'visit'}
+            or not all(isinstance(v, str) for v in participant.values())
+        ):
+            raise ValueError('Invalid specialist participant')
     if 'continuation' in value:
         resume = value['continuation']
         if (
-            not any(t.get('requireApproval') for t in value.get('tools', []))
-            or not isinstance(resume, dict)
-            or resume.keys() != {'snapshot', 'interruptId', 'approved'}
-            or type(resume['approved']) is not bool
+            not isinstance(resume, dict)
+            or not (
+                (
+                    any(t.get('requireApproval') for t in value.get('tools', []))
+                    and resume.keys() == {'snapshot', 'interruptId', 'approved'}
+                    and type(resume['approved']) is bool
+                )
+                or (
+                    'participant' in value
+                    and resume.keys() == {'snapshot', 'interruptId', 'evidence'}
+                    and bounded_text(resume['evidence'])
+                )
+            )
             or not isinstance(resume['snapshot'], dict)
             or not isinstance(resume['interruptId'], str)
         ):

@@ -14,7 +14,7 @@ from deploy.marie_sandbox.tool_contract import ToolChannel
 
 
 @pytest.mark.parametrize(
-    'fault', ['replayed-call', 'unexpected-field', 'withdrawn-tool']
+    'fault', ['replayed-call', 'unexpected-field', 'withdrawn-tool', 'model-disabled']
 )
 async def test_tool_channel_stops_on_invalid_call(fault: str) -> None:
     from deploy.firecracker import sandbox_channel as channel
@@ -42,7 +42,9 @@ async def test_tool_channel_stops_on_invalid_call(fault: str) -> None:
         with sock:
             for role in (b'manifest', b'wheel', b'request'):
                 channel._receive(sock, key, role, 512)
-            if fault == 'unexpected-field':
+            if fault == 'model-disabled':
+                channel._send(sock, key, b'event\0', b'M{}', 512)
+            elif fault == 'unexpected-field':
                 channel._send(sock, key, b'event\0', event[:-1] + b',"extra":0}', 512)
             else:
                 channel._send(sock, key, b'event\0', event, 512)
@@ -99,6 +101,7 @@ async def test_restarted_unknown_guest_charges_capacity(
 
     from deploy.firecracker.jailer import JailedRunner
     from deploy.firecracker.supervisor import CleanupUnconfirmed, SupervisorError
+
     from marie.executor.agent.sandbox_provider import Observation
 
     provider, service, boots, allocation = local_node
@@ -139,6 +142,7 @@ async def test_lost_worker_and_delayed_launch(local_node) -> None:
     import asyncio
 
     from deploy.firecracker.supervisor import SupervisorError
+
     from marie.executor.agent.sandbox_firecracker import FirecrackerProvider
     from marie.executor.agent.sandbox_provider import Observation
 
@@ -302,6 +306,7 @@ async def test_cancelled_read_closes_guest(local_node, monkeypatch) -> None:
 
 async def test_uncertain_supervisor_identity(local_node) -> None:
     from deploy.firecracker.supervisor import SupervisorError
+
     from marie.executor.agent.sandbox_firecracker import FirecrackerProvider
     from marie.executor.agent.sandbox_provider import Observation
 

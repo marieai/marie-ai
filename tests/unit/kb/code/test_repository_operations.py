@@ -442,3 +442,57 @@ async def test_private_refresh_rejects_origin_drift_before_creating_authenticate
     }
     with pytest.raises(PermissionError, match='origin'):
         await store.git_credentials(db, source, {'organization_id': organization_id})
+
+
+def test_managed_git_credentials_are_bound_to_one_organization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from secrets import token_urlsafe
+    from uuid import uuid4
+
+    from marie.kb.code.repository_operations import (
+        RepositoryOperations,
+        normalize_repository,
+    )
+
+    org = str(uuid4())
+    token = token_urlsafe()
+    monkeypatch.setenv('GITEA_SECURITY_DIR', str(tmp_path))
+    monkeypatch.setenv('GITEA_HTTP_PORT', '3001')
+    file = tmp_path / 'repositories' / f'{org}.json'
+    file.parent.mkdir()
+    url = 'http://localhost:3001'
+    file.write_text(json.dumps({'organizationId': org, 'url': url, 'token': token}))
+    file.chmod(0o600)
+    worker = RepositoryOperations(None, [])
+    connection = dict(
+        provider='gitea',
+        connection_key='managed-gitea',
+        organization_id=org,
+        provider_username=f'svc-{org}',
+        provider_url=url,
+        secret_ref=f'managed:{org}',
+    )
+    assert worker.token(connection) == token
+    for override in [
+        dict(organization_id=str(uuid4())),
+        dict(provider_url='https://another.test'),
+        dict(user_id=uuid4()),
+    ]:
+        with pytest.raises(PermissionError):
+            worker.token({**connection, **override})
+    file.chmod(0o644)
+    with pytest.raises(PermissionError):
+        worker.token(connection)
+    for owner, private in [(f'org-{uuid4()}', True), (f'org-{org}', False)]:
+        with pytest.raises(PermissionError):
+            normalize_repository(
+                connection,
+                dict(
+                    id=5,
+                    full_name=f'{owner}/skills',
+                    clone_url=f'{url}/{owner}/skills.git',
+                    private=private,
+                ),
+            )

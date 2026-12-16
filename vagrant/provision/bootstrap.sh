@@ -166,7 +166,7 @@ docker pull rabbitmq:3-management-alpine &
 docker pull minio/minio:latest &
 docker pull minio/mc:latest &
 docker pull quay.io/coreos/etcd:v3.7.0 &
-docker pull gitea/gitea:latest &
+docker pull docker.gitea.com/gitea:28.4.0 &
 docker pull clickhouse/clickhouse-server:latest &
 
 wait

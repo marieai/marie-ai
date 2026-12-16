@@ -14,14 +14,14 @@ import httpx
 import pytest
 from botocore.response import StreamingBody
 from botocore.stub import Stubber
-from pydantic import ValidationError
-
-from deploy.marie_sandbox.protocol import MAX_TEXT_BYTES, invocation
 from deploy.marie_sandbox.service import agentcore_app, create_app, self_hosted_app
-from marie.executor.agent import AgentExecutor
 from marie.executor.agent.box_runtime import AgentCoreRuntime
 from marie.executor.agent.config import AgentConfig, AgentCoreBox
 from marie.serve.executors import __dry_run_endpoint__
+from pydantic import ValidationError
+
+from deploy.marie_sandbox.protocol import MAX_TEXT_BYTES, invocation
+from marie.executor.agent import AgentExecutor
 
 
 def test_continuation_counts_towards_the_application_limit() -> None:
@@ -71,13 +71,17 @@ def test_box_worker_registration(tmp_path: Path, monkeypatch) -> None:
         )
 
 
-def test_standalone_sandbox_deployment_has_one_worker() -> None:
+@pytest.mark.parametrize(
+    'filename', ['worker-deployment.yml', 'repository-agent-deployment.yml']
+)
+def test_standalone_sandbox_deployment_has_one_worker(filename: str) -> None:
     from marie.orchestrate.deployments import Deployment
 
     deployment = Deployment.load_config(
         str(
             Path(__file__).resolve().parents[4]
-            / 'deploy/marie_sandbox/worker-deployment.yml'
+            / 'deploy/marie_sandbox'
+            / filename
         )
     )
     (worker,) = deployment.all_args

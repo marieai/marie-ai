@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
 )
@@ -128,5 +129,23 @@ func TestStoragePersistsAcrossInstances(t *testing.T) {
 	value, ok, err := NewStorage(root).Get(testTenant, "ext.test.kv", "checkpoint")
 	if err != nil || !ok || !bytes.Equal(value, []byte("durable")) {
 		t.Fatalf("expected durable value across instances, got %q ok=%v err=%v", value, ok, err)
+	}
+}
+
+func TestOrganizationStorage(t *testing.T) {
+	root := t.TempDir()
+	store := NewStorage(root)
+	const suffix = "__00000000-0000-0000-0000-000000000000"
+	for _, org := range []string{"11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"} {
+		if _, found, err := store.Get(org+suffix, "demo", "key"); err != nil || found {
+			t.Fatalf("unexpected existing key %v", err)
+		}
+		if err := store.Set(org+suffix, "demo", "key", []byte(org)); err != nil {
+			t.Fatal(err)
+		}
+		path, err := store.path(org+suffix, "demo", "key")
+		if err != nil || filepath.Dir(path) != filepath.Join(root, "organizations", org, suffix[2:], "plugins", "kv", "demo") {
+			t.Fatalf("unexpected key path %s", path)
+		}
 	}
 }

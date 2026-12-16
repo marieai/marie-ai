@@ -1,11 +1,10 @@
 from functools import lru_cache
 from typing import Any, Dict
 
-from psycopg import sql
-from psycopg.types.json import Jsonb
-
 from marie.scheduler.state import WorkState
 from marie.scheduler.util import validate_queue_scope
+from psycopg import sql
+from psycopg.types.json import Jsonb
 
 
 def try_set_maintenance_time(schema: str, maintenance_state_interval_seconds: int):
@@ -193,7 +192,30 @@ def insert_llm_routes(schema: str) -> str:
     """
 
 
-def insert_dag(schema: str) -> str:
+def insert_dag(schema: str, *, agent_turn: bool = False) -> str:
+    conflict = "ON CONFLICT DO NOTHING"
+    if agent_turn:
+        # The reservation serializes sends. Reopen only a fully settled session.
+        conflict = f"""
+        ON CONFLICT (event_organization_id, agent_session_id)
+            WHERE agent_session_id IS NOT NULL
+        DO UPDATE SET
+            state = 'created', started_on = NULL, completed_on = NULL, duration = NULL,
+            updated_on = clock_timestamp(), sla_miss_logged = false,
+            soft_sla = excluded.soft_sla, hard_sla = excluded.hard_sla,
+            priority = excluded.priority, ref_id = excluded.ref_id,
+            event_depth = excluded.event_depth, policy = excluded.policy,
+            agent_turn_job_id = excluded.agent_turn_job_id,
+            task_count = dag.task_count + 1,
+            serialized_dag = jsonb_set(dag.serialized_dag, '{{nodes}}',
+                (dag.serialized_dag->'nodes') || (excluded.serialized_dag->'nodes'))
+        WHERE dag.state IN ('completed','failed','cancelled','expired')
+          AND dag.submission_name = excluded.submission_name
+          AND dag.planner = excluded.planner
+          AND dag.ref_id IS DISTINCT FROM excluded.ref_id
+          AND NOT EXISTS (SELECT FROM {schema}.job j WHERE j.dag_id=dag.id
+                          AND j.state IN ('created','active','retry','suspended'))
+        """
     return f"""
         INSERT INTO {schema}.dag (
             id,
@@ -212,6 +234,7 @@ def insert_dag(schema: str) -> str:
             task_count,
             event_organization_id,
             event_depth
+            {", agent_session_id, agent_turn_job_id" if agent_turn else ""}
             )
         VALUES (
             %s::uuid,
@@ -230,8 +253,9 @@ def insert_dag(schema: str) -> str:
             %s,
             %s::uuid,
             %s
+            {", %s::uuid, %s::uuid" if agent_turn else ""}
             )
-        ON CONFLICT DO NOTHING
+        {conflict}
     RETURNING id
     """
 
@@ -410,6 +434,10 @@ def cancel_pending_jobs_for_dag(schema: str, dag_id: str, output: dict):
           run_attempt_id = NULL,
           run_lease_expires_at = NULL
       WHERE dag_id = {_literal(dag_id)}::uuid
+        -- Failure propagation only cancels dependent work. Interactive turns
+        -- have no dependents and explicit cancellation targets the job by ID.
+        AND NOT EXISTS (SELECT FROM {schema}.dag d WHERE d.id={_literal(dag_id)}::uuid
+                        AND d.agent_session_id IS NOT NULL)
         AND state IN ('{WorkState.CREATED.value}', '{WorkState.RETRY.value}', '{WorkState.SUSPENDED.value}')
       RETURNING id
     )

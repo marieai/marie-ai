@@ -264,6 +264,7 @@ class NodeDefinition(BaseModel):
 
     # Agent fields
     agent_id: Optional[str] = Field(default=None, description="Agent UUID")
+    member_tool_ids: Optional[List[dict]] = Field(default=None, max_length=32)
     step_tool_ids: Optional[List[str]] = Field(
         default=None,
         max_length=32,

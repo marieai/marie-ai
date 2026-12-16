@@ -10,11 +10,11 @@ from urllib.request import urlopen
 import pytest
 from docarray import DocList
 from docarray.documents import TextDoc
+from marie.job.common import JobInfo, JobStatus
+from marie.plugin_daemon import discover_daemon
 
 from marie.executor.extensions.plugin_daemon_executor import MariePluginDaemonExecutor
-from marie.job.common import JobInfo, JobStatus
 from marie.job.gateway_job_distributor import GatewayJobDistributor
-from marie.plugin_daemon import discover_daemon
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -379,9 +379,9 @@ def test_slow_connector_response_keeps_event_loop_and_other_requests_running(
         )
         try:
             assert await asyncio.to_thread(started.wait, 2), "request never arrived"
-            assert (
-                not slow.done()
-            ), "blocking response read prevented event-loop progress"
+            assert not slow.done(), (
+                "blocking response read prevented event-loop progress"
+            )
             if cancel_slow:
                 slow.cancel()
                 with pytest.raises(asyncio.CancelledError):
@@ -394,9 +394,9 @@ def test_slow_connector_response_keeps_event_loop_and_other_requests_running(
             )
             assert any('"ok":true' in doc.text for doc in fast)
             if not cancel_slow:
-                assert (
-                    not slow.done()
-                ), "slow request should still be waiting for its body"
+                assert not slow.done(), (
+                    "slow request should still be waiting for its body"
+                )
         finally:
             release.set()
             if not slow.cancelled():
@@ -439,7 +439,7 @@ def test_invoke_plugin_reads_identity_from_params():
 
 
 @pytest.mark.parametrize('with_asset', [True, False])
-def test_scheduled_connector_preserves_settings_through_distributor(
+def test_unleased_connector_preserves_settings_through_distributor(
     tmp_path, monkeypatch, with_asset
 ) -> None:
     monkeypatch.setenv("CONNECTOR_TEST_API_KEY", "test-credential")
@@ -473,8 +473,6 @@ def test_scheduled_connector_preserves_settings_through_distributor(
                 },
             },
             "dag_id": "dag-scheduled",
-            "run_owner": "scheduler-1",
-            "run_attempt_id": "attempt-1",
         },
     )
     parameters, asset = asyncio.run(
@@ -504,6 +502,17 @@ def test_scheduled_connector_preserves_settings_through_distributor(
         "credentials": {"api_key": "test-credential"},
         "user_id": "user-scheduled",
     }
+
+
+def test_organization_tool_requires_current_lease() -> None:
+    out, envelopes = _run_invoke_plugin(
+        {
+            'organization_id': '11111111-1111-4111-8111-111111111111',
+            'payload': {'op_params': {'plugin': dict(_PLUGIN)}},
+        }
+    )
+    assert not envelopes
+    assert json.loads(out[0].text)['error']['code'] == 'invalid_envelope'
 
 
 def test_scheduled_connector_prefers_nested_settings_and_execution_context() -> None:

@@ -5,12 +5,11 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from psycopg.types.json import Jsonb
-
 from marie.events.json_codec import dumps, loads
 from marie.events.targets import TargetRejected, lock_delivery_target
 from marie.job.common import validate_job_suspension
 from marie.storage.database.postgres_pool import AsyncPostgresConnection
+from psycopg.types.json import Jsonb
 
 
 async def lock_suspension(
@@ -40,7 +39,7 @@ async def lock_suspension(
     record = await conn.fetchval(
         '''SELECT jsonb_build_object('id',s.id,'job_id',s.job_id,'dag_id',s.dag_id,
             'session_id',s.session_id,'reason',s.reason,'state',s.state,
-            'proposal',s.proposal,'resume_event',s.resume_event,'unexpired',s.expires_at>clock_timestamp(),
+            'expires_at',s.expires_at,'proposal',s.proposal,'resume_event',s.resume_event,'unexpired',s.expires_at>clock_timestamp(),
             'job_state',j.state,'current_suspension_id',j.current_suspension_id,'job_session_id',j.session_id,
             'queue',j.name,'fabric_group_id',j.data#>>'{metadata,fabric_group_id}')
            FROM marie_scheduler.job_suspension s JOIN marie_scheduler.job j ON j.id=s.job_id
@@ -180,8 +179,8 @@ async def admit_review(pool, delivery_id, binding, event, payload):
                 await conn.execute(
                     """INSERT INTO marie_runtime.hitl_request
                         (id,job_id,dag_id,node_task_id,request_type,status,priority,title,assigned_user_ids,
-                         assigned_roles,escalate_user_ids,context_data,request_payload,updated_at)
-                       VALUES (%s::uuid,%s,%s,%s,'approval','pending','medium',%s,%s::uuid[],'{}','{}',%s,%s,NOW())
+                         assigned_roles,escalate_user_ids,context_data,request_payload,timeout_at,updated_at)
+                       VALUES (%s::uuid,%s,%s,%s,'approval','pending','medium',%s,%s::uuid[],'{}','{}',%s,%s,%s::timestamptz,NOW())
                        ON CONFLICT (id) DO NOTHING""",
                     delivery_id,
                     job_id,
@@ -193,6 +192,7 @@ async def admit_review(pool, delivery_id, binding, event, payload):
                     [assignee],
                     Jsonb(context),
                     Jsonb(payload, dumps=dumps),
+                    record['expires_at'] if agent_tool else None,
                 )
                 existing = await conn.fetchrow(
                     """SELECT id, context_data, job_id, dag_id, request_payload=%s::jsonb FROM marie_runtime.hitl_request WHERE id=%s::uuid""",

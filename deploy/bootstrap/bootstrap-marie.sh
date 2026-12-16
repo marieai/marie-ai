@@ -34,6 +34,7 @@ DEPLOY_CLICKSTACK=${DEPLOY_CLICKSTACK:-$DEPLOY_CLICKHOUSE}
 DEPLOY_GITEA=${DEPLOY_GITEA:-true}
 RUN_VERIFY=${RUN_VERIFY:-true}
 VERIFY_ONLY=${VERIFY_ONLY:-false}
+GITEA_ONLY=false
 VERIFY_ATTEMPTS=${VERIFY_ATTEMPTS:-20}
 VERIFY_SLEEP_SECONDS=${VERIFY_SLEEP_SECONDS:-3}
 VERIFY_CONNECT_TIMEOUT_SECONDS=${VERIFY_CONNECT_TIMEOUT_SECONDS:-2}
@@ -921,7 +922,7 @@ vagrant_sync_images() {
             "minio/minio:latest"
             "minio/mc:latest"
             "quay.io/coreos/etcd:v3.7.0"
-            "gitea/gitea:latest"
+            "docker.gitea.com/gitea:28.4.0"
             "clickhouse/clickhouse-server:latest"
             "marieai/marie-gateway:5.2.5-cpu"
             "marieai/marie:5.2.5-cuda"
@@ -1526,8 +1527,7 @@ verify_stack() {
         if [ "$DEPLOY_GITEA" = "true" ]; then
             verify_container_running "Gitea" "marie-gitea" || failed=1
             verify_http "Gitea health" "http://localhost:${GITEA_HTTP_PORT:-3001}/api/healthz" || failed=1
-            verify_http_basic "Gitea admin login" "http://localhost:${GITEA_HTTP_PORT:-3001}/api/v1/user" \
-                "${GITEA_ADMIN_USER:-marie}" "${GITEA_ADMIN_PASSWORD:-rycerz}" || failed=1
+            verify_wait "Gitea admin login" bootstrap_gitea --verify || failed=1
         fi
 
         if [ "$DEPLOY_LITELLM" = "true" ]; then
@@ -1580,132 +1580,12 @@ create_docker_network() {
     fi
 }
 
-setup_gitea_admin() {
-    local admin_user="${GITEA_ADMIN_USER:-marie}"
-    local admin_password="${GITEA_ADMIN_PASSWORD:-rycerz}"
-    local admin_email="${GITEA_ADMIN_EMAIL:-marie@marie.local}"
-
-    echo -e "${BLUE}👤 Setting up Gitea admin user...${NC}"
-
-    # Check if admin user already exists (run as git user)
-    if docker exec -u git marie-gitea gitea admin user list 2>/dev/null | grep -q "$admin_user"; then
-        echo -e "${GREEN}  ✅ Admin user '$admin_user' already exists${NC}"
-        return 0
-    fi
-
-    # Create admin user (run as git user)
-    if docker exec -u git marie-gitea gitea admin user create \
-        --admin \
-        --username "$admin_user" \
-        --password "$admin_password" \
-        --email "$admin_email" \
-        --must-change-password=false 2>&1; then
-        echo -e "${GREEN}  ✅ Admin user '$admin_user' created${NC}"
-        echo -e "${YELLOW}     Username: $admin_user${NC}"
-        echo -e "${YELLOW}     Password: $admin_password${NC}"
-    else
-        echo -e "${YELLOW}  ⚠️  Could not create admin user (may already exist)${NC}"
-    fi
-}
-
-setup_gitea_oauth_app() {
-    local admin_user="${GITEA_ADMIN_USER:-marie}"
-    local admin_password="${GITEA_ADMIN_PASSWORD:-rycerz}"
-    local gitea_url="http://localhost:${GITEA_HTTP_PORT:-3001}"
-    local app_name="${GITEA_OAUTH_APP_NAME:-marie-studio}"
-    local redirect_uri="${GITEA_OAUTH_REDIRECT_URI:-http://localhost:5173/api/auth/gitea/connect/callback}"
-
-    echo -e "${BLUE}🔐 Setting up Gitea OAuth2 application...${NC}"
-
-    # Check if OAuth app already exists
-    local existing_apps
-    existing_apps=$(curl -s -u "$admin_user:$admin_password" \
-        "$gitea_url/api/v1/user/applications/oauth2")
-
-    if echo "$existing_apps" | grep -q "\"name\":\"$app_name\""; then
-        echo -e "${GREEN}  ✅ OAuth2 app '$app_name' already exists${NC}"
-        # Extract and display existing credentials
-        local client_id
-        client_id=$(echo "$existing_apps" | grep -o "\"client_id\":\"[^\"]*\"" | head -1 | cut -d'"' -f4)
-        if [ -n "$client_id" ]; then
-            echo -e "${YELLOW}     Client ID: $client_id${NC}"
-            echo -e "${YELLOW}     (Client Secret was shown only at creation time)${NC}"
-        fi
-        return 0
-    fi
-
-    # Create OAuth2 application
-    local create_response
-    create_response=$(curl -s -X POST \
-        -u "$admin_user:$admin_password" \
-        -H "Content-Type: application/json" \
-        -d "{\"name\": \"$app_name\", \"redirect_uris\": [\"$redirect_uri\"], \"confidential_client\": true}" \
-        "$gitea_url/api/v1/user/applications/oauth2")
-
-    local client_id
-    local client_secret
-    client_id=$(echo "$create_response" | grep -o '"client_id":"[^"]*"' | cut -d'"' -f4)
-    client_secret=$(echo "$create_response" | grep -o '"client_secret":"[^"]*"' | cut -d'"' -f4)
-
-    if [ -n "$client_id" ] && [ -n "$client_secret" ]; then
-        echo -e "${GREEN}  ✅ OAuth2 app '$app_name' created${NC}"
-        echo -e "${YELLOW}     ┌─────────────────────────────────────────────────────────┐${NC}"
-        echo -e "${YELLOW}     │ SAVE THESE CREDENTIALS - Secret shown only once!        │${NC}"
-        echo -e "${YELLOW}     ├─────────────────────────────────────────────────────────┤${NC}"
-        echo -e "${YELLOW}     │ Gitea URL:     $gitea_url${NC}"
-        echo -e "${YELLOW}     │ Client ID:     $client_id${NC}"
-        echo -e "${YELLOW}     │ Client Secret: $client_secret${NC}"
-        echo -e "${YELLOW}     │ Redirect URI:  $redirect_uri${NC}"
-        echo -e "${YELLOW}     └─────────────────────────────────────────────────────────┘${NC}"
-    else
-        echo -e "${YELLOW}  ⚠️  Could not create OAuth2 app (may already exist)${NC}"
-    fi
-}
-
-setup_gitea_repos() {
-    local admin_user="${GITEA_ADMIN_USER:-marie}"
-    local admin_password="${GITEA_ADMIN_PASSWORD:-rycerz}"
-    local gitea_url="http://localhost:${GITEA_HTTP_PORT:-3001}"
-    local repos="${GITEA_DEFAULT_REPOS:-planners:Query planners,prompts:Prompt templates,deployments:Deployment configs}"
-
-    echo -e "${BLUE}📦 Setting up Gitea repositories...${NC}"
-
-    # Parse and create each repository
-    IFS=',' read -ra REPO_LIST <<< "$repos"
-    for repo_entry in "${REPO_LIST[@]}"; do
-        local repo_name="${repo_entry%%:*}"
-        local repo_desc="${repo_entry#*:}"
-
-        # Check if repo exists using API
-        local check_response
-        check_response=$(curl -s -o /dev/null -w "%{http_code}" \
-            -u "$admin_user:$admin_password" \
-            "$gitea_url/api/v1/repos/$admin_user/$repo_name")
-
-        if [ "$check_response" = "200" ]; then
-            echo -e "${GREEN}  ✅ Repository '$repo_name' already exists${NC}"
-            continue
-        fi
-
-        # Create repository using API
-        local create_response
-        create_response=$(curl -s -w "\n%{http_code}" \
-            -X POST \
-            -u "$admin_user:$admin_password" \
-            -H "Content-Type: application/json" \
-            -d "{\"name\": \"$repo_name\", \"description\": \"$repo_desc\", \"private\": false, \"auto_init\": true}" \
-            "$gitea_url/api/v1/user/repos")
-
-        local http_code
-        http_code=$(echo "$create_response" | tail -n1)
-
-        if [ "$http_code" = "201" ]; then
-            echo -e "${GREEN}  ✅ Repository '$repo_name' created${NC}"
-        else
-            echo -e "${YELLOW}  ⚠️  Could not create repository '$repo_name' (may already exist)${NC}"
-        fi
-    done
-}
+bootstrap_gitea() (
+    export DATA_DIR GITEA_SECURITY_DIR
+    export GITEA_HTTP_PORT GITEA_ADMIN_USER GITEA_ADMIN_PASSWORD GITEA_ADMIN_EMAIL
+    export GITEA_OAUTH_APP_NAME GITEA_OAUTH_REDIRECT_URI
+    python3 "$SCRIPT_DIR/deploy/bootstrap/gitea.py" "$@"
+)
 
 initialize_databases() {
     echo -e "${BLUE}🗄️  Initializing databases...${NC}"
@@ -1875,7 +1755,7 @@ bootstrap_system() {
         # Important: Include all infra compose files to avoid orphan removal
         if [ "$DEPLOY_GITEA" = "true" ] && [ -f "./Dockerfiles/docker-compose.gitea.yml" ]; then
             echo -e "${YELLOW}⏳ Starting Gitea (database is now ready)...${NC}"
-            local gitea_cmd="COMPOSE_NETWORK_MODE=host docker compose --env-file $ENV_FILE"
+            local gitea_cmd="GITEA_INSTALL_LOCK=true COMPOSE_NETWORK_MODE=host docker compose --env-file $ENV_FILE"
             gitea_cmd="$gitea_cmd --project-name marie-infrastructure"
             gitea_cmd="$gitea_cmd -f ./Dockerfiles/docker-compose.storage.yml"
             gitea_cmd="$gitea_cmd -f ./Dockerfiles/docker-compose.s3.yml"
@@ -1900,14 +1780,7 @@ bootstrap_system() {
             echo -e "${BLUE}    Gitea Configuration${NC}"
             echo -e "${BLUE}========================================${NC}"
 
-            # Create default admin user
-            setup_gitea_admin
-
-            # Create default repositories
-            setup_gitea_repos
-
-            # Create OAuth2 application for Marie Studio
-            setup_gitea_oauth_app
+            bootstrap_gitea
 
             echo -e "${BLUE}========================================${NC}"
             echo ""
@@ -2107,7 +1980,7 @@ show_service_endpoints() {
         fi
 
         if [ "$DEPLOY_GITEA" = "true" ]; then
-            echo "  🐙 Gitea Web UI: http://localhost:3001 (${GITEA_ADMIN_USER:-marie}/${GITEA_ADMIN_PASSWORD:-rycerz})"
+            echo "  🐙 Gitea Web UI: http://localhost:${GITEA_HTTP_PORT:-3001} (${GITEA_ADMIN_USER:-marie})"
             echo "  🐙 Gitea SSH: ssh://git@localhost:2222"
         fi
 
@@ -2187,6 +2060,10 @@ parse_args() {
                 ;;
             --argocd-version=*)
                 ARGOCD_VERSION="${1#*=}"
+                shift
+                ;;
+            --gitea-only)
+                GITEA_ONLY=true
                 shift
                 ;;
             --verify)
@@ -2317,6 +2194,7 @@ show_help() {
     echo "  --no-argocd           Disable Argo CD install when INSTALL_ARGOCD=true is set"
     echo "  --argocd-namespace NS Argo CD namespace for --with-argocd (default: argocd)"
     echo "  --argocd-version TAG  Argo CD install manifest tag/channel (default: stable)"
+    echo "  --gitea-only          Provision running Gitea using exported settings, without restarting services"
     echo "  --verify              Verify the currently running Compose stack and exit"
     echo "  --no-verify           Skip post-bootstrap verification"
     echo "  --stop-all            Stop and remove all Marie-AI services and containers"
@@ -2390,6 +2268,15 @@ show_help() {
 
 main() {
     parse_args "$@"
+
+    if [ "$GITEA_ONLY" = "true" ]; then
+        if [ "$VERIFY_ONLY" = "true" ]; then
+            bootstrap_gitea --verify
+        else
+            bootstrap_gitea
+        fi
+        return
+    fi
 
     if [ "$VERIFY_ONLY" = "true" ]; then
         validate_environment

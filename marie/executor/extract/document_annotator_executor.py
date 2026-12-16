@@ -8,13 +8,9 @@ from typing import Any, Optional, Union
 
 import torch
 from docarray import DocList
-from omegaconf import OmegaConf
-
 from marie.api.docs import AssetKeyDoc
 from marie.assets import AssetTracker
-from marie.constants import __config_dir__
 from marie.excepts import BatchExecutionError, RuntimeTerminated
-from marie.executor.extract.util import layout_config
 from marie.executor.marie_executor import MarieExecutor
 from marie.executor.mixin import StorageMixin
 from marie.executor.request_util import get_payload_features
@@ -29,6 +25,11 @@ from marie.utils.docs import docs_from_asset, frames_from_docs
 from marie.utils.error import serialize_error
 from marie.utils.json import load_json_file
 from marie.utils.network import get_ip_address
+from omegaconf import OmegaConf
+
+from marie.constants import __config_dir__
+from marie.executor.extract.util import layout_config
+from marie.organization_paths import extract_root
 
 # Import marie-kernel for execution context support
 try:
@@ -210,7 +211,8 @@ class DocumentAnnotatorExecutor(MarieExecutor, StorageMixin):
         self.logger.info(f"Extracted op_key: {op_key}")
         self.logger.info(f"Extracted op_layout: {op_layout}")
 
-        cfg = layout_config(self.root_config_dir, op_layout)
+        root = extract_root(parameters, self.root_config_dir)
+        cfg = layout_config(root, op_layout)
 
         annotator_conf = None
         for annotator in cfg.annotators:
@@ -277,9 +279,7 @@ class DocumentAnnotatorExecutor(MarieExecutor, StorageMixin):
 
         annotator = annotator_class(
             working_dir=root_asset_dir,
-            prompt_dir=os.path.join(
-                self.root_config_dir, f'TID-{op_layout}', 'annotator'
-            ),
+            prompt_dir=os.path.join(root, f'TID-{op_layout}', 'annotator'),
             annotator_conf=annotator_conf,
             layout_conf={
                 "layout_id": op_layout,

@@ -411,3 +411,27 @@ func zipWithEntry(t *testing.T, name string) []byte {
 		name:                   []byte("print('escape')\n"),
 	})
 }
+
+func TestOrganizationRuntimeDirectories(t *testing.T) {
+	root := t.TempDir()
+	const suffix = "__00000000-0000-0000-0000-000000000000"
+	const org = "11111111-1111-4111-8111-111111111111"
+	const other = "22222222-2222-4222-8222-222222222222"
+	legacy := filepath.Join(root, pluginRuntimeDir, other+suffix)
+	if err := os.MkdirAll(legacy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	manager := NewManager(root)
+	for id, dir := range map[string]string{org: filepath.Join(root, "organizations", org, suffix[2:], "plugins", "runtime"), other: legacy} {
+		install, err := manager.Install(id+suffix, zipFixturePlugin(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if filepath.Dir(install.WorkingDir) != dir {
+			t.Fatalf("unexpected installation %s", install.WorkingDir)
+		}
+	}
+	if NewManager(root).Count() != 2 {
+		t.Fatal("expected both installations after restart")
+	}
+}

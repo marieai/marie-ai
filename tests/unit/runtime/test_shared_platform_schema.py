@@ -3,7 +3,6 @@ from uuid import uuid4
 
 import psycopg
 import pytest
-
 from tests.unit.runtime.test_runtime_schema import database
 from tests.unit.runtime.test_runtime_schema import install as install_registry
 
@@ -135,6 +134,24 @@ def test_shared_platform_installs_without_studio_and_replays(database):
         )
 
 
+def test_platform_defaults_cannot_become_an_organization(
+    database: psycopg.Connection,
+) -> None:
+    install(database)
+    with pytest.raises(psycopg.errors.CheckViolation, match='organization_nonzero_id'):
+        database.execute(
+            """INSERT INTO marie_runtime.organization(id, name, slug, owner_id)
+               VALUES ('00000000-0000-0000-0000-000000000000', 'Shared', 'shared', %s)""",
+            (uuid4(),),
+        )
+    rows = database.execute(
+        """INSERT INTO marie_runtime.organization(name, slug, owner_id)
+           VALUES ('A', 'a', %s), ('B', 'b', %s) RETURNING id""",
+        (uuid4(), uuid4()),
+    ).fetchall()
+    assert len({row[0] for row in rows}) == 2
+
+
 def test_transfer_preserves_ids_types_incoming_foreign_keys_and_hierarchy(database):
     org, tenant, child, repository, owner = legacy(database)
     before = objects(database, 'marie_studio')
@@ -156,12 +173,10 @@ def test_transfer_preserves_ids_types_incoming_foreign_keys_and_hierarchy(databa
         ).fetchall()
     )
     assert enum_after == enum_before
-    assert (
-        database.execute(
-            "SELECT 'code'::marie_runtime.repository_asset_type::text"
-        ).fetchone()[0]
-        == 'code'
-    )
+    assert database.execute(
+        "SELECT 'code'::marie_runtime.repository_asset_type::text, "
+        "'skill'::marie_runtime.repository_asset_type::text"
+    ).fetchone() == ('code', 'skill')
     assert database.execute(
         'SELECT organization_id,parent_id,path,depth FROM marie_runtime.tenant WHERE id=%s',
         (child,),
