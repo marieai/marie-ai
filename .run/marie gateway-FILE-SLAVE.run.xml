@@ -11,7 +11,6 @@
       <env name="GRPC_TRACE" value="ALL" />
       <env name="GRPC_VERBOSITY" value="DEBUG" />
       <env name="LLM_QUEUE_ENABLED" value="true" />
-      <env name="LLM_QUEUE_FABRIC_GROUP_ID" value="default" />
       <env name="LLM_QUEUE_GATEWAY_ID" value="default" />
       <env name="LLM_QUEUE_VALKEY_URL" value="redis://localhost:6379/0" />
       <env name="MARIE_DEBUG_QUERY_PLANNER" value="FALSE" />

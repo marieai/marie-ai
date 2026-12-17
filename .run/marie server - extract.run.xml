@@ -1,7 +1,7 @@
 <component name="ProjectRunConfigurationManager">
   <configuration default="false" name="marie server - extract" type="PythonConfigurationType" factoryName="Python" folderName="Executors" singleton="false">
     <output_file path="$USER_HOME$/tmp/executor-extract.log" is_save="true" />
-    <module name="marie-ai@1" />
+    <module name="marie-ai" />
     <option name="ENV_FILES" value="" />
     <option name="INTERPRETER_OPTIONS" value="" />
     <option name="PARENT_ENVS" value="true" />
@@ -21,13 +21,13 @@
       <env name="MARIE_LEGACY_WORKING_DIR" value="false" />
     </envs>
     <option name="SDK_HOME" value="" />
-    <option name="SDK_NAME" value="Python 3.12 (marie-ai)" />
+    <option name="SDK_NAME" value="~/dev/marieai/marie-ai/.venv" />
     <option name="WORKING_DIRECTORY" value="$PROJECT_DIR$/" />
-    <option name="IS_MODULE_SDK" value="false" />
+    <option name="IS_MODULE_SDK" value="true" />
     <option name="ADD_CONTENT_ROOTS" value="false" />
     <option name="ADD_SOURCE_ROOTS" value="false" />
     <EXTENSION ID="PythonCoverageRunConfigurationExtension" runner="coverage.py" />
-    <option name="RUN_TOOL" value="" />
+    <option name="RUN_TOOL" value="true" />
     <option name="RUN_AS_SCRIPT" value="false" />
     <option name="SCRIPT_NAME" value="$PROJECT_DIR$/marie/__main__.py" />
     <option name="PARAMETERS" value="server --start --uses /mnt/data/marie-ai/config/service/extract/marie-extract-4.0.0.yml" />

@@ -10,8 +10,7 @@
       <env name="GRPC_TRACE" value="ALL" />
       <env name="GRPC_VERBOSITY" value="DEBUG" />
       <env name="LLM_QUEUE_ENABLED" value="true" />
-      <env name="LLM_QUEUE_FABRIC_GROUP_ID" value="default" />
-      <env name="LLM_QUEUE_URL" value="redis://marie:jpviWlAFkVVmJU3o18mvy7SLzneMimeg0ji4i6nVtHg0F7jtoV5uoONDAhji-DgW@localhost:6379/0" />
+      <env name="LLM_QUEUE_URL" value="redis://marie:u-zv-mHnU5Zk2ljok0sMzFfhIgMbkGrFsUVQohkADkvLS4xWc5mo9paBwyd33XZa@localhost:6379/0" />
       <env name="MARIE_DEBUG_QUERY_PLANNER" value="FALSE" />
       <env name="MARIE_DEFAULT_MOUNT" value="/mnt/data/marie-ai" />
       <env name="MARIE_SCHEDULER_TRACE_ENABLED" value="true" />
@@ -24,7 +23,7 @@
       <env name="PYTHONUNBUFFERED" value="1" />
     </envs>
     <option name="SDK_HOME" value="" />
-    <option name="SDK_NAME" value="Python 3.12 (marie-ai)" />
+    <option name="SDK_NAME" value="Python 3.12 virtualenv at ~/dev/marieai/marie-ai/.venv" />
     <option name="WORKING_DIRECTORY" value="$PROJECT_DIR$/" />
     <option name="IS_MODULE_SDK" value="false" />
     <option name="ADD_CONTENT_ROOTS" value="true" />
