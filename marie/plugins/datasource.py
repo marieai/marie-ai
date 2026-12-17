@@ -8,9 +8,8 @@ from typing import Any
 from uuid import UUID
 
 from marie.kb.item_state import scheduler_execution
-from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
-
 from marie.plugins.organization import inspect_installed_archive
+from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 
 
 async def datasource_job(
@@ -48,22 +47,18 @@ async def load_datasource_binding(
             '''SELECT s.id AS source_id,s.dataset_inputs,s.extension_install_id,s.datasource_ref,
                       s.created_by,k.id AS index_id,k.tenant_id,k.workspace_id,k.metadata AS index_metadata,
                       k.chunk_size,k.chunk_overlap,k.segmentation_mode,k.multimodal_enabled,k.embedding_model,k.embedding_dim,
-                      t.organization_id,p.id AS package_id,p.package_ref,p.source_digest,p.trust_level,
-                      p.manifest_snapshot,d.output_schema,d.declaration,
-                      provider.id AS provider_id
+                      t.organization_id,g.package_id,g.package_ref,g.source_digest,g.trust_level,
+                      g.runtime_policy,g.output_schema,g.provider_id
                FROM marie_scheduler.kb_source s
                JOIN marie_scheduler.kb_index k ON k.id=s.index_id
                JOIN marie_runtime.tenant t ON t.id=k.tenant_id
-               JOIN marie_runtime.extension_installs i ON i.id=s.extension_install_id
-               JOIN marie_runtime.extension_packages p ON p.id=i.package_id
-               JOIN marie_runtime.extension_datasources d ON d.package_id=p.id AND d.datasource_ref=s.datasource_ref
-               LEFT JOIN marie_runtime.extension_providers provider ON provider.package_id=p.id
-                    AND provider.provider_ref=d.declaration->>'providerRef' AND provider.type='datasource'
+               JOIN marie_runtime.datasource_grants g
+                 ON g.install_id=s.extension_install_id AND g.datasource_ref=s.datasource_ref
+                AND g.organization_id=t.organization_id AND (g.workspace_id IS NULL OR g.workspace_id=k.workspace_id)
                WHERE s.id=$1 AND k.id=$2 AND t.id=$3 AND t.organization_id=$4 AND k.workspace_id=$5
                  AND s.source_type='datasource' AND s.status <> 'disabled' AND t.status='active'
                  AND NOT COALESCE((k.metadata->>'removalPending')::boolean,false)
-                 AND i.organization_id=t.organization_id AND (i.workspace_id IS NULL OR i.workspace_id=k.workspace_id)
-                 AND i.enabled AND i.status='enabled' AND p.trust_level <> 'blocked' ''',
+                 AND g.trust_level <> 'blocked' ''',
             UUID(metadata['source_id']),
             UUID(metadata['index_id']),
             UUID(metadata['tenant_id']),
@@ -72,12 +67,6 @@ async def load_datasource_binding(
         )
         if binding is None:
             raise ValueError('Saved datasource binding is unavailable')
-        if binding['declaration'].get('indexingAdapter') != 'document':
-            raise ValueError(
-                'Datasource requires a compatible indexingAdapter; document is supported'
-            )
-        if binding['declaration'].get('providerRef') and not binding['provider_id']:
-            raise ValueError('Datasource credential provider is unavailable')
         user_id = metadata.get('user_id') or str(binding['created_by'] or '')
         if not user_id:
             raise ValueError('Datasource invocation requires its principal')
@@ -93,9 +82,9 @@ async def load_datasource_binding(
             )
         credentials = await connection.fetch(
             '''SELECT r.name,r.required,b.id AS binding_id,b.secret_ref
-               FROM marie_runtime.extension_credential_requirements r
-               LEFT JOIN marie_runtime.extension_credential_bindings b ON b.requirement_id=r.id
-                 AND b.organization_id=$2 AND b.install_id=$3 AND b.status='active'
+               FROM marie_runtime.plugin_credential_slots r
+               LEFT JOIN marie_runtime.plugin_credential_grants b ON b.requirement_id=r.id
+                 AND b.organization_id=$2 AND b.install_id=$3
                  AND (b.workspace_id IS NULL OR b.workspace_id=$4)
                  AND (b.owner_type NOT IN ('user','owner','owner_only') OR b.owner_id=$5)
                WHERE r.provider_id=$1''',

@@ -108,13 +108,12 @@ async def test_datasource_citation_requires_current_extension_authority(
     platform = f'kb_platform_{uuid4().hex}'
     await pool.execute(
         f'''CREATE SCHEMA {platform};
-        CREATE TABLE {platform}.extension_packages(id uuid PRIMARY KEY,trust_level text);
-        CREATE TABLE {platform}.extension_installs(id uuid PRIMARY KEY,package_id uuid,organization_id uuid,workspace_id uuid,
-          enabled boolean,status text);'''
+        CREATE TABLE {platform}.datasource_grants(install_id uuid,organization_id uuid,
+          workspace_id uuid,trust_level text,datasource_ref text);'''
     )
     try:
         service = KbCatalog(pool, schema=schema, platform_schema=platform)
-        workspace, install, package, dag = uuid4(), uuid4(), uuid4(), uuid4()
+        workspace, install, dag = uuid4(), uuid4(), uuid4()
         index = await service.call(
             'create_index',
             {
@@ -138,24 +137,14 @@ async def test_datasource_citation_requires_current_extension_authority(
                 },
             )
         )['source']
-        await pool.execute(
-            f"INSERT INTO {platform}.extension_packages VALUES($1,$2)",
-            package,
-            'blocked' if policy == 'blocked' else 'community',
-        )
-        if policy != 'missing':
+        if policy not in ('missing', 'disabled', 'status'):
             await pool.execute(
-                f'INSERT INTO {platform}.extension_installs VALUES($1,$2,$3,$4,$5,$6)',
+                f'INSERT INTO {platform}.datasource_grants VALUES($1,$2,$3,$4,$5)',
                 install,
-                package,
-                (
-                    uuid4()
-                    if policy == 'organization'
-                    else UUID(identity['organization_id'])
-                ),
+                uuid4() if policy == 'organization' else UUID(identity['organization_id']),
                 uuid4() if policy == 'workspace' else workspace,
-                policy != 'disabled',
-                'disabled' if policy == 'status' else 'enabled',
+                'blocked' if policy == 'blocked' else 'community',
+                'wiki/pages',
             )
         await pool.execute(
             f'''INSERT INTO {schema}.kb_item_state(tenant_id,index_id,source_id,item_id,owner_type,owner_id,uri,
@@ -204,8 +193,7 @@ async def upstream_submission(catalog):
     identity = scope()
     workspace, template, submission, owner = uuid4(), uuid4(), uuid4(), uuid4()
     await pool.execute(
-        f'''CREATE TABLE {schema}.workspaces(id uuid,organization_id uuid);
-        CREATE TABLE {schema}.query_plan_templates(id uuid,name text,published_to_groups text[],workspace_id uuid);
+        f'''CREATE TABLE {schema}.query_plan_routes(id uuid,name text,published_to_groups text[],organization_id uuid);
         CREATE TABLE {schema}.submissions(id uuid PRIMARY KEY,tenant_id uuid,name text,status text,
             enable_semantic_search boolean,kb_index_id uuid,query_plan_template_id uuid,updated_at timestamptz DEFAULT now());
         CREATE TABLE {schema}.submission_documents(id uuid PRIMARY KEY,submission_id uuid,file_name text,file_size bigint,
@@ -215,14 +203,9 @@ async def upstream_submission(catalog):
         CREATE TABLE {schema}.job(id uuid,dag_id uuid,data jsonb);'''
     )
     await pool.execute(
-        f'INSERT INTO {schema}.workspaces VALUES($1,$2)',
-        workspace,
-        UUID(identity['organization_id']),
-    )
-    await pool.execute(
-        f"INSERT INTO {schema}.query_plan_templates VALUES($1,'extract',ARRAY['fabric-a'],$2)",
+        f"INSERT INTO {schema}.query_plan_routes VALUES($1,'extract',ARRAY['fabric-a'],$2)",
         template,
-        workspace,
+        UUID(identity['organization_id']),
     )
     index = await service.call(
         'create_index', {**identity, 'name': 'upstream', 'workspaceId': str(workspace)}
@@ -331,7 +314,7 @@ async def test_disabling_submission_memberships_does_not_require_retired_workflo
     service, pool, schema, identity, index, submission, document, admission = (
         await upstream_submission(catalog)
     )
-    await pool.execute(f'DELETE FROM {schema}.query_plan_templates')
+    await pool.execute(f'DELETE FROM {schema}.query_plan_routes')
     result = await service.call(
         'set_submission_destinations',
         {

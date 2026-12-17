@@ -9,17 +9,16 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from marie.kb.item_state import scheduler_execution
-from marie.plugin_daemon import PluginInvocationSpec
-from marie.plugins.embedded import inspect_archive
-from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
-
 from marie.constants import DEFAULT_TENANT_UUID
+from marie.kb.item_state import scheduler_execution
 from marie.organization_paths import (
     SHARED_RELATIVE_PATH,
     organization_relative_path,
     organization_root,
 )
+from marie.plugin_daemon import PluginInvocationSpec
+from marie.plugins.embedded import inspect_archive
+from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 
 
 def inspect_installed_archive(
@@ -115,10 +114,10 @@ async def resolve_organization_tool(
             raise ValueError('Organization tool unavailable')
         credentials = await connection.fetch(
             """SELECT r.name,r.required,b.id AS binding_id,b.secret_ref
-               FROM marie_runtime.extension_credential_requirements r
-               LEFT JOIN marie_runtime.extension_credential_bindings b
+               FROM marie_runtime.plugin_credential_slots r
+               LEFT JOIN marie_runtime.plugin_credential_grants b
                  ON b.requirement_id=r.id AND b.organization_id=$2 AND b.install_id=$3
-                AND b.status='active' AND b.owner_type='organization' AND b.workspace_id IS NULL
+                AND b.owner_type='organization' AND b.workspace_id IS NULL
                WHERE r.provider_id=$1""",
             tool['provider_id'],
             job['organization_id'],

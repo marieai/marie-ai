@@ -124,11 +124,14 @@ async def test_agent_continuity_across_workers(monkeypatch, sandbox_releases):
             user,
         )
         assistant = uuid4()
-        await tx.execute("""CREATE VIEW marie_runtime.agent_model_default AS SELECT 'system-fallback'::text AS model""")
-        await tx.execute("""CREATE TABLE marie_runtime.agent_model_overrides (
-            id uuid, model text, visibility text, organization_id uuid, created_by_id uuid)""")
-        await tx.execute("INSERT INTO marie_runtime.agent_model_overrides VALUES (%s,'agent-choice','personal',%s,%s)",
-                         assistant, org, user)
+        await tx.execute("""INSERT INTO marie_runtime.agent_model_choices(id,preference,model)
+                         VALUES (gen_random_uuid(),'default_config','system-fallback')""")
+        await tx.execute(
+            """INSERT INTO marie_runtime.agent_execution
+               (id,model,visibility,organization_id,created_by_id,allow_step_tools)
+               VALUES (%s,'agent-choice','personal',%s,%s,false)""",
+            assistant, org, user,
+        )
         await tx.execute('UPDATE marie_runtime.agent_thread SET assistant_id=%s WHERE id=%s', assistant, thread)
         turn_dags = set()
         for index, task in enumerate(('Look up demo', 'Confirm receipt')):

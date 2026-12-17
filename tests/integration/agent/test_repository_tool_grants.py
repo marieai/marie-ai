@@ -1,8 +1,7 @@
-"""Run the read-only tool through a real claim and Studio's live catalog."""
+"""Run the read-only tool through a real claim and the runtime catalog."""
 
 import asyncio
 import json
-import os
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,11 +9,11 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-from marie.executor.agent.sandbox_recovery import Lifecycle
 from opentelemetry import trace
 
 from marie.executor.agent.repository_activity import ToolActivity, invocation_span
 from marie.executor.agent.sandbox_contracts import Binding
+from marie.executor.agent.sandbox_recovery import Lifecycle
 from marie.executor.agent.sandbox_worker import AttemptWorker
 from marie.scheduler.repository_agents import _admit_tools
 from tests.fixtures.agent_traces import agent_traces as agent_traces
@@ -23,52 +22,29 @@ from tests.integration.scheduler.test_sandbox_allocations import db as db
 from tests.integration.scheduler.test_sandbox_allocations import prepare
 
 
-async def install_tool_catalog(pool, migrations: Path) -> None:
-    await pool.execute("""
-        CREATE TABLE IF NOT EXISTS marie_runtime.fabric_groups (
-            group_id text PRIMARY KEY, is_enabled boolean DEFAULT true, metadata jsonb);
-        CREATE TABLE marie_studio.agent_categories (
-            id uuid DEFAULT gen_random_uuid(), name text UNIQUE, label text,
-            description text, icon text, is_builtin boolean, sort_order int);
-        CREATE TABLE marie_studio.tool_definitions (
-            category_id uuid, icon text, color text,
-            id uuid PRIMARY KEY,name text,slug text UNIQUE,description text,type text,
-            visibility text,organization_id uuid,created_by_id uuid,is_builtin boolean,
-            is_enabled boolean,input_schema jsonb,updated_at timestamptz);
-        CREATE TABLE marie_studio.agent_definitions (
-            id uuid PRIMARY KEY,purpose text,visibility text,organization_id uuid,
-            created_by_id uuid,package_definition jsonb,package_digest text);
-        CREATE VIEW marie_runtime.agent_package_access AS
-            SELECT id,purpose,visibility,organization_id,created_by_id,package_digest
-            FROM marie_studio.agent_definitions;
-    """)
-    await pool.execute(
-        (migrations / '20261215_agent_packages_tools/migration.sql').read_text()
-    )
-    await pool.execute(
-        (migrations / '20261215_agent_system_tools/migration.sql').read_text()
-    )
-
-
 @pytest.fixture
 async def tools_catalog(db):
-    studio = os.getenv('MARIE_STUDIO_TEST_CHECKOUT')
-    if not studio:
-        pytest.skip('requires the Studio tool catalog migration')
-    migrations = Path(studio) / 'packages/@marie/db/prisma/migrations'
+    schema = Path(__file__).resolve().parents[3] / 'config/psql/schema'
     pool, _ = db
-    # This fixture only runs on the explicitly provided disposable PostgreSQL server.
-    await pool.execute('CREATE SCHEMA marie_studio; CREATE SCHEMA marie_runtime')
+    await pool.execute('CREATE SCHEMA marie_runtime')
     try:
-        await install_tool_catalog(pool, migrations)
+        await pool.execute("""
+            CREATE TABLE marie_runtime.fabric_groups (
+                group_id text PRIMARY KEY, is_enabled boolean DEFAULT true, metadata jsonb);
+        """)
+        for name in ('139_shared_catalog.sql', '140_agent_catalog.sql'):
+            await pool.execute((schema / name).read_text())
+        await pool.execute(
+            "INSERT INTO marie_runtime.agent_tool_grants(tool_id,visibility,binding) "
+            "SELECT gen_random_uuid(),'system',binding FROM unnest("
+            "ARRAY['get_node_defaults','get_node_types','file_read','file_write']) binding"
+        )
         rows = await pool.fetch(
-            'SELECT tool_id,binding FROM marie_studio.agent_package_tool_bindings'
+            'SELECT tool_id,binding FROM marie_runtime.agent_tool_grants'
         )
         yield {row['binding']: str(row['tool_id']) for row in rows}
     finally:
-        await pool.execute(
-            'DROP SCHEMA marie_runtime CASCADE; DROP SCHEMA marie_studio CASCADE'
-        )
+        await pool.execute('DROP SCHEMA marie_runtime CASCADE')
 
 
 @pytest.fixture
@@ -84,11 +60,12 @@ async def admitted_tools(db, tools_catalog):
     manifest = {'tools': [assigned], 'allowStepTools': True}
 
     await pool.execute(
-        "INSERT INTO marie_studio.agent_definitions (id,purpose,visibility,organization_id,package_definition,package_digest) "
-        "VALUES (%s,'agent','organization',%s,%s::jsonb,%s)",
+        "INSERT INTO marie_runtime.agent_execution (id,visibility,organization_id,tools,allow_step_tools,package_digest) "
+        "VALUES (%s,'organization',%s,%s::jsonb,%s,%s)",
         agent,
         org,
-        json.dumps(manifest),
+        json.dumps(manifest.get('tools', [])),
+        manifest.get('allowStepTools', False),
         digest,
     )
     async with pool.acquire() as tx, tx.transaction():
@@ -306,8 +283,9 @@ async def test_admission_and_live_tool_call(
 
     async def save(**changes):
         await pool.execute(
-            'UPDATE marie_studio.agent_definitions SET package_definition=%s::jsonb WHERE id=%s',
-            json.dumps({**manifest, **changes}),
+            'UPDATE marie_runtime.agent_execution SET tools=%s::jsonb, allow_step_tools=%s WHERE id=%s',
+            json.dumps(changes.get('tools', manifest['tools'])),
+            changes.get('allowStepTools', manifest['allowStepTools']),
             agent,
         )
 
@@ -320,16 +298,16 @@ async def test_admission_and_live_tool_call(
         await call(item, defaults, {'method': 'BRANCH'})
     await save()
     await pool.execute(
-        "UPDATE marie_studio.tool_definitions SET is_enabled=false WHERE id=%s",
+        "UPDATE marie_runtime.agent_tool_grants SET visibility='disabled' WHERE tool_id=%s",
         defaults,
     )
     with pytest.raises(PermissionError, match='unavailable'):
         await call(item, defaults, {'method': 'BRANCH'})
     await pool.execute(
-        "UPDATE marie_studio.tool_definitions SET is_enabled=true WHERE id=%s", defaults
+        "UPDATE marie_runtime.agent_tool_grants SET visibility='system' WHERE tool_id=%s", defaults
     )
     await pool.execute(
-        "UPDATE marie_studio.agent_package_tool_bindings SET binding='get_node_types' WHERE tool_id=%s",
+        "UPDATE marie_runtime.agent_tool_grants SET binding='get_node_types' WHERE tool_id=%s",
         defaults,
     )
     with pytest.raises(PermissionError, match='changed'):
@@ -343,7 +321,7 @@ async def test_admission_and_live_tool_call(
     ):
         async with pool.acquire() as writer, writer.transaction():
             await writer.fetchval(
-                'SELECT id FROM marie_studio.tool_definitions WHERE id=%s FOR UPDATE',
+                'SELECT tool_id FROM marie_runtime.agent_tool_grants WHERE tool_id=%s FOR UPDATE',
                 types,
             )
             expires = await pool.fetchval(

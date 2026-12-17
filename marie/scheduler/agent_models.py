@@ -187,7 +187,7 @@ async def bind_agent_models(
             agent_id, actor = thread
         if not catalog:
             if agent_id:
-                raise ValueError('Install the Studio runtime agent model catalog')
+                raise ValueError('Install the Marie AI runtime agent model catalog')
             continue  # Independent installations can supply a model with the agent.
         model = None
         if agent_id:

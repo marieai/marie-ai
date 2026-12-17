@@ -44,21 +44,19 @@ async def test_session_turns_use_independent_dags(
         )
         agent = uuid4()
         await tx.execute("""
-            CREATE TABLE marie_runtime.agent_package_sessions (
-                thread_id uuid, organization_id uuid, agent_id uuid, manifest_digest text, runtime_group_id text);
-            CREATE TABLE marie_runtime.agent_package_access (
-                id uuid, organization_id uuid, visibility text, created_by_id uuid);
             INSERT INTO marie_runtime.fabric_groups(group_id,name) VALUES ('default','Default')
               ON CONFLICT (group_id) DO NOTHING;
         """)
         await tx.execute(
-            "INSERT INTO marie_runtime.agent_package_sessions VALUES (%s,%s,%s,repeat('a',64),'default')",
+            "INSERT INTO marie_runtime.agent_session_pins VALUES (%s,%s,%s,repeat('a',64),'default')",
             thread,
             org,
             agent,
         )
         await tx.execute(
-            "INSERT INTO marie_runtime.agent_package_access VALUES (%s,%s,'personal',%s)",
+            """INSERT INTO marie_runtime.agent_execution
+               (id,organization_id,visibility,created_by_id,allow_step_tools,package_digest)
+               VALUES (%s,%s,'personal',%s,false,repeat('a',64))""",
             agent,
             org,
             user,

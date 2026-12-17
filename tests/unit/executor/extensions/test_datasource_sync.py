@@ -35,9 +35,8 @@ async def sync(tmp_path, monkeypatch):
     )
     await pool.execute(
         """CREATE SCHEMA IF NOT EXISTS marie_runtime;
-        DROP TABLE IF EXISTS marie_runtime.extension_installs, marie_runtime.extension_packages,
-          marie_runtime.extension_datasources, marie_runtime.extension_providers,
-          marie_runtime.extension_credential_requirements, marie_runtime.extension_credential_bindings,
+        DROP TABLE IF EXISTS marie_runtime.datasource_grants,
+          marie_runtime.plugin_credential_slots, marie_runtime.plugin_credential_grants,
           marie_runtime.tenant, marie_runtime."user", marie_runtime.organization_membership;
         CREATE SCHEMA IF NOT EXISTS marie_scheduler"""
     )
@@ -65,17 +64,11 @@ async def sync(tmp_path, monkeypatch):
     CREATE TABLE marie_scheduler.kb_source(id uuid PRIMARY KEY,index_id uuid,source_type text,status text,
       extension_install_id uuid,datasource_ref text,dataset_inputs jsonb,metadata jsonb,created_by uuid,
       error_message text,updated_at timestamptz DEFAULT now());
-    CREATE TABLE marie_runtime.extension_installs(id uuid PRIMARY KEY,package_id uuid,organization_id uuid,
-      workspace_id uuid,enabled boolean,status text);
-    CREATE TABLE marie_runtime.extension_packages(id uuid PRIMARY KEY,package_ref text,source_digest text,
-      trust_level text,manifest_snapshot jsonb);
-    CREATE TABLE marie_runtime.extension_datasources(package_id uuid,datasource_ref text,output_schema jsonb,declaration jsonb);
-    CREATE TABLE marie_runtime.extension_providers(id uuid,package_id uuid,provider_ref text,type text);
-    CREATE TABLE marie_runtime.extension_credential_requirements(id uuid,provider_id uuid,name text,required boolean);
-    CREATE TABLE marie_runtime.extension_credential_bindings(id uuid,requirement_id uuid,organization_id uuid,
-      install_id uuid,status text,workspace_id uuid,owner_type text,owner_id uuid,secret_ref text);
     CREATE TABLE marie_scheduler.job(id uuid PRIMARY KEY,dag_id uuid,data jsonb,state text,run_attempt_id uuid,
       run_owner text,run_lease_expires_at timestamptz,created_on timestamptz DEFAULT now());'''
+    )
+    await pool.execute(
+        (Path(__file__).parents[4] / 'config/psql/schema/139_shared_catalog.sql').read_text()
     )
     ids = {
         key: uuid4()
@@ -126,20 +119,14 @@ async def sync(tmp_path, monkeypatch):
         ids['user'],
     )
     await pool.execute(
-        "INSERT INTO marie_runtime.extension_installs VALUES ($1,$2,$3,$4,true,'enabled')",
+        '''INSERT INTO marie_runtime.datasource_grants
+           (install_id,package_id,organization_id,workspace_id,package_ref,source_digest,trust_level,datasource_ref,output_schema)
+           VALUES ($1,$2,$3,$4,'ext.test.datasource',$5,'community','datasources/wiki','{"type":"object"}')''',
         ids['install'],
         ids['package'],
         ids['organization'],
         ids['workspace'],
-    )
-    await pool.execute(
-        "INSERT INTO marie_runtime.extension_packages VALUES ($1,'ext.test.datasource',$2,'community','{}')",
-        ids['package'],
         digest,
-    )
-    await pool.execute(
-        "INSERT INTO marie_runtime.extension_datasources VALUES ($1,'datasources/wiki','{\"type\":\"object\"}','{\"indexingAdapter\":\"document\"}')",
-        ids['package'],
     )
     metadata = {
         f'{key}_id': str(ids[key])
@@ -516,8 +503,8 @@ async def test_disabled_schedule_principal_cannot_run(sync):
 async def test_full_sync_uses_the_installed_runtime_timeout(sync):
     pool, _, _, worker, parameters, _, calls = sync
     await pool.execute(
-        '''UPDATE marie_runtime.extension_packages SET manifest_snapshot=
-      '{"runtimePolicy":{"timeoutMs":1500,"maxConcurrent":1,"maxMemoryBytes":67108864,"networkPolicy":"none"}}' '''
+        '''UPDATE marie_runtime.datasource_grants SET runtime_policy=
+      '{"timeoutMs":1500,"maxConcurrent":1,"maxMemoryBytes":67108864,"networkPolicy":"none"}' '''
     )
     await worker.invoke_plugin(DocList[TextDoc](), parameters)
     assert calls[0][2]['runtime_policy']['timeoutMs'] == 1500

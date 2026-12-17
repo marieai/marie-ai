@@ -4,7 +4,7 @@ This directory contains the SQL schema definitions for the Marie-AI scheduler da
 
 ## Schema Overview
 
-All tables are created in the `marie_scheduler` schema (configurable via `{schema}` placeholder).
+Scheduler tables use `marie_scheduler` by default, configurable through `{schema}`. Shared records live in `marie_runtime`.
 
 ### File Naming Convention
 
@@ -98,11 +98,23 @@ Marie-Studio uses Prisma ORM and maintains its own schema definitions. When this
 
 ### Schema Separation
 
-- **marie_scheduler** holds scheduled jobs, attempts, MCP registrations and resource cleanup.
-- **marie_runtime** holds shared identity and agent conversations. [132_agent_conversations.sql](132_agent_conversations.sql) owns the thread, message and tool outcome schema. [Revision 133](133_agent_thread_assistant.sql) adds the saved assistant ID. Studio exposes read-only agent model settings, installed datasources and workflow templates here.
-- **marie_studio**: Studio-only tables (owned by Marie-Studio)
+- **marie_scheduler** owns the execution of agent workflows, including DAGs, jobs, attempts and resource cleanup. Each scheduler has its own job state.
+- **marie_runtime** holds shared identity, conversations and the inputs used to admit and run work. [139_shared_catalog.sql](139_shared_catalog.sql) defines the records listed below. [140_agent_catalog.sql](140_agent_catalog.sql) defines the agent functions and views over runtime records. Neither file reads Studio.
+- **workflow_query** exposes DAG and job selection from the default scheduler. [141_workflow_selection.sql](141_workflow_selection.sql) installs the views and restricted reader role.
+- **marie_studio** owns workspaces, query plan templates, extension packages, installs, providers, tool and agent definitions, and settings. Studio publishes the fields needed for execution in the same transaction as each edit.
 
-Marie-AI is not aware of `marie_studio` tables. This allows Marie-AI to run independently.
+| Runtime input | Use |
+| --- | --- |
+| `agent_execution` | Check agent access, package digest, tool policy and model override before dispatch. |
+| `agent_model_choices` | Resolve the chat model and fallback for the scheduler and executor. |
+| `agent_session_pins` | Keep the same package digest and runtime group across jobs in a conversation. |
+| `agent_tool_grants` | Apply the same tool eligibility rules in Studio and during scheduling. |
+| `query_plan_routes` | Verify the organization, planner and runtime groups during knowledge base submission. |
+| `organization_extension_tools`, `datasource_grants`, `plugin_credential_slots`, `plugin_credential_grants` | Resolve available tools, datasource execution policy and credential references. Secret values stay out of the catalog. |
+
+Install the complete numbered SQL bundle before initializing Studio. An empty catalog grants no tools. For separate database roles, grant the Studio login membership in `marie_workflow_reader`, access to publish the runtime inputs and execution of `marie_runtime.agent_package_tool_catalog(uuid,uuid,uuid[],text)`. Workers checking grants only need execution of `marie_runtime.agent_package_tool_allowed(uuid,uuid,uuid,boolean,text)` for that check. Keep the private tool bindings restricted to the operator.
+
+Revisions 139–141 target a fresh database. A database with the old Studio-backed views requires a coordinated migration or a fresh installation. Deleting just one schema can leave old records and remove foreign keys across schemas.
 
 ## Deployment Ownership
 

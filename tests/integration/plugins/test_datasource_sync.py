@@ -104,7 +104,7 @@ run(lambda request: dispatch_datasource(request,definition,fetch))
         archive.read_bytes()
     )
     await pool.execute(
-        'UPDATE marie_runtime.extension_packages SET source_digest=$1', digest
+        'UPDATE marie_runtime.datasource_grants SET source_digest=$1', digest
     )
     package_ref, package_digest = inspect_archive(str(archive))
     address = f'127.0.0.1:{unused_tcp_port}'

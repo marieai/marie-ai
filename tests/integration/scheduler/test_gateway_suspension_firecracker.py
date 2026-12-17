@@ -196,19 +196,13 @@ async def studio_vote(
 
 
 async def saved_review_agent(pool, checkout, root, org, agent, review_all, gate=False):
-    from tests.integration.agent.test_repository_tool_grants import install_tool_catalog
-
-    await pool.execute("CREATE SCHEMA marie_studio")
-    await install_tool_catalog(pool, checkout / "packages/@marie/db/prisma/migrations")
-    # Use the real tool catalog with a stub model and timeout.
-    await pool.execute("""
-        CREATE FUNCTION marie_runtime.agent_composition_timeout(text)
-            RETURNS int LANGUAGE SQL AS 'SELECT 60';
-        CREATE FUNCTION marie_runtime.agent_package_model_allowed(text,text,jsonb,text)
-            RETURNS boolean LANGUAGE SQL AS 'SELECT true';
-    """)
+    await pool.execute(
+        "INSERT INTO marie_runtime.fabric_groups(group_id,name) VALUES ('native','Native') "
+        "ON CONFLICT (group_id) DO NOTHING"
+    )
     tool = await pool.fetchval(
-        "SELECT tool_id FROM marie_studio.agent_package_tool_bindings WHERE binding='get_node_defaults'"
+        "INSERT INTO marie_runtime.agent_tool_grants(tool_id,visibility,binding) "
+        "VALUES(gen_random_uuid(),'system','get_node_defaults') RETURNING tool_id"
     )
     definition = dict(
         organizationId=str(org),
@@ -246,11 +240,12 @@ async def save_package(pool, checkout, root, org, agent, definition):
     folder.mkdir(parents=True)
     output.rename(folder / digest)
     await pool.execute(
-        "INSERT INTO marie_studio.agent_definitions (id,purpose,visibility,organization_id,package_definition,package_digest) "
-        "VALUES (%s,'agent','organization',%s,%s::jsonb,%s)",
+        "INSERT INTO marie_runtime.agent_execution (id,visibility,organization_id,tools,allow_step_tools,package_digest) "
+        "VALUES (%s,'organization',%s,%s::jsonb,%s,%s)",
         agent,
         org,
-        json.dumps(definition),
+        json.dumps(definition.get('tools', [])),
+        definition.get('allowStepTools', False),
         digest,
     )
     return digest
@@ -276,13 +271,13 @@ def probe_approval(monkeypatch, pool, calls):
         with pytest.raises(PermissionError, match="exact approved proposal"):
             await attempt({"method": "NOOP"})
         await pool.execute(
-            "UPDATE marie_studio.tool_definitions SET is_enabled=false WHERE id=%s",
+            "UPDATE marie_runtime.agent_tool_grants SET visibility='disabled' WHERE tool_id=%s",
             tool_id,
         )
         with pytest.raises(PermissionError, match="unavailable"):
             await attempt(arguments)
         await pool.execute(
-            "UPDATE marie_studio.tool_definitions SET is_enabled=true WHERE id=%s",
+            "UPDATE marie_runtime.agent_tool_grants SET visibility='system' WHERE tool_id=%s",
             tool_id,
         )
         assert not calls
@@ -848,7 +843,7 @@ async def test_gateway_agent_native_multicycle_review(
                                 )
                         # Advance the current Save pointer while keeping the admitted files.
                         await pool.execute(
-                            "UPDATE marie_studio.agent_definitions SET package_digest=repeat('f',64) WHERE id=%s",
+                            "UPDATE marie_runtime.agent_execution SET package_digest=repeat('f',64) WHERE id=%s",
                             member if child else agent,
                         )
                     await studio_vote(

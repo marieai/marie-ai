@@ -19,16 +19,16 @@ import pytest
 import yaml
 from docarray import DocList
 from docarray.documents import TextDoc
+
+from marie.executor.extensions.plugin_daemon_executor import MariePluginDaemonExecutor
 from marie.job.common import JobInfo, JobStatus
+from marie.job.gateway_job_distributor import GatewayJobDistributor
 from marie.plugin_daemon import (
     PluginInvocationSpec,
     build_invocation_envelope,
     sign_envelope,
 )
 from marie.plugins.embedded import inspect_archive
-
-from marie.executor.extensions.plugin_daemon_executor import MariePluginDaemonExecutor
-from marie.job.gateway_job_distributor import GatewayJobDistributor
 
 DAEMON_DIR = Path(__file__).resolve().parents[3] / 'packages' / 'marie-plugin-daemon'
 
@@ -340,9 +340,9 @@ async def test_organization_tool_rechecks_saved_job(
         CREATE TABLE marie_runtime.organization_extension_tools(organization_id uuid,install_id uuid,
             package_id uuid,package_ref text,source_digest text,trust_level text,provider_id uuid,
             provider_ref text,tool_ref text);
-        CREATE TABLE marie_runtime.extension_credential_requirements(id uuid,provider_id uuid,name text,required boolean);
-        CREATE TABLE marie_runtime.extension_credential_bindings(id uuid,requirement_id uuid,organization_id uuid,
-            install_id uuid,status text,workspace_id uuid,owner_type text,secret_ref text);""")
+        CREATE TABLE marie_runtime.plugin_credential_slots(id uuid,provider_id uuid,name text,required boolean);
+        CREATE TABLE marie_runtime.plugin_credential_grants(id uuid,requirement_id uuid,organization_id uuid,
+            install_id uuid,workspace_id uuid,owner_type text,secret_ref text);""")
         archive = tmp_path / 'echo.zip'
         with zipfile.ZipFile(archive, 'w') as package:
             for name in ('marie-extension.yaml', 'main.py', 'requirements.txt'):
@@ -351,7 +351,7 @@ async def test_organization_tool_rechecks_saved_job(
         source = sha256(archive.read_bytes()).hexdigest()
         provider, package_id, requirement = uuid4(), uuid4(), uuid4()
         await pool.execute(
-            "INSERT INTO marie_runtime.extension_credential_requirements VALUES ($1,$2,'token',true)",
+            "INSERT INTO marie_runtime.plugin_credential_slots VALUES ($1,$2,'token',true)",
             requirement,
             provider,
         )
@@ -395,8 +395,8 @@ async def test_organization_tool_rechecks_saved_job(
                 provider,
             )
             await pool.execute(
-                """INSERT INTO marie_runtime.extension_credential_bindings
-                VALUES ($1,$2,$3,$4,'active',NULL,'organization',$5)""",
+                """INSERT INTO marie_runtime.plugin_credential_grants
+                VALUES ($1,$2,$3,$4,NULL,'organization',$5)""",
                 uuid4(),
                 requirement,
                 org,
@@ -475,7 +475,7 @@ async def test_organization_tool_rechecks_saved_job(
         ]
         assert (await invoke(forged))['error']['code'] == 'tool_unavailable'
         await pool.execute(
-            "UPDATE marie_runtime.extension_credential_bindings SET status='revoked' WHERE organization_id=$1",
+            "DELETE FROM marie_runtime.plugin_credential_grants WHERE organization_id=$1",
             org,
         )
         assert (await invoke(b))['error']['code'] == 'tool_unavailable'

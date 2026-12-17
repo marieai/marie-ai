@@ -23,10 +23,9 @@ from tests.integration.scheduler.test_durable_suspension import activate, reques
 async def test_withdrawal_preserves_admitted_attempts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, withdraw: str
 ) -> None:
-    studio = os.getenv('MARIE_STUDIO_TEST_CHECKOUT')
     packages = os.getenv('MARIE_TEST_BUILT_PACKAGES')
-    if not studio or not packages:
-        pytest.skip('requires Studio model migration and a built package')
+    if not packages:
+        pytest.skip('requires a built package')
     pkg = Path(packages.split(os.pathsep)[0])
     raw = (pkg / 'manifest.json').read_bytes()
     manifest = json.loads(raw)
@@ -37,13 +36,6 @@ async def test_withdrawal_preserves_admitted_attempts(
     monkeypatch.setenv('MARIE_AGENT_PACKAGE_ROOT', str(tmp_path))
     endpoint = 'agent_executor://agent/execute'
     async with owned_database() as (repo, conn, _):
-        await conn.execute('CREATE SCHEMA marie_studio')
-        await conn.execute('CREATE TABLE marie_studio.agent_definitions (id uuid)')
-        settings_migration = (
-            Path(studio)
-            / 'packages/@marie/db/prisma/migrations/20261215_agent_packages_settings/migration.sql'
-        )
-        await conn.execute(settings_migration.read_text())
         await conn.execute(
             "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES (%s,'Org',%s,%s)",
             org,
@@ -54,10 +46,9 @@ async def test_withdrawal_preserves_admitted_attempts(
             "INSERT INTO marie_runtime.fabric_groups(group_id,name) VALUES ('runtime-test','Runtime test')"
         )
         await conn.execute(
-            'CREATE TABLE marie_runtime.agent_package_access (id uuid, organization_id uuid, visibility text, package_digest text)'
-        )
-        await conn.execute(
-            "INSERT INTO marie_runtime.agent_package_access VALUES (%s,%s,'organization',%s)",
+            """INSERT INTO marie_runtime.agent_execution
+               (id,organization_id,visibility,package_digest,allow_step_tools)
+               VALUES (%s,%s,'organization',%s,false)""",
             agent,
             org,
             digest,

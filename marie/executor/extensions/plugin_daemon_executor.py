@@ -15,6 +15,10 @@ from docarray.documents import TextDoc
 from jsonschema.exceptions import SchemaError
 from jsonschema.exceptions import ValidationError as SchemaValidationError
 from jsonschema.validators import validator_for
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+
+from marie.constants import DEFAULT_DAEMON_ADDR, DEFAULT_TENANT_UUID
 from marie.executor.marie_executor import MarieExecutor
 from marie.logging_core.logger import MarieLogger
 from marie.plugin_daemon import (
@@ -28,10 +32,6 @@ from marie.plugin_daemon.envelope import verify_envelope
 from marie.plugin_daemon.frames import now_utc
 from marie.plugins.daemon_client import PluginDaemonClient, PluginDaemonHTTPError
 from marie.runtime import requests
-from referencing import Registry
-from referencing.exceptions import Unresolvable
-
-from marie.constants import DEFAULT_DAEMON_ADDR, DEFAULT_TENANT_UUID
 
 if TYPE_CHECKING:
     from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
@@ -288,7 +288,6 @@ class MariePluginDaemonExecutor(MarieExecutor):
 
     async def _sync_datasource(self, parameters: dict[str, Any]) -> DocList[TextDoc]:
         from marie.kb.datasource import admit_datasource_items
-
         from marie.plugins.datasource import load_datasource_binding
 
         if not self._datasource_bucket:
@@ -336,10 +335,10 @@ class MariePluginDaemonExecutor(MarieExecutor):
                 'tenant_id': str(binding['tenant_id']),
                 'configuration': binding['dataset_inputs'],
             },
-            timeout_ms=(binding['manifest_snapshot'].get('runtimePolicy') or {}).get(
+            timeout_ms=(binding.get('runtime_policy') or {}).get(
                 'timeoutMs', int(self.invoke_timeout_s * 1000)
             ),
-            runtime_policy=binding['manifest_snapshot'].get('runtimePolicy'),
+            runtime_policy=binding.get('runtime_policy'),
         )
         envelope['input'] = {
             'credential_requirements': spec.credential_requirements,

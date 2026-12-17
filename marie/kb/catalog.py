@@ -1841,13 +1841,13 @@ class KbCatalog:
         elif source['source_type'] != 'datasource':
             raise CatalogError('This source is no longer available', 404)
         elif not await connection.fetchval(
-            f'''SELECT EXISTS(SELECT 1 FROM {self.platform_schema}.extension_installs i
-                JOIN {self.platform_schema}.extension_packages p ON p.id=i.package_id
-                WHERE i.id=$1 AND i.organization_id=$2 AND (i.workspace_id IS NULL OR i.workspace_id=$3)
-                  AND i.enabled AND i.status='enabled' AND p.trust_level <> 'blocked')''',
+            f'''SELECT EXISTS(SELECT 1 FROM {self.platform_schema}.datasource_grants
+                WHERE install_id=$1 AND organization_id=$2 AND (workspace_id IS NULL OR workspace_id=$3)
+                  AND datasource_ref=$4 AND trust_level <> 'blocked')''',
             source['extension_install_id'],
             index['organization_id'],
             index['workspace_id'],
+            source['datasource_ref'],
         ):
             raise CatalogError('Datasource installation is no longer available', 404)
         item = await connection.fetchrow(
@@ -2510,9 +2510,8 @@ class KbCatalog:
                 raise CatalogError('Submission processing workflow changed')
             return None, []
         template = await connection.fetchrow(
-            f'''SELECT p.name,p.published_to_groups FROM {self.platform_schema}.query_plan_templates p
-               JOIN {self.platform_schema}.workspaces w ON w.id=p.workspace_id
-               WHERE p.id=$1 AND w.organization_id=$2''',
+            f'''SELECT name,published_to_groups FROM {self.platform_schema}.query_plan_routes
+               WHERE id=$1 AND organization_id=$2''',
             template_id,
             command.organization_id,
         )
