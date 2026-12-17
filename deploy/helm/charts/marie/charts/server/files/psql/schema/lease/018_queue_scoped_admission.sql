@@ -1,6 +1,5 @@
 DROP FUNCTION IF EXISTS {schema}.admission_candidate_dags(integer, integer, uuid[]);
 
--- Current definition. Earlier definitions remain immutable deployment history.
 CREATE OR REPLACE FUNCTION {schema}.admission_candidate_dags(
     p_queue_names text[],
     p_limit integer,

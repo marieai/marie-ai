@@ -4,7 +4,7 @@ from pathlib import Path
 def test_purge_dags_older_than_is_bounded_to_terminal_work() -> None:
     project_root = Path(__file__).parents[3]
     sql = (
-        project_root / "config/psql/schema/088_purge_job_attempts.sql"
+        project_root / "config/psql/schema/130_execution_resource.sql"
     ).read_text()
     normalized = " ".join(sql.lower().split())
 
@@ -27,7 +27,7 @@ def test_purge_dags_older_than_is_bounded_to_terminal_work() -> None:
 def test_purge_dags_older_than_deletes_attempts_and_preserves_history() -> None:
     project_root = Path(__file__).parents[3]
     sql = (
-        project_root / "config/psql/schema/088_purge_job_attempts.sql"
+        project_root / "config/psql/schema/130_execution_resource.sql"
     ).read_text()
     normalized = " ".join(sql.lower().split())
 

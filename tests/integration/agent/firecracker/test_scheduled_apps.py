@@ -96,11 +96,12 @@ async def test_denied_selector_and_tampered_profile(
 
 
 def test_real_sandbox_kvm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Boot a local signed-release candidate without a privileged node supervisor."""
+    """Boot a checksum-verified guest without a privileged node supervisor."""
     import hashlib
     import os
     from uuid import uuid4
 
+    from deploy.firecracker.profile import load_profile
     from deploy.firecracker.runner import FirecrackerRunner
     from deploy.firecracker.sandbox_channel import Boot, connect_guest, exchange
 
@@ -109,14 +110,7 @@ def test_real_sandbox_kvm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
         pytest.skip('requires a disposable Linux KVM host and sandbox image')
     assets = Path(location)
     manifest = (assets / 'profile.json').read_bytes()
-    profile = json.loads(manifest)
-    assert profile['capability'] == 'sandbox'
-    for asset in ('firecracker', 'kernel', 'rootfs'):
-        with (assets / asset).open('rb') as stream:
-            assert (
-                hashlib.file_digest(stream, 'sha256').hexdigest()
-                == profile[asset + '_sha256']
-            )
+    profile = load_profile(assets, hashlib.sha256(manifest).hexdigest())
     import subprocess
     from tempfile import NamedTemporaryFile
 

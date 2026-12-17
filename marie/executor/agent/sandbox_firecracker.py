@@ -12,15 +12,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
+from time import monotonic
 from uuid import UUID
-
-from deploy.firecracker.supervisor import (
-    REAP_TIMEOUT_SECONDS,
-    SupervisorError,
-    _peer_uid,
-    _receive,
-    _send,
-)
 
 from deploy.firecracker.sandbox_channel import (
     Boot,
@@ -28,8 +21,16 @@ from deploy.firecracker.sandbox_channel import (
     exchange,
     exchange_tools,
 )
+from deploy.firecracker.supervisor import (
+    REAP_TIMEOUT_SECONDS,
+    SupervisorError,
+    _peer_uid,
+    _receive,
+    _send,
+)
 from deploy.marie_sandbox.agent_package import package_root, read_package
 from deploy.marie_sandbox.protocol import invocation
+from marie.executor.agent.repository_progress import current_run, elapsed_ms
 from marie.executor.agent.sandbox_contracts import Claim
 from marie.executor.agent.sandbox_provider import Allocation, Observation, ToolDispatch
 
@@ -157,12 +158,22 @@ class FirecrackerProvider:
         self.sessions[ident] = session = _Session(claim)
         ready = False
         try:
+            run = current_run.get()
+            if run:
+                run.stage = 'sandbox'
+                run.logger.info('[agent] Starting Firecracker sandbox')
+                started = monotonic()
             async with asyncio.timeout(_remaining(allocation)):
                 await asyncio.to_thread(
                     session.open, allocation, self.endpoint, self.expected_uid
                 )
                 await allocation.remember({'settled': True})
                 ready = True
+                if run:
+                    run.logger.info(
+                        '[agent] Firecracker ready duration_ms=%d', elapsed_ms(started)
+                    )
+                    run.stage = 'execution'
         finally:
             if not ready:
                 session.close()
@@ -206,6 +217,8 @@ class FirecrackerProvider:
                         if self.complete:
                             selected = json.loads(session.package[0])['modelId']
                             complete = partial(self.complete, selected)
+                            if run := current_run.get():
+                                complete = partial(run.relay, complete)
                         raw = await exchange_tools(
                             session.guest,
                             session.key,

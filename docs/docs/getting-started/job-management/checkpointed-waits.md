@@ -72,7 +72,7 @@ if prior is not None:
     decision = record["resume_event"]["data"]["decision"]
 ```
 
-The sample receives `decision == "approve"` and the same encrypted bytes it saved. The invoice worker verifies those bytes against the session, input digest, signed profile and interrupted tool call before passing the decision to Strands.
+The sample receives `decision == "approve"` and the same encrypted bytes it saved. The invoice worker verifies those bytes against the session, input digest, profile digest and interrupted tool call before passing the decision to Strands.
 
 ## Inspect an overdue wait
 

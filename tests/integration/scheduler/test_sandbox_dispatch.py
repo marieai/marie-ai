@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+import threading
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -15,15 +17,19 @@ from docarray.documents import TextDoc
 
 from marie.executor.agent import AgentExecutor
 from marie.job.attempt_dispatch import dispatch
+from marie.job.desired_state_executor import DesiredStateExecutor
 from marie.job.dispatch_confirmation import (
     DispatchAdmission,
     DispatchCallbacks,
+    DispatchConfirmation,
     DispatchRejected,
 )
+from marie.job.job_supervisor import JobSupervisor
 from marie.proto import jina_pb2, jina_pb2_grpc
 from marie.serve.discovery.etcd_client import EtcdClient
 from marie.serve.runtimes.worker.request_handling import WorkerRequestHandler
 from marie.state.semaphore_store import SemaphoreStore
+from marie.state.state_store import DesiredStore, StatusStore
 from marie.types_core.request.data import DataRequest
 from tests.integration.scheduler.test_sandbox_allocations import (
     DATA,
@@ -53,7 +59,7 @@ async def test_stale_copy_loses_after_retarget(db):
     )
 
 
-@pytest.mark.parametrize('outcome', ['busy', 'success', 'refused'])
+@pytest.mark.parametrize('outcome', ['busy', 'success', 'refused', 'unscheduled'])
 async def test_busy_leaf_keeps_pool_ticket(db, monkeypatch, outcome):
     all_busy = outcome == 'busy'
     port = os.getenv('MARIE_SUSPENSION_HA_ETCD_PORT')
@@ -61,7 +67,6 @@ async def test_busy_leaf_keeps_pool_ticket(db, monkeypatch, outcome):
         pytest.skip('requires disposable etcd')
     pool, store = db
     c, b = await prepare(db, target=False)
-    monkeypatch.setenv('MARIE_FIRECRACKER_NODE', 'host')
     # An old job may still carry a redundant organization in its metadata.
     await pool.execute(
         f"""UPDATE {store.schema}.job
@@ -74,6 +79,21 @@ async def test_busy_leaf_keeps_pool_ticket(db, monkeypatch, outcome):
     )
     tickets = SemaphoreStore(etcd)
     job, attempt = str(c.job_id), str(c.run_attempt_id)
+    desired = DesiredStore(etcd)
+    statuses = StatusStore(etcd)
+    writer = DesiredStateExecutor(desired)
+    confirmation = DispatchConfirmation()
+    # Keep pytest's event loop policy when constructing the supervisor.
+    monkeypatch.setenv('JINA_DISABLE_UVLOOP', '1')
+    supervisor = JobSupervisor(
+        job_id=job,
+        job_info_client=Mock(),
+        job_distributor=Mock(),
+        event_publisher=Mock(),
+        etcd_client=etcd,
+        desired_state_executor=writer,
+        confirmation_event=confirmation,
+    )
     tickets.set_capacity(EXECUTOR, 2)
     assert tickets.reserve(EXECUTOR, job, node='', owner=job, run_attempt_id=attempt)
     events = []
@@ -89,11 +109,16 @@ async def test_busy_leaf_keeps_pool_ticket(db, monkeypatch, outcome):
             return await self.worker.handle(self.handler, [request], context)
 
     async def started(*args, **kwargs):
+        # Real worker ordering: SERVING is published before CLAIMED metadata.
+        assert not confirmation.is_set()
+        assert handler._claim_and_mark_serving()
+        assert statuses.read(handler._node, EXECUTOR).status_name == 'SERVING'
         assert tickets.validate_holder(EXECUTOR, job, owner=job, run_attempt_id=attempt)
         events.append('adopt')
 
     async def done(*args, **kwargs):
         assert tickets.release(EXECUTOR, job, owner=job, run_attempt_id=attempt)
+        assert handler._claim_and_mark_ready()
         events.append('release')
 
     nodes = []
@@ -148,23 +173,41 @@ async def test_busy_leaf_keeps_pool_ticket(db, monkeypatch, outcome):
         request.parameters = dict(
             job_id=job, run_owner='owner', run_attempt_id=attempt, payload=payload
         )
+        busy = nodes[0]['address']
+        previous = desired.schedule_new_epoch(busy, EXECUTOR, {'job_id': 'existing'})
+        handler = object.__new__(WorkerRequestHandler)
+        handler._node = nodes[1]['address']
+        handler._deployment = EXECUTOR
+        handler._worker_id = f'worker@{handler._node}'
+        handler._executor = SimpleNamespace(deployment_status_details=lambda: {})
+        handler._desired_store = desired
+        handler._status_store = statuses
+        handler._status_epoch = None
+        handler._status_epoch_lock = threading.Lock()
+        handler.logger = Mock()
+        if outcome == 'unscheduled':
+            desired.set(handler._node, EXECUTOR, {}, phase='STOPPED')
         callbacks = DispatchCallbacks(
-            AsyncMock(),
+            AsyncMock(wraps=supervisor.pre_send_callback),
             None,
             AsyncMock(),
             DispatchAdmission(
                 False, partial(store.reserve, pool, c.job_id, c.run_attempt_id, 'owner')
             ),
+            prepare_target=supervisor._prepare_claim_target,
         )
         nodes.insert(0, dict(address='127.0.0.1:0', endpoint=ENDPOINT))
         if outcome != 'success':
             reason = 'BUSY_UNCLAIMED' if all_busy else 'refused'
+            if outcome == 'unscheduled':
+                reason = 'not scheduled'
             with pytest.raises(DispatchRejected, match=reason):
                 await dispatch(request, nodes, callbacks)
             assert tickets.validate_holder(
                 EXECUTOR, job, owner=job, run_attempt_id=attempt
             )
             assert not events and not callbacks.before_send.called
+            assert not confirmation.is_set()
             assert (
                 await pool.fetchval(
                     f"SELECT metadata->'sandbox'->>'state' FROM {store.schema}.job_attempt"
@@ -175,13 +218,21 @@ async def test_busy_leaf_keeps_pool_ticket(db, monkeypatch, outcome):
             await dispatch(request, nodes, callbacks)
             assert events == ['adopt', 'release']
             assert callbacks.before_send.await_count == 1
+            assert confirmation.is_set()
+            scheduled = desired.get(handler._node, EXECUTOR)
+            status = statuses.read(handler._node, EXECUTOR)
+            assert scheduled.params['job_id'] == job
+            assert status.epoch == scheduled.epoch == 1
+            assert status.status_name == 'NOT_SERVING'
             assert await pool.fetchval(
                 f"SELECT binding->>'organization_id' FROM {store.schema}.execution_resource"
             ) == str(c.organization_id)
+        assert desired.get(busy, EXECUTOR) == previous
         assert await pool.fetchval(
             f'SELECT count(output) FROM {store.schema}.job'
         ) == int(outcome == 'success')
     finally:
+        writer.shutdown()
         for server, executor in servers:
             await server.stop(None)
             await executor.aclose()
@@ -189,8 +240,6 @@ async def test_busy_leaf_keeps_pool_ticket(db, monkeypatch, outcome):
 
 
 async def test_cancel_after_adoption_releases_only_matching_ticket(db, monkeypatch):
-    import asyncio
-
     from marie.executor.agent.sandbox_recovery import Lifecycle
     from marie.executor.agent.sandbox_worker import AttemptWorker
 
@@ -234,7 +283,6 @@ async def test_claim_requires_verified_job_owner_even_with_payload_organization(
 
     pool, store = db
     c, b = await prepare(db, target=False)
-    monkeypatch.setenv('MARIE_FIRECRACKER_NODE', 'host')
     worker = AttemptWorker(
         AttemptDeployment(
             schema_name=store.schema,

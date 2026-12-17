@@ -7,11 +7,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, List, Optional
 
-from PIL import Image
-
 from marie.common.file_io import get_cache_dir
 from marie.logging_core.predefined import default_logger as logger
-from marie.utils.image_utils import hash_frames_fast
 from marie.utils.utils import ensure_exists
 
 
@@ -108,6 +105,8 @@ def prepare_asset_directory(
             )
 
     if not valid_frames:
+        from PIL import Image
+
         # Copy local file to the target path in the asset directory
         target_path = os.path.join(root_asset_dir, ref_id)
         if not os.path.exists(target_path):
@@ -207,6 +206,8 @@ def create_working_dir(
         The legacy layout is deprecated and will be removed in the next
         major release.
     """
+    from marie.utils.image_utils import hash_frames_fast
+
     frame_checksum = hash_frames_fast(frames=frames)
 
     # MARIE_LEGACY_WORKING_DIR defaults to True (legacy behaviour).

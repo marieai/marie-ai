@@ -554,11 +554,10 @@ async def test_packaged_install_and_readiness_reject_retired_signatures(
     await repo.create_tables()
     await repo.validate_durable_scheduler_schema()
     assert await repo.is_installed()
-    old_definition = (
-        Path(__file__).parents[4]
-        / "config/psql/schema/lease/010_claim_expired_run_leases.sql"
-    ).read_text()
-    await conn.execute(old_definition.replace("{schema}", "marie_scheduler"))
+    await conn.execute(
+        "CREATE FUNCTION marie_scheduler.claim_expired_run_leases(integer) "
+        "RETURNS void LANGUAGE plpgsql AS 'BEGIN END'"
+    )
     with pytest.raises(RuntimeFailToStart, match="retired signature"):
         await repo.validate_durable_scheduler_schema()
     await repo.create_tables()

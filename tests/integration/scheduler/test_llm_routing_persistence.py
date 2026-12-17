@@ -167,7 +167,7 @@ def test_invalid_or_duplicate_route_identity_is_rejected() -> None:
 def test_admission_candidates_wait_for_every_route_projection() -> None:
     sql = (
         __import__('pathlib').Path(
-            'config/psql/schema/lease/017_admission_candidate_dags.sql'
+            'config/psql/schema/lease/018_queue_scoped_admission.sql'
         )
     ).read_text()
 

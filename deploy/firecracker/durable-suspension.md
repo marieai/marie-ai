@@ -14,7 +14,7 @@ events, timers, webhooks, external dependencies and manual pauses.
 
 ## Configure the worker
 
-Install the invoice example package on the worker and its note table in the scheduler database. Build and sign the application release using the [Firecracker deployment guide](README.md). The release includes the invoice Box profile, PDF extractor and guest model client.
+Install the invoice example package on the worker and its note table in the scheduler database. Build the application release using the [Firecracker deployment guide](README.md). The release includes the invoice Box profile, PDF extractor and guest model client.
 
 ```sh
 uv pip install --no-deps ./packages/marie-workflow-examples
@@ -52,7 +52,7 @@ Submit an endpoint node on `agent_executor://agent/execute` with these parameter
 
 The worker verifies the file under the configured input root. The guest extracts text from the PDF and runs the Strands agent. When the agent asks to publish a note, the scheduler stores its snapshot as JSON bytes and associates it with the organization, job, session, input and release. After approval or rejection, a fresh guest restores the snapshot. The host writes each approved note under its original tool-call identity.
 
-Finish any reviews started with the retired signed invoice image before switching that worker to the release. Those checkpoints are bound to the original image and key.
+Finish any reviews started with the retired invoice image before switching that worker to the release. Those checkpoints are bound to the original image and key.
 
 ## Register CloudEvent review and continuation rules
 

@@ -8,10 +8,6 @@ from omegaconf import OmegaConf
 from marie.extract.parser.json_region_parser import JsonRegionParser
 from marie.extract.registry import register_parser
 from marie.extract.results.base import _annotate_segment, extract_page_id, locate_line
-from marie.extract.results.result_parser import (
-    parse_files,
-    process_extractions,
-)
 from marie.extract.schema import ExtractionResult, Segment, TableExtractionResult
 from marie.extract.structures import UnstructuredDocument
 from marie.extract.structures.line_with_meta import LineWithMeta
@@ -36,6 +32,9 @@ def parse_key_value(
     doc: UnstructuredDocument, working_dir: str, src_dir: str, conf: OmegaConf
 ) -> None:
     """Parse KV from JSON files and update the document."""
+    # Registry discovery also runs on gateways without the extraction stack.
+    from marie.extract.results.result_parser import parse_files
+
     parse_files(
         doc,
         working_dir,
@@ -270,6 +269,8 @@ def update_document_kv(
     """
     Updates the document with extracted key-value related data for the specified page.
     """
+    from marie.extract.results.result_parser import process_extractions
+
     process_extractions(
         working_dir, doc, result, page_id, "KV", conf.grounding["key-value"]
     )

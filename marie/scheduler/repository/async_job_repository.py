@@ -17,29 +17,24 @@ from uuid import UUID
 
 import psycopg
 from marie.engine.llm_queue.admission_policy import AdmissionPolicy
-from marie.excepts import RuntimeFailToStart
-from marie.job.dispatch_confirmation import DispatchAdmission
-from marie.logging_core.logger import MarieLogger
-from marie.messaging.publisher import JobPhase
-from marie.scheduler.attempt_store import AttemptStore
-from marie.scheduler.fixtures import create_sql_from_file
-from marie.scheduler.llm_routing import PlannedLlmRoute
-from marie.scheduler.models import OwnedRunLease, RecoveredRunLease, WorkInfo
-from marie.scheduler.search_documents import build_job_search_documents
-from marie.scheduler.state import WorkState
-from marie.scheduler.util import validate_queue_scope
-from marie.storage.database.postgres_pool import (
-    AsyncPostgresConnection,
-    AsyncPostgresConnectionPool,
-)
-from marie.storage.submission.types import SubmissionDocument
-from marie.utils.scheduler_trace import scheduler_trace
 from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
 
 from marie.constants import __default_psql_dir__, __default_schema_dir__
+from marie.excepts import RuntimeFailToStart
+from marie.job.dispatch_confirmation import DispatchAdmission
+from marie.logging_core.logger import MarieLogger
+from marie.messaging.publisher import JobPhase
 from marie.query_planner.base import QueryPlan
-from marie.scheduler.agent_models import bind_agent_models
+from marie.scheduler.agent_models import (
+    bind_agent_models,
+    bind_agent_submission,
+    requires_agent_claim,
+)
+from marie.scheduler.attempt_store import AttemptStore
+from marie.scheduler.fixtures import create_sql_from_file
+from marie.scheduler.llm_routing import PlannedLlmRoute
+from marie.scheduler.models import OwnedRunLease, RecoveredRunLease, WorkInfo
 from marie.scheduler.repository.plans import (
     cancel_jobs,
     cancel_pending_jobs_for_dag,
@@ -62,9 +57,18 @@ from marie.scheduler.repository.plans import (
     mark_as_active_jobs,
     resume_jobs,
 )
+from marie.scheduler.search_documents import build_job_search_documents
+from marie.scheduler.state import WorkState
+from marie.scheduler.util import validate_queue_scope
+from marie.storage.database.postgres_pool import (
+    AsyncPostgresConnection,
+    AsyncPostgresConnectionPool,
+)
+from marie.storage.submission.types import SubmissionDocument
+from marie.utils.scheduler_trace import scheduler_trace
 
 DEFAULT_SCHEMA = "marie_scheduler"
-SCHEDULER_SCHEMA_VERSION = 137
+SCHEDULER_SCHEMA_VERSION = 138
 
 _WORK_INFO_COLUMNS = (
     "id, name, priority, state, retry_limit, start_after, "
@@ -1653,28 +1657,6 @@ class AsyncJobRepository:
         payload['organization_id'] = str(organization) if organization else None
         return payload
 
-    @staticmethod
-    async def _bind_turn(conn: AsyncPostgresConnection, jobs: list[dict]) -> None:
-        """Bind one reserved message and its authenticated owner at DAG insertion."""
-        (job,) = jobs
-        if not await conn.fetchval(
-            f"""UPDATE marie_runtime.agent_thread t SET pending_job_id=j.id
-               FROM marie_runtime.agent_message m, {DEFAULT_SCHEMA}.job j
-               WHERE j.id=%s AND j.dag_id=%s AND j.organization_id=t.organization_id
-                 AND (j.data->'metadata'->>'ref_id')::uuid=m.id
-                 AND j.data->'metadata'->>'ref_type'='agent_turn'
-                 AND t.pending_job_id IS NULL
-                 AND t.pending_turn_id=m.id AND m.thread_id=t.id
-                 AND m.role='user' AND m.content=j.data#>>'{{metadata,op_params,task}}' AND NOT t.is_archived
-                 AND EXISTS (SELECT FROM marie_runtime.organization_membership member
-                             WHERE member.user_id=t.user_id AND member.organization_id=t.organization_id
-                               AND member.status='active')
-               RETURNING true""",
-            job['id'],
-            job['dag_id'],
-        ):
-            raise PermissionError('Unavailable agent turn')
-
     async def create_job(self, work_info: WorkInfo) -> bool:
         try:
             async with self._pool.acquire() as conn, conn.transaction():
@@ -2337,7 +2319,6 @@ class AsyncJobRepository:
                 AND (%s::text[] IS NULL OR d.submission_name=ANY(%s::text[]))
                 AND NOT EXISTS (SELECT FROM {DEFAULT_SCHEMA}.job j WHERE j.dag_id=d.id AND j.state='active')
                 AND (EXISTS (SELECT FROM {DEFAULT_SCHEMA}.job j WHERE j.dag_id=d.id
-                            AND (d.agent_turn_job_id IS NULL OR j.id=d.agent_turn_job_id)
                             AND j.state IN ('failed','expired','cancelled'))
                     OR NOT EXISTS (SELECT FROM {DEFAULT_SCHEMA}.job j WHERE j.dag_id=d.id
                         AND j.state IN ('created','retry') AND NOT EXISTS (
@@ -2383,10 +2364,9 @@ class AsyncJobRepository:
     ) -> DispatchAdmission | None:
         """Check both leases and fence retries against a weaker delivery protocol."""
         async with self._pool.acquire() as conn:
-            required = await conn.fetchval(
-                f"""SELECT j.sandbox IS NOT NULL
-                     OR coalesce(j.data->'metadata'->>'ref_type'='agent_turn', false)
-                     OR coalesce(j.data#>>'{{metadata,op_params,workload}}'='repository-agent', false)
+            row = await conn.fetchrow(
+                f"""SELECT j.sandbox IS NOT NULL, j.data->'metadata'->>'ref_type',
+                       j.data#>>'{{metadata,op_params,workload}}'
                 FROM {DEFAULT_SCHEMA}.job j JOIN {DEFAULT_SCHEMA}.dag d ON d.id=j.dag_id
                 WHERE j.id=%s AND j.run_owner=%s AND j.run_attempt_id=%s AND j.state='active'
                   AND j.run_lease_expires_at > clock_timestamp() AND d.state='active'
@@ -2396,10 +2376,11 @@ class AsyncJobRepository:
                 owner,
                 attempt_id,
             )
-        if required is None:
+        if row is None:
             return None
+        sandboxed, ref_type, workload = row.values() if isinstance(row, dict) else row
         return DispatchAdmission(
-            requires_claim=required,
+            requires_claim=sandboxed or requires_agent_claim(ref_type, workload),
             reserve=partial(
                 AttemptStore(DEFAULT_SCHEMA).reserve,
                 self._pool,
@@ -3467,9 +3448,6 @@ class AsyncJobRepository:
         dag_name = f"{dag_id}_dag"
         metadata = work_info.data.get("metadata", {})
         planner = metadata.get("planner")
-        is_turn = metadata.get('ref_type') == 'agent_turn'
-        if is_turn and (planner != 'agent_turn' or len(dag_nodes) != 1 or llm_routes):
-            raise ValueError('Expected a single scheduled agent turn')
         route_records = self._routing_records(dag_id, dag_nodes, llm_routes)
         routed_ids = {record['work_unit_id'] for record in route_records}
         serialized_nodes = []
@@ -3479,25 +3457,8 @@ class AsyncJobRepository:
             serialized_nodes.append(payload)
         async with self._pool.acquire() as conn:
             async with conn.transaction():
-                turn_keys = ()
-                if is_turn:
-                    # Only the owning thread can supply the session identity.
-                    thread = await conn.fetchval(
-                        """SELECT id FROM marie_runtime.agent_thread
-                           WHERE pending_turn_id=%s AND organization_id=%s
-                             AND pending_job_id IS NULL AND NOT is_archived
-                           FOR UPDATE""",
-                        UUID(metadata['ref_id']),
-                        work_info._organization_id,
-                    )
-                    if not thread or (
-                        serialized_nodes[0]['data']['metadata'].get('ref_id')
-                        != metadata['ref_id']
-                    ):
-                        raise PermissionError('Unavailable agent turn')
-                    turn_keys = (thread, dag_nodes[0].id)
                 row = await conn.fetchrow(
-                    insert_dag(DEFAULT_SCHEMA, agent_turn=is_turn),
+                    insert_dag(DEFAULT_SCHEMA),
                     dag_id,
                     dag_name,
                     Jsonb(plan.model_dump(mode="json")),
@@ -3513,34 +3474,20 @@ class AsyncJobRepository:
                     len(dag_nodes),
                     work_info._organization_id,
                     work_info._job_event_depth,
-                    *turn_keys,
                 )
                 if row is None:
-                    if is_turn:
-                        raise PermissionError(
-                            'Agent session already has an active turn'
-                        )
                     return False, None
-                dag_id = str(row[0])
-                if is_turn:
-                    serialized_nodes[0]['dag_id'] = dag_id
-                    dag_nodes = [dag_nodes[0].model_copy(update={'dag_id': dag_id})]
                 search_documents = build_job_search_documents(
                     plan=plan, dag_nodes=dag_nodes, planner=planner
                 )
-                await bind_agent_models(
+                async with bind_agent_submission(
                     conn,
                     serialized_nodes,
-                    agent_turn=is_turn,
+                    metadata=metadata,
+                    has_routes=bool(llm_routes),
                     fabric_group_id=work_info.routing_fabric_group_id,
-                )
-                if is_turn:
-                    if not await conn.fetchval(
-                        insert_jobs(DEFAULT_SCHEMA), Jsonb(serialized_nodes)
-                    ):
-                        raise ValueError('Agent turn job was not inserted')
-                    await self._bind_turn(conn, serialized_nodes)
-                else:
+                    schema=DEFAULT_SCHEMA,
+                ):
                     await conn.execute(
                         insert_jobs(DEFAULT_SCHEMA), Jsonb(serialized_nodes)
                     )
@@ -4430,15 +4377,26 @@ class AsyncJobRepository:
         ]
         lease_dir = os.path.join(schema_dir, "lease")
         lease_paths = sorted(glob.glob(os.path.join(lease_dir, "*.sql")))
-        if os.path.join(lease_dir, "020_agent_session_dag.sql") not in lease_paths:
-            raise RuntimeFailToStart(
-                f"Missing lease/020_agent_session_dag.sql in {schema_dir}. "
-                "Deploy the complete scheduler SQL bundle before upgrading."
-            )
         migrations.extend(
             (os.path.relpath(path, schema_dir), create_sql_from_file(schema, path))
             for path in lease_paths
         )
+        # Verify that a stale file later in the mount cannot silently replace
+        # a core function after its owning file ran.
+        owners = {
+            "hydrate_frontier_dags()": "lease/008_hydrate_frontier.sql",
+            "admission_candidate_dags(text[],integer,integer,uuid[],text)": "lease/018_queue_scoped_admission.sql",
+            "resolve_dag_state(uuid)": "021_resolve_dag_state.sql",
+            "event_bus_publish_dag_phase(uuid,text)": "115_job_event_scope.sql",
+            "notify_dag_state_change()": "039_notify_dag_state_change.sql",
+        }
+        commands = dict(migrations)
+        missing = set(owners.values()).difference(commands)
+        if missing:
+            raise RuntimeFailToStart(
+                f"Missing {', '.join(sorted(missing))} in {schema_dir}. "
+                "Deploy the complete SQL bundle matching this gateway revision."
+            )
         migrations.append(
             (
                 "monitoring/throughput_analysis.sql",
@@ -4483,6 +4441,20 @@ class AsyncJobRepository:
                     source = "schema version"
                     async with conn.transaction():
                         await conn.execute("SET LOCAL statement_timeout = '30s'")
+                        if not await conn.fetchval(
+                            """
+                            SELECT bool_and(COALESCE(strpos(f.command, p.prosrc) > 0, false))
+                            FROM unnest(%s::text[], %s::text[]) AS f(signature, command)
+                            LEFT JOIN pg_proc p ON p.oid = to_regprocedure(%s || '.' || f.signature)
+                            """,
+                            list(owners),
+                            [commands[name] for name in owners.values()],
+                            schema,
+                        ):
+                            raise RuntimeFailToStart(
+                                f"Stale DAG functions after applying {schema_dir}. "
+                                "Deploy the complete SQL bundle matching this gateway revision."
+                            )
                         if seed_sql is not None:
                             source = seed_source
                             await conn.execute(seed_sql)

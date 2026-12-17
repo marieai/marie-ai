@@ -127,11 +127,7 @@ async def test_admission_replaces_caller_grants_and_rejects_locked_additions(
     async def fetch(query, *args):
         if 'SELECT package_digest FROM' in query:
             return digest
-        if (
-            'to_regprocedure' in query
-            or 'single_agent_package_enabled' in query
-            or 'agent_package_model_allowed' in query
-        ):
+        if 'to_regprocedure' in query or 'agent_package_model_allowed' in query:
             return True
         pytest.fail(f'Unexpected query: {query}')
 

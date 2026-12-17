@@ -14,22 +14,33 @@ from typing import Any, AsyncGenerator, AsyncIterator, Dict, Literal, Optional
 from urllib.parse import urlparse
 
 import grpc
-import marie.helper
 from docarray import DocList
 from docarray.documents import TextDoc
 from fastapi import FastAPI, Request
 from grpc_health.v1.health_pb2 import HealthCheckResponse
+from marie.engine.llm_queue.config import resolve_fabric_id
+from marie.engine.llm_queue.registry import SnapshotUnavailable
+from marie.instrumentation import set_span_input
+from marie.registry.model_registry import ModelRegistry
+from opentelemetry import trace
+from rich.traceback import install
+
+import marie.helper
 from marie._core.definitions.metadata import JsonMetadataValue
 from marie.auth.api_key_manager import APIKeyManager
 from marie.auth.auth_bearer import TokenBearer
-from marie.engine.llm_queue.config import resolve_fabric_id
-from marie.engine.llm_queue.registry import SnapshotUnavailable
+from marie.constants import (
+    __cache_path__,
+    __config_dir__,
+    __marie_home__,
+    __model_path__,
+)
 from marie.events.publish import publish_platform
 from marie.excepts import BadConfigSource, RuntimeFailToStart
 from marie.helper import get_or_reuse_loop
-from marie.instrumentation import set_span_input
 from marie.jaml import JAML
-from marie.job.attempt_dispatch import discover_worker
+from marie.job.attempt_dispatch import discover_capabilities
+from marie.job.gateway_job_distributor import GatewayJobDistributor
 from marie.job.job_manager import JobManager
 from marie.kb.catalog_routes import register_kb_catalog_routes
 from marie.kb.gateway_routes import register_kb_routes
@@ -49,8 +60,8 @@ from marie.messaging.publisher import (
     publish_job_event,
 )
 from marie.proto import jina_pb2
-from marie.registry.model_registry import ModelRegistry
 from marie.sandbox.blueprints.gateway_routes import register_blueprint_routes
+from marie.scheduler import PostgreSQLJobScheduler
 from marie.scheduler.llm_routing import (
     RoutingSubmissionError,
     TrustedRoutingOverride,
@@ -106,17 +117,6 @@ from marie.utils.server_runtime import (
     setup_storage,
 )
 from marie.utils.types import strtobool
-from opentelemetry import trace
-from rich.traceback import install
-
-from marie.constants import (
-    __cache_path__,
-    __config_dir__,
-    __marie_home__,
-    __model_path__,
-)
-from marie.job.gateway_job_distributor import GatewayJobDistributor
-from marie.scheduler import PostgreSQLJobScheduler
 
 ROOT = "deployments/"
 
@@ -166,6 +166,26 @@ def load_env_file(dotenv_path: Optional[str] = None) -> None:
 
     logger.info(f"Loading env file from {dotenv_path}")
     load_dotenv(dotenv_path=dotenv_path, verbose=True)
+
+
+async def get_registry_info() -> dict[str, Any]:
+    """Report gateway planners. Extraction registries belong to their executors."""
+    from marie.query_planner.base import QueryPlanRegistry
+
+    try:
+        return {
+            "status": "OK",
+            "result": {
+                "components": None,
+                "planners": {
+                    **QueryPlanRegistry.get_planner_info(),
+                    "planner_details": QueryPlanRegistry.list_planners_with_metadata(),
+                },
+            },
+        }
+    except Exception as exc:
+        logger.error(f"Error getting registry info: {exc}")
+        return {"status": "error", "result": f"Failed to get registry info: {exc}"}
 
 
 def _is_desired_key(key: str) -> bool:
@@ -1525,40 +1545,12 @@ class MarieServerGateway(CompositeServer):
                         "error": f"Planner with ID '{planner_id}' not found",
                     }
 
-            @app.api_route(
+            app.add_api_route(
                 path="/api/registry",
+                endpoint=get_registry_info,
                 methods=["GET"],
-                summary="Get component registry and query planner information",
+                summary="Get the gateway query planner registry",
             )
-            async def get_registry_info():
-                self.logger.info(
-                    f"Registry info requested at {datetime.now(timezone.utc)}"
-                )
-                try:
-                    from marie.extract.registry import component_registry
-
-                    from marie.query_planner.base import QueryPlanRegistry
-
-                    registry_data = component_registry.get_registry_info()
-                    planner_info = QueryPlanRegistry.get_planner_info()
-                    planner_details = QueryPlanRegistry.list_planners_with_metadata()
-
-                    return {
-                        "status": "OK",
-                        "result": {
-                            "components": registry_data,
-                            "planners": {
-                                **planner_info,
-                                "planner_details": planner_details,
-                            },
-                        },
-                    }
-                except Exception as e:
-                    self.logger.error(f"Error getting registry info: {str(e)}")
-                    return {
-                        "status": "error",
-                        "result": f"Failed to get registry info: {str(e)}",
-                    }
 
             # Register Wasm compilation routes
             register_wasm_routes(app)
@@ -1584,11 +1576,12 @@ class MarieServerGateway(CompositeServer):
         marie.helper.extend_rest_interface = _extend_rest_function
 
     def _setup_infrastructure_metrics(self) -> None:
+        from opentelemetry.metrics import Observation
+
         from marie.serve.runtimes.gateway.marie.infrastructure_metrics import (
             configured_metric_fabric,
             gateway_metric_attributes,
         )
-        from opentelemetry.metrics import Observation
 
         queue_config = self.args.get("llm_queue") or {}
         scheduler_config = queue_config.get("scheduler") or {}
@@ -2758,10 +2751,6 @@ class MarieServerGateway(CompositeServer):
                     initial_snapshot_callback=self._on_service_snapshot_complete,
                 )
 
-                # watch node status changes
-                # self.resolver.watch_service(
-                #     ROOT, self._on_state_event, notify_on_start=True
-                # )
                 # start the state watch
                 await self._start_state_watch()
             except Exception as e:
@@ -3346,6 +3335,9 @@ class MarieServerGateway(CompositeServer):
         """
         inner = (value or {}).get(node, {})
         raw = inner.get(depl, inner.get("desired", inner))
+        # Live prefix events include the final key, while the seed holds the document.
+        if isinstance(raw, dict) and "desired" in raw:
+            raw = raw["desired"]
 
         if isinstance(raw, (bytes, bytearray)):
             raw = raw.decode()
@@ -3476,8 +3468,9 @@ class MarieServerGateway(CompositeServer):
                 tries = 0
                 while tries < max_tries:
                     try:
-                        endpoints, worker = await discover_worker(deployment_address)
-                        claims = worker is not None
+                        endpoints, worker, optional = await discover_capabilities(
+                            deployment_address
+                        )
                         break
                     except grpc.RpcError as e:
                         await asyncio.sleep(1)
@@ -3501,7 +3494,9 @@ class MarieServerGateway(CompositeServer):
                         "executor": executor,
                         "gateway": ctrl_address,
                     }
-                    if claims:
+                    if optional == endpoint:
+                        deployment_details["supports_claim"] = worker is not None
+                    elif worker is not None and not optional:
                         deployment_details["requires_claim"] = True
                     # Prevent duplicate entries on reconnection
                     existing = self.deployment_nodes[executor]
@@ -3515,8 +3510,8 @@ class MarieServerGateway(CompositeServer):
                         None,
                     )
                     if previous is not None:
-                        if bool(previous.get("requires_claim")) != claims:
-                            previous["requires_claim"] = claims
+                        if previous != deployment_details:
+                            existing[existing.index(previous)] = deployment_details
                             changed = True
                         continue
                     self.deployment_nodes[executor].append(deployment_details)
@@ -4133,51 +4128,9 @@ class MarieServerGateway(CompositeServer):
         except Exception as e:
             self.logger.warning(f"Initial state seed failed: {e}")
 
-        def _cb(_svc_unused: str, ev):
-            try:
-                k = self.etcd_client._demangle_key(ev.key)
-                if not (
-                    k.startswith(ROOT)
-                    and (k.endswith("/desired") or k.endswith("/status"))
-                ):
-                    return  # ignore anything else under deployments/
-
-                node, depl = self._parse_kv_key(k)
-                payload = (
-                    next(iter(ev.values.values()))
-                    if getattr(ev, "values", None)
-                    else {}
-                )
-                if k.endswith("/desired"):
-                    se = StateEvent(
-                        kind=EventKind.DESIRED,
-                        node=node,
-                        deployment=depl,
-                        ev_type=ev.event,
-                        value={node: {depl: payload}},
-                        key=k,
-                    )
-                else:
-                    se = StateEvent(
-                        kind=EventKind.STATUS,
-                        node=node,
-                        deployment=depl,
-                        ev_type=ev.event,
-                        value={node: {depl: {"status": payload}}},
-                        key=k,
-                    )
-                asyncio.run_coroutine_threadsafe(
-                    self.state_events_queue.put(se), self._loop
-                )
-            except Exception as e:
-                self.logger.error(
-                    f"state-watch callback error for {getattr(ev, 'key', '?')}: {e}",
-                    exc_info=True,
-                )
-
         # Start watching with revision tracking
         self.resolver.watch_service(
             ROOT,
-            _cb,
+            self._on_state_event,
             notify_on_start=False,  # we do our own seeding
         )

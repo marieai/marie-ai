@@ -181,7 +181,7 @@ async def test_idle_cloud_replica_recovers_matching_release_across_organizations
     pool, store = db
     config = load_deployment(Path('tests/fixtures/sandbox/application.yml').read_text())
     provider = FixtureProvider()
-    monkeypatch.setattr(sandbox_worker, 'configured_provider', lambda _: provider)
+    monkeypatch.setattr(sandbox_worker, 'configured_provider', lambda _, **kwargs: provider)
     run = Lifecycle(pool, store.schema)
     jobs = []
     other_image = config.model_copy(update={'image_digest': '9' * 64})

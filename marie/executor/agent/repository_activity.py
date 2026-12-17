@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
+from time import monotonic
 
 from opentelemetry import trace
 from opentelemetry.context import Context
 from opentelemetry.trace import Span, StatusCode
 
+from marie.executor.agent.repository_progress import current_run, elapsed_ms
 from marie.executor.agent.repository_review import (
     ReviewPending,
     ToolReview,
@@ -61,6 +63,26 @@ class ToolActivity:
         self.pending: tuple[str, Span] | None = None
         self.seen: set[str] = set()
         self.usage: dict[str, int] = {}
+        self.tool: tuple[str, float] | None = None
+
+    def started_tool(self, binding: str) -> None:
+        if run := current_run.get():
+            run.tool_calls += 1
+            run.stage = 'tool'
+            run.logger.info('[agent] Tool started name=%s', binding)
+            self.tool = (binding, monotonic())
+
+    def finished_tool(self, status: str) -> None:
+        if self.tool and (run := current_run.get()):
+            binding, started = self.tool
+            self.tool = None
+            run.logger.info(
+                '[agent] Tool finished name=%s status=%s duration_ms=%d',
+                binding,
+                status,
+                elapsed_ms(started),
+            )
+            run.stage = 'execution'
 
     def begin(self, call_id: str, identity: str) -> Span:
         if self.pending or call_id in self.seen:
@@ -97,9 +119,11 @@ class ToolActivity:
         span.set_attribute('tool.name', call['name'])
         span.add_event('agent.tool.decision', {'decision': 'reject'})
         span.add_event('agent.tool.result', {'status': 'rejected'})
+        if run := current_run.get():
+            run.logger.info('[agent] Tool rejected name=%s', call['name'])
         span.end()
 
-    def observe(self, event: dict) -> None:
+    def observe(self, event: dict, *, rollup: bool = False) -> None:
         if 'receipt' in event:
             if not self.pending or self.pending[0] != event['receipt']:
                 raise ValueError('Unexpected Box receipt')
@@ -107,13 +131,18 @@ class ToolActivity:
             return
         if self.pending:
             raise PermissionError('Missing Box receipt')
+        run = current_run.get()
+        usage = event['usage']
         for key, attr in (
             ('inputTokens', 'prompt'),
             ('outputTokens', 'completion'),
             ('totalTokens', 'total'),
         ):
-            if key in event['usage']:
-                self.usage[key] = self.usage.get(key, 0) + event['usage'][key]
+            if key in usage:
+                # Child tokens already counted when the guest reported them.
+                if run and not rollup:
+                    run.usage[key] = run.usage.get(key, 0) + usage[key]
+                self.usage[key] = self.usage.get(key, 0) + usage[key]
                 self.invocation.set_attribute(
                     f'llm.token_count.{attr}', self.usage[key]
                 )
@@ -125,10 +154,13 @@ class ToolActivity:
             proposal.set_attribute('tool.name', call['name'])
             proposal.add_event('agent.tool.decision', {'decision': 'waiting'})
             proposal.end()
+            if run:
+                run.logger.info('[agent] Tool awaiting approval name=%s', call['name'])
             raise ReviewPending(event['checkpoint'], self.review)
 
     def finish(self, status: str) -> None:
         if self.pending:
+            self.finished_tool(status)
             _, span = self.pending
             self.pending = None
             span.add_event('agent.tool.result', {'status': status})

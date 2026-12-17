@@ -47,6 +47,23 @@ then all `schema/lease/*.sql` files, followed by
 top-level schema files alone does not prove that the bundle is complete. First
 installation also requires `schema/bootstrap/default_llm_dispatch.sql` from the same revision.
 
+## Upgrade interactive runs from revision 137
+
+Revision 137 reopened a session's DAG for each new message. Revision 138 gives
+each new message its own DAG. Studio groups the messages by runtime thread.
+The upgrade removes two derived columns and their index. Existing DAGs, jobs
+and transcripts retain their IDs.
+
+1. Pause new interactive submissions and let pending turns finish, including
+   any awaiting review. A shared DAG may contain a failed job from an earlier
+   turn. The new scheduler considers every job when resolving a DAG.
+2. Back up the database and stop all revision 137 scheduler writers. Deploy
+   the matching gateway and complete SQL directory together. Check that
+   superseded files such as `lease/020_agent_session_dag.sql` are absent.
+3. Apply the upgrade and verify revision 138 before resuming submissions.
+   Send two messages in one session and confirm that Studio shows one
+   conversation with two different DAG IDs.
+
 ## Prepare the current KB indexing path
 
 Organization, tenant hierarchy and repository registration are shared in

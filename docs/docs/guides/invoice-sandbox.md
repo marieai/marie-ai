@@ -8,7 +8,7 @@ The invoice worker runs a native Strands agent on a PDF admitted to `agent_execu
 ## Configure the invoice workload
 
 1. Prepare an x86_64 Linux execution host with KVM and a cgroup-v2 subtree for the Firecracker supervisor. Give the worker access to its protected Unix socket. The node supervisor starts and reaps one jailed microVM per active attempt. The query-plan node selects the executor endpoint. [Supervisor host configuration](https://github.com/marieai/marie-ai/blob/design/strands-agent-migration/deploy/firecracker/README.md#operate-the-supervisor)
-2. Install `marie-agent` and `marie-workflow-examples` in the worker environment. From the matching Marie AI checkout, build the shared sandbox image into an empty directory. Use the new asset hashes when signing the profile.
+2. Install `marie-agent` and `marie-workflow-examples` in the worker environment. From the matching Marie AI checkout, build the shared sandbox image into an empty directory. Install the generated manifest with the matching assets.
 3. After scheduler bootstrap, install the example's note table in the scheduler database. The commands below use the deployment's configured libpq service. A separate worker database role needs schema usage and read/insert permissions on this table.
 
 ```bash
@@ -17,7 +17,7 @@ PGSERVICE=marie_scheduler psql -X -v ON_ERROR_STOP=1 \
   -f packages/marie-workflow-examples/src/marie_workflow_examples/invoice/notes.sql
 ```
 
-Install the signed release on the node. Configure `uses.with.sandbox` with `release: signed-application-guest`, `workloads: [default, invoice]` and set `input_roots.invoice` to the absolute directory containing the documents. The guest uses the model selected by the agent or Studio. Keep the release available while its reviews are pending. [Worker configuration](https://github.com/marieai/marie-ai/blob/design/strands-agent-migration/deploy/firecracker/durable-suspension.md#configure-the-worker)
+Install the release on the node. Configure `uses.with.sandbox` with `release: signed-application-guest`, `workloads: [default, invoice]` and set `input_roots.invoice` to the absolute directory containing the documents. The guest uses the model selected by the agent or Studio. Keep the release available while its reviews are pending. [Worker configuration](https://github.com/marieai/marie-ai/blob/design/strands-agent-migration/deploy/firecracker/durable-suspension.md#configure-the-worker)
 
 ## Submit an invoice and review its proposed note
 

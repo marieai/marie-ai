@@ -6,14 +6,14 @@ from marie.scheduler.repository.async_job_repository import SCHEDULER_SCHEMA_VER
 def test_admission_candidate_function_uses_dag_projection_ordering() -> None:
     project_root = Path(__file__).parents[3]
     sql = (
-        project_root / "config/psql/schema/lease/017_admission_candidate_dags.sql"
+        project_root / "config/psql/schema/lease/018_queue_scoped_admission.sql"
     ).read_text()
     normalized = " ".join(sql.lower().split())
 
     assert "create or replace function {schema}.admission_candidate_dags(" in normalized
     assert "language plpgsql stable set jit = off" in normalized
     assert "set plan_cache_mode = force_custom_plan" in normalized
-    assert "begin return query select" in normalized
+    assert "if p_queue_names is null then return query select" in normalized
     assert "d.priority desc" in normalized
     assert "coalesce(d.soft_sla, d.hard_sla) asc nulls last" in normalized
     assert "d.created_on, d.id" in normalized

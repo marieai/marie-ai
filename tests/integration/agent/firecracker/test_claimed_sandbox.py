@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import os
@@ -18,7 +17,6 @@ from uuid import uuid4
 
 import grpc
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from deploy.firecracker.jailer import JailedRunner
 from deploy.firecracker.profile import load_profile
@@ -126,36 +124,25 @@ def configure_claimed_node(
         pytest.skip('requires a KVM sandbox release')
     assets = Path(image)
     raw = (assets / 'profile.json').read_bytes()
-    key = Ed25519PrivateKey.generate()
     digest = hashlib.sha256(raw).hexdigest()
-    (tmp_path / 'profile.json').write_bytes(raw)
-    (tmp_path / 'profile.sig').write_bytes(base64.b64encode(key.sign(raw)))
-    signed = tmp_path / 'signed'
-    signed.mkdir()
-    for name in ('firecracker', 'kernel', 'jailer', 'rootfs', 'SHA256SUMS'):
-        (signed / name).symlink_to(assets / name)
-    for name in ('profile.json', 'profile.sig'):
-        (signed / name).symlink_to(tmp_path / name)
-    manifest = load_profile(
-        signed, digest, base64.b64encode(key.public_key().public_bytes_raw()).decode()
-    )
+    manifest = load_profile(assets, digest)
     disk = tmp_path / 'worker.ext4'
     if kernel is not None:
         subprocess.run(
-            [Path(__file__).with_name('build-test-worker.sh'), signed, disk], check=True
+            [Path(__file__).with_name('build-test-worker.sh'), assets, disk], check=True
         )
     else:
         vm_dir = tmp_path / 'vms'
         vm_dir.mkdir()
         direct = FirecrackerRunner(
-            signed / 'firecracker', signed / 'kernel', signed / 'rootfs', vm_dir
+            assets / 'firecracker', assets / 'kernel', assets / 'rootfs', vm_dir
         )
     _, service, boots, _ = local_node
     pool, store = db
     service.runner = JailedRunner(
-        signed, tmp_path, 'fixture-' + uuid4().hex, 2000, 2000
+        assets, tmp_path, 'fixture-' + uuid4().hex, 2000, 2000
     )
-    service.node = 'host'
+    service.node = socket.gethostname()
     service.verify = sandbox_authority(pool, store.schema)
     service.manifest = manifest
     service.profile = digest
@@ -182,7 +169,6 @@ def configure_claimed_node(
             yield stream
 
     monkeypatch.setattr('deploy.firecracker.jailer.running_vm', launch)
-    monkeypatch.setenv('MARIE_FIRECRACKER_NODE', 'host')
     monkeypatch.setattr(sandbox_contracts, 'RELEASE_DIR', assets / 'releases')
     return manifest['profile']
 
@@ -264,10 +250,21 @@ async def run_claimed_application(
 
     started, done = AsyncMock(side_effect=adopt), AsyncMock(side_effect=release)
     failed = AsyncMock(side_effect=release)
+    if package_job is not None:
+        # Substitute the disposable scheduler schema and canary guest at the host boundary.
+        deployment = sandbox_contracts.AttemptDeployment.from_config(sandbox)
+        monkeypatch.setattr(
+            sandbox_contracts.AttemptDeployment, 'for_saved_agents', lambda: deployment
+        )
     nodes, servers = [], []
     try:
         for index in range(count):
-            executor = AgentExecutor(sandbox=sandbox)
+            if package_job is not None and index == count - 1:
+                executor = AgentExecutor()
+                executor.configure_attempt_worker()
+                assert '/chat' in executor.requests
+            else:
+                executor = AgentExecutor(sandbox=sandbox)
             leaf = Leaf(executor, tickets, started, done)
             leaf.handler._record_failed_job = failed
             leaf.handler._job_info_client = SimpleNamespace(

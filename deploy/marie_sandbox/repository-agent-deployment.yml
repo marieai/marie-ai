@@ -10,9 +10,3 @@ with:
     jtype: AgentExecutor
     py_modules:
       - marie.executor.agent.agent_executor
-    with:
-      sandbox:
-        release: signed-application-guest
-        workloads:
-          - workload: repository-agent
-            contract: repository_agent

@@ -101,7 +101,6 @@ async def test_restarted_unknown_guest_charges_capacity(
 
     from deploy.firecracker.jailer import JailedRunner
     from deploy.firecracker.supervisor import CleanupUnconfirmed, SupervisorError
-
     from marie.executor.agent.sandbox_provider import Observation
 
     provider, service, boots, allocation = local_node
@@ -142,7 +141,6 @@ async def test_lost_worker_and_delayed_launch(local_node) -> None:
     import asyncio
 
     from deploy.firecracker.supervisor import SupervisorError
-
     from marie.executor.agent.sandbox_firecracker import FirecrackerProvider
     from marie.executor.agent.sandbox_provider import Observation
 
@@ -163,31 +161,22 @@ async def test_lost_worker_and_delayed_launch(local_node) -> None:
 
 
 def test_image_substitution_rejected(tmp_path) -> None:
-    import base64
     import hashlib
     import json
 
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
     from deploy.firecracker.profile import load_profile
 
-    key = Ed25519PrivateKey.generate()
     profile = {'capability': 'sandbox', 'profile': 'test'}
     for asset in ('firecracker', 'jailer', 'kernel', 'rootfs'):
         (tmp_path / asset).write_bytes(asset.encode())
         profile[asset + '_sha256'] = hashlib.sha256(asset.encode()).hexdigest()
     raw = json.dumps(profile).encode()
     (tmp_path / 'profile.json').write_bytes(raw)
-    (tmp_path / 'profile.sig').write_bytes(base64.b64encode(key.sign(raw)))
-    args = (
-        tmp_path,
-        hashlib.sha256(raw).hexdigest(),
-        base64.b64encode(key.public_key().public_bytes_raw()).decode(),
-    )
-    assert load_profile(*args) == profile
+    digest = hashlib.sha256(raw).hexdigest()
+    assert load_profile(tmp_path, digest) == profile
     (tmp_path / 'rootfs').write_bytes(b'substitute')
     with pytest.raises(ValueError, match='rootfs'):
-        load_profile(*args)
+        load_profile(tmp_path, digest)
 
 
 def test_reflected_proof_unknown_version_and_replay() -> None:
@@ -231,7 +220,6 @@ async def test_busy_leaf_keeps_pool_ticket(local_node, monkeypatch) -> None:
         max_output_bytes=512,
         bindings=(item.binding.target,),
     )
-    monkeypatch.setenv('MARIE_FIRECRACKER_NODE', c.host_id)
     monkeypatch.setenv('TEST_DSN', 'unused')
     worker = AttemptWorker(config, 'application')
     worker.provider = provider
@@ -306,7 +294,6 @@ async def test_cancelled_read_closes_guest(local_node, monkeypatch) -> None:
 
 async def test_uncertain_supervisor_identity(local_node) -> None:
     from deploy.firecracker.supervisor import SupervisorError
-
     from marie.executor.agent.sandbox_firecracker import FirecrackerProvider
     from marie.executor.agent.sandbox_provider import Observation
 

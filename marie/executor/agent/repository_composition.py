@@ -264,7 +264,7 @@ class CompositionRun(SpecialistRun):
     def _finish_visit(self, state: str, index: int = -1) -> None:
         usage = self.activities[index].usage
         if usage:
-            self.activities[0].observe({'usage': usage})
+            self.activities[0].observe({'usage': usage}, rollup=True)
         super()._finish_visit(state, index)
 
     def _complete(self, visit: dict, event: dict) -> None:

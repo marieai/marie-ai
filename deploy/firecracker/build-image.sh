@@ -8,7 +8,7 @@ if [[ "${2:-}" != --sandbox ]]; then
     exit 2
 fi
 image=${3:?supply the approved sandbox linux/amd64 OCI image}
-profile=${4:?supply the signed sandbox profile name}
+profile=${4:?supply the sandbox profile name}
 if [[ "$image" != *@sha256:* && "$image" != sha256:* ]]; then
     image=$(docker image inspect --format '{{.Id}}' -- "$image")
 fi

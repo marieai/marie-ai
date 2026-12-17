@@ -7,7 +7,6 @@ import json
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from marie.executor.agent.repository_tools import tool_descriptors
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
@@ -15,7 +14,9 @@ from deploy.marie_sandbox.agent_package import package_root, read_package
 from deploy.marie_sandbox.protocol import bounded_text
 from deploy.marie_sandbox.tool_contract import ToolChannel
 from marie.executor.agent.repository_activity import ToolActivity
+from marie.executor.agent.repository_progress import current_run
 from marie.executor.agent.repository_review import ToolReview
+from marie.executor.agent.repository_tools import tool_descriptors
 from marie.scheduler.repository_agents import authorized_package, load_member_package
 
 if TYPE_CHECKING:
@@ -67,6 +68,13 @@ class SpecialistRun:
             'agent.invocation.resumed' if resumed else 'agent.invocation.start'
         )
         self.activities.append(child)
+        if run := current_run.get():
+            run.logger.info(
+                '[agent] Member %s name=%s tools=%d',
+                'resumed' if resumed else 'started',
+                member['name'],
+                len(member['grants']),
+            )
 
     async def _segment(self, continuation: dict | None = None) -> Segment:
         review = self.review
@@ -181,6 +189,12 @@ class SpecialistRun:
     def _finish_visit(self, state: str, index: int = -1) -> None:
         activity = self.activities.pop(index)
         activity.finish('interrupted')
+        if run := current_run.get():
+            run.logger.info(
+                '[agent] Member finished name=%s status=%s',
+                activity.attributes['marie.specialist'],
+                state,
+            )
         span = activity.invocation
         span.add_event('agent.invocation.' + state)
         if state != 'suspended':

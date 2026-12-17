@@ -67,6 +67,23 @@ class BlockingStore:
         return DesiredDoc("SCHEDULED", 1, params or {}, "now")
 
 
+@pytest.mark.asyncio
+async def test_late_claim_cannot_change_a_newer_deployment_epoch() -> None:
+    etcd = ExistingDesiredEtcd()
+    store = DesiredStore(etcd)
+    executor = DesiredStateExecutor(store)
+    try:
+        epoch = await executor.prepare_target("node", "worker")
+        assert epoch == 4
+        assert etcd.update_count == 0
+        await executor.schedule_new_epoch("node", "worker", {"job_id": "new"})
+        assert await executor.record_claim("node", "worker", epoch, "late") is None
+        assert store.get("node", "worker").params["job_id"] == "new"
+        assert etcd.update_count == 1
+    finally:
+        executor.shutdown()
+
+
 def test_schedule_new_epoch_reuses_initial_linearizable_read() -> None:
     etcd = ExistingDesiredEtcd()
     store = DesiredStore(etcd)

@@ -45,6 +45,7 @@ async def runtime(event_database, monkeypatch):
             '004_queue.sql',
             '005_job.sql',
             '007_dag.sql',
+            '021_resolve_dag_state.sql',
             '062_job_search_document.sql',
             '065_job_attempt.sql',
             '107_event_routing.sql',
@@ -54,8 +55,8 @@ async def runtime(event_database, monkeypatch):
             '111_event_source_registry.sql',
             '115_job_event_scope.sql',
             '116_native_review_completion.sql',
+            '127_dag_run_ownership.sql',
             '130_execution_resource.sql',
-            'lease/013_resolve_dag_state.sql',
         ):
             await pool.execute(
                 (SCHEMA / name).read_text().replace('{schema}', 'marie_scheduler')

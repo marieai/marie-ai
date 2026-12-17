@@ -371,6 +371,11 @@ class JobSupervisor:
             error_type=type(exception).__name__,
         )
 
+    async def _prepare_claim_target(self, address: str, deployment: str) -> int:
+        return await self._desired_state_executor.prepare_target(
+            self._netloc(address), deployment
+        )
+
     async def pre_send_callback(
         self, requests: Union[List[DataRequest], DataRequest], ctx: Dict
     ):
@@ -403,10 +408,14 @@ class JobSupervisor:
             node_addr = ctx["address"]
             deployment = ctx["deployment"]
             node = self._netloc(node_addr)
-            params = {"job_id": self._job_id}
-            desired = await self._desired_state_executor.schedule_new_epoch(
-                node, deployment, params
-            )
+            if "deployment_epoch" in ctx:
+                desired = await self._desired_state_executor.record_claim(
+                    node, deployment, ctx["deployment_epoch"], self._job_id
+                )
+            else:
+                desired = await self._desired_state_executor.schedule_new_epoch(
+                    node, deployment, {"job_id": self._job_id}
+                )
             self._current_job_epoch = desired.epoch if desired else None
             scheduler_trace(
                 "job_supervisor_desired_state_written",
@@ -531,7 +540,9 @@ class JobSupervisor:
 
             if managed:
                 send_callbacks = DispatchCallbacks(
-                    *send_callbacks, admission=confirmation.admission
+                    *send_callbacks,
+                    admission=confirmation.admission,
+                    prepare_target=self._prepare_claim_target,
                 )
 
             # Submit using the non-blocking wrapper, but DO NOT await the result here.

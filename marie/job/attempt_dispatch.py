@@ -31,7 +31,9 @@ def _channel(address: str):
     )
 
 
-async def discover_worker(address: str) -> tuple[list[str], UUID | None]:
+async def discover_capabilities(
+    address: str,
+) -> tuple[list[str], UUID | None, str | None]:
     """Probe the actual leaf, since a Flow control address may be shared."""
     async with _channel(address) as channel:
         stub = jina_pb2_grpc.JinaDiscoverEndpointsRPCStub(channel)
@@ -42,7 +44,15 @@ async def discover_worker(address: str) -> tuple[list[str], UUID | None]:
         info = dict(list(await call.trailing_metadata()))
         incarnation = info.get('marie-attempt-v1')
         worker = UUID(incarnation) if incarnation is not None else None
-        return list(response.endpoints), worker
+        return list(response.endpoints), worker, info.get('marie-claim-endpoint')
+
+
+async def discover_worker(address: str) -> tuple[list[str], UUID | None]:
+    """Recheck the endpoints eligible for a claim immediately before dispatch."""
+    endpoints, worker, optional = await discover_capabilities(address)
+    if optional:
+        endpoints = [endpoint for endpoint in endpoints if endpoint == optional]
+    return endpoints, worker
 
 
 def _probe(
@@ -113,9 +123,21 @@ async def dispatch(
 
     offset = start % len(leaves)
     for address, worker in leaves[offset:] + leaves[:offset]:
-        ctx = {'deployment': executor, 'address': address}
+        ctx: dict[str, str | int] = {'deployment': executor, 'address': address}
         token = secrets.token_hex(32)
         await target(worker, token)
+        # The worker publishes SERVING before it sends CLAIMED. Prepare only
+        # deployment status here. A busy candidate must not confirm this job.
+        if callbacks.prepare_target is not None:
+            try:
+                ctx['deployment_epoch'] = await callbacks.prepare_target(
+                    address, executor
+                )
+            except Exception as exc:
+                await target(None, '')
+                raise DispatchRejected(
+                    f'Cannot prepare deployment status: {exc}'
+                ) from exc
         try:
             async with _channel(address) as channel:
                 stub = jina_pb2_grpc.JinaSingleDataRequestRPCStub(channel)

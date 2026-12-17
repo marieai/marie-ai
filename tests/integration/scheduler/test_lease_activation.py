@@ -1,19 +1,21 @@
 import asyncio
+import shutil
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import psycopg
 import pytest
+
 from marie.excepts import RuntimeFailToStart
 from marie.scheduler.memory_frontier import MemoryFrontier
 from marie.scheduler.psql import PostgreSQLJobScheduler
-from marie.scheduler.services.job_lease_reconciler import JobLeaseReconciler
-from marie.storage.database.postgres_pool import AsyncPostgresConnection
-from tests.integration.scheduler._queue_consumer_harness import owned_database, seed_dag
-
 from marie.scheduler.repository import JobRepository, async_job_repository
 from marie.scheduler.repository.plans import cancel_jobs
 from marie.scheduler.services.dag_management_service import DAGManagementService
+from marie.scheduler.services.job_lease_reconciler import JobLeaseReconciler
+from marie.storage.database.postgres_pool import AsyncPostgresConnection
+from tests.integration.scheduler._queue_consumer_harness import owned_database, seed_dag
 
 
 async def test_peer_lease_collapses_claims_and_allows_early_takeover() -> None:
@@ -279,6 +281,32 @@ async def test_activation_audits_only_eligible_jobs(executor: bool) -> None:
         assert dict(audits) == dict(active) == activated
 
 
+async def test_sql_bundle_defines_each_function_signature_once() -> None:
+    async with owned_database(install_schema=False) as (repo, conn, _):
+        await conn.execute("""
+            CREATE TABLE public.installed_function (signature text);
+            CREATE FUNCTION public.record_function_ddl() RETURNS event_trigger
+            LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO public.installed_function
+                SELECT object_identity FROM pg_event_trigger_ddl_commands()
+                WHERE schema_name IN ('marie_scheduler', 'marie_runtime');
+            END $$;
+            CREATE EVENT TRIGGER record_function_ddl ON ddl_command_end
+            WHEN TAG IN ('CREATE FUNCTION')
+            EXECUTE FUNCTION public.record_function_ddl();
+        """)
+        await repo.create_tables()
+        assert await conn.fetchval(
+            "SELECT count(*) FROM public.installed_function WHERE "
+            "signature = 'marie_scheduler.hydrate_frontier_dags()'"
+        ) == 1
+        assert await conn.fetch("""
+            SELECT signature, count(*) FROM public.installed_function
+            GROUP BY signature HAVING count(*) > 1 ORDER BY signature
+        """) == []
+
+
 async def test_fresh_database_installs_current_activation_signatures() -> None:
     async with owned_database() as (repo, conn, _):
         signatures = await conn.fetch(
@@ -291,6 +319,88 @@ async def test_fresh_database_installs_current_activation_signatures() -> None:
             "uuid[], text, interval, text",
         }
         await repo.validate_durable_scheduler_schema()
+
+
+async def test_stale_override_in_mounted_bundle_cannot_stamp_schema_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = Path(__file__).resolve().parents[3] / "config/psql/schema"
+    mount = tmp_path / "schema"
+    shutil.copytree(source, mount)
+    (mount / "lease/020_stale_hydration.sql").write_text("""
+        CREATE OR REPLACE FUNCTION {schema}.hydrate_frontier_dags()
+        RETURNS TABLE (dag_id uuid, serialized_dag jsonb) LANGUAGE sql STABLE AS $$
+          SELECT d.id, d.serialized_dag FROM {schema}.dag d WHERE d.state = 'active';
+        $$;
+    """)
+    monkeypatch.setenv("MARIE_SCHEMA_DIR", str(mount))
+    async with owned_database(install_schema=False) as (repo, conn, _):
+        with pytest.raises(RuntimeFailToStart, match="Stale DAG functions"):
+            await repo.create_tables()
+        assert await conn.fetch("SELECT version FROM marie_scheduler.version") == []
+
+
+async def test_upgrade_retires_session_projection_and_preserves_jobs() -> None:
+    async with owned_database() as (repo, conn, _):
+        dag, jobs = await seed_dag(repo, conn, "agent_turn", children=2)
+        await conn.execute("""
+            UPDATE marie_scheduler.version SET version=137;
+            ALTER TABLE marie_scheduler.dag
+                ADD COLUMN agent_session_id uuid,
+                ADD COLUMN agent_turn_job_id uuid;
+            CREATE UNIQUE INDEX dag_agent_session_idx
+                ON marie_scheduler.dag(event_organization_id, agent_session_id)
+                WHERE agent_session_id IS NOT NULL;
+        """)
+        await conn.execute(
+            "UPDATE marie_scheduler.dag SET agent_session_id=%s, agent_turn_job_id=%s, "
+            "state='completed' WHERE id=%s",
+            uuid4(),
+            jobs[1],
+            dag,
+        )
+        await conn.execute(
+            """UPDATE marie_scheduler.job
+               SET state=CASE WHEN id=%s THEN 'failed' ELSE 'completed' END::marie_scheduler.job_state,
+                   data=jsonb_build_object('metadata', jsonb_build_object('ref_id', id))
+               WHERE dag_id=%s""",
+            jobs[0],
+            dag,
+        )
+        assert not await repo.is_installed()
+        await repo.create_tables()
+        assert await repo.is_installed()
+        # The first gateway sync also runs Python-owned SQL outside the stored functions.
+        service = DAGManagementService(
+            repo,
+            MemoryFrontier(),
+            active_dags={},
+            subscribed_queues=frozenset({'agent_turn'}),
+            owned_admission=True,
+        )
+        await service.sync_once()
+        assert not await conn.fetchval("""
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema='marie_scheduler' AND table_name='dag'
+              AND column_name IN ('agent_session_id','agent_turn_job_id')
+        """)
+        assert not await conn.fetchval("""
+            SELECT 1 FROM pg_proc
+            WHERE pronamespace='marie_scheduler'::regnamespace
+              AND prosrc ~ 'agent_(session_id|turn_job_id|turn_number)'
+        """)
+        assert (
+            await conn.fetchval(
+                "SELECT state FROM marie_scheduler.dag WHERE id=%s", dag
+            )
+            == 'completed'
+        )
+        assert set(
+            await conn.fetch(
+                "SELECT data#>>'{metadata,ref_id}', state FROM marie_scheduler.job WHERE dag_id=%s",
+                dag,
+            )
+        ) == {(jobs[0], 'failed'), (jobs[1], 'completed')}
 
 
 async def test_fresh_install_records_only_current_schema_version() -> None:

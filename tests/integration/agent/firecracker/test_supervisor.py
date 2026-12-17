@@ -16,38 +16,26 @@ import pytest
         ('sandbox', 'sandbox'),
     ],
 )
-def test_signed_profile_controls_input_capability(tmp_path, capability, expected):
-    import base64
+def test_profile_controls_input_capability(tmp_path, capability, expected):
     import hashlib
     import json
 
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
     from deploy.firecracker.profile import load_profile
 
-    key = Ed25519PrivateKey.generate()
-    profile = {
-        'profile': 'fixture',
-        **{
-            name + '_sha256': 'a' * 64
-            for name in ('kernel', 'rootfs', 'jailer', 'firecracker')
-        },
-    }
+    profile = {'profile': 'fixture'}
+    for name in ('kernel', 'rootfs', 'jailer', 'firecracker'):
+        (tmp_path / name).write_bytes(name.encode())
+        profile[name + '_sha256'] = hashlib.sha256(name.encode()).hexdigest()
     if capability is not None:
         profile['capability'] = capability
     raw = json.dumps(profile).encode()
     (tmp_path / 'profile.json').write_bytes(raw)
-    (tmp_path / 'profile.sig').write_bytes(base64.b64encode(key.sign(raw)))
-    arguments = (
-        tmp_path,
-        hashlib.sha256(raw).hexdigest(),
-        base64.b64encode(key.public_key().public_bytes_raw()).decode(),
-    )
+    digest = hashlib.sha256(raw).hexdigest()
     if expected is None:
         with pytest.raises(ValueError, match='capability'):
-            load_profile(*arguments, verify_assets=False)
+            load_profile(tmp_path, digest)
     else:
-        assert load_profile(*arguments, verify_assets=False)['capability'] == expected
+        assert load_profile(tmp_path, digest)['capability'] == expected
 
 
 def test_spent_attempt_survives_supervisor_restart(tmp_path: Path) -> None:
@@ -155,11 +143,8 @@ def test_cleanup_cannot_seal_while_launch_is_staging_assets(
 
 
 def test_pinned_profile_survives_source_directory_upgrade(tmp_path: Path) -> None:
-    import base64
     import hashlib
     import json
-
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     from deploy.firecracker.service import pin_profile
 
@@ -174,16 +159,23 @@ def test_pinned_profile_survives_source_directory_upgrade(tmp_path: Path) -> Non
         data = (name + ' A').encode()
         (source / name).write_bytes(data)
         profile[name + '_sha256'] = hashlib.sha256(data).hexdigest()
-    key = Ed25519PrivateKey.generate()
     manifest = json.dumps(profile).encode()
     (source / 'profile.json').write_bytes(manifest)
-    (source / 'profile.sig').write_bytes(base64.b64encode(key.sign(manifest)))
     digest = hashlib.sha256(manifest).hexdigest()
-    anchor = base64.b64encode(key.public_key().public_bytes_raw()).decode()
-    pinned = pin_profile(source, state, digest, anchor)
+    with pytest.raises(ValueError, match='profile digest'):
+        pin_profile(source, state, 'f' * 64)
+    (source / 'kernel').write_bytes(b'changed')
+    with pytest.raises(ValueError, match='kernel'):
+        pin_profile(source, state, digest)
+    (source / 'kernel').write_bytes(b'kernel A')
+    pinned = pin_profile(source, state, digest)
     (source / 'rootfs').write_bytes(b'B')
     assert (pinned / 'rootfs').read_bytes() == b'rootfs A'
-    assert pin_profile(source, state, digest, anchor) == pinned
+    assert pin_profile(source, state, digest) == pinned
+    (pinned / 'rootfs').chmod(0o600)
+    (pinned / 'rootfs').write_bytes(b'changed')
+    with pytest.raises(ValueError, match='rootfs'):
+        pin_profile(source, state, digest)
 
 
 def test_unreadable_reaper_lock_fails_closed_for_capacity(tmp_path: Path) -> None:

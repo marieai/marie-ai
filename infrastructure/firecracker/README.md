@@ -10,4 +10,4 @@ sudo systemd-tmpfiles --create marie-firecracker.conf
 getent group marie-firecracker
 ```
 
-Give the executor access to that group and use its numeric GID for the supervisor’s `--worker-gid`. Reserve a disjoint non-root identity range for the VM slots. Delegate a cgroup-v2 subtree with `cpu`, `memory` and `pids` enabled in its `cgroup.subtree_control`. Pass the subtree to `--cgroup-parent`. The deployment guide covers the signed guest image, service credentials and startup checks. [Firecracker supervisor deployment](../../deploy/firecracker/README.md#operate-the-supervisor)
+Give the executor access to that group and use its numeric GID for the supervisor’s `--worker-gid`. Reserve a disjoint non-root identity range for the VM slots. Delegate a cgroup-v2 subtree with `cpu`, `memory` and `pids` enabled in its `cgroup.subtree_control`. Pass the subtree to `--cgroup-parent`. The deployment guide covers the guest image, service credentials and startup checks. [Firecracker supervisor deployment](../../deploy/firecracker/README.md#operate-the-supervisor)

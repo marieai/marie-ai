@@ -1,24 +1,45 @@
-# This is a configuration file for the Litellm library.
-# https://docs.litellm.ai/docs/proxy/configs
-#`openai/` prefix tells litellm it's openai compatible
-
-
+# Keep a stable default for Studio and AgentExecutor alongside the local catalog.
+# Change the upstream here when the deployment changes. Use the same model_name
+# for additional equivalent replicas. Keep capability flags valid for every one.
 model_list:
-  - model_name: qwen_v2_5_vl
-    litellm_params:
-      model: openai/qwen/qwen_v2_5_vl
+  - model_name: marie-default
+    litellm_params: &local_default
+      model: openai/qwen/qwen4-35b-a3b
+      api_base: http://127.0.0.1:4012/v1
       api_key: EMPTY
-      api_base: http://127.0.0.1:4000
+    model_info:
+      mode: chat
+      supports_vision: true
+      supports_function_calling: true
+      supports_reasoning: true
 
-  # Chat model for Mem0
-  - model_name: gpt-4o-mini
-    litellm_params:
-      model: openai/gpt-4o-mini
-      api_key: ${OPENAI_API_KEY}
+  # Discover upstream IDs under lmstudio/ and strip that prefix on requests.
+  - model_name: "lmstudio/*"
+    litellm_params: &local_models
+      <<: *local_default
+      model: "openai/*"
 
-  # Embedding model for Mem0
-  - model_name: text-embedding-3-small
-    litellm_params:
-      model: openai/text-embedding-3-small
-      api_key: ${OPENAI_API_KEY}
+  # Preserve raw IDs from existing clients without listing every model twice.
+  - model_name: "*"
+    litellm_params: *local_models
+    model_info:
+      discoverable: false
 
+litellm_settings:
+  check_provider_endpoint: true
+
+router_settings:
+  routing_strategy: simple-shuffle
+  num_retries: 0
+
+general_settings:
+  # Read-only LM Studio capabilities for the lmstudio/* catalog.
+  pass_through_endpoints:
+    - path: /api/v1/models
+      target: http://127.0.0.1:4012/api/v1/models
+      methods: [GET]
+      timeout: 2
+  master_key: os.environ/LITELLM_MASTER_KEY
+  custom_auth: internal_auth.user_api_key_auth
+  custom_auth_run_common_checks: true
+  trusted_proxy_ranges: []

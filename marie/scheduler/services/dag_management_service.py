@@ -6,9 +6,11 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
 from marie.logging_core.logger import MarieLogger
+from marie.query_planner.base import QueryPlan
 from marie.scheduler.job_lock import AsyncJobLock
 from marie.scheduler.memory_frontier import MemoryFrontier
 from marie.scheduler.models import WorkInfo
+from marie.scheduler.repository import JobRepository
 from marie.scheduler.state import WorkState
 from marie.scheduler.util import (
     executor_name,
@@ -16,9 +18,6 @@ from marie.scheduler.util import (
     validate_queue_scope,
 )
 from marie.utils.scheduler_trace import scheduler_trace
-
-from marie.query_planner.base import QueryPlan
-from marie.scheduler.repository import JobRepository
 
 ADMISSION_OVERSCAN = 4
 ADMISSION_RETRY_MIN_SECONDS = 1.0
@@ -725,14 +724,6 @@ class DAGManagementService:
                 removed = await self.evict_dag(dag_id, "deleted from database")
             elif op == "UPDATE":
                 new_state = payload.get("state")
-                turn = payload.get("agent_turn_number")
-                current = self.active_dags.get(dag_id)
-                if turn is not None and current is not None:
-                    # The admission worker can claim a new turn before LISTEN catches up.
-                    if turn < len(current.nodes) or (
-                        turn == len(current.nodes) and new_state == "created"
-                    ):
-                        return
                 if new_state == "created":
                     self._capacity_deferred_dag_ids.pop(dag_id, None)
                     removed = await self.evict_dag(dag_id, "reset to created")
@@ -837,15 +828,6 @@ class DAGManagementService:
                 contended=contended,
                 wait_ms=(time.perf_counter() - lock_wait_started) * 1000.0,
             )
-            current = self.active_dags.get(dag_id)
-            if (
-                current is not None
-                and (work_info.data or {}).get("metadata", {}).get("ref_type")
-                == "agent_turn"
-                and current.nodes
-                and str(current.nodes[-1].task_id) != str(job_id)
-            ):
-                return False
             dag_state = await self.repository.resolve_dag_state(dag_id)
             if dag_state not in {"completed", "failed"}:
                 return False

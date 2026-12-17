@@ -130,19 +130,27 @@ The four-argument control-flow call generates attempt IDs and calls the same
 implementation. Both return the job ID and attempt ID for each successful
 activation. Fresh installs and the Helm bundle use this definition.
 
-Other functions consolidated at schema version 76 include:
+Edit an existing function in its owning file. The installer replays the whole
+bundle in order. A later file defining the same PostgreSQL signature replaces
+the earlier body on every install. Keep supported overloads together and use
+`DROP FUNCTION IF EXISTS` with the exact argument types to retire an overload.
 
-- `lease/012_job_update_trigger_function.sql`
-- `lease/013_resolve_dag_state.sql`
-- `lease/014_release_expired_leases.sql`
-- `lease/016_hydrate_frontier_jobs.sql`
-- `lease/017_admission_candidate_dags.sql`
+| Function | Owning file |
+| --- | --- |
+| `hydrate_frontier_dags()` | [lease/008_hydrate_frontier.sql](lease/008_hydrate_frontier.sql) |
+| `resolve_dag_state(uuid)` | [021_resolve_dag_state.sql](021_resolve_dag_state.sql) |
+| `notify_dag_state_change()` | [039_notify_dag_state_change.sql](039_notify_dag_state_change.sql) |
+| `event_bus_publish_dag_phase(uuid, text)` | [115_job_event_scope.sql](115_job_event_scope.sql) |
+| `admission_candidate_dags` overloads | [lease/018_queue_scoped_admission.sql](lease/018_queue_scoped_admission.sql) |
+| `claim_expired_run_leases(text[], integer)` | [lease/019_queue_scoped_run_recovery.sql](lease/019_queue_scoped_run_recovery.sql) |
+| `job_update_trigger_function()` | [lease/012_job_update_trigger_function.sql](lease/012_job_update_trigger_function.sql) |
+| `release_expired_leases(integer)` | [lease/014_release_expired_leases.sql](lease/014_release_expired_leases.sql) |
+| `purge_dags_older_than(integer, text)` | [130_execution_resource.sql](130_execution_resource.sql) |
+| `cleanup_old_events(integer)` | [106_event_bus.sql](106_event_bus.sql) |
 
-Schema version 96 supersedes admission with `lease/018_queue_scoped_admission.sql`
-and expired-run claims with `lease/019_queue_scoped_run_recovery.sql`; these
-forward files retire the corresponding unscoped overloads.
-
-Tests and reviews should use the active definitions listed above.
+For an external mount, deploy the complete matching SQL directory and check for
+files present only on the mount. Copying new files over an old tree can leave
+superseded SQL in the install order.
 
 ## Testing Changes
 
