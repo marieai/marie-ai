@@ -1,4 +1,18 @@
 -- Only execution records are published here. Empty catalogs grant no access.
+-- IF NOT EXISTS also skips a view with the same name. Stop before partial DDL.
+DO $catalog$
+BEGIN
+    IF EXISTS (
+        SELECT FROM pg_class
+        WHERE oid = to_regclass('marie_runtime.organization_extension_tools')
+          AND relkind = 'v'
+    ) THEN
+        RAISE EXCEPTION 'marie_runtime.organization_extension_tools is still a view. Revision 139 requires a table.'
+            USING HINT = 'Follow the revision 139 upgrade in config/psql/schema/README.md before restarting the gateway.';
+    END IF;
+END;
+$catalog$;
+
 CREATE TABLE IF NOT EXISTS marie_runtime.agent_execution (
     id uuid PRIMARY KEY,
     organization_id uuid,

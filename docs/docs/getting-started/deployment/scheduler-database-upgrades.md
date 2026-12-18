@@ -47,6 +47,26 @@ then all `schema/lease/*.sql` files, followed by
 top-level schema files alone does not prove that the bundle is complete. First
 installation also requires `schema/bootstrap/default_llm_dispatch.sql` from the same revision.
 
+## Upgrade Studio-backed execution views before revision 139
+
+If `marie_runtime.organization_extension_tools` is a view, the index in revision
+139 cannot be created. Back up the database and stop Studio and gateway writers.
+Follow **Revision 139 upgrade** in `config/psql/schema/README.md` from the
+Marie AI checkout. Fresh installations skip this step.
+
+## Verify workflow selection at revision 141
+
+The scheduler installs the two runtime views and the restricted reader role
+from `141_workflow_selection.sql`. Check both views as the Studio database login.
+
+```sql
+BEGIN READ ONLY;
+SET LOCAL ROLE marie_workflow_reader;
+SELECT dag_id FROM marie_runtime.workflow_dags LIMIT 1;
+SELECT dag_id FROM marie_runtime.workflow_jobs LIMIT 1;
+ROLLBACK;
+```
+
 ## Upgrade interactive runs from revision 137
 
 Revision 137 reopened a session's DAG for each new message. Revision 138 gives

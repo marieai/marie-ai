@@ -4,7 +4,7 @@ This directory contains the SQL schema definitions for the Marie-AI scheduler da
 
 ## Schema Overview
 
-Scheduler tables use `marie_scheduler` by default, configurable through `{schema}`. Shared records live in `marie_runtime`.
+The scheduler uses one schema, `marie_scheduler`. Shared records live in `marie_runtime`.
 
 ### File Naming Convention
 
@@ -62,7 +62,7 @@ These tables are defined here and also used by Marie-Studio:
 2. Use idempotent pattern:
    ```sql
    DO $$ BEGIN
-       ALTER TABLE {schema}.table_name ADD COLUMN new_column TYPE;
+       ALTER TABLE marie_scheduler.table_name ADD COLUMN new_column TYPE;
    EXCEPTION
        WHEN duplicate_column THEN NULL;
    END $$;
@@ -73,7 +73,7 @@ These tables are defined here and also used by Marie-Studio:
 ### Adding New Tables
 
 1. Create a new numbered file
-2. Use `CREATE TABLE IF NOT EXISTS {schema}.table_name`
+2. Use `CREATE TABLE IF NOT EXISTS marie_scheduler.table_name`
 3. Add appropriate indexes and comments
 
 ### Modifying Existing Tables
@@ -98,9 +98,9 @@ Marie-Studio uses Prisma ORM and maintains its own schema definitions. When this
 
 ### Schema Separation
 
-- **marie_scheduler** owns the execution of agent workflows, including DAGs, jobs, attempts and resource cleanup. Each scheduler has its own job state.
+- **marie_scheduler** owns the execution of agent workflows, including DAGs, jobs, attempts and resource cleanup.
 - **marie_runtime** holds shared identity, conversations and the inputs used to admit and run work. [139_shared_catalog.sql](139_shared_catalog.sql) defines the records listed below. [140_agent_catalog.sql](140_agent_catalog.sql) defines the agent functions and views over runtime records. Neither file reads Studio.
-- **workflow_query** exposes DAG and job selection from the default scheduler. [141_workflow_selection.sql](141_workflow_selection.sql) installs the views and restricted reader role.
+- **Workflow selection** uses `marie_runtime.workflow_dags` and `marie_runtime.workflow_jobs`. [141_workflow_selection.sql](141_workflow_selection.sql) installs the views and restricted reader role.
 - **marie_studio** owns workspaces, query plan templates, extension packages, installs, providers, tool and agent definitions, and settings. Studio publishes the fields needed for execution in the same transaction as each edit.
 
 | Runtime input | Use |
@@ -114,7 +114,18 @@ Marie-Studio uses Prisma ORM and maintains its own schema definitions. When this
 
 Install the complete numbered SQL bundle before initializing Studio. An empty catalog grants no tools. For separate database roles, grant the Studio login membership in `marie_workflow_reader`, access to publish the runtime inputs and execution of `marie_runtime.agent_package_tool_catalog(uuid,uuid,uuid[],text)`. Workers checking grants only need execution of `marie_runtime.agent_package_tool_allowed(uuid,uuid,uuid,boolean,text)` for that check. Keep the private tool bindings restricted to the operator.
 
-Revisions 139–141 target a fresh database. A database with the old Studio-backed views requires a coordinated migration or a fresh installation. Deleting just one schema can leave old records and remove foreign keys across schemas.
+## Revision 139 upgrade
+
+Fresh installations use the normal scheduler and Studio bootstrap. For an existing database, pause writers and back up the database first. Use one database session as the owner. Run the following files inside one transaction, starting with `BEGIN;` and ending with `COMMIT;`. On any error, run `ROLLBACK;`.
+
+1. Only if `marie_runtime.organization_extension_tools` is still a Studio-backed view, run [prepare-execution-catalog.sql](../../../tools/runtime/prepare-execution-catalog.sql).
+2. Apply [139_shared_catalog.sql](139_shared_catalog.sql).
+3. Run Studio's `packages/@marie/db/prisma/invariants/publish-execution.sql` to populate the runtime tables and install publication triggers. This rebuilds all nine destinations. Check for independently populated records before proceeding.
+4. Apply [140_agent_catalog.sql](140_agent_catalog.sql).
+
+If the tables and functions already exist but the runtime destinations are empty and the publisher is missing, only step 3 is needed. Verify the agent and model records after publication. Restore any custom grants on replaced objects.
+
+Start the gateway with the full bundle through revision 141 in its configured schema directory. It checks the numbered files on disk before connecting to apply the upgrade and records the version after successful installation. Do not manually update `marie_scheduler.version`.
 
 ## Deployment Ownership
 
@@ -178,14 +189,9 @@ isolated restored copy. Do not drop the scheduler schema or delete its version
 marker to repair a missing function. The [database upgrade guide](../../../docs/docs/getting-started/deployment/scheduler-database-upgrades.md)
 explains why a current marker can coexist with stale function definitions.
 
-## Placeholder Substitution
+## Scheduler schema names
 
-All SQL files use `{schema}` placeholder which is replaced at runtime with the actual schema name (default: `marie_scheduler`).
-
-```sql
--- In file:
-CREATE TABLE {schema}.job (...)
-
--- At runtime (after substitution):
-CREATE TABLE marie_scheduler.job (...)
-```
+Use `marie_scheduler` directly in new SQL, including table, type and function
+references. For example, use `marie_scheduler.processor_definitions` and
+`marie_scheduler.processor_category`. The installer still expands `{schema}`
+to `marie_scheduler` in older files. Omit schema-name checks in new migrations.
