@@ -202,8 +202,8 @@ async def test_submission_admission_fans_out_atomically_and_revokes_memberships(
     service, pool, schema = catalog
     await pool.execute(
         f'''CREATE TABLE {schema}.submissions (
-        id uuid PRIMARY KEY,tenant_id uuid,name text,status text DEFAULT 'open',
-        enable_semantic_search boolean DEFAULT false,kb_index_id uuid,query_plan_template_id uuid,
+        id uuid PRIMARY KEY,client_id uuid,workspace_id uuid,name text,status text DEFAULT 'open',
+        enable_semantic_search boolean DEFAULT false,query_plan_template_id uuid,
         total_documents integer DEFAULT 0,updated_at timestamptz DEFAULT now());
         CREATE TABLE {schema}.submission_kb_indexes (
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(),submission_id uuid,kb_index_id uuid,
@@ -218,7 +218,7 @@ async def test_submission_admission_fans_out_atomically_and_revokes_memberships(
     two = await service.call('create_index', {**identity, 'name': 'two'})
     submission_id, document_id = uuid4(), uuid4()
     await pool.execute(
-        f'INSERT INTO {schema}.submissions(id,tenant_id,name) VALUES($1,$2,$3)',
+        f'INSERT INTO {schema}.submissions(id,client_id,name) VALUES($1,$2,$3)',
         submission_id,
         UUID(identity['tenant_id']),
         'Batch',
@@ -230,8 +230,9 @@ async def test_submission_admission_fans_out_atomically_and_revokes_memberships(
         'enableSemanticSearch': True,
         'bucket': 'fixture',
     }
-    await service.call('set_submission_destinations', command)
-    from marie.kb.catalog import CatalogError
+    result = await service.call('set_submission_destinations', command)
+    assert 'kbIndexId' not in result['submission']
+    assert await pool.fetchval(f'SELECT count(*) FROM {schema}.submission_kb_indexes') == 2
 
     blocked = max(one['id'], two['id'])
     await pool.execute(

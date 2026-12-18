@@ -27,8 +27,9 @@ from rich.traceback import install
 
 import marie.helper
 from marie._core.definitions.metadata import JsonMetadataValue
-from marie.auth.api_key_manager import APIKeyManager
+from marie.auth.api_key_manager import APIKeyManager, WorkspaceJobKey
 from marie.auth.auth_bearer import TokenBearer
+from marie.auth.boot_check import validate_auth_at_startup
 from marie.constants import (
     __cache_path__,
     __config_dir__,
@@ -67,7 +68,11 @@ from marie.scheduler.llm_routing import (
     TrustedRoutingOverride,
     reject_external_routing_selectors,
 )
-from marie.scheduler.models import DEFAULT_RETRY_POLICY, JobSubmissionModel, WorkInfo
+from marie.scheduler.models import (
+    DEFAULT_RETRY_POLICY,
+    JobSubmissionModel,
+    WorkInfo,
+)
 from marie.scheduler.state import WorkState
 from marie.serve.discovery import JsonAddress
 from marie.serve.discovery.etcd_manager import (
@@ -110,7 +115,6 @@ from marie.types_core.request.status import StatusMessage
 from marie.utils.scheduler_trace import scheduler_trace
 from marie.utils.server_runtime import (
     attach_sensor_worker_scheduler,
-    setup_auth,
     setup_llm_tracking,
     setup_messaging_targets,
     setup_sensor_worker,
@@ -1152,10 +1156,10 @@ class MarieServerGateway(CompositeServer):
                 path="/api/v1/invoke",
                 methods=["POST"],
                 summary="Invoke a new command /api/v1/invoke",
-                dependencies=[Depends(TokenBearer())],
             )
             async def invoke_command(
-                request: Request, token: str = Depends(TokenBearer())
+                request: Request,
+                token: str | WorkspaceJobKey = Depends(TokenBearer(access='invoke')),
             ):
                 self.logger.info(f"Received request at {datetime.now(timezone.utc)}")
 
@@ -1176,9 +1180,35 @@ class MarieServerGateway(CompositeServer):
                             status_code=400, detail="Invalid JSON payload"
                         )
 
-                    set_span_input(trace.get_current_span(), payload)
-                    message = payload.get("parameters", {})
+                    message = (
+                        payload.get("parameters") if isinstance(payload, dict) else None
+                    )
+                    if not isinstance(message, dict):
+                        raise HTTPException(400, "Missing parameters")
                     invoke_action = message.get("invoke_action")
+                    if isinstance(token, WorkspaceJobKey):
+                        if not isinstance(invoke_action, dict) or (
+                            invoke_action.get("command"),
+                            invoke_action.get("action"),
+                        ) != ("job", "submit"):
+                            raise HTTPException(
+                                403, "Workspace keys only allow job submission"
+                            )
+                        response = await self.submit_workspace_job(invoke_action, token)
+                        return {
+                            "header": {},
+                            "parameters": response.parameters,
+                            "data": None,
+                        }
+
+                    if (
+                        APIKeyManager.database_enabled()
+                        and isinstance(invoke_action, dict)
+                        and invoke_action.get("command") == "job"
+                        and invoke_action.get("action") == "submit"
+                    ):
+                        raise HTTPException(403, "A workspace API key is required")
+                    set_span_input(trace.get_current_span(), payload)
                     if isinstance(invoke_action, dict):
                         invoke_action["api_key"] = token
                     elif message.get("api_key") is None:
@@ -1189,7 +1219,9 @@ class MarieServerGateway(CompositeServer):
 
                     async def caller(req: DataRequest):
                         try:
-                            decoded = await self.decode_request(req)
+                            decoded = await self.decode_request(
+                                req, authenticated=token
+                            )
                             if isinstance(decoded, AsyncIterator):
                                 async for response in decoded:
                                     yield response
@@ -1751,7 +1783,7 @@ class MarieServerGateway(CompositeServer):
                     raise
 
     async def decode_request(
-        self, request: Request
+        self, request: Request, *, authenticated: str | None = None
     ) -> Response | AsyncGenerator[Request, None]:
         """
         Decode the request and return a response.
@@ -1772,14 +1804,31 @@ class MarieServerGateway(CompositeServer):
             response.parameters = {"error": "Invalid request, missing api_key"}
             return response
 
-        if not APIKeyManager.is_valid(invoke_action["api_key"]):
+        credential = authenticated or await APIKeyManager.authenticate(
+            invoke_action["api_key"]
+        )
+        if isinstance(credential, WorkspaceJobKey):
+            if (
+                invoke_action.get('command') == 'job'
+                and invoke_action.get('action') == 'submit'
+            ):
+                return await self.submit_workspace_job(invoke_action, credential)
+            return self.error_response('Workspace keys only allow job submission', None)
+        if not credential:
             response = Response()
             response.parameters = {"error": "Invalid or expired token"}
             return response
 
         command = invoke_action.get("command")  # job
 
+        if command != "agent_run" and not APIKeyManager.is_service(credential):
+            return self.error_response("Service permission required", None)
         if command == "job":
+            if (
+                invoke_action.get("action") == "submit"
+                and APIKeyManager.database_enabled()
+            ):
+                return self.error_response("A workspace API key is required", None)
             return self.handle_job_command(invoke_action)
         elif command == "agent_run" and invoke_action.get("action") == "cancel":
             response = Response()
@@ -1899,12 +1948,90 @@ class MarieServerGateway(CompositeServer):
             raise ValueError('Scheduler rejected the registered workflow submission')
         return {'job_id': result.parameters['job_id']}
 
+    async def submit_workspace_job(self, action: dict, key: WorkspaceJobKey) -> Request:
+        """Bind an ordinary job submission to the authenticated workspace."""
+        from fastapi import HTTPException
+
+        from marie.query_planner.base import QueryPlanRegistry
+
+        metadata = action.get("metadata")
+        name = action.get("name")
+        if not isinstance(metadata, dict) or not isinstance(name, str) or not name:
+            raise HTTPException(400, "Job name and metadata are required")
+        planner = metadata.get("planner", name)
+        if not isinstance(planner, str) or not planner:
+            raise HTTPException(400, "Invalid planner")
+        actor = key.user_id
+        if key.delegated:
+            try:
+                actor = uuid.UUID(str(metadata.get("user_id")))
+            except ValueError:
+                raise HTTPException(403, "A workspace member is required") from None
+        identity = {
+            "organization_id": str(key.organization_id),
+            "workspace_id": str(key.workspace_id),
+            "api_key_id": str(key.key_id),
+        }
+        if actor:
+            identity["user_id"] = str(actor)
+        if key.service_principal_id:
+            identity["service_principal_id"] = str(key.service_principal_id)
+        for field in identity.keys() | {"service_principal_id", "user_id"}:
+            if any(
+                field in source and source[field] != identity.get(field)
+                for source in (action, metadata)
+            ):
+                raise HTTPException(403, "Conflicting workspace identity")
+        if "api_key" in metadata or "query_plan" in action:
+            raise HTTPException(400, "Invalid job input")
+        if not key.delegated and (
+            planner in ("agent_turn", "repository_management")
+            or planner.startswith("kb_")
+            or any(
+                field in metadata
+                for field in (
+                    "agent_models",
+                    "agent_packages",
+                    "agent_package_digest",
+                    "on",
+                    "op_params",
+                    "endpoint",
+                    "tools",
+                    "step_tool_ids",
+                    "member_tool_ids",
+                )
+            )
+        ):
+            raise HTTPException(403, "This job requires Studio delegation")
+        registered = QueryPlanRegistry.get_metadata(planner)
+        if (
+            not registered
+            or not await self.job_scheduler.repository.allows_workspace_job(
+                key,
+                actor,
+                planner if registered.source_type == "json" else None,
+                self.llm_dispatch_runtime.config.fabric_group_id,
+            )
+        ):
+            raise HTTPException(403, "Planner unavailable in this workspace")
+        return await self.handle_job_submit_command(
+            {
+                "action_type": "command",
+                "command": "job",
+                "action": "submit",
+                "name": name,
+                "metadata": {**metadata, **identity},
+            },
+            workspace_key=key,
+        )
+
     async def handle_job_submit_command(
         self,
         message: Dict[str, Any],
         *,
         routing_override: TrustedRoutingOverride | None = None,
         event_registration: dict | None = None,
+        workspace_key: WorkspaceJobKey | None = None,
     ) -> Request:
         """
         Handle job submission command.
@@ -1939,11 +2066,12 @@ class MarieServerGateway(CompositeServer):
                 'registration_id'
             ]
         credential = message.pop("api_key", None)
-        scope = (
-            JobEventScope.from_binding(event_registration)
-            if event_registration
-            else APIKeyManager.job_event_scope(credential)
-        )
+        if workspace_key:
+            scope = JobEventScope(workspace_key.organization_id)
+        elif event_registration:
+            scope = JobEventScope.from_binding(event_registration)
+        else:
+            scope = APIKeyManager.job_event_scope(credential)
         if scope is None:
             if not (
                 APIKeyManager.uses_default_job_organization(credential)
@@ -1972,7 +2100,10 @@ class MarieServerGateway(CompositeServer):
             )
         metadata['organization_id'] = str(organization_id)
         metadata.pop('tenant_id', None)
-        metadata.pop('workspace_id', None)
+        if not workspace_key:
+            metadata.pop('workspace_id', None)
+            metadata.pop('api_key_id', None)
+            metadata.pop('service_principal_id', None)
         fabric_group_id = self.llm_dispatch_runtime.config.fabric_group_id
         if fabric_group_id:
             metadata['fabric_group_id'] = fabric_group_id
@@ -2243,7 +2374,8 @@ class MarieServerGateway(CompositeServer):
         setup servers inside CompositeServer
         """
         self.logger.debug(f"Setting up MarieGateway server")
-        setup_auth(self.args.get("auth", {}))
+        validate_auth_at_startup(self.args.get("auth"), database_only=True)
+        APIKeyManager.use_database(self.job_scheduler.repository)
         await super().setup_server()
 
         if self.event_router is not None:

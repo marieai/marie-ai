@@ -110,20 +110,22 @@ Marie-Studio uses Prisma ORM and maintains its own schema definitions. When this
 | `agent_model_choices` | Resolve the chat model and fallback for the scheduler and executor. |
 | `agent_session_pins` | Keep the same package digest and runtime group across jobs in a conversation. |
 | `agent_tool_grants` | Apply the same tool eligibility rules in Studio and during scheduling. |
-| `agent_mcp_workspaces` | Authorize saved personal agents against the active workspace and discovered tools using [143_agent_mcp_tools.sql](143_agent_mcp_tools.sql). |
+| `workspace_identity`, `workspace_membership` | Authorize saved personal agents against the active workspace and discovered tools using [143_agent_mcp_tools.sql](143_agent_mcp_tools.sql). |
 | `agent_mcp_public_tools` | Approve individual credential-free MCP tools for organization agents. |
 | `query_plan_routes` | Verify the organization, planner and runtime groups during knowledge base submission. |
 | `organization_extension_tools`, `datasource_grants`, `plugin_credential_slots`, `plugin_credential_grants` | Resolve available tools, datasource execution policy and credential references. Secret values stay out of the catalog. |
 
 Install the complete numbered SQL bundle before initializing Studio. An empty catalog grants no tools. For separate database roles, grant the Studio login membership in `marie_workflow_reader`, access to publish the runtime inputs and execution of `marie_runtime.agent_package_tool_catalog(uuid,uuid,uuid[],text)`. Studio also needs execution of `marie_runtime.agent_mcp_tool_catalog(uuid,uuid,uuid[])`. Give the scheduler and workers execution of `marie_runtime.agent_package_tool_allowed(uuid,uuid,uuid,boolean,text)` and `marie_runtime.agent_mcp_tool_allowed(uuid,uuid,uuid)`. The trusted worker reads the connection from the scheduler's MCP registration at dispatch. Keep the private tool bindings restricted to the operator.
 
-### Upgrade the MCP catalog from revision 143
+### Install workspace identity on an empty database
 
-The runtime now stores only the organization and workspace IDs for each active workspace. Studio publishes two columns. An older three-column publisher will fail on workspace edits after the upgrade.
+Use the matching runtime and Studio bundles together. Apply the entire runtime schema, then run Studio setup. The identity tables in [102_shared_runtime_identity.sql](102_shared_runtime_identity.sql) precede the MCP functions. Studio's `workspace-identity.sql` creates the runtime identity and personal Admin grant in the same transaction as a workspace. Publishing the execution catalog preserves those rows. Deleting a workspace archives its identity.
 
-Before upgrading, review existing approvals. Revoke any that should stay inactive after a workspace ownership change.
+Suspending organization membership suspends that user's workspace grants. Restoring organization membership leaves those grants suspended. Until the team membership screen is available, a trusted administrator must review and reactivate each workspace membership explicitly. Review existing keys before restoring access because an enabled key can resolve again once access returns.
 
-Pause Studio writes. In one transaction, apply [143_agent_mcp_tools.sql](143_agent_mcp_tools.sql) with `{schema}` set to the scheduler schema, [144_mcp_workspace_scope.sql](144_mcp_workspace_scope.sql), then Studio's `packages/@marie/db/prisma/invariants/publish-execution.sql`. The publisher rebuilds the execution tables from Studio. Existing MCP approvals keep their tool IDs. Restore any custom grants on the recreated publisher view. Start the gateway with the complete bundle through revision 144 before resuming writes.
+Studio issues personal keys for one workspace. Rotation preserves the workspace, principal and grants. The database rechecks live membership when resolving the key digest. For a separate Studio role, grant execution of `marie_runtime.resolve_workspace_key(text)` and the required table privileges to that trusted role. The function uses invoker rights. Keep public execution revoked. The gateway resolves workspace and deployment keys through the same PostgreSQL registry. See [Gateway credentials](../../../docs/gateway-credentials.md) for setup and verification.
+
+Use [organization event credentials](../../../docs/event-bus.md#enroll-an-application) for event grants. Organization event grants remain separate from gateway job submission.
 
 ### Publish a tool for organization agents
 

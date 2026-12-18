@@ -14,17 +14,19 @@ Revision = Annotated[int, Field(ge=0, strict=True)]
 Backend = Literal['pgvector', 'postgresql_text']
 
 
-class Scope(BaseModel):
+class CatalogActor(BaseModel):
     model_config = ConfigDict(extra='forbid')
     organization_id: UUID
     actor_id: UUID
+    # Trusted M3Forge session scope, independent of a source's workspaceId payload.
+    workspace_id: UUID | None = None
+
+
+class Scope(CatalogActor):
     tenant_id: UUID
 
 
-class ListIndexes(BaseModel):
-    model_config = ConfigDict(extra='forbid')
-    organization_id: UUID
-    actor_id: UUID
+class ListIndexes(CatalogActor):
     tenant_id: UUID | None = None
     tenantIds: list[UUID] | None = Field(default=None, max_length=10000)
     indexIds: list[UUID] | None = Field(default=None, max_length=10000)
@@ -107,7 +109,17 @@ class IndexSettings(BaseModel):
         return value
 
 
-class CreateIndex(Scope, IndexSettings):
+class CreateIndex(CatalogActor, IndexSettings):
+    tenant_id: UUID | None = None
+
+    @model_validator(mode='after')
+    def client_scope(self) -> CreateIndex:
+        if self.tenant_id is None and (
+            'tenant_id' in self.model_fields_set or self.workspace_id is None
+        ):
+            raise ValueError('A client or authenticated workspace is required')
+        return self
+
     name: Annotated[str, Field(min_length=1, max_length=100, pattern=r'^[a-z0-9-]+$')]
     indexId: UUID | None = None
     workspaceId: UUID | None = None
@@ -304,18 +316,12 @@ class SetSourceSchedule(SourceScope):
     schedule: ScheduleConfig | None = None
 
 
-class OwnsSchedule(BaseModel):
-    model_config = ConfigDict(extra='forbid')
-    organization_id: UUID
-    actor_id: UUID
+class OwnsSchedule(CatalogActor):
     tenant_id: UUID | None = None
     externalId: UUID
 
 
-class SourceSchedules(BaseModel):
-    model_config = ConfigDict(extra='forbid')
-    organization_id: UUID
-    actor_id: UUID
+class SourceSchedules(CatalogActor):
     tenant_id: UUID | None = None
     workspaceId: UUID
 

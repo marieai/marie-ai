@@ -37,7 +37,7 @@ python -m marie.events.manage_access grant \
   --scope events:publish --source "$SOURCE"
 ```
 
-Grant that same URI to each authorized application's Studio key, using its application principal. The gateway derives the organization from the current grant. Disabling the registration stops publication to this URI in that organization. Other organizations can register the same URI and alias and manage their own grants and registrations independently.
+Grant that same URI to each authorized application's event credential, using its application principal. The gateway derives the organization from the current grant. Disabling the registration stops publication to this URI in that organization. Other organizations can register the same URI and alias and manage their own grants and registrations independently.
 
 ## Messaging destinations
 
@@ -97,7 +97,7 @@ The dispatcher verifies the pinned revision and digest and submits the graph thr
 
 ## Publish when a named DAG node succeeds
 
-This example uses a dedicated Studio credential for the native workflow. A principal serving both roles can add direct publication to its grant after the workflow source has been registered. Set `WORKFLOW_KEY_ID` to its Studio key UUID and choose a stable `WORKFLOW_PRINCIPAL` UUID. Register its exact workflow source, queue, planner, executable node and explicit data projection. The following example uses the planner node named `Extract fields`.
+This example uses a dedicated event credential for the native workflow. A principal serving both roles can add direct publication to its grant after the workflow source has been registered. Set `WORKFLOW_KEY_ID` to its event credential UUID and choose a stable `WORKFLOW_PRINCIPAL` UUID. Register its exact workflow source, queue, planner, executable node and explicit data projection. The following example uses the planner node named `Extract fields`.
 
 ```bash
 WORKFLOW_KEY_ID=55555555-5555-4555-8555-555555555555
@@ -123,7 +123,7 @@ Submit the workflow through its registered gateway endpoint. Use the bearer valu
 
 ```bash
 GATEWAY=https://gateway.example
-read -rs -p 'Workflow Studio API key: ' workflow_token
+read -rs -p 'Workflow event credential: ' workflow_token
 echo
 printf 'Authorization: Bearer %s\n' "$workflow_token" |
   curl --fail-with-body --silent --show-error --header @- \

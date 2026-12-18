@@ -206,6 +206,13 @@ def help(args: "Namespace"):
     lookup_and_print(args.query.lower())
 
 
+def gateway_key(args: "Namespace") -> None:
+    """Bootstrap the gateway before Studio setup or enroll a deployment token."""
+    from marie.auth.provision import run
+
+    run(args)
+
+
 def auth(args: "Namespace"):
     """
     Authenticate a user

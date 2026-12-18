@@ -193,9 +193,9 @@ async def upstream_submission(catalog):
     identity = scope()
     workspace, template, submission, owner = uuid4(), uuid4(), uuid4(), uuid4()
     await pool.execute(
-        f'''CREATE TABLE {schema}.query_plan_routes(id uuid,name text,published_to_groups text[],organization_id uuid);
-        CREATE TABLE {schema}.submissions(id uuid PRIMARY KEY,tenant_id uuid,name text,status text,
-            enable_semantic_search boolean,kb_index_id uuid,query_plan_template_id uuid,updated_at timestamptz DEFAULT now());
+        f'''CREATE TABLE {schema}.query_plan_routes(id uuid,name text,published_to_groups text[],organization_id uuid,workspace_id uuid);
+        CREATE TABLE {schema}.submissions(id uuid PRIMARY KEY,client_id uuid,workspace_id uuid,name text,status text,
+            enable_semantic_search boolean,query_plan_template_id uuid,updated_at timestamptz DEFAULT now());
         CREATE TABLE {schema}.submission_documents(id uuid PRIMARY KEY,submission_id uuid,file_name text,file_size bigint,
             content_type text,storage_key text,indexing_status text);
         CREATE TABLE {schema}.submission_kb_indexes(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),submission_id uuid,kb_index_id uuid);
@@ -203,19 +203,20 @@ async def upstream_submission(catalog):
         CREATE TABLE {schema}.job(id uuid,dag_id uuid,data jsonb);'''
     )
     await pool.execute(
-        f"INSERT INTO {schema}.query_plan_routes VALUES($1,'extract',ARRAY['fabric-a'],$2)",
+        f"INSERT INTO {schema}.query_plan_routes VALUES($1,'extract',ARRAY['fabric-a'],$2,$3)",
         template,
         UUID(identity['organization_id']),
+        workspace,
     )
     index = await service.call(
         'create_index', {**identity, 'name': 'upstream', 'workspaceId': str(workspace)}
     )
     await pool.execute(
-        f"INSERT INTO {schema}.submissions(id,tenant_id,name,status,enable_semantic_search,kb_index_id,query_plan_template_id) VALUES($1,$2,'Batch','open',true,$3,$4)",
+        f"INSERT INTO {schema}.submissions(id,client_id,name,status,enable_semantic_search,query_plan_template_id,workspace_id) VALUES($1,$2,'Batch','open',true,$3,$4)",
         submission,
         UUID(identity['tenant_id']),
-        UUID(index['id']),
         template,
+        workspace,
     )
     key = f"tenants/{identity['tenant_id']}/submissions/{submission}/one.pdf"
     await pool.execute(
@@ -721,8 +722,11 @@ async def test_index_finalization_retries_if_a_new_parent_appears_before_index_l
     )
     await asyncio.wait_for(held.wait(), 1)
     await pool.execute(
-        f'''INSERT INTO {schema}.submissions(id,tenant_id,name,status,enable_semantic_search,kb_index_id)
-        VALUES($1,$2,'Late legacy reference','open',false,$3)''',
+        f'''WITH late AS (
+            INSERT INTO {schema}.submissions(id,client_id,name,status,enable_semantic_search)
+            VALUES($1,$2,'Late destination','open',false) RETURNING id
+        ) INSERT INTO {schema}.submission_kb_indexes(submission_id,kb_index_id)
+        SELECT id,$3 FROM late''',
         uuid4(),
         UUID(identity['tenant_id']),
         UUID(index['id']),

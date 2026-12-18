@@ -159,6 +159,7 @@ def register_event_routes(
             try:
                 token = credential.credentials
                 if 'x-marie-actor-id' in request.headers:
+                    await APIKeyManager.authenticate(token)
                     if scope in {
                         'events:emit',
                         'events:publish',

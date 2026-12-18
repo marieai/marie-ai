@@ -265,6 +265,17 @@ def get_main_parser():
         )
     )
 
+    from marie.auth.provision import add_arguments as add_gateway_key_arguments
+
+    add_gateway_key_arguments(
+        sp.add_parser(
+            "gateway-key",
+            help="Bootstrap or enroll gateway infrastructure credentials",
+            description="Use the gateway's PostgreSQL settings from config/.env or the shell. M3Forge can be offline.",
+            formatter_class=_chf,
+        )
+    )
+
     from hubble.executor.parsers import get_main_parser as get_hub_parser
     from hubble.parsers import get_main_parser as get_auth_parser
 

@@ -13,14 +13,14 @@ CREATE TABLE IF NOT EXISTS marie_scheduler.submissions (
     trigger_id UUID,
     external_ref VARCHAR(500),
 
-    -- Tenant scoping
-    tenant_id UUID NOT NULL,
+    -- A client may be assigned to several workspaces.
+    workspace_id UUID NOT NULL,
+    client_id UUID NOT NULL,
 
     -- Processing configuration
     query_plan_template_id UUID,
 
-    -- RAG Integration
-    kb_index_id UUID,
+    -- Destinations are stored only in submission_kb_indexes.
     enable_semantic_search BOOLEAN NOT NULL DEFAULT FALSE,
 
     -- Metrics
@@ -34,11 +34,12 @@ CREATE TABLE IF NOT EXISTS marie_scheduler.submissions (
     created_by UUID
 );
 
-CREATE INDEX IF NOT EXISTS submissions_tenant_id_idx ON marie_scheduler.submissions(tenant_id);
+CREATE INDEX IF NOT EXISTS submissions_workspace_client_idx ON marie_scheduler.submissions(workspace_id,client_id);
+CREATE INDEX IF NOT EXISTS submissions_client_id_idx ON marie_scheduler.submissions(client_id);
 CREATE INDEX IF NOT EXISTS submissions_status_idx ON marie_scheduler.submissions(status);
 CREATE INDEX IF NOT EXISTS submissions_source_idx ON marie_scheduler.submissions(source);
 
--- SubmissionRagIndex - Junction table for many-to-many Submission <-> RagIndex
+-- One link per submission and knowledge index.
 CREATE TABLE IF NOT EXISTS marie_scheduler.submission_kb_indexes (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     submission_id UUID NOT NULL REFERENCES marie_scheduler.submissions(id) ON DELETE CASCADE,

@@ -13,10 +13,22 @@ CREATE TABLE IF NOT EXISTS marie_runtime.event_access_grant (
 );
 CREATE INDEX IF NOT EXISTS event_access_organization ON marie_runtime.event_access_grant(organization_id);
 
--- Identity is a runtime key UUID, never the bearer or a copy of its secret.
+-- Organization events cannot use a Studio workspace key.
+CREATE TABLE IF NOT EXISTS marie_runtime.event_credential (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    organization_id uuid NOT NULL,
+    user_id uuid NOT NULL,
+    name text,
+    key_hash text NOT NULL UNIQUE,
+    enabled boolean NOT NULL DEFAULT true,
+    FOREIGN KEY (organization_id,user_id)
+        REFERENCES marie_runtime.organization_membership(organization_id,user_id) ON DELETE CASCADE
+);
+REVOKE ALL ON marie_runtime.event_credential FROM PUBLIC;
+
 -- Several live keys can point to the same grant during rotation.
 CREATE TABLE IF NOT EXISTS marie_runtime.event_credential_binding (
-    api_key_id uuid PRIMARY KEY,
+    api_key_id uuid PRIMARY KEY REFERENCES marie_runtime.event_credential(id) ON DELETE CASCADE,
     grant_id uuid NOT NULL REFERENCES marie_runtime.event_access_grant(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS event_credential_grant ON marie_runtime.event_credential_binding(grant_id);
@@ -27,19 +39,19 @@ RETURNS jsonb LANGUAGE sql STABLE AS $$
         'principal_id',g.id,'credential_id',k.id,'user_id',u.id,'organization_id',g.organization_id,
         'scopes',g.scopes,'sources',g.sources
     )
-    FROM marie_runtime.api_key k
+    FROM marie_runtime.event_credential k
     JOIN marie_runtime.event_credential_binding b ON b.api_key_id=k.id
     JOIN marie_runtime.event_access_grant g ON g.id=b.grant_id AND g.user_id=k.user_id AND g.organization_id=k.organization_id
     JOIN marie_runtime."user" u ON u.id=k.user_id
     JOIN marie_runtime.organization_membership m ON m.user_id=u.id AND m.organization_id=g.organization_id
-    WHERE k.id=p_key AND k.enabled AND k.key_type IN ('mas','mau') AND u.is_active AND m.status='active'
+    WHERE k.id=p_key AND k.enabled AND u.is_active AND m.status='active'
         AND g.enabled AND (p_scope IS NULL OR p_scope=ANY(g.scopes))
 $$;
 
 CREATE OR REPLACE FUNCTION marie_runtime.event_access_for_token(p_hash text, p_scope text)
 RETURNS jsonb LANGUAGE sql STABLE AS $$
     SELECT marie_runtime.event_access_for_key(k.id,p_scope)
-    FROM marie_runtime.api_key k WHERE k.key_hash=p_hash AND k.enabled
+    FROM marie_runtime.event_credential k WHERE k.key_hash=p_hash AND k.enabled
 $$;
 
 -- The trusted operator selects a principal for provisioning and rotation.
@@ -62,12 +74,12 @@ BEGIN
     END IF;
     p_sources := ARRAY(SELECT DISTINCT uri COLLATE "C" FROM unnest(p_sources) uri ORDER BY 1);
     SELECT k.user_id INTO owner_user
-    FROM marie_runtime.api_key k
+    FROM marie_runtime.event_credential k
     JOIN marie_runtime."user" u ON u.id=k.user_id AND u.is_active
     JOIN marie_runtime.organization_membership m ON m.user_id=k.user_id
         AND m.organization_id=k.organization_id AND m.status='active'
     WHERE k.organization_id=p_org
-      AND k.id=p_key AND k.enabled AND k.key_type IN ('mau','mas');
+      AND k.id=p_key AND k.enabled;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'API key unavailable for this organization' USING ERRCODE='P0404';
     END IF;

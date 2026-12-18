@@ -158,12 +158,101 @@ class KbCatalog:
             raise CatalogError('Unknown KB catalog operation', 404)
         command = models.COMMANDS[operation].model_validate(body)
         async with self._connection() as connection:
+            if command.workspace_id is not None:
+                await self._authorize_workspace(connection, operation, command)
             documents = await self._prelock(connection, operation, command)
             if operation == 'reindex_failed':
                 return await self._reindex_failed(
                     connection, command, document_ids=documents
                 )
             return await getattr(self, f'_{operation}')(connection, command)
+
+    async def _authorize_workspace(
+        self,
+        connection: AsyncPostgresConnection,
+        operation: str,
+        command: models.CatalogActor,
+    ) -> None:
+        target = getattr(command, 'workspaceId', None)
+        if target is not None and target != command.workspace_id:
+            raise CatalogError('Workspace mismatch', 403)
+        role = await connection.fetchval(
+            f"""SELECT w.role FROM {self.platform_schema}.workspace_membership w
+                JOIN {self.platform_schema}.workspace_identity i ON (i.organization_id,i.id)=(w.organization_id,w.workspace_id)
+                JOIN {self.platform_schema}.organization_membership m ON (m.organization_id,m.user_id)=(w.organization_id,w.user_id)
+                JOIN {self.platform_schema}."user" u ON u.id=w.user_id
+                WHERE w.organization_id=$1 AND w.workspace_id=$2 AND w.user_id=$3 AND u.is_active
+                  AND w.status='active' AND m.status='active' AND i.status='active'
+                FOR SHARE OF w,i,m,u""",
+            command.organization_id,
+            command.workspace_id,
+            command.actor_id,
+        )
+        if not role:
+            raise CatalogError('Workspace unavailable', 403)
+        if (
+            role == 'viewer'
+            and operation
+            not in {
+                'list_indexes',
+                'get_index',
+                'list_sources',
+                'get_source',
+                'source_runs',
+                'get_document',
+                'list_documents',
+                'check_text_citation',
+                'document_timeline',
+                'list_audit',
+                'owns_schedule',
+                'document_evidence',
+                'source_schedules',
+            }
+            and not (
+                operation == 'record_audit'
+                and isinstance(command, models.Audit)
+                and command.previousValue is None
+                and (command.action, command.entityType)
+                in {
+                    ('query', 'kb_index'),
+                    ('query', 'kb_source'),
+                    ('query_preview', 'kb_index'),
+                    ('search', 'kb_index'),
+                    ('read_source', 'kb_source'),
+                    ('read_source', 'kb_document'),
+                }
+            )
+        ):
+            raise CatalogError('Workspace editor access required', 403)
+        if isinstance(command, models.CreateIndex) and command.tenant_id is None:
+            command.tenant_id = await connection.fetchval(
+                f'''SELECT client_id FROM {self.platform_schema}.workspace_client
+                    WHERE organization_id=$1 AND workspace_id=$2 AND is_default
+                    AND status='active' FOR SHARE''',
+                command.organization_id,
+                command.workspace_id,
+            )
+            if command.tenant_id is None:
+                raise CatalogError('Workspace default client is unavailable', 409)
+        if command.tenant_id is not None:
+            assigned = await connection.fetchval(
+                f"""SELECT TRUE FROM {self.platform_schema}.workspace_client a
+                    JOIN {self.platform_schema}.tenant t ON (t.organization_id,t.id)=(a.organization_id,a.client_id)
+                    WHERE a.organization_id=$1 AND a.workspace_id=$2 AND a.client_id=$3
+                      AND a.status='active' AND t.status='active' FOR SHARE OF a,t""",
+                command.organization_id,
+                command.workspace_id,
+                command.tenant_id,
+            )
+            if not assigned:
+                raise CatalogError('Client unavailable', 404)
+
+    def _assigned_indexes(self, parameter: str) -> str:
+        return f""" AND k.workspace_id={parameter} AND EXISTS (
+            SELECT 1 FROM {self.platform_schema}.workspace_client a
+            JOIN {self.platform_schema}.tenant t ON (t.organization_id,t.id)=(a.organization_id,a.client_id)
+            WHERE (a.organization_id,a.workspace_id,a.client_id)=(k.organization_id,k.workspace_id,k.tenant_id)
+              AND a.status='active' AND t.status='active')"""
 
     async def _item_rows(
         self,
@@ -283,6 +372,7 @@ class KbCatalog:
                     connection,
                     models.RegisterSubmission(
                         organization_id=command.organization_id,
+                        workspace_id=command.workspace_id,
                         actor_id=command.actor_id,
                         tenant_id=command.tenant_id,
                         submissionId=submission['id'],
@@ -380,16 +470,16 @@ class KbCatalog:
             parents.update(
                 row['id']
                 for row in await connection.fetch(
-                    f'''SELECT s.id FROM {self.schema}.submissions s WHERE s.tenant_id=$1 AND
-                    (s.kb_index_id=$2 OR EXISTS(SELECT 1 FROM {self.schema}.submission_kb_indexes l
-                        WHERE l.submission_id=s.id AND l.kb_index_id=$2))''',
+                    f'''SELECT s.id FROM {self.schema}.submission_kb_indexes l
+                    JOIN {self.schema}.submissions s ON s.id=l.submission_id
+                    WHERE s.client_id=$1 AND l.kb_index_id=$2''',
                     command.tenant_id,
                     command.indexId,
                 )
             )
         if parents:
             await connection.fetch(
-                f'''SELECT id FROM {self.schema}.submissions WHERE tenant_id=$1 AND id=ANY($2::uuid[])
+                f'''SELECT id FROM {self.schema}.submissions WHERE client_id=$1 AND id=ANY($2::uuid[])
                     ORDER BY id FOR UPDATE''',
                 command.tenant_id,
                 sorted(parents, key=str),
@@ -413,9 +503,9 @@ class KbCatalog:
             current_parents = {
                 row['id']
                 for row in await connection.fetch(
-                    f'''SELECT s.id FROM {self.schema}.submissions s WHERE s.tenant_id=$1 AND
-                    (s.kb_index_id=$2 OR EXISTS(SELECT 1 FROM {self.schema}.submission_kb_indexes l
-                        WHERE l.submission_id=s.id AND l.kb_index_id=$2))''',
+                    f'''SELECT s.id FROM {self.schema}.submission_kb_indexes l
+                    JOIN {self.schema}.submissions s ON s.id=l.submission_id
+                    WHERE s.client_id=$1 AND l.kb_index_id=$2''',
                     command.tenant_id,
                     command.indexId,
                 )
@@ -502,12 +592,13 @@ class KbCatalog:
     ) -> dict[str, Any]:
         row = await connection.fetchrow(
             f'''SELECT * FROM {self.schema}.kb_index WHERE tenant_id=$1 AND organization_id=$2
-                AND ($3::uuid IS NULL OR id=$3) AND ($4::text IS NULL OR name=$4)'''
+                AND ($3::uuid IS NULL OR id=$3) AND ($4::text IS NULL OR name=$4) AND ($5::uuid IS NULL OR workspace_id=$5)'''
             + (' FOR UPDATE' if lock else ''),
             scope.tenant_id,
             scope.organization_id,
             index_id,
             name,
+            scope.workspace_id,
         )
         if row is None:
             raise CatalogError('Knowledge base not found', 404)
@@ -704,10 +795,11 @@ class KbCatalog:
             owner = await connection.fetchrow(
                 f'''SELECT d.id,d.submission_id FROM {self.schema}.submission_documents d
                     JOIN {self.schema}.submissions s ON s.id=d.submission_id WHERE s.id::text=$1
-                    AND s.tenant_id=$2 AND d.storage_key=$3''',
+                    AND s.client_id=$2 AND d.storage_key=$3 AND s.workspace_id IS NOT DISTINCT FROM $4::uuid''',
                 submission_id,
                 index['tenant_id'],
                 document['s3_key'],
+                index['workspace_id'],
             )
             if owner is None:
                 raise CatalogError(
@@ -724,13 +816,16 @@ class KbCatalog:
         self, connection: AsyncPostgresConnection, command: models.ListIndexes
     ) -> list[dict[str, Any]]:
         rows = await connection.fetch(
-            f'''SELECT * FROM {self.schema}.kb_index WHERE organization_id=$1
+            f'''SELECT k.* FROM {self.schema}.kb_index k WHERE organization_id=$1
                 AND ($2::uuid IS NULL OR tenant_id=$2) AND ($3::uuid[] IS NULL OR tenant_id=ANY($3))
-                AND ($4::uuid[] IS NULL OR id=ANY($4)) ORDER BY updated_at DESC''',
+                AND ($4::uuid[] IS NULL OR id=ANY($4))
+                {self._assigned_indexes('$5') if command.workspace_id else ''}
+                ORDER BY updated_at DESC''',
             command.organization_id,
             command.tenant_id,
             command.tenantIds,
             command.indexIds,
+            *([command.workspace_id] if command.workspace_id else []),
         )
         return [await self._index_dto(connection, row) for row in rows]
 
@@ -776,7 +871,7 @@ class KbCatalog:
             command.indexId or uuid4(),
             command.organization_id,
             command.tenant_id,
-            command.workspaceId,
+            command.workspace_id or command.workspaceId,
             command.name,
             command.embeddingModel,
             command.embeddingDim,
@@ -1160,15 +1255,16 @@ class KbCatalog:
                 raise CatalogError('Document source ownership changed', 403)
             authorized = await connection.fetchval(
                 f'''SELECT d.id FROM {self.schema}.submission_documents d JOIN {self.schema}.submissions s ON s.id=d.submission_id
-                    WHERE d.id=$1 AND s.id=$2 AND s.tenant_id=$3 AND d.storage_key=$4
+                    WHERE d.id=$1 AND s.id=$2 AND s.client_id=$3 AND d.storage_key=$4 AND s.workspace_id IS NOT DISTINCT FROM $6::uuid
                     AND d.indexing_status IS DISTINCT FROM 'removing' AND s.enable_semantic_search
-                    AND (s.kb_index_id=$5 OR EXISTS(SELECT 1 FROM {self.schema}.submission_kb_indexes l
-                      WHERE l.submission_id=s.id AND l.kb_index_id=$5)) FOR UPDATE OF d''',
+                    AND EXISTS(SELECT 1 FROM {self.schema}.submission_kb_indexes l
+                      WHERE l.submission_id=s.id AND l.kb_index_id=$5) FOR UPDATE OF d''',
                 file.origin.submissionDocumentId,
                 file.origin.submissionId,
                 index['tenant_id'],
                 file.s3Key,
                 index['id'],
+                index['workspace_id'],
             )
             if not authorized:
                 raise CatalogError(
@@ -1444,6 +1540,7 @@ class KbCatalog:
                 connection,
                 models.AdmitDocuments(
                     organization_id=command.organization_id,
+                    workspace_id=command.workspace_id,
                     actor_id=command.actor_id,
                     tenant_id=command.tenant_id,
                     indexId=index['id'],
@@ -1731,10 +1828,6 @@ class KbCatalog:
                 f'DELETE FROM {self.schema}.submission_kb_indexes WHERE kb_index_id=$1',
                 index['id'],
             )
-            await connection.execute(
-                f'UPDATE {self.schema}.submissions SET kb_index_id=NULL WHERE kb_index_id=$1',
-                index['id'],
-            )
         await connection.execute(
             f"DELETE FROM {self.schema}.resource_workflow_binding WHERE resource_type='kb_index' AND resource_id=$1",
             index['id'],
@@ -1780,6 +1873,7 @@ class KbCatalog:
                 connection,
                 models.DocumentScope(
                     organization_id=command.organization_id,
+                    workspace_id=command.workspace_id,
                     actor_id=command.actor_id,
                     tenant_id=command.tenant_id,
                     documentId=command.excludeDocumentId,
@@ -1889,6 +1983,7 @@ class KbCatalog:
             connection,
             models.CheckCitation(
                 organization_id=command.organization_id,
+                workspace_id=command.workspace_id,
                 actor_id=command.actor_id,
                 tenant_id=command.tenant_id,
                 indexId=document['indexId'],
@@ -1934,6 +2029,8 @@ class KbCatalog:
             )
             if not index_id:
                 raise CatalogError('Audit entity not found', 404)
+            if command.workspace_id:
+                await self._index(connection, command, index_id, removing=True)
         row = await connection.fetchrow(
             f'''INSERT INTO {self.schema}.kb_audit_log(organization_id,tenant_id,index_id,entity_type,entity_id,action,
                 previous_value,new_value,user_id,ip_address,user_agent) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9,$10,$11) RETURNING *''',
@@ -1954,6 +2051,8 @@ class KbCatalog:
     async def _list_audit(
         self, connection: AsyncPostgresConnection, command: models.ListAudit
     ) -> dict[str, Any]:
+        if command.workspace_id:
+            await self._index(connection, command, command.indexId, removing=True)
         rows = await connection.fetch(
             f'''SELECT * FROM {self.schema}.kb_audit_log WHERE organization_id=$1 AND tenant_id=$2 AND index_id=$3
                 AND ($4::text IS NULL OR action=$4) ORDER BY timestamp DESC,id DESC LIMIT $5 OFFSET $6''',
@@ -2105,10 +2204,12 @@ class KbCatalog:
             'owned': bool(
                 await connection.fetchval(
                     f'''SELECT EXISTS(SELECT 1 FROM {self.schema}.kb_source s JOIN {self.schema}.kb_index k ON k.id=s.index_id
-                WHERE s.trigger_config_id=$1 AND ($2::uuid IS NULL OR k.tenant_id=$2) AND k.organization_id=$3)''',
+                WHERE s.trigger_config_id=$1 AND ($2::uuid IS NULL OR k.tenant_id=$2) AND k.organization_id=$3
+                {self._assigned_indexes('$4') if command.workspace_id else ''})''',
                     command.externalId,
                     command.tenant_id,
                     command.organization_id,
+                    *([command.workspace_id] if command.workspace_id else []),
                 )
             )
         }
@@ -2125,6 +2226,7 @@ class KbCatalog:
                 JOIN {self.schema}.kb_source s ON s.trigger_config_id=sensor.external_id
                 JOIN {self.schema}.kb_index k ON k.id=s.index_id
                 WHERE k.organization_id=$1 AND k.workspace_id=$2 AND ($3::uuid IS NULL OR k.tenant_id=$3)
+                {self._assigned_indexes('$2') if command.workspace_id else ''}
                 ORDER BY sensor.created_at DESC,sensor.id''',
             command.organization_id,
             command.workspaceId,
@@ -2142,9 +2244,10 @@ class KbCatalog:
         self, connection: AsyncPostgresConnection, command: models.SubmissionScope
     ) -> dict[str, Any]:
         row = await connection.fetchrow(
-            f'SELECT * FROM {self.schema}.submissions WHERE id=$1 AND tenant_id=$2 FOR UPDATE',
+            f'SELECT * FROM {self.schema}.submissions WHERE id=$1 AND client_id=$2 AND ($3::uuid IS NULL OR workspace_id=$3) FOR UPDATE',
             command.submissionId,
             command.tenant_id,
+            command.workspace_id,
         )
         if row is None:
             raise CatalogError('Submission not found', 404)
@@ -2182,7 +2285,7 @@ class KbCatalog:
                 raise CatalogError('Submission document not found', 404)
         elif not command.retainedIndexIds:
             await connection.execute(
-                f'''UPDATE {self.schema}.submissions SET enable_semantic_search=false,kb_index_id=NULL,
+                f'''UPDATE {self.schema}.submissions SET enable_semantic_search=false,
                     updated_at=clock_timestamp() WHERE id=$1''',
                 command.submissionId,
             )
@@ -2198,14 +2301,10 @@ class KbCatalog:
         if not submission['enable_semantic_search']:
             return []
         rows = await connection.fetch(
-            f'SELECT kb_index_id FROM {self.schema}.submission_kb_indexes WHERE submission_id=$1',
+            f'SELECT kb_index_id FROM {self.schema}.submission_kb_indexes WHERE submission_id=$1 ORDER BY kb_index_id',
             submission['id'],
         )
-        return sorted(
-            {row['kb_index_id'] for row in rows}
-            | ({submission['kb_index_id']} if submission.get('kb_index_id') else set()),
-            key=str,
-        )
+        return [row['kb_index_id'] for row in rows]
 
     async def _register_submission(
         self,
@@ -2281,7 +2380,8 @@ class KbCatalog:
                     **{
                         key: value
                         for key, value in command.model_dump().items()
-                        if key in ('organization_id', 'tenant_id', 'actor_id')
+                        if key
+                        in ('organization_id', 'tenant_id', 'actor_id', 'workspace_id')
                     },
                     indexId=index_id,
                     bucket=command.bucket,
@@ -2353,16 +2453,16 @@ class KbCatalog:
                 index_id,
             )
         submission = await connection.fetchrow(
-            f'''UPDATE {self.schema}.submissions SET kb_index_id=$2,enable_semantic_search=$3,updated_at=clock_timestamp()
+            f'''UPDATE {self.schema}.submissions SET enable_semantic_search=$2,updated_at=clock_timestamp()
                 WHERE id=$1 RETURNING *''',
             submission['id'],
-            destinations[0] if destinations else None,
             command.enableSemanticSearch,
         )
         withdrawn = await self._withdraw_submission_items(
             connection,
             models.WithdrawSubmission(
                 organization_id=command.organization_id,
+                workspace_id=command.workspace_id,
                 actor_id=command.actor_id,
                 tenant_id=command.tenant_id,
                 submissionId=submission['id'],
@@ -2375,6 +2475,7 @@ class KbCatalog:
                 connection,
                 models.RegisterSubmission(
                     organization_id=command.organization_id,
+                    workspace_id=command.workspace_id,
                     actor_id=command.actor_id,
                     tenant_id=command.tenant_id,
                     submissionId=submission['id'],
@@ -2413,13 +2514,35 @@ class KbCatalog:
                 parts = file.storageKey.split('/')
                 if (
                     parts[0] == 'tenants' and parts[1:2] != [str(command.tenant_id)]
-                ) or parts[0] == 'workspaces':
+                ) or (
+                    parts[0] == 'workspaces'
+                    and (
+                        not command.workspace_id
+                        or parts[1:2] != [str(command.workspace_id)]
+                    )
+                ):
                     raise CatalogError(
                         'Storage object is outside the authorized scope', 403
                     )
-                if parts[0] == 'kb-indexes':
+                if parts[0] == 'tenants' and parts[2:3] == ['submissions']:
+                    allowed = await connection.fetchval(
+                        f'''SELECT TRUE FROM {self.schema}.submissions WHERE id::text=$1
+                            AND client_id=$2 AND workspace_id=$3''',
+                        parts[3] if len(parts) > 3 else '',
+                        command.tenant_id,
+                        command.workspace_id,
+                    )
+                    if not allowed:
+                        raise CatalogError(
+                            'Storage object owner cannot be authorized', 403
+                        )
+                if parts[0] == 'kb-indexes' or (
+                    parts[0] == 'tenants' and parts[2:3] == ['kb-indexes']
+                ):
                     try:
-                        owner_id = UUID(parts[1])
+                        owner_id = UUID(
+                            parts[1] if parts[0] == 'kb-indexes' else parts[3]
+                        )
                     except (ValueError, IndexError) as error:
                         raise CatalogError(
                             'Storage object owner cannot be authorized', 403
@@ -2427,7 +2550,7 @@ class KbCatalog:
                     owner = await self._index(
                         connection, command, owner_id, removing=True
                     )
-                    if owner['workspace_id'] is not None:
+                    if owner['workspace_id'] != command.workspace_id:
                         raise CatalogError(
                             'Storage object owner cannot be authorized', 403
                         )
@@ -2478,6 +2601,7 @@ class KbCatalog:
             connection,
             models.RegisterSubmission(
                 organization_id=command.organization_id,
+                workspace_id=command.workspace_id,
                 actor_id=command.actor_id,
                 tenant_id=command.tenant_id,
                 submissionId=submission['id'],
@@ -2511,9 +2635,10 @@ class KbCatalog:
             return None, []
         template = await connection.fetchrow(
             f'''SELECT name,published_to_groups FROM {self.platform_schema}.query_plan_routes
-               WHERE id=$1 AND organization_id=$2''',
+               WHERE id=$1 AND organization_id=$2 AND ($3::uuid IS NULL OR workspace_id=$3)''',
             template_id,
             command.organization_id,
+            command.workspace_id,
         )
         if template is None:
             raise CatalogError('Submission processing workflow is unavailable', 403)

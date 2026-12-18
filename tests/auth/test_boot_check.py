@@ -11,6 +11,7 @@ from marie.excepts import BadConfigSource
 @pytest.fixture(autouse=True)
 def empty_key_registry(monkeypatch):
     monkeypatch.setattr(APIKeyManager, '_keys', {})
+    monkeypatch.setattr(APIKeyManager, '_database', None)
 
 
 @pytest.fixture
@@ -108,13 +109,13 @@ def test_shipped_config_loads_provisioned_credentials(
     monkeypatch.setenv('MARIE_GATEWAY_USER_API_KEY', user_key)
     with (Path(__file__).resolve().parents[2] / relative_path).open() as source:
         config = JAML.load_no_tags(source, substitute=True)
-    auth_setup(config.get('auth') or config['with']['auth'])
+    auth = config.get('auth') or config['with']['auth']
+    if relative_path.endswith('/marie-gateway-4.0.0.yml'):
+        assert auth == {'provider': 'database'}
+        return
+    auth_setup(auth)
     assert APIKeyManager.is_valid(service_key)
     assert APIKeyManager.is_valid(user_key)
-    if relative_path == 'config/service/marie-gateway-4.0.0.yml':
-        assert APIKeyManager.can_admin_runtime_routing(service_key, 'default')
-        assert APIKeyManager.can_observe_runtime(user_key, 'default')
-        assert not APIKeyManager.can_admin_runtime_routing(user_key, 'default')
 
 
 def test_helm_mock_executor_loads_provisioned_service_key(auth_setup, monkeypatch):
@@ -174,24 +175,102 @@ async def test_gateway_rejects_missing_auth_before_listener_setup(monkeypatch):
 
     monkeypatch.setattr(CompositeServer, 'setup_server', listener_setup)
     gateway = gateway_without_resources({})
-    with pytest.raises(BadConfigSource, match='auth_boot_no_enabled_keys'):
+    with pytest.raises(BadConfigSource, match='auth.provider'):
         await gateway.setup_server()
     assert opened == []
 
 
 @pytest.mark.asyncio
-async def test_gateway_loads_auth_before_listener_setup(monkeypatch):
+async def test_gateway_selects_database_before_listener_setup(monkeypatch):
     from marie.serve.runtimes.servers.composite import CompositeServer
 
-    key = credential()
-    accepted_at_listener_setup = []
+    repository = object()
+    monkeypatch.setattr(APIKeyManager, '_database', None)
+    monkeypatch.setattr(APIKeyManager, '_keys', {})
 
     async def listener_setup(self):
-        accepted_at_listener_setup.append(APIKeyManager.is_valid(key['api_key']))
+        assert APIKeyManager._database is repository
+        assert not APIKeyManager.get_keys()
         raise ListenerSetupReached
 
     monkeypatch.setattr(CompositeServer, 'setup_server', listener_setup)
-    gateway = gateway_without_resources({'keys': [key]})
+    gateway = gateway_without_resources(
+        {'provider': 'database', 'keys': [credential()]}
+    )
+    with pytest.raises(BadConfigSource, match='remove auth.keys'):
+        await gateway.setup_server()
+    gateway.args = {'auth': {'provider': 'database'}}
+    gateway.job_scheduler = SimpleNamespace(repository=repository)
     with pytest.raises(ListenerSetupReached):
         await gateway.setup_server()
-    assert accepted_at_listener_setup == [True]
+
+
+def test_executor_database_profile_does_not_load_static_keys(auth_setup) -> None:
+    from marie_server.__main__ import setup_server
+
+    static = credential()
+    auth_setup({'keys': [static]})
+    setup_server(
+        {
+            'jtype': 'Flow',
+            'auth': {'provider': 'database'},
+            'scheduler': {
+                'psql': dict(
+                    hostname='db.invalid',
+                    port=5432,
+                    database='postgres',
+                    username='executor',
+                    password='',
+                )
+            },
+        }
+    )
+    assert APIKeyManager.database_enabled()
+    assert not APIKeyManager.get_keys()
+    assert not APIKeyManager.is_valid(static['api_key'])
+
+
+@pytest.mark.parametrize('provider', ['database', 'unsupported'])
+def test_executor_rejects_mixed_auth(auth_setup, provider: str) -> None:
+    with pytest.raises(BadConfigSource, match='auth.provider'):
+        auth_setup({'provider': provider, 'keys': [credential()]})
+    assert not APIKeyManager.get_keys()
+
+
+def test_executor_requires_database_settings(auth_setup) -> None:
+    with pytest.raises(BadConfigSource, match='scheduler.psql'):
+        auth_setup({'provider': 'database'})
+
+
+@pytest.mark.asyncio
+async def test_executor_uses_the_gateway_registry_and_honors_revocation() -> None:
+    import psycopg
+
+    from marie.auth.provision import enroll
+    from marie_server.__main__ import setup_server
+    from tests.integration.scheduler._queue_consumer_harness import owned_database
+
+    async with owned_database() as (_, conn, database):
+        token = KeyGenerator.generate_key('mas_')
+        with psycopg.connect(
+            host=database['hostname'],
+            port=database['port'],
+            dbname=database['database'],
+            user=database['username'],
+        ) as registration:
+            key_id = enroll(
+                registration, 'executor-test', token, ['gateway:service'], []
+            )
+        setup_server(
+            {'auth': {'provider': 'database'}, 'scheduler': {'psql': database}}
+        )
+        assert await APIKeyManager.authenticate(token) == token
+        assert APIKeyManager.is_service(token)
+        assert (
+            await APIKeyManager.authenticate(KeyGenerator.generate_key('mas_')) is None
+        )
+        await conn.execute(
+            'UPDATE marie_runtime.api_key SET enabled=false WHERE id=%s', key_id
+        )
+        assert await APIKeyManager.authenticate(token) is None
+        assert not APIKeyManager.is_service(token)

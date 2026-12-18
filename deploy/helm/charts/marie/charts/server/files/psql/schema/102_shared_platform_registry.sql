@@ -39,15 +39,18 @@ CREATE INDEX IF NOT EXISTS organization_is_default_idx ON marie_runtime.organiza
 CREATE TABLE IF NOT EXISTS marie_runtime.tenant (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     name VARCHAR(100) NOT NULL,
-    slug VARCHAR(100) NOT NULL UNIQUE,
+    slug VARCHAR(100) NOT NULL,
     organization_id UUID NOT NULL REFERENCES marie_runtime.organization(id) ON DELETE CASCADE ON UPDATE CASCADE,
     status marie_runtime.tenant_status NOT NULL DEFAULT 'active',
     metadata JSONB DEFAULT '{}',
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    parent_id UUID REFERENCES marie_runtime.tenant(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+    parent_id UUID,
     path VARCHAR(1000) NOT NULL DEFAULT '/',
-    depth INTEGER NOT NULL DEFAULT 0
+    depth INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (organization_id,id),
+    UNIQUE (organization_id,slug),
+    FOREIGN KEY (organization_id,parent_id) REFERENCES marie_runtime.tenant(organization_id,id) ON DELETE RESTRICT
 );
 CREATE INDEX IF NOT EXISTS tenant_organization_id_idx ON marie_runtime.tenant(organization_id);
 CREATE INDEX IF NOT EXISTS tenant_status_idx ON marie_runtime.tenant(status);

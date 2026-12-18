@@ -24,12 +24,19 @@ _sensor_storage_pool: Optional[Any] = None
 _sensor_worker_loop: Optional[asyncio.AbstractEventLoop] = None
 
 
-def setup_auth(auth_config: Dict[str, Any] | None) -> None:
-    """Set up the auth handler"""
+def setup_auth(
+    auth_config: Dict[str, Any] | None, *, psql: dict[str, Any] | None = None
+) -> None:
+    """Select the credential source for a standalone server."""
     from marie.auth.api_key_manager import APIKeyManager
     from marie.auth.boot_check import validate_auth_at_startup
 
     validate_auth_at_startup(auth_config)
+    if auth_config and auth_config.get('provider') == 'database':
+        from marie.auth.database import ExecutorKeyResolver
+
+        APIKeyManager.use_database(ExecutorKeyResolver(psql))
+        return
     APIKeyManager.from_config(auth_config)
 
 

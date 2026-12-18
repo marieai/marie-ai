@@ -19,6 +19,9 @@ def _get_run_args(print_args: bool = True):
         from rich import box
         from rich.table import Table
 
+        if sys.argv[1] == "gateway-key":
+            return parser.parse_args()
+
         args, unknown = parser.parse_known_args()
 
         if unknown:

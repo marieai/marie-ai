@@ -10,6 +10,7 @@ ac_table = {
         "new",
         "scaffold",
         "gateway",
+        "gateway-key",
         "auth",
         "hub",
         "server",
@@ -205,6 +206,15 @@ ac_table = {
         "auth token delete": ["--help"],
         "auth token list": ["--help"],
         "auth token": ["--help", "create", "delete", "list"],
+        "gateway-key": [
+            "--help",
+            "--env-file",
+            "--bootstrap",
+            "--token-env",
+            "--name",
+            "--scope",
+            "--fabric",
+        ],
         "auth": ["--help", "login", "logout", "token"],
         "hub new": [
             "--help",

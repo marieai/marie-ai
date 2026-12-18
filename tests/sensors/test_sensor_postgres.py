@@ -55,12 +55,20 @@ async def runtime(monkeypatch):
         '052_sensor_tables.sql',
         '068_data_sink_enum.sql',
         '093_sensor_evaluation_indexes.sql',
+        # Load before the sensor reset so the seeded KB workflow doesn't join pool tests.
+        '094_kb_item_state.sql',
     ]:
         await pool.execute(
             (directory / name).read_text().replace('{schema}', 'marie_scheduler')
         )
     await pool.execute(
         'ALTER TABLE marie_scheduler.job ADD COLUMN IF NOT EXISTS llm_routing_ready BOOLEAN NOT NULL DEFAULT TRUE'
+    )
+    # Admission writes the DAG scope from 115_job_event_scope even without an event bus.
+    await pool.execute(
+        'ALTER TABLE marie_scheduler.dag '
+        'ADD COLUMN IF NOT EXISTS event_organization_id uuid, '
+        'ADD COLUMN IF NOT EXISTS event_depth integer NOT NULL DEFAULT 0'
     )
     await pool.execute(
         "INSERT INTO marie_scheduler.queue(name) VALUES ('mock_connector_tool') ON CONFLICT DO NOTHING"
@@ -374,9 +382,6 @@ async def test_locked_storage_lookup_does_not_exhaust_pool(runtime, monkeypatch)
     from marie.sensors.definitions.kb_document_sensor import KbDocumentSensor
     from marie.sensors.types import SensorResult
 
-    await runtime.pool.execute(
-        (Path(__file__).parents[2] / 'config/psql/schema/094_kb_item_state.sql').read_text().replace('{schema}', 'marie_scheduler')
-    )
     count = 0
     ready = asyncio.Event()
 

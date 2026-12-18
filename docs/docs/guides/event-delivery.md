@@ -18,14 +18,14 @@ python3 export_receiver.py --database exports.sqlite --signing-key-file "$SIGNIN
 
 ## Register the destination and create a subscription
 
-In an operator shell, set the two URLs and secret mount for your deployment. Enter the UUID of a **new Studio API key** owned by an active member of the test organization. Keep the generated principal UUID if you edit the grant later. The grant reserves the exact publisher source and sets the complete permission list for this exercise key.
+In an operator shell, set the two URLs and secret mount for your deployment. As an administrator in the test organization, open **Automation → Event subscriptions → Application access → New event credential** in Studio. Save the credential UUID and the one-time `mev_` bearer token. Use the UUID below. Keep the generated principal UUID if you edit the grant later. The grant reserves the exact publisher source and sets the complete permission list for this exercise key.
 
 ```bash
 GATEWAY=https://gateway.example
 RECEIVER_URL=https://receiver.example/exports
 SIGNING_FILE=/run/credentials/export-signing
 read -rp 'Test organization UUID: ' ORG
-read -rp 'Studio API key UUID: ' KEY_ID
+read -rp 'Event credential UUID: ' KEY_ID
 PRINCIPAL=$(python -c 'import uuid; print(uuid.uuid4())')
 SOURCE="urn:marie:organization:$ORG:export-drill"
 
@@ -42,7 +42,7 @@ jq -nc --arg url "$RECEIVER_URL" '{type:"http",url:$url}' |
 Use the **bearer value** of that key for the remaining gateway calls. The grant supplies the organization. The rule maps the CloudEvent’s `data` object to the request body. Zero automatic retries makes the first 503 visible in the dead-letter list.
 
 ```bash
-read -rsp 'Studio API key bearer: ' event_token
+read -rsp 'Event credential bearer: ' event_token
 echo
 api() {
   printf 'Authorization: Bearer %s\n' "$event_token" |

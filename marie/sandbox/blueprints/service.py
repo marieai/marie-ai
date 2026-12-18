@@ -89,7 +89,7 @@ class BlueprintImportService:
         Returns:
             :class:`BlueprintImportResponse` with per-artifact outcomes.
         """
-        artifacts = manifest.get('artifacts') or []
+        artifacts = manifest.get('artifacts', [])
         if not isinstance(artifacts, list):
             return BlueprintImportResponse(
                 blueprint_id=blueprint_id,
@@ -101,8 +101,16 @@ class BlueprintImportService:
         deferred: list[ArtifactResult] = []
         failed: list[ArtifactResult] = []
 
-        for artifact in artifacts:
+        for index, artifact in enumerate(artifacts):
             if not isinstance(artifact, dict):
+                failed.append(
+                    ArtifactResult(
+                        ref=f'artifacts[{index}]',
+                        kind='unknown',
+                        status='failed',
+                        reason='Expected an artifact object',
+                    )
+                )
                 continue
             result = self._dispatch(artifact)
             if result.status == 'applied':

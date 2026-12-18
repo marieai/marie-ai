@@ -428,6 +428,8 @@ class GrpcEventBroker:
     async def _topic_grant(
         self, token: str | None, topics: Set[str]
     ) -> EventGrant | None:
+        if any(topic == '*' or topic.startswith('platform:') for topic in topics):
+            await APIKeyManager.authenticate(token)
         if self.scope_database is not None and any(
             topic == '*' or topic.startswith('organization:') for topic in topics
         ):
@@ -445,7 +447,7 @@ class GrpcEventBroker:
             # The retired tenant namespace stays reserved so it cannot be reused.
             return not topic.startswith(("organization:", "tenant:"))
         if topic == "*":
-            policy = APIKeyManager.get_keys().get(token, {})
+            policy = APIKeyManager.policy(token)
             if any(
                 APIKeyManager.can_observe_runtime(token, f)
                 for f in policy.get("allowed_fabrics", ())
@@ -486,11 +488,7 @@ class GrpcEventBroker:
         sub = conn.subscriptions.get(envelope.subscription_id) if conn else None
         if sub is None or envelope.ack_id not in sub.pending_ack:
             return False
-        grant = (
-            await self._topic_grant(conn.api_key, {envelope.topic})
-            if envelope.event.scope == 'ORGANIZATION'
-            else None
-        )
+        grant = await self._topic_grant(conn.api_key, {envelope.topic})
         if (
             self._connections.get(connection_id) is not conn
             or conn.subscriptions.get(envelope.subscription_id) is not sub

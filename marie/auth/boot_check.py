@@ -10,12 +10,12 @@ from marie.excepts import BadConfigSource
 # Public keys from APIKeyManager examples and previously shipped service profiles.
 _EXAMPLE_KEY_DIGESTS = frozenset(
     {
-        # '2ac8c0da3c9c3c568fc86ef8ca4f934b05044b65d6aae9a4ee2fe0e9bd00feb6',
-        # 'c62607d20f357873f530d453014e1c4ee13da3a85051585ce2ed3a60bc8429cb',
-        # '8a62dbb45cdf91c20779b86769ed8a186ef0915a7d5b723cf434506eb8c3e016',
-        # 'ea00d927b0ec9663d5c90b51854843b391a8b9181a3213cc30c9cea01620fbc0',
-        # '7b25e25aa2d2148bfde7de4d81f300d04212c3f8a116339901b46802a869c288',
-        # '1422b23be541d69ea04a2eba346263d1cbf1733761ba1d4aba66e9ed4eef9bb3',
+        '2ac8c0da3c9c3c568fc86ef8ca4f934b05044b65d6aae9a4ee2fe0e9bd00feb6',
+        'c62607d20f357873f530d453014e1c4ee13da3a85051585ce2ed3a60bc8429cb',
+        '8a62dbb45cdf91c20779b86769ed8a186ef0915a7d5b723cf434506eb8c3e016',
+        'ea00d927b0ec9663d5c90b51854843b391a8b9181a3213cc30c9cea01620fbc0',
+        '7b25e25aa2d2148bfde7de4d81f300d04212c3f8a116339901b46802a869c288',
+        '1422b23be541d69ea04a2eba346263d1cbf1733761ba1d4aba66e9ed4eef9bb3',
     }
 )
 _CONFIG_ERROR = (
@@ -23,11 +23,14 @@ _CONFIG_ERROR = (
 )
 
 
-def validate_auth_at_startup(auth_config: dict[str, Any] | None) -> None:
-    """Reject missing, malformed or published-example gateway credentials.
+def validate_auth_at_startup(
+    auth_config: dict[str, Any] | None, *, database_only: bool = False
+) -> None:
+    """Validate database authentication or standalone static credentials.
 
     Args:
-        auth_config: Effective gateway authentication configuration.
+        auth_config: Effective server authentication configuration.
+        database_only: Require the shared registry on gateway listeners.
 
     Raises:
         BadConfigSource: Authentication cannot safely be initialized.
@@ -36,6 +39,13 @@ def validate_auth_at_startup(auth_config: dict[str, Any] | None) -> None:
         auth_config = {}
     if not isinstance(auth_config, dict):
         raise BadConfigSource(_CONFIG_ERROR)
+    if database_only or 'provider' in auth_config:
+        if auth_config.get('provider') != 'database' or 'keys' in auth_config:
+            raise BadConfigSource(
+                'Set auth.provider to database and remove auth.keys. Provision keys in marie_runtime.api_key.'
+            )
+        return
+
     keys = auth_config.get('keys', [])
     if not isinstance(keys, list):
         raise BadConfigSource(_CONFIG_ERROR)

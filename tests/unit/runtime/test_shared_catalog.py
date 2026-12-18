@@ -143,6 +143,14 @@ def test_mcp_workspace_upgrade_preserves_approved_tools(
     org, workspace, other = database.execute(
         'SELECT organization_id, workspace_id, gen_random_uuid() FROM marie_runtime.agent_mcp_workspaces'
     ).fetchone()
+    database.execute(
+        "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES (%s,'Org','org',%s)",
+        (org, other),
+    )
+    database.execute(
+        "INSERT INTO marie_runtime.workspace_identity VALUES (%s,%s,'active')",
+        (workspace, org),
+    )
     catalog = (SCHEMA / MCP[0]).read_text().replace('{schema}', 'marie_scheduler')
     database.execute(catalog)
     lookup = 'SELECT tool_id FROM marie_runtime.agent_mcp_workspace_tools(%s,%s)'

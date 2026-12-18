@@ -47,7 +47,7 @@ async def database(
                     retry_delay int DEFAULT 2, retry_backoff boolean DEFAULT false,
                     keep_until timestamptz DEFAULT now() + interval '1 day', dag_id uuid,
                     job_level int DEFAULT 0, soft_sla timestamptz, hard_sla timestamptz,
-                    run_owner text, run_attempt_id uuid, branch_metadata jsonb,
+                    run_owner text, run_attempt_id uuid, branch_metadata jsonb, organization_id uuid,
                     created_on timestamptz NOT NULL
                 );
             ''')

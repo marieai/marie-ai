@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import re
 import secrets
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, Optional
+from uuid import UUID
 
 from marie.logging_core.predefined import default_logger as logger
 
@@ -58,12 +61,91 @@ class KeyGenerator:
         return True
 
 
+@dataclass(frozen=True)
+class WorkspaceJobKey:
+    """Identity returned by the shared key resolver, never the bearer itself."""
+
+    key_id: UUID
+    organization_id: UUID
+    workspace_id: UUID
+    user_id: UUID | None
+    service_principal_id: UUID | None
+    delegated: bool
+
+
 class APIKeyManager:
     """
     Manages API keys for the server.
     """
 
     _keys = dict()
+
+    _database = None
+
+    @classmethod
+    def database_enabled(cls) -> bool:
+        return cls._database is not None
+
+    @classmethod
+    def use_database(cls, repository: Any) -> None:
+        """Select the gateway authority before opening listeners."""
+        cls._keys = {}
+        cls._database = repository
+
+    @classmethod
+    async def authenticate(cls, token: str | None) -> str | WorkspaceJobKey | None:
+        """Read current grants on every request. Only infrastructure policy is retained
+        for synchronous permission checks and queued stream filtering.
+        """
+        if not token or not isinstance(token, str):
+            return None
+        if cls._database is None:
+            return token if cls.is_valid(token) else None
+        if not re.fullmatch(r'ma[us]_[a-zA-Z0-9_-]{54}', token):
+            return None
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        try:
+            row = await cls._database.resolve_gateway_key(digest)
+        except Exception:
+            cls._keys.pop(digest, None)
+            raise
+        if not row:
+            cls._keys.pop(digest, None)
+            return None
+        key_id, org, workspace, user, principal, roles, name, fabrics = row
+        if workspace is not None:
+            cls._keys.pop(digest, None)
+            delegated = bool(principal and 'studio:submit' in roles)
+            if user is not None or delegated or (principal and 'jobs:submit' in roles):
+                return WorkspaceJobKey(
+                    key_id, org, workspace, user, principal, delegated
+                )
+            return None
+        cls._keys[digest] = {
+            'name': name,
+            'enabled': True,
+            'scopes': tuple(roles),
+            'allowed_fabrics': tuple(fabrics),
+            'use_default_job_organization': JOB_CANCEL_SCOPE in roles,
+        }
+        return token
+
+    @classmethod
+    def policy(cls, token: str | None) -> dict[str, Any]:
+        if not token or not isinstance(token, str):
+            return {}
+        key = (
+            hashlib.sha256(token.encode()).hexdigest()
+            if cls._database is not None
+            else token
+        )
+        return cls._keys.get(key, {})
+
+    @classmethod
+    def is_service(cls, token: str) -> bool:
+        return cls.is_valid(token) and (
+            cls._database is None or 'gateway:service' in cls.policy(token)['scopes']
+        )
 
     @classmethod
     def add_key(cls, key_conf: dict[str, Any]) -> None:
@@ -160,12 +242,12 @@ class APIKeyManager:
 
     @classmethod
     def can_delegate_event_management(cls, key: str) -> bool:
-        policy = cls._keys.get(key, {})
+        policy = cls.policy(key)
         return cls.is_valid(key) and EVENT_MANAGEMENT_SCOPE in policy.get('scopes', ())
 
     @classmethod
     def can_delegate_job_cancellation(cls, key: str | None) -> bool:
-        policy = cls._keys.get(key, {})
+        policy = cls.policy(key)
         return bool(
             key and cls.is_valid(key) and JOB_CANCEL_SCOPE in policy.get('scopes', ())
         )
@@ -174,7 +256,7 @@ class APIKeyManager:
     def can_observe_runtime(
         cls, key: str, fabric_id: str, tenant_id: str | None = None
     ) -> bool:
-        policy = cls._keys.get(key, {})
+        policy = cls.policy(key)
         return bool(
             not tenant_id
             and cls.is_valid(key)
@@ -186,7 +268,7 @@ class APIKeyManager:
     def can_admin_runtime_routing(
         cls, key: str, fabric_id: str, tenant_id: str | None = None
     ) -> bool:
-        policy = cls._keys.get(key, {})
+        policy = cls.policy(key)
         return bool(
             not tenant_id
             and cls.is_valid(key)
@@ -198,14 +280,16 @@ class APIKeyManager:
     def job_event_scope(cls, key: str | None) -> JobEventScope | None:
         """Return lifecycle ownership from the deployment's active key binding."""
         if key and cls.is_valid(key):
-            return cls._keys.get(key, {}).get('job_event_scope')
+            return cls.policy(key).get('job_event_scope')
         return None
 
     @classmethod
     def uses_default_job_organization(cls, key: str | None) -> bool:
         """Only an enabled, unrestricted key may submit to the deployment default."""
         return bool(
-            key and cls.is_valid(key) and cls._keys[key]['use_default_job_organization']
+            key
+            and cls.is_valid(key)
+            and cls.policy(key)['use_default_job_organization']
         )
 
     @classmethod
@@ -217,7 +301,7 @@ class APIKeyManager:
 
     @classmethod
     def key_name(cls, key: str) -> str | None:
-        policy = cls._keys.get(key)
+        policy = cls.policy(key)
         return str(policy['name']) if policy and cls.is_valid(key) else None
 
     @classmethod
@@ -235,10 +319,7 @@ class APIKeyManager:
         :return: True if the key is valid and enabled, False otherwise
         """
 
-        if key in cls._keys:
-            if cls._keys[key]["enabled"]:
-                return True
-        return False
+        return bool(cls.policy(key).get('enabled'))
 
     @classmethod
     def from_config(cls, auth_config: Dict[str, Any]) -> None:
@@ -261,7 +342,9 @@ class APIKeyManager:
         :param auth_config:
         :return:
         """
-        logger.info(f"Setting up API keys from config")
+        cls._database = None
+        cls._keys = {}
+        logger.info("Setting up API keys from config")
         if "keys" in auth_config:
             for key in auth_config["keys"]:
                 cls.add_key(key)

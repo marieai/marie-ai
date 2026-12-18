@@ -128,11 +128,13 @@ class TestBlueprintImportServicePayloadParsing:
         assert resp.deferred == []
         assert resp.failed == []
 
-    def test_non_dict_artifact_entries_are_skipped(self) -> None:
+    def test_non_dict_artifact_entries_are_reported(self) -> None:
         svc = BlueprintImportService()
         resp = svc.import_blueprint('bp.test', {'artifacts': ['not-a-dict', 42, None]})
-        # No applied, no deferred, no failed → completed (nothing to do).
-        assert resp.status == 'completed'
+        assert resp.status == 'failed'
+        assert [item.ref for item in resp.failed] == [f'artifacts[{i}]' for i in range(3)]
+        for invalid in (None, False, {}, ''):
+            assert svc.import_blueprint('bp.test', {'artifacts': invalid}).status == 'failed'
 
 
 # ---------------------------------------------------------------------------

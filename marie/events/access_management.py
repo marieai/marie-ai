@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
+from secrets import token_urlsafe
 from uuid import UUID
 
 import psycopg
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 
 from marie.events.access import grant_parameters
 
@@ -14,7 +16,7 @@ _GRANTS = """
         'id',g.id,'scopes',g.scopes,'enabled',g.enabled,'operator_disabled',g.operator_disabled,
         'sources',g.sources,
         'key_ids',COALESCE((SELECT jsonb_agg(k.id ORDER BY k.id)
-            FROM marie_runtime.event_credential_binding b JOIN marie_runtime.api_key k ON k.id=b.api_key_id
+            FROM marie_runtime.event_credential_binding b JOIN marie_runtime.event_credential k ON k.id=b.api_key_id
             WHERE b.grant_id=g.id AND k.organization_id=g.organization_id AND k.user_id=g.user_id),'[]'::jsonb)
     ) AS descriptor
     FROM marie_runtime.event_access_grant g
@@ -23,13 +25,13 @@ _GRANTS = """
 
 _KEYS = """
     SELECT jsonb_build_object('id',k.id,'name',COALESCE(k.name,'Unnamed key'),'enabled',k.enabled) AS descriptor
-    FROM marie_runtime.api_key k
+    FROM marie_runtime.event_credential k
     JOIN marie_runtime."user" u ON u.id=k.user_id AND u.is_active
     JOIN marie_runtime.organization_membership m ON m.user_id=k.user_id
       AND m.organization_id=k.organization_id AND m.status='active'
     LEFT JOIN marie_runtime.event_credential_binding b ON b.api_key_id=k.id
     LEFT JOIN marie_runtime.event_access_grant g ON g.id=b.grant_id
-    WHERE k.organization_id=$1 AND k.key_type IN ('mau','mas')
+    WHERE k.organization_id=$1
       AND (b.api_key_id IS NULL OR (g.organization_id=k.organization_id AND g.user_id=k.user_id))
 """
 
@@ -37,6 +39,36 @@ _KEYS = """
 def register_access_routes(routes: APIRouter, delegated_management) -> None:
     """Register key inventory, policy replacement and revocation for organization administrators."""
     from marie.events.gateway import _object
+
+    @routes.post('/access/credentials')
+    async def issue_credential(
+        request: Request, response: Response, access=delegated_management
+    ) -> dict:
+        body = await _object(request)
+        name = body.get('name')
+        if (
+            set(body) != {'name'}
+            or not isinstance(name, str)
+            or not 1 <= len(name.strip()) <= 255
+        ):
+            raise HTTPException(400, 'Expected an event credential name')
+        actor = UUID(access.operator.removeprefix('user:'))
+        token = 'mev_' + token_urlsafe(41)[:54]
+        identifier = await access.router.pool.fetchval(
+            '''INSERT INTO marie_runtime.event_credential(organization_id,user_id,name,key_hash)
+               SELECT m.organization_id,m.user_id,$3,$4 FROM marie_runtime.organization_membership m
+               JOIN marie_runtime."user" u ON u.id=m.user_id AND u.is_active
+               WHERE m.organization_id=$1 AND m.user_id=$2 AND m.status='active' AND m.role IN ('owner','admin')
+               RETURNING id''',
+            access.organization_id,
+            actor,
+            name.strip(),
+            sha256(token.encode('ascii')).hexdigest(),
+        )
+        if not identifier:
+            raise HTTPException(403, 'Active organization administrator required')
+        response.headers['Cache-Control'] = 'no-store'
+        return {'id': str(identifier), 'key': token}
 
     @routes.get('/access')
     async def list_access(access=delegated_management) -> dict:

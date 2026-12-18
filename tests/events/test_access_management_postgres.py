@@ -25,7 +25,7 @@ async def test_studio_manages_organization_grants(event_database, monkeypatch):
     with psycopg.connect(dsn) as conn:
         token, key, actor = seed_runtime_key(conn, org)
         conn.execute(
-            "UPDATE marie_runtime.api_key SET name='Extraction service' WHERE id=%s",
+            "UPDATE marie_runtime.event_credential SET name='Extraction service' WHERE id=%s",
             (key,),
         )
         replacement_token, replacement, _ = seed_runtime_key(conn, org, user_id=actor)
@@ -77,6 +77,11 @@ async def test_studio_manages_organization_grants(event_database, monkeypatch):
                     (org, actor),
                 )
             inventory = (await client.get('access', headers=headers)).json()
+            issued = await client.post('access/credentials', headers=headers, json={'name': 'Service'})
+            assert issued.status_code == 200
+            assert issued.headers['cache-control'] == 'no-store'
+            assert issued.json()['key'].startswith('mev_')
+            assert issued.json()['key'] not in (await client.get('access', headers=headers)).text
             assert inventory['grants'] == []
             assert {r['id'] for r in inventory['keys']} == {str(key), str(replacement)}
             assert {

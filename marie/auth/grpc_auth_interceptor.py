@@ -59,7 +59,11 @@ class GrpcAuthInterceptor(grpc.aio.ServerInterceptor):
         token = self._extract_token(auth_value)
 
         # Validate token
-        if not token or not self._manager.is_valid(token):
+        if self._manager is APIKeyManager:
+            valid = isinstance(await APIKeyManager.authenticate(token), str)
+        else:
+            valid = bool(token and self._manager.is_valid(token))
+        if not valid:
             logger.warning(
                 f"gRPC auth failed: invalid or missing token "
                 f"(method={handler_call_details.method})"

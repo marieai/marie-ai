@@ -134,7 +134,7 @@ def __main__(
     """
     # install handler for exceptions
     sys.excepthook = handle_exception
-    install(show_locals=True)
+    install(show_locals=False)
 
     MDC.put("request_id", "main")
     logger.info(f"Starting marie server : {__version__}")
@@ -155,7 +155,6 @@ def __main__(
     logger.info(f"__marie_home__ = {__marie_home__}")
     logger.info(f"__cache_path__ = {__cache_path__}")
     logger.info(f"yml_config = {yml_config}")
-    logger.info(f"env = {env}")
     logger.info(f"CONTEXT.gpu_device_count = {gpu_device_count()}")
 
     if not env_file:
@@ -193,11 +192,10 @@ def __main__(
     config = load_yaml(yml_config, substitute=True, context=context)
     prefetch = config.get("prefetch", 1)
 
-    # DEBUG: Print kv_store_kwargs right after loading YAML
+    # Connection dictionaries can include the registry password.
     with_section = config.get("with", {})
     kv_kwargs = with_section.get("kv_store_kwargs", {})
     logger.info(f"[DEBUG __main__] YAML config loaded from: {yml_config}")
-    logger.info(f"[DEBUG __main__] kv_store_kwargs = {kv_kwargs}")
     logger.info(
         f"[DEBUG __main__] kv_store_kwargs.hostname = {kv_kwargs.get('hostname')}"
     )
@@ -220,19 +218,6 @@ def __main__(
             prefetch=prefetch,
             external=False,
         ).config_gateway(prefetch=prefetch)
-
-        # DEBUG: Print Flow's _common_kwargs and _gateway_kwargs after creation
-        logger.info(
-            f"[DEBUG __main__] Flow._common_kwargs keys = {list(f._common_kwargs.keys())}"
-        )
-        if 'kv_store_kwargs' in f._common_kwargs:
-            logger.info(
-                f"[DEBUG __main__] Flow._common_kwargs['kv_store_kwargs'] = {f._common_kwargs['kv_store_kwargs']}"
-            )
-        if 'kv_store_kwargs' in f._gateway_kwargs:
-            logger.info(
-                f"[DEBUG __main__] Flow._gateway_kwargs['kv_store_kwargs'] = {f._gateway_kwargs['kv_store_kwargs']}"
-            )
 
     if False:
         f = Deployment.load_config(
@@ -263,7 +248,11 @@ def setup_server(config: Dict[str, Any]) -> None:
     :param config: the config
     """
     setup_storage(config.get("storage", {}))
-    setup_auth(config.get("auth", {}))
+    setup_auth(
+        config.get("auth"),
+        psql=(config.get("scheduler") or {}).get("psql")
+        or (config.get("with") or {}).get("job_scheduler_kwargs"),
+    )
     setup_llm_tracking(config.get("llm_tracking", {}))
     setup_sensor_worker(
         config.get("sensors", {}), config.get("with", {}).get("kv_store_kwargs", {})

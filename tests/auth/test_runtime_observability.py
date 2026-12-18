@@ -211,7 +211,7 @@ async def test_organization_fanout_and_redelivery_poll_without_grant_queries():
     from uuid import uuid4
 
     org = str(uuid4())
-    token = 'mas_' + 'a' * 54
+    token = 'mev_' + 'a' * 54
     topic = f'organization:{org}'
     grant = dict(
         principal_id=org,

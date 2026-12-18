@@ -1,4 +1,4 @@
-"""Provision organization event grants for existing runtime API keys using an operator DB connection."""
+"""Provision organization event grants for organization event credentials (mev_) using an operator DB connection."""
 
 from __future__ import annotations
 

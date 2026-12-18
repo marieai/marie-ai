@@ -161,7 +161,7 @@ async def test_committed_notifications_reach_only_authorized_streams(
         assert await broker.authorize_stream_write('organization', org_msg)
         with psycopg.connect(dsn) as conn:
             conn.execute(
-                'UPDATE marie_runtime.api_key SET enabled=false WHERE id=%s', (key_id,)
+                'UPDATE marie_runtime.event_credential SET enabled=false WHERE id=%s', (key_id,)
             )
         assert not await broker.authorize_stream_write('organization', org_msg)
         assert await broker.get_replay_buffer(

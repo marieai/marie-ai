@@ -1,10 +1,3 @@
--- Studio publishes active organization and workspace pairs. Only the runtime reads MCP registrations.
-CREATE TABLE IF NOT EXISTS marie_runtime.agent_mcp_workspaces (
-    workspace_id uuid PRIMARY KEY,
-    organization_id uuid NOT NULL
-);
-REVOKE ALL ON marie_runtime.agent_mcp_workspaces FROM PUBLIC;
-
 -- Operators can publish a specific credential-free tool for organization agents.
 -- Bind to the approved destination and schema, never to the entire workspace.
 CREATE TABLE IF NOT EXISTS marie_runtime.agent_mcp_public_tools (
@@ -23,24 +16,24 @@ CREATE OR REPLACE FUNCTION marie_runtime.agent_mcp_workspace_tools(
     tool_id uuid, server_id uuid, workspace_id uuid, server_name text,
     slug text, binding text, description text, input_schema jsonb
 ) LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $$
-    SELECT ident.id, s.id, w.workspace_id, s.name::text, t->>'slug', t->>'name',
+    SELECT ident.id, s.id, w.id, s.name::text, t->>'slug', t->>'name',
            coalesce(nullif(t->>'description',''), t->>'name'), t->'input_schema'
-    FROM marie_runtime.agent_mcp_workspaces w
-    JOIN {schema}.mcp_server_registrations s ON s.workspace_id=w.workspace_id::text
+    FROM marie_runtime.workspace_identity w
+    JOIN {schema}.mcp_server_registrations s ON s.workspace_id=w.id::text
     CROSS JOIN LATERAL jsonb_array_elements(s.discovered_tools) t
     CROSS JOIN LATERAL (
         SELECT encode(sha256(convert_to(jsonb_build_array(
-            org,w.workspace_id,s.id,s.url,t->>'name',t->'input_schema'
+            org,w.id,s.id,s.url,t->>'name',t->'input_schema'
         )::text,'UTF8')), 'hex') AS hash
     ) seed
     CROSS JOIN LATERAL (
         SELECT (substr(hash,1,12) || '8' || substr(hash,14,3) || '8' || substr(hash,18,15))::uuid AS id
     ) ident
-    WHERE w.organization_id=org AND (
-        w.workspace_id=workspace
+    WHERE w.organization_id=org AND w.status='active' AND (
+        w.id=workspace
         OR (workspace IS NULL AND s.auth_type='none' AND s.headers='{}'::jsonb AND EXISTS (
             SELECT FROM marie_runtime.agent_mcp_public_tools p
-            WHERE p.organization_id=org AND p.tool_id=ident.id AND p.workspace_id=w.workspace_id
+            WHERE p.organization_id=org AND p.tool_id=ident.id AND p.workspace_id=w.id
             FOR SHARE OF p
         ))
     )
@@ -71,8 +64,11 @@ BEGIN
         FROM marie_runtime."user" u
         JOIN marie_runtime.organization_membership m
           ON m.user_id=u.id AND m.organization_id=org AND m.status='active'
+        JOIN marie_runtime.workspace_membership wm
+          ON wm.user_id=u.id AND wm.organization_id=org AND wm.workspace_id=u.active_workspace_id
+          AND wm.status='active' AND wm.role IN ('admin','editor')
         WHERE u.id=agent_owner AND u.is_active AND u.active_organization_id=org
-        FOR SHARE OF u,m;
+        FOR SHARE OF u,m,wm;
         IF workspace IS NULL THEN RETURN; END IF;
     END IF;
     RETURN QUERY SELECT * FROM marie_runtime.agent_mcp_workspace_tools(org,workspace,selected);

@@ -37,19 +37,16 @@ def seed_runtime_key(
     *,
     user_id: UUID | None = None,
     key_id: UUID | None = None,
-    key_type: str = 'mas',
 ) -> tuple[str, UUID, UUID]:
     key_id = key_id or uuid4()
     user_id = user_id or uuid4()
-    token = key_type + '_' + secrets.token_urlsafe(41)[:54]
+    token = 'mev_' + secrets.token_urlsafe(41)[:54]
     conn.execute(SEED_MEMBER, (organization_id, user_id, 'member'))
     conn.execute(
-        'INSERT INTO marie_runtime.api_key(id,key_hash,key_prefix,key_type,user_id,organization_id,enabled) VALUES (%s,%s,%s,%s,%s,%s,true)',
+        'INSERT INTO marie_runtime.event_credential(id,key_hash,user_id,organization_id,enabled) VALUES (%s,%s,%s,%s,true)',
         (
             key_id,
             hashlib.sha256(token.encode()).hexdigest(),
-            token[:10],
-            key_type,
             user_id,
             organization_id,
         ),

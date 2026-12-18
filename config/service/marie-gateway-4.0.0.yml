@@ -231,17 +231,4 @@ with:
 
   # Authentication and Authorization configuration
   auth:
-    keys:
-      - name : service-A
-        api_key : ${{ ENV.MARIE_GATEWAY_API_KEY }}
-        enabled : True
-        roles : [admin, user]
-        scopes : [runtime-observability, runtime-routing-admin]
-        allowed_fabrics : [default]
-
-      - name : service-B
-        api_key : ${{ ENV.MARIE_GATEWAY_USER_API_KEY }}
-        enabled : True
-        roles : [admin, user]
-        scopes : [runtime-observability]
-        allowed_fabrics : [default]
+    provider: database

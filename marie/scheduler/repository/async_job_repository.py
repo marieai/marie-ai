@@ -20,6 +20,8 @@ from marie.engine.llm_queue.admission_policy import AdmissionPolicy
 from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
 
+from marie.auth.api_key_manager import WorkspaceJobKey
+from marie.auth.database import RESOLVE_GATEWAY_KEY
 from marie.constants import __default_psql_dir__, __default_schema_dir__
 from marie.excepts import RuntimeFailToStart
 from marie.job.dispatch_confirmation import DispatchAdmission
@@ -34,7 +36,11 @@ from marie.scheduler.agent_models import (
 from marie.scheduler.attempt_store import AttemptStore
 from marie.scheduler.fixtures import create_sql_from_file
 from marie.scheduler.llm_routing import PlannedLlmRoute
-from marie.scheduler.models import OwnedRunLease, RecoveredRunLease, WorkInfo
+from marie.scheduler.models import (
+    OwnedRunLease,
+    RecoveredRunLease,
+    WorkInfo,
+)
 from marie.scheduler.repository.plans import (
     cancel_jobs,
     cancel_pending_jobs_for_dag,
@@ -286,6 +292,44 @@ class AsyncJobRepository:
             ),
         )
 
+    async def resolve_gateway_key(self, digest: str) -> tuple | None:
+        """Fetch a single live identity from the shared credential registry."""
+        async with self._pool.acquire() as conn:
+            return await conn.fetchrow(RESOLVE_GATEWAY_KEY, digest)
+
+    async def allows_workspace_job(
+        self,
+        key: WorkspaceJobKey,
+        actor: UUID | None,
+        planner: str | None,
+        fabric: str | None,
+    ) -> bool:
+        """Validate a delegated actor and any workspace-published planner route."""
+        async with self._pool.acquire() as conn:
+            return await conn.fetchval(
+                """SELECT (%s OR EXISTS (
+                    SELECT 1 FROM marie_runtime.workspace_membership w
+                    JOIN marie_runtime.organization_membership m USING (organization_id,user_id)
+                    JOIN marie_runtime."user" u ON u.id=w.user_id
+                    WHERE w.organization_id=%s AND w.workspace_id=%s AND w.user_id=%s
+                      AND w.status='active' AND w.role IN ('admin','editor')
+                      AND m.status='active' AND u.is_active
+                )) AND (%s::text IS NULL OR (
+                    SELECT count(*)=1 AND bool_and(organization_id=%s AND workspace_id=%s)
+                    FROM marie_runtime.query_plan_routes
+                    WHERE name=%s AND %s=ANY(published_to_groups)
+                ))""",
+                not key.delegated,
+                key.organization_id,
+                key.workspace_id,
+                actor,
+                planner,
+                key.organization_id,
+                key.workspace_id,
+                planner,
+                fabric,
+            )
+
     async def get_default_job_organization(self) -> UUID:
         """Resolve the deployment's designated organization for gateway jobs."""
         async with self._pool.acquire() as conn:
@@ -389,17 +433,20 @@ class AsyncJobRepository:
             )
         return {str(job_id): output for job_id, output in rows}
 
-    async def get_job_by_policy(self, ref_type: str, ref_id: str) -> Optional[WorkInfo]:
+    async def get_job_by_policy(
+        self, ref_type: str, ref_id: str, workspace_id: str | None = None
+    ) -> Optional[WorkInfo]:
         query = f"""
             SELECT {_WORK_INFO_COLUMNS}
             FROM {DEFAULT_SCHEMA}.job
             WHERE data->'metadata'->>'ref_type' = %s
               AND data->'metadata'->>'ref_id' = %s
+              AND (data->'metadata'->>'workspace_id') IS NOT DISTINCT FROM %s::text
             ORDER BY created_on DESC, id DESC
             LIMIT 1
         """
         async with self._pool.acquire() as conn:
-            row = await conn.fetchrow(query, ref_type, ref_id)
+            row = await conn.fetchrow(query, ref_type, ref_id, workspace_id)
         return self._record_to_work_info(row) if row else None
 
     async def list_jobs(

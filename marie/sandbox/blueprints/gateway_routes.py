@@ -60,12 +60,12 @@ def register_blueprint_routes(
 
         Request body::
 
-            { "blueprintId": "<id>" }
+            {"blueprintId": "<id>"}
 
         The Studio seam (sandbox-seeding.service.ts) calls this endpoint after
         Argo reports Synced and the Wave-1 seed-defaults Job has completed.
 
-        Returns HTTP 200 for all outcomes (completed / partial / deferred).
+        Returns HTTP 200 for all outcomes (completed / partial / failed).
         Returns HTTP 400 for malformed requests and HTTP 404 when the blueprint
         is not found in the local registry.
         """

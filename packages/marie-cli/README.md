@@ -21,6 +21,22 @@ services to CLI consumers.
 The CLI wheel contains `marie/cli`, but never `marie/__init__.py` or a second
 copy of `marie/__main__.py`.
 
+## First gateway setup
+
+The CLI reads the gateway’s PostgreSQL settings from `config/.env` under
+`MARIE_DEFAULT_MOUNT`. Shell variables take precedence. Use `--env-file PATH`
+to choose a different file. Run once before starting M3Forge.
+
+```bash
+marie gateway-key --bootstrap
+```
+
+Bootstrap installs the schema on an empty database and prepares `gateway-token`
+and `workspace-key-secret` under `/mnt/data/marie-ai/security/m3forge/`.
+To use another directory, set `M3FORGE_SECURITY_DIR` on both the CLI and M3Forge.
+Store only the gateway token in the `MARIE_GATEWAY_API_KEY` secret reference. See
+[Gateway credentials](../../docs/gateway-credentials.md) for setup and rotation.
+
 ## Development
 
 The root development environment installs this package as an editable uv path

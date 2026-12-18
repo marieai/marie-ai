@@ -18,7 +18,7 @@ def _patch_setup_server_collaborators(monkeypatch, sensor_calls):
     """Stub out everything setup_server() touches besides the sensor wiring."""
 
     monkeypatch.setattr(marie_gateway_module, "setup_storage", lambda cfg: None)
-    monkeypatch.setattr(marie_gateway_module, "setup_auth", lambda cfg: None)
+    monkeypatch.setattr(marie_gateway_module.APIKeyManager, "use_database", lambda repo: None)
     monkeypatch.setattr(
         marie_gateway_module, "setup_llm_tracking", lambda *args, **kwargs: None
     )
@@ -49,7 +49,8 @@ def _gateway_for_setup_server(args):
     gateway.event_router = None
     gateway.grpc_broker = None
     gateway.servers = []
-    gateway.args = args
+    gateway.args = {**args, "auth": {"provider": "database"}}
+    gateway.job_scheduler = SimpleNamespace(repository=object())
     return gateway
 
 

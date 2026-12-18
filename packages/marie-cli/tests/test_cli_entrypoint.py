@@ -10,6 +10,7 @@ from marie.build_info import write_build_info
 def test_cli_public_entrypoint() -> None:
     assert callable(main)
     assert "gateway" in ac_table["commands"]
+    assert "gateway-key" in ac_table["commands"]
 
 
 def test_python_module_entrypoint_displays_gateway_help() -> None:

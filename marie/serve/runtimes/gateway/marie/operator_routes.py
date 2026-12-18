@@ -210,7 +210,7 @@ def add_runtime_routes(
     async def authorize(
         fabric_group_id: str = Query(min_length=1, max_length=128),
         tenant_id: str | None = None,
-        token: str = Depends(TokenBearer()),
+        token: str = Depends(TokenBearer(access='operator')),
     ) -> str:
         if (
             fabric_group_id != effective_fabric()
@@ -224,7 +224,7 @@ def add_runtime_routes(
     async def authorize_routing_admin(
         fabric_group_id: str = Query(min_length=1, max_length=128),
         tenant_id: str | None = None,
-        token: str = Depends(TokenBearer()),
+        token: str = Depends(TokenBearer(access='operator')),
     ) -> tuple[str, str]:
         actor = APIKeyManager.key_name(token)
         if (

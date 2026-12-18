@@ -146,6 +146,17 @@ async def test_gateway_generates_job_id_without_publishing_acceptance_by_default
 
 
 @pytest.mark.asyncio
+async def test_unregistered_personal_key_cannot_use_single_org_fallback() -> None:
+    gateway, submitted = build_gateway()
+    message = submission_message()
+    message['api_key'] = KeyGenerator.generate_key('mau_')
+    message['metadata']['organization_id'] = str(DEFAULT_ORGANIZATION)
+    await gateway.handle_job_submit_command(message)
+    assert not submitted
+    gateway.job_scheduler.repository.get_default_job_organization.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_gateway_can_publish_optional_accepted_event(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

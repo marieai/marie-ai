@@ -48,18 +48,18 @@ class WorkflowStatus(str, Enum):
 
 @dataclass
 class Submission:
-    """Submission record from marie-studio."""
+    """Submission owned by an M3Forge workspace for an assigned client."""
 
     id: str
     name: str
-    tenant_id: str
+    workspace_id: str
+    client_id: str
     status: SubmissionStatus = SubmissionStatus.OPEN
     description: Optional[str] = None
     source: str = "manual"
     trigger_id: Optional[str] = None
     external_ref: Optional[str] = None
     query_plan_template_id: Optional[str] = None
-    kb_index_id: Optional[str] = None
     enable_semantic_search: bool = False
     total_documents: int = 0
     processed_documents: int = 0
@@ -74,7 +74,8 @@ class Submission:
         return cls(
             id=str(row["id"]),
             name=row["name"],
-            tenant_id=str(row["tenant_id"]),
+            workspace_id=str(row["workspace_id"]),
+            client_id=str(row["client_id"]),
             status=SubmissionStatus(row.get("status", "open")),
             description=row.get("description"),
             source=row.get("source", "manual"),
@@ -84,9 +85,6 @@ class Submission:
                 str(row["query_plan_template_id"])
                 if row.get("query_plan_template_id")
                 else None
-            ),
-            kb_index_id=(
-                str(row["kb_index_id"]) if row.get("kb_index_id") else None
             ),
             enable_semantic_search=row.get("enable_semantic_search", False),
             total_documents=row.get("total_documents", 0),

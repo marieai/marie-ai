@@ -358,7 +358,12 @@ class DagSubmissionService:
         metadata = work_info.data.get('metadata', {})
         ref_type = metadata.get('ref_type', '') if isinstance(metadata, dict) else ''
         ref_id = metadata.get('ref_id', '') if isinstance(metadata, dict) else ''
-        existing_job = await self.repository.get_job_by_policy(ref_type, ref_id)
+        workspace_id = (
+            metadata.get('workspace_id') if isinstance(metadata, dict) else None
+        )
+        existing_job = await self.repository.get_job_by_policy(
+            ref_type, ref_id, workspace_id
+        )
         if policy == ExistingWorkPolicy.REJECT_DUPLICATE:
             return existing_job is None
         if policy == ExistingWorkPolicy.REPLACE:

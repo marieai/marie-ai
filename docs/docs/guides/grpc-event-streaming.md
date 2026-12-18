@@ -69,7 +69,7 @@ Select this alias as a rule target, for example `{"id":"live","type":"messaging"
 
 | Topic | Required bearer |
 |-------|-----------------|
-| `organization:<organization UUID>` | An active Studio credential with `events:read` for the same organization. |
+| `organization:<organization UUID>` | An active organization event credential (`mev_`) with `events:read` for the same organization. |
 | `platform:<fabric ID>` | An active deployment credential with `runtime-observability` and that fabric in `allowed_fabrics`. |
 
 The `*` topic covers events the bearer can read. Exact topics and wildcard subscriptions use the same ownership checks.

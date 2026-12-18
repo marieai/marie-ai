@@ -32,14 +32,13 @@ async def access_db(event_database):
         await pool.close()
 
 
-@pytest.mark.parametrize('key_type', ['mau', 'mas'])
-async def test_rotation_and_live_revocation(access_db, key_type):
+async def test_rotation_and_live_revocation(access_db):
     pool, dsn, org = access_db
     principal = uuid4()
     with psycopg.connect(dsn) as c:
-        token, key, user = seed_runtime_key(c, org, key_type=key_type)
+        token, key, user = seed_runtime_key(c, org)
         new_token, new_key, _ = seed_runtime_key(
-            c, org, user_id=user, key_type=key_type
+            c, org, user_id=user
         )
         set_grant(c, principal, key, org, scopes=['events:read'])
         set_grant(c, principal, key, org, scopes=['events:read'])
@@ -55,8 +54,8 @@ async def test_rotation_and_live_revocation(access_db, key_type):
     assert await resolve_event_grant(pool, token, 'events:rules:write') is None
     with psycopg.connect(dsn) as c:
         c.execute(
-            'UPDATE marie_runtime.api_key SET enabled=false,roles=%s WHERE id=%s',
-            (['events:rules:write'], key),
+            'UPDATE marie_runtime.event_credential SET enabled=false WHERE id=%s',
+            (key,),
         )
     assert await resolve_event_actor(pool, key, 'events:read') is None
     assert await resolve_event_grant(pool, token) is None
@@ -100,7 +99,7 @@ async def test_active_key_user_and_organization_membership(access_db):
             c.execute(reset, args)
         assert await resolve_event_actor(pool, key, 'events:emit') == grant
     with psycopg.connect(dsn) as c:
-        c.execute('DELETE FROM marie_runtime.api_key WHERE id=%s', (key,))
+        c.execute('DELETE FROM marie_runtime.event_credential WHERE id=%s', (key,))
     assert await resolve_event_grant(pool, token) is None
 
 
@@ -158,11 +157,18 @@ async def test_studio_roles_do_not_self_delegate_and_key_owner_is_enforced(
 ):
     pool, dsn, org = access_db
     with psycopg.connect(dsn) as c:
-        token, key, _ = seed_runtime_key(c, org)
-        c.execute(
-            "UPDATE marie_runtime.api_key SET roles=ARRAY['events:rules:write'] WHERE id=%s",
-            (key,),
-        )
+        token, key, user = seed_runtime_key(c, org)
+        workspace = uuid4()
+        c.execute("INSERT INTO marie_runtime.workspace_identity VALUES (%s,%s,'active')", (workspace, org))
+        c.execute("INSERT INTO marie_runtime.workspace_membership VALUES (%s,%s,%s,'admin','active')", (org, workspace, user))
+        personal = c.execute(
+            """INSERT INTO marie_runtime.api_key(organization_id,workspace_id,user_id,issued_by,key_hash,key_prefix,key_type,roles)
+               VALUES (%s,%s,%s,%s,'fixture','mau_','mau',ARRAY['events:rules:write']) RETURNING id""",
+            (org, workspace, user, user),
+        ).fetchone()[0]
+        with pytest.raises(ValueError):
+            set_grant(c, uuid4(), personal, org, scopes=['events:read'])
+    assert await resolve_event_actor(pool, personal, 'events:read') is None
     assert await resolve_event_grant(pool, token) is None
     with psycopg.connect(dsn) as c:
         other = uuid4()
@@ -190,7 +196,7 @@ async def test_resolver_works_with_read_only_credentials(access_db):
         c.execute(sql.SQL('GRANT USAGE ON SCHEMA marie_runtime TO {}').format(role))
         for privileges in (
             'SELECT(id,is_active) ON marie_runtime."user"',
-            'SELECT(id,key_hash,enabled,key_type,user_id,organization_id) ON marie_runtime.api_key',
+            'SELECT(id,key_hash,enabled,user_id,organization_id) ON marie_runtime.event_credential',
             'SELECT(user_id,organization_id,status) ON marie_runtime.organization_membership',
             'SELECT ON marie_runtime.event_access_grant,marie_runtime.event_credential_binding',
         ):

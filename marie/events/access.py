@@ -23,7 +23,7 @@ EVENT_SCOPES = frozenset(
     }
 )
 _PUBLISH_SCOPES = {'events:publish', 'events:emit'}
-_TOKEN = re.compile(r'(?:mas|mau)_[a-zA-Z0-9_-]{54}', re.ASCII)
+_TOKEN = re.compile(r'mev_[a-zA-Z0-9_-]{54}', re.ASCII)
 
 
 class EventAccessDatabase(Protocol):
