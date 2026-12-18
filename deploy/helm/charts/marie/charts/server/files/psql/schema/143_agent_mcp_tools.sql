@@ -1,8 +1,7 @@
--- Studio publishes active workspace ownership. Only the runtime reads MCP registrations.
+-- Studio publishes active organization and workspace pairs. Only the runtime reads MCP registrations.
 CREATE TABLE IF NOT EXISTS marie_runtime.agent_mcp_workspaces (
     workspace_id uuid PRIMARY KEY,
-    organization_id uuid NOT NULL,
-    personal_owner uuid
+    organization_id uuid NOT NULL
 );
 REVOKE ALL ON marie_runtime.agent_mcp_workspaces FROM PUBLIC;
 
@@ -12,19 +11,18 @@ CREATE TABLE IF NOT EXISTS marie_runtime.agent_mcp_public_tools (
     organization_id uuid NOT NULL,
     tool_id uuid NOT NULL,
     workspace_id uuid NOT NULL,
-    workspace_owner uuid,
     PRIMARY KEY (organization_id, tool_id)
 );
 REVOKE ALL ON marie_runtime.agent_mcp_public_tools FROM PUBLIC;
 
--- A personal agent can use its owner's active workspace. The tool ID changes
--- when the destination or schema changes, so an old assignment cannot follow it.
-CREATE OR REPLACE FUNCTION marie_runtime.agent_mcp_tool_catalog(
-    org uuid, agent_owner uuid, selected uuid[] DEFAULT NULL
+-- Operators inspect a specific workspace. A NULL workspace returns only
+-- approved credential-free tools for organization agents.
+CREATE OR REPLACE FUNCTION marie_runtime.agent_mcp_workspace_tools(
+    org uuid, workspace uuid, selected uuid[] DEFAULT NULL
 ) RETURNS TABLE (
     tool_id uuid, server_id uuid, workspace_id uuid, server_name text,
     slug text, binding text, description text, input_schema jsonb
-) LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+) LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path=pg_catalog,pg_temp AS $$
     SELECT ident.id, s.id, w.workspace_id, s.name::text, t->>'slug', t->>'name',
            coalesce(nullif(t->>'description',''), t->>'name'), t->'input_schema'
     FROM marie_runtime.agent_mcp_workspaces w
@@ -39,18 +37,10 @@ CREATE OR REPLACE FUNCTION marie_runtime.agent_mcp_tool_catalog(
         SELECT (substr(hash,1,12) || '8' || substr(hash,14,3) || '8' || substr(hash,18,15))::uuid AS id
     ) ident
     WHERE w.organization_id=org AND (
-        (agent_owner IS NOT NULL AND EXISTS (
-            SELECT FROM marie_runtime."user" u
-            JOIN marie_runtime.organization_membership m
-              ON m.user_id=u.id AND m.organization_id=org AND m.status='active'
-            WHERE u.id=agent_owner AND u.is_active AND u.active_organization_id=org
-              AND w.workspace_id=u.active_workspace_id
-              AND (w.personal_owner IS NULL OR w.personal_owner=u.id)
-            FOR SHARE OF u,m
-        )) OR (agent_owner IS NULL AND s.auth_type='none' AND s.headers='{}'::jsonb AND EXISTS (
+        w.workspace_id=workspace
+        OR (workspace IS NULL AND s.auth_type='none' AND s.headers='{}'::jsonb AND EXISTS (
             SELECT FROM marie_runtime.agent_mcp_public_tools p
             WHERE p.organization_id=org AND p.tool_id=ident.id AND p.workspace_id=w.workspace_id
-              AND p.workspace_owner IS NOT DISTINCT FROM w.personal_owner
             FOR SHARE OF p
         ))
     )
@@ -63,6 +53,31 @@ CREATE OR REPLACE FUNCTION marie_runtime.agent_mcp_tool_catalog(
     FOR SHARE OF s,w
 $$;
 
+REVOKE ALL ON FUNCTION marie_runtime.agent_mcp_workspace_tools(uuid,uuid,uuid[]) FROM PUBLIC;
+
+-- Resolve the active workspace for a personal agent. Missing membership or
+-- workspace must never fall back to the organization catalog.
+CREATE OR REPLACE FUNCTION marie_runtime.agent_mcp_tool_catalog(
+    org uuid, agent_owner uuid, selected uuid[] DEFAULT NULL
+) RETURNS TABLE (
+    tool_id uuid, server_id uuid, workspace_id uuid, server_name text,
+    slug text, binding text, description text, input_schema jsonb
+) LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+DECLARE
+    workspace uuid;
+BEGIN
+    IF agent_owner IS NOT NULL THEN
+        SELECT u.active_workspace_id INTO workspace
+        FROM marie_runtime."user" u
+        JOIN marie_runtime.organization_membership m
+          ON m.user_id=u.id AND m.organization_id=org AND m.status='active'
+        WHERE u.id=agent_owner AND u.is_active AND u.active_organization_id=org
+        FOR SHARE OF u,m;
+        IF workspace IS NULL THEN RETURN; END IF;
+    END IF;
+    RETURN QUERY SELECT * FROM marie_runtime.agent_mcp_workspace_tools(org,workspace,selected);
+END;
+$$;
 REVOKE ALL ON FUNCTION marie_runtime.agent_mcp_tool_catalog(uuid,uuid,uuid[]) FROM PUBLIC;
 
 -- Only explicitly assigned tools are eligible. Workflow step additions cannot

@@ -117,32 +117,42 @@ Marie-Studio uses Prisma ORM and maintains its own schema definitions. When this
 
 Install the complete numbered SQL bundle before initializing Studio. An empty catalog grants no tools. For separate database roles, grant the Studio login membership in `marie_workflow_reader`, access to publish the runtime inputs and execution of `marie_runtime.agent_package_tool_catalog(uuid,uuid,uuid[],text)`. Studio also needs execution of `marie_runtime.agent_mcp_tool_catalog(uuid,uuid,uuid[])`. Give the scheduler and workers execution of `marie_runtime.agent_package_tool_allowed(uuid,uuid,uuid,boolean,text)` and `marie_runtime.agent_mcp_tool_allowed(uuid,uuid,uuid)`. The trusted worker reads the connection from the scheduler's MCP registration at dispatch. Keep the private tool bindings restricted to the operator.
 
+### Upgrade the MCP catalog from revision 143
+
+The runtime now stores only the organization and workspace IDs for each active workspace. Studio publishes two columns. An older three-column publisher will fail on workspace edits after the upgrade.
+
+Before upgrading, review existing approvals. Revoke any that should stay inactive after a workspace ownership change.
+
+Pause Studio writes. In one transaction, apply [143_agent_mcp_tools.sql](143_agent_mcp_tools.sql) with `{schema}` set to the scheduler schema, [144_mcp_workspace_scope.sql](144_mcp_workspace_scope.sql), then Studio's `packages/@marie/db/prisma/invariants/publish-execution.sql`. The publisher rebuilds the execution tables from Studio. Existing MCP approvals keep their tool IDs. Restore any custom grants on the recreated publisher view. Start the gateway with the complete bundle through revision 144 before resuming writes.
+
 ### Publish a tool for organization agents
 
-Apply revision 143 to the scheduler database, including installations with the earlier personal-only definition. Keep write access to `marie_runtime.agent_mcp_public_tools` with the database operator. Review the server URL, workspace and discovered schema first. To approve one tool, bind the following parameters to the organization, workspace owner, and selected tool UUIDs.
+Keep the workspace lookup function and approval writes restricted to the database operator. Review the server URL, workspace and discovered schema first. Bind the organization, workspace and reviewed tool UUIDs to `$1`, `$2` and `$3`.
 
 ```sql
 INSERT INTO marie_runtime.agent_mcp_public_tools
-    (organization_id, tool_id, workspace_id, workspace_owner)
-SELECT w.organization_id, c.tool_id, w.workspace_id, w.personal_owner
-FROM marie_runtime.agent_mcp_tool_catalog($1, $2, ARRAY[$3]::uuid[]) c
-JOIN marie_runtime.agent_mcp_workspaces w USING (workspace_id);
+    (organization_id, tool_id, workspace_id)
+SELECT $1::uuid, c.tool_id, c.workspace_id
+FROM marie_runtime.agent_mcp_workspace_tools($1, $2, ARRAY[$3]::uuid[]) c
+JOIN marie_scheduler.mcp_server_registrations s ON s.id=c.server_id
+WHERE s.auth_type='none' AND s.headers='{}'::jsonb
+ON CONFLICT DO NOTHING;
 ```
 
-Only enabled, active Streamable HTTP registrations with no authentication or custom headers qualify. An organization agent must also have the tool explicitly enabled. Changing the destination, tool name, input schema or workspace owner invalidates the approval. Revoke the grant by deleting the row for that organization and tool ID. Personal workspace access remains independent.
+Only enabled, active Streamable HTTP registrations with no authentication or custom headers qualify. An organization agent must also have the tool explicitly enabled. Changing the organization, workspace, destination, tool name or input schema invalidates the approval. Revoke the grant by deleting the row for that organization and tool ID. A personal agent uses its creator's active workspace in the organization. Changing workspace ownership alone does not affect either path.
 
 ## Revision 139 upgrade
 
 Fresh installations use the normal scheduler and Studio bootstrap. For an existing database, pause writers and back up the database first. Use one database session as the owner. Run the following files inside one transaction, starting with `BEGIN;` and ending with `COMMIT;`. On any error, run `ROLLBACK;`.
 
 1. Only if `marie_runtime.organization_extension_tools` is still a Studio-backed view, run [prepare-execution-catalog.sql](../../../tools/runtime/prepare-execution-catalog.sql).
-2. Apply [139_shared_catalog.sql](139_shared_catalog.sql) and [143_agent_mcp_tools.sql](143_agent_mcp_tools.sql) with `{schema}` set to your scheduler schema.
+2. Apply [139_shared_catalog.sql](139_shared_catalog.sql), [143_agent_mcp_tools.sql](143_agent_mcp_tools.sql) and [144_mcp_workspace_scope.sql](144_mcp_workspace_scope.sql) with `{schema}` set to your scheduler schema.
 3. Run Studio's `packages/@marie/db/prisma/invariants/publish-execution.sql` to populate the runtime tables and install publication triggers. This rebuilds the runtime destinations. Check for independently populated records before proceeding.
 4. Apply [140_agent_catalog.sql](140_agent_catalog.sql).
 
 If the tables and functions already exist but the runtime destinations are empty and the publisher is missing, only step 3 is needed. Verify the agent and model records after publication. Restore any custom grants on replaced objects.
 
-Start the gateway with the full bundle through revision 143 in its configured schema directory. It checks the numbered files on disk before connecting to apply the upgrade and records the version after successful installation. Do not manually update `marie_scheduler.version`.
+Start the gateway with the full bundle through revision 144 in its configured schema directory. It checks the numbered files on disk before connecting to apply the upgrade and records the version after successful installation. Do not manually update `marie_scheduler.version`.
 
 ## Deployment Ownership
 

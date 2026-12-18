@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import secrets
@@ -45,20 +46,20 @@ pytestmark = pytest.mark.skipif(
 
 def _runtime_archive(name: str, tmp_path: Path) -> Path:
     root = Path(os.environ['MARIE_STARTERS'])
-    distribution = root / 'optional' / f'{name}.zip'
-    catalog = json.loads((root / 'catalog.json').read_text())
-    entry = next(row for row in catalog if row['name'] == name)
-    assert sha256(distribution.read_bytes()).hexdigest() == entry['sha256']
+    distribution = root / f'{name}.zip'
     with zipfile.ZipFile(distribution) as archive:
         if 'plugin.json' not in archive.namelist():
             return distribution
         plugin = json.loads(archive.read('plugin.json'))
         assert plugin['name'] == name.replace('_', '-')
-        assert plugin['version'] == entry['version']
         profile = plugin['extensions']['com.m3forge']
         assert profile['version'] == '1.0.0' and profile['kind'] == 'extension'
         payload = archive.read('com.m3forge/package.zip')
         assert sha256(payload).hexdigest() == profile['sha256']
+    with zipfile.ZipFile(io.BytesIO(payload)) as package:
+        metadata = yaml.safe_load(package.read('marie-extension.yaml'))['metadata']
+        assert metadata['version'] == plugin['version']
+        assert metadata['id'] == profile['id']
     native = tmp_path / f'{name}.zip'
     native.write_bytes(payload)
     return native
@@ -375,7 +376,6 @@ def test_starter_tool(signed: tuple[str, str], name: str, tmp_path: Path) -> Non
                 assert 1 <= len(result['results']) <= (20 if name == 'rss-reader' else 5)
                 assert result['results'][0]['url'].startswith('https://')
             elif name == 'md2docx':
-                import io
                 with zipfile.ZipFile(io.BytesIO(base64.b64decode(result['content_base64']))) as doc:
                     assert b'Review report' in doc.read('word/document.xml')
             elif name == 'qrcode-barcode-scanner':
@@ -389,8 +389,7 @@ def test_starter_tool(signed: tuple[str, str], name: str, tmp_path: Path) -> Non
 def _forge_packages() -> list[str]:
     if not (build := os.getenv('MARIE_STARTERS')):
         return []
-    catalog = json.loads((Path(build) / 'catalog.json').read_text())
-    return [r['name'] for r in catalog if r['name'].startswith('forge-')]
+    return sorted(path.stem for path in Path(build).glob('forge-*.zip'))
 
 
 @pytest.mark.parametrize('package', _forge_packages())

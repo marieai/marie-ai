@@ -10,11 +10,12 @@ ROOT = Path(__file__).resolve().parents[3]
 SCHEMA = ROOT / 'config/psql/schema'
 HELM = ROOT / 'deploy/helm/charts/marie/charts/server/files/psql/schema'
 CATALOG = ('139_shared_catalog.sql', '140_agent_catalog.sql')
+MCP = ('143_agent_mcp_tools.sql', '144_mcp_workspace_scope.sql')
 PREPARE_CATALOG = ROOT / 'tools/runtime/prepare-execution-catalog.sql'
 
 
 def test_shared_catalog_has_no_studio_dependency() -> None:
-    for filename in (*CATALOG, '141_workflow_selection.sql', '143_agent_mcp_tools.sql'):
+    for filename in (*CATALOG, '141_workflow_selection.sql', *MCP):
         ddl = (SCHEMA / filename).read_text()
         assert 'marie_studio' not in ddl
         assert (HELM / filename).read_text() == ddl
@@ -109,3 +110,58 @@ def test_catalog_installs_without_studio_and_survives_replay(
             """INSERT INTO marie_runtime.agent_model_choices
                VALUES (gen_random_uuid(),'feature_playground','private')"""
         )
+
+
+def test_mcp_workspace_upgrade_preserves_approved_tools(
+    database: psycopg.Connection,
+) -> None:
+    install(database)
+    database.execute((SCHEMA / CATALOG[0]).read_text())
+    database.execute('CREATE SCHEMA marie_scheduler')
+    database.execute(
+        (SCHEMA / '063_mcp_server_registrations.sql')
+        .read_text()
+        .replace('{schema}', 'marie_scheduler')
+    )
+    database.execute(
+        """
+        CREATE TABLE marie_runtime.agent_mcp_workspaces (
+            workspace_id uuid PRIMARY KEY, organization_id uuid NOT NULL, personal_owner uuid
+        );
+        CREATE TABLE marie_runtime.agent_mcp_public_tools (
+            organization_id uuid NOT NULL, tool_id uuid NOT NULL, workspace_id uuid NOT NULL,
+            workspace_owner uuid, PRIMARY KEY (organization_id, tool_id)
+        );
+        INSERT INTO marie_runtime.agent_mcp_workspaces
+            VALUES (gen_random_uuid(), gen_random_uuid(), gen_random_uuid());
+        INSERT INTO marie_scheduler.mcp_server_registrations (workspace_id, name, url, status, discovered_tools)
+            SELECT workspace_id, 'Fixture', 'https://fixture.invalid/mcp', 'active',
+                   '[{"name":"lookup","input_schema":{"type":"object"}}]'::jsonb
+            FROM marie_runtime.agent_mcp_workspaces;
+    """
+    )
+    org, workspace, other = database.execute(
+        'SELECT organization_id, workspace_id, gen_random_uuid() FROM marie_runtime.agent_mcp_workspaces'
+    ).fetchone()
+    catalog = (SCHEMA / MCP[0]).read_text().replace('{schema}', 'marie_scheduler')
+    database.execute(catalog)
+    lookup = 'SELECT tool_id FROM marie_runtime.agent_mcp_workspace_tools(%s,%s)'
+    assert database.execute(lookup, (other, workspace)).fetchall() == []
+    assert database.execute(lookup, (org, other)).fetchall() == []
+    tool = database.execute(lookup, (org, workspace)).fetchone()[0]
+    database.execute(
+        'INSERT INTO marie_runtime.agent_mcp_public_tools VALUES (%s,%s,%s,gen_random_uuid())',
+        (org, tool, workspace),
+    )
+    for _ in range(2):
+        database.execute(catalog)
+        database.execute((SCHEMA / MCP[1]).read_text())
+    assert database.execute(
+        'SELECT * FROM marie_runtime.agent_mcp_workspaces'
+    ).fetchall() == [(workspace, org)]
+    assert database.execute(
+        'SELECT * FROM marie_runtime.agent_mcp_public_tools'
+    ).fetchall() == [(org, tool, workspace)]
+    assert database.execute(
+        'SELECT tool_id FROM marie_runtime.agent_mcp_tool_catalog(%s,NULL)', (org,)
+    ).fetchall() == [(tool,)]
