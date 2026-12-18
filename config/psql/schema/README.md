@@ -100,6 +100,7 @@ Marie-Studio uses Prisma ORM and maintains its own schema definitions. When this
 
 - **marie_scheduler** owns the execution of agent workflows, including DAGs, jobs, attempts and resource cleanup.
 - **marie_runtime** holds shared identity, conversations and the inputs used to admit and run work. [139_shared_catalog.sql](139_shared_catalog.sql) defines the records listed below. [140_agent_catalog.sql](140_agent_catalog.sql) defines the agent functions and views over runtime records. Neither file reads Studio.
+- **Session checkpoint history** is optional. [142_agent_checkpoints.sql](142_agent_checkpoints.sql) adds private snapshots and an operator restore function. See [scheduled agent conversations](../../../deploy/marie_sandbox/README.md#scheduled-agent-conversations) for worker configuration and retention.
 - **Workflow selection** uses `marie_runtime.workflow_dags` and `marie_runtime.workflow_jobs`. [141_workflow_selection.sql](141_workflow_selection.sql) installs the views and restricted reader role.
 - **marie_studio** owns workspaces, query plan templates, extension packages, installs, providers, tool and agent definitions, and settings. Studio publishes the fields needed for execution in the same transaction as each edit.
 
@@ -109,23 +110,39 @@ Marie-Studio uses Prisma ORM and maintains its own schema definitions. When this
 | `agent_model_choices` | Resolve the chat model and fallback for the scheduler and executor. |
 | `agent_session_pins` | Keep the same package digest and runtime group across jobs in a conversation. |
 | `agent_tool_grants` | Apply the same tool eligibility rules in Studio and during scheduling. |
+| `agent_mcp_workspaces` | Authorize saved personal agents against the active workspace and discovered tools using [143_agent_mcp_tools.sql](143_agent_mcp_tools.sql). |
+| `agent_mcp_public_tools` | Approve individual credential-free MCP tools for organization agents. |
 | `query_plan_routes` | Verify the organization, planner and runtime groups during knowledge base submission. |
 | `organization_extension_tools`, `datasource_grants`, `plugin_credential_slots`, `plugin_credential_grants` | Resolve available tools, datasource execution policy and credential references. Secret values stay out of the catalog. |
 
-Install the complete numbered SQL bundle before initializing Studio. An empty catalog grants no tools. For separate database roles, grant the Studio login membership in `marie_workflow_reader`, access to publish the runtime inputs and execution of `marie_runtime.agent_package_tool_catalog(uuid,uuid,uuid[],text)`. Workers checking grants only need execution of `marie_runtime.agent_package_tool_allowed(uuid,uuid,uuid,boolean,text)` for that check. Keep the private tool bindings restricted to the operator.
+Install the complete numbered SQL bundle before initializing Studio. An empty catalog grants no tools. For separate database roles, grant the Studio login membership in `marie_workflow_reader`, access to publish the runtime inputs and execution of `marie_runtime.agent_package_tool_catalog(uuid,uuid,uuid[],text)`. Studio also needs execution of `marie_runtime.agent_mcp_tool_catalog(uuid,uuid,uuid[])`. Give the scheduler and workers execution of `marie_runtime.agent_package_tool_allowed(uuid,uuid,uuid,boolean,text)` and `marie_runtime.agent_mcp_tool_allowed(uuid,uuid,uuid)`. The trusted worker reads the connection from the scheduler's MCP registration at dispatch. Keep the private tool bindings restricted to the operator.
+
+### Publish a tool for organization agents
+
+Apply revision 143 to the scheduler database, including installations with the earlier personal-only definition. Keep write access to `marie_runtime.agent_mcp_public_tools` with the database operator. Review the server URL, workspace and discovered schema first. To approve one tool, bind the following parameters to the organization, workspace owner, and selected tool UUIDs.
+
+```sql
+INSERT INTO marie_runtime.agent_mcp_public_tools
+    (organization_id, tool_id, workspace_id, workspace_owner)
+SELECT w.organization_id, c.tool_id, w.workspace_id, w.personal_owner
+FROM marie_runtime.agent_mcp_tool_catalog($1, $2, ARRAY[$3]::uuid[]) c
+JOIN marie_runtime.agent_mcp_workspaces w USING (workspace_id);
+```
+
+Only enabled, active Streamable HTTP registrations with no authentication or custom headers qualify. An organization agent must also have the tool explicitly enabled. Changing the destination, tool name, input schema or workspace owner invalidates the approval. Revoke the grant by deleting the row for that organization and tool ID. Personal workspace access remains independent.
 
 ## Revision 139 upgrade
 
 Fresh installations use the normal scheduler and Studio bootstrap. For an existing database, pause writers and back up the database first. Use one database session as the owner. Run the following files inside one transaction, starting with `BEGIN;` and ending with `COMMIT;`. On any error, run `ROLLBACK;`.
 
 1. Only if `marie_runtime.organization_extension_tools` is still a Studio-backed view, run [prepare-execution-catalog.sql](../../../tools/runtime/prepare-execution-catalog.sql).
-2. Apply [139_shared_catalog.sql](139_shared_catalog.sql).
-3. Run Studio's `packages/@marie/db/prisma/invariants/publish-execution.sql` to populate the runtime tables and install publication triggers. This rebuilds all nine destinations. Check for independently populated records before proceeding.
+2. Apply [139_shared_catalog.sql](139_shared_catalog.sql) and [143_agent_mcp_tools.sql](143_agent_mcp_tools.sql) with `{schema}` set to your scheduler schema.
+3. Run Studio's `packages/@marie/db/prisma/invariants/publish-execution.sql` to populate the runtime tables and install publication triggers. This rebuilds the runtime destinations. Check for independently populated records before proceeding.
 4. Apply [140_agent_catalog.sql](140_agent_catalog.sql).
 
 If the tables and functions already exist but the runtime destinations are empty and the publisher is missing, only step 3 is needed. Verify the agent and model records after publication. Restore any custom grants on replaced objects.
 
-Start the gateway with the full bundle through revision 141 in its configured schema directory. It checks the numbered files on disk before connecting to apply the upgrade and records the version after successful installation. Do not manually update `marie_scheduler.version`.
+Start the gateway with the full bundle through revision 143 in its configured schema directory. It checks the numbered files on disk before connecting to apply the upgrade and records the version after successful installation. Do not manually update `marie_scheduler.version`.
 
 ## Deployment Ownership
 

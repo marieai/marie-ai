@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from time import time_ns
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -69,6 +70,7 @@ class SpecialistRun:
         )
         self.activities.append(child)
         if run := current_run.get():
+            run.member_spans[visit['id']] = child.invocation
             run.logger.info(
                 '[agent] Member %s name=%s tools=%d',
                 'resumed' if resumed else 'started',
@@ -124,6 +126,31 @@ class SpecialistRun:
                     target.manifest_digest,
                 )
                 request = dict(self.root)
+        if member:
+            from marie.executor.agent.skill_router import select_skill
+
+            descriptions = json.loads(raw).get('skillDescriptions', {})
+            if descriptions:
+                started = time_ns()
+                match = await asyncio.to_thread(
+                    select_skill, request['task'], descriptions
+                )
+                if match:
+                    request['selected_skill'] = match.name
+                    if run := current_run.get():
+                        run.record_skill(
+                            match.name,
+                            match.method,
+                            score=match.score,
+                            started=started,
+                            visit_id=review.visit_id,
+                        )
+                    if review.composition and len(member['path']) == 1:
+                        review.composition['visits'][-1]['skill'] = {
+                            'name': match.name,
+                            'method': match.method,
+                            'score': match.score,
+                        }
         request['participant'] = {
             'agent_id': member['agentId'] if member else str(target.agent_id),
             'manifest_digest': member['manifestDigest']
@@ -146,7 +173,7 @@ class SpecialistRun:
         payload, package = await self._segment(continuation)
         return payload, ToolChannel(self.dispatch, self.observe, self.advance, package)
 
-    async def dispatch(self, call: str, tool: str, arguments: dict) -> dict:
+    async def dispatch(self, call: str, tool: str, arguments: dict) -> dict | str:
         return await self.worker._dispatch_repository_tool(
             self.review.item, call, tool, arguments, activity=self.activity
         )
@@ -190,6 +217,7 @@ class SpecialistRun:
         activity = self.activities.pop(index)
         activity.finish('interrupted')
         if run := current_run.get():
+            run.member_spans.pop(activity.attributes['marie.visit_id'], None)
             run.logger.info(
                 '[agent] Member finished name=%s status=%s',
                 activity.attributes['marie.specialist'],

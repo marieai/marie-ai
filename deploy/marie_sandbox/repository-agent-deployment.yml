@@ -4,6 +4,9 @@ with:
   replicas: 1
   shards: 1
   include_gateway: false
+  tracing: true
+  traces_exporter_host: 127.0.0.1
+  traces_exporter_port: 4317
   protocol: grpc
   port: 52001
   uses:

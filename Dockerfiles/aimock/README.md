@@ -42,6 +42,45 @@ npm install
 npm start
 ```
 
+### Test an agent with MCP
+
+Run the optional `aimock-mcp` service from the `marie-ai` repository root.
+It serves a scripted model and a Streamable HTTP MCP server on Linux loopback.
+It runs independently of the inference and admin ports on 4010 and 4011.
+
+```bash
+docker compose -f Dockerfiles/docker-compose.mock-llm-programmatic.yml up -d --build aimock-mcp
+curl -f http://127.0.0.1:4013/health
+.venv/bin/python examples/agents/executor_mcp_human_in_the_loop.py --aimock-url http://127.0.0.1:4013
+```
+
+The example asks the agent to classify `doc_12345`. Approve with `y` to call
+`classify_document` and get the fixture invoice with 97% confidence. Decline
+to exercise the denial path. Use synthetic inputs only.
+
+The local `marie gateway-FILE` IDE profile permits private and loopback MCP
+servers by default and logs a warning at startup. Other local launchers can
+set `MARIE_MCP_ALLOW_PRIVATE_HOSTS=true` once for the gateway. This affects
+all workspaces on that gateway. Leave it unset or false on shared deployments.
+
+In **Settings → MCP Servers**, add **AIMock** with
+`http://127.0.0.1:4013/mcp`, Streamable HTTP
+and no authentication. Test the connection and discover tools. Registration
+does not grant an agent permission to call a tool.
+
+In the same workspace, create a **personal** agent and select
+**AIMock · classify_document** from its tool library. Save the agent, start a
+session and send `Classify document doc_12345.` Check the turn trace for a
+successful tool call and a response reporting an invoice with 97% confidence.
+The agent uses your selected model. Its host worker must be able to reach
+the mock. The local Firecracker runner permits private hosts by default.
+Set `MARIE_MCP_ALLOW_PRIVATE_HOSTS=false` on the worker and gateway to block them.
+Changing the MCP destination or input schema requires reassigning the tool.
+
+To change the port, set `AIMOCK_MCP_PORT` for Compose and update both URLs.
+To stop the fixture, run
+`docker compose -f Dockerfiles/docker-compose.mock-llm-programmatic.yml stop aimock-mcp`.
+
 ## Endpoints
 
 Programmatic AIMock uses Linux host networking and binds to loopback by default;
@@ -58,7 +97,8 @@ must use a reachable host address rather than their own loopback.
 | `http://localhost:4010/v1` | OpenAI-compatible API |
 | `http://localhost:4010/anthropic` | Anthropic/Claude API |
 | `http://localhost:4010/gemini` | Google Gemini API |
-| `http://localhost:4010/mcp` | MCP protocol |
+| `http://127.0.0.1:4013/mcp` | Agent MCP fixture (optional `aimock-mcp` service) |
+| `http://127.0.0.1:4013/v1` | Scripted agent model (same service) |
 | `http://localhost:4010/vector` | Vector DB APIs |
 | `http://localhost:4010/metrics` | Prometheus metrics |
 

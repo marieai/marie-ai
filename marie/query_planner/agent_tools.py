@@ -419,14 +419,15 @@ NODE_CATALOG: List[NodeTypeInfo] = [
 
 
 @tool(
-    description="Get all available node types with descriptions. Optionally filter by business vertical."
+    description="List available workflow nodes. Use compact=true for method names only. Filter by business vertical."
 )
-def get_node_types(vertical: Optional[str] = None) -> str:
+def get_node_types(vertical: Optional[str] = None, compact: bool = False) -> str:
     """Returns all available node types with descriptions.
 
     Args:
         vertical: Optional business vertical to filter/highlight nodes.
                   Options: healthcare, finance, insurance, legal, all
+        compact: Return only method names when descriptions are unnecessary.
 
     Returns:
         JSON string with node type information.
@@ -438,6 +439,10 @@ def get_node_types(vertical: Optional[str] = None) -> str:
         if vertical and vertical != "all":
             if "all" not in node.verticals and vertical not in node.verticals:
                 continue
+
+        if compact:
+            result.append(node.method)
+            continue
 
         result.append(
             {

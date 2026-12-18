@@ -14,7 +14,7 @@ PREPARE_CATALOG = ROOT / 'tools/runtime/prepare-execution-catalog.sql'
 
 
 def test_shared_catalog_has_no_studio_dependency() -> None:
-    for filename in (*CATALOG, '141_workflow_selection.sql'):
+    for filename in (*CATALOG, '141_workflow_selection.sql', '143_agent_mcp_tools.sql'):
         ddl = (SCHEMA / filename).read_text()
         assert 'marie_studio' not in ddl
         assert (HELM / filename).read_text() == ddl

@@ -8,12 +8,11 @@ import re
 from datetime import datetime, timedelta, timezone
 from uuid import NAMESPACE_OID, uuid5
 
+from deploy.marie_sandbox.protocol import MAX_WIRE_BYTES, bounded_text, decode_json
 from marie.executor.agent.repository_tools import validate_repository_tool_arguments
+from marie.executor.agent.sandbox_provider import Allocation
 from marie.scheduler.suspension import SuspensionStore, suspension_id_for_attempt
 from marie.storage.database.postgres_pool import AsyncPostgresConnection
-
-from deploy.marie_sandbox.protocol import MAX_WIRE_BYTES, bounded_text, decode_json
-from marie.executor.agent.sandbox_provider import Allocation
 
 
 def _encode(value: object) -> bytes:
@@ -69,7 +68,9 @@ def pending_call(snapshot: dict, grants: list[dict]) -> dict:
     (grant,) = [
         g for g in grants if g['binding'] == call['name'] and g.get('requireApproval')
     ]
-    validate_repository_tool_arguments(grant['binding'], call['input'])
+    validate_repository_tool_arguments(
+        grant['binding'], call['input'], grant.get('mcp')
+    )
     return {
         'interrupt_id': interrupt_id,
         'tool_use_id': ident,

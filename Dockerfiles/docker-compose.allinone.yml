@@ -373,7 +373,7 @@ services:
 
   # --------------- HyperDX Observability UI ---------------
   hyperdx:
-    image: docker.hyperdx.io/hyperdx/hyperdx:latest
+    image: docker.hyperdx.io/hyperdx/hyperdx:2.49.0
     entrypoint: ["/bin/sh", "/etc/hyperdx/start-hyperdx.sh"]
     container_name: marie-hyperdx
     init: true
@@ -383,7 +383,11 @@ services:
         condition: service_healthy
       clickhouse:
         condition: service_healthy
+    extra_hosts:
+      - "marie-studio:host-gateway"
     environment:
+      # HyperDX checks the resolved address when delivering private callbacks.
+      - WEBHOOK_HOSTNAME_ALLOWLIST=marie-studio
       - MONGO_URI=mongodb://${DOCUMENTDB_USERNAME:-marie}:${DOCUMENTDB_PASSWORD:-${POSTGRES_PASSWORD}}@marie-psql-server:27017/hyperdx?authMechanism=SCRAM-SHA-256
       - CLICKHOUSE_USER=${CLICKHOUSE_USER:-marie}
       - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD:?Supply the existing marie system password}

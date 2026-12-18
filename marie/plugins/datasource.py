@@ -48,7 +48,7 @@ async def load_datasource_binding(
                       s.created_by,k.id AS index_id,k.tenant_id,k.workspace_id,k.metadata AS index_metadata,
                       k.chunk_size,k.chunk_overlap,k.segmentation_mode,k.multimodal_enabled,k.embedding_model,k.embedding_dim,
                       t.organization_id,g.package_id,g.package_ref,g.source_digest,g.trust_level,
-                      g.runtime_policy,g.output_schema,g.provider_id
+                      g.runtime_policy,g.output_schema,g.provider_id,g.workspace_id IS NULL AS organization_install
                FROM marie_scheduler.kb_source s
                JOIN marie_scheduler.kb_index k ON k.id=s.index_id
                JOIN marie_runtime.tenant t ON t.id=k.tenant_id

@@ -32,6 +32,13 @@ class MCPServerService:
     ):
         self.repo = repo
         self.client = client or MCPClient()
+        self.allow_private_hosts = allow_private_hosts()
+        if self.allow_private_hosts:
+            logger.warning(
+                "MCP SSRF protection is relaxed for local development. "
+                "All workspaces on this gateway can reach loopback and private hosts. "
+                "Set MARIE_MCP_ALLOW_PRIVATE_HOSTS=false to restore blocking."
+            )
 
     async def list_servers(self, workspace_id: str) -> list[MCPServer]:
         return await self.repo.list_servers(workspace_id)
@@ -140,6 +147,8 @@ class MCPServerService:
         )
 
     def _request_headers(self, server: MCPServer) -> dict[str, str] | None:
+        # A saved registration can outlive a deployment's network policy.
+        validate_mcp_url(server.url, self.allow_private_hosts)
         if server.auth_type == MCPAuthType.NONE:
             return None
         return server.headers
@@ -150,49 +159,51 @@ class MCPServerService:
         auth_type: MCPAuthType,
         headers: dict[str, str],
     ) -> None:
-        self._validate_url(url)
+        validate_mcp_url(url, self.allow_private_hosts)
         if auth_type == MCPAuthType.STATIC_HEADERS and not headers:
             raise ValueError("Static headers auth requires at least one header")
 
-    def _validate_url(self, url: str) -> None:
-        parsed = urlparse(str(url))
-        if parsed.scheme not in {"http", "https"}:
-            raise ValueError("MCP server URL must use http or https")
-        if not parsed.hostname:
-            raise ValueError("MCP server URL must include a host")
-        if parsed.username or parsed.password:
-            raise ValueError("Credentials in the MCP server URL are not allowed")
 
-        if _allow_private_hosts():
-            return
+def validate_mcp_url(url: str, allow_private_hosts: bool) -> None:
+    """Apply the same destination checks at registration and invocation."""
+    parsed = urlparse(str(url))
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError("MCP server URL must use http or https")
+    if not parsed.hostname:
+        raise ValueError("MCP server URL must include a host")
+    if parsed.username or parsed.password:
+        raise ValueError("Credentials in the MCP server URL are not allowed")
 
-        try:
-            addresses = {
-                ipaddress.ip_address(info[4][0])
-                for info in socket.getaddrinfo(
-                    parsed.hostname, parsed.port or 80, type=socket.SOCK_STREAM
-                )
-            }
-        except socket.gaierror as exc:
+    try:
+        addresses = {
+            ipaddress.ip_address(info[4][0])
+            for info in socket.getaddrinfo(
+                parsed.hostname, parsed.port or 80, type=socket.SOCK_STREAM
+            )
+        }
+    except socket.gaierror as exc:
+        raise ValueError(
+            f"Unable to resolve MCP server host: {parsed.hostname}"
+        ) from exc
+
+    for address in addresses:
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        if (
+            address.is_link_local
+            or address.is_unspecified
+            or address.is_multicast
+            or (address.is_reserved and not address.is_loopback)
+            or (not allow_private_hosts and (address.is_private or address.is_loopback))
+        ):
             raise ValueError(
-                f"Unable to resolve MCP server host: {parsed.hostname}"
-            ) from exc
-
-        for address in addresses:
-            if (
-                address.is_private
-                or address.is_loopback
-                or address.is_link_local
-                or address.is_reserved
-                or address.is_multicast
-            ):
-                raise ValueError(
-                    "MCP server URL resolves to a private or local network address"
-                )
+                "MCP server URL resolves to a private or local network address"
+            )
 
 
-def _allow_private_hosts() -> bool:
-    return os.getenv("MARIE_MCP_ALLOW_PRIVATE_HOSTS", "").lower() in {
+def allow_private_hosts(*, local_worker: bool = False) -> bool:
+    """Apply the explicit deployment override before any local worker default."""
+    return os.getenv("MARIE_MCP_ALLOW_PRIVATE_HOSTS", str(local_worker)).lower() in {
         "1",
         "true",
         "yes",

@@ -18,9 +18,9 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 if TYPE_CHECKING:
     from marie.agent.guardrails.chain import GuardrailChain
-    from marie.agent.memory import Mem0Store
     from strands.vended_plugins.skills import Skill
 
+    from marie.agent.memory import Mem0Store
     from marie.executor.agent.sandbox_contracts import AttemptDeployment
     from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 
@@ -450,7 +450,11 @@ class AgentExecutor(MarieExecutor):
         canonical = AgentExecutor.requests_by_class['AgentExecutor'][route]
         if route not in self.requests or self.requests[route].fn is not canonical.fn:
             raise ValueError('Scheduled agent execution cannot be remapped')
-        self._configure_sandbox(AttemptDeployment.for_saved_agents())
+        self._configure_sandbox(
+            AttemptDeployment.for_saved_agents(
+                timeout_seconds=self._backend_config.get('timeout_seconds')
+            )
+        )
 
     def _configure_sandbox(self, deployment: "AttemptDeployment") -> None:
         from marie.executor.agent.sandbox_worker import AttemptWorker

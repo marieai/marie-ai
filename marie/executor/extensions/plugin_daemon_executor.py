@@ -341,8 +341,11 @@ class MariePluginDaemonExecutor(MarieExecutor):
             runtime_policy=binding.get('runtime_policy'),
         )
         envelope['input'] = {
-            'credential_requirements': spec.credential_requirements,
+            'credential_requirements': [
+                requirement.model_dump() for requirement in spec.credential_requirements
+            ],
             'output_schema': binding['output_schema'],
+            'organization_install': binding['organization_install'],
         }
         envelope = sign_envelope(
             envelope, key_id=self._signing_key_id, secret=self._signing_secret
@@ -357,6 +360,10 @@ class MariePluginDaemonExecutor(MarieExecutor):
             for frame in frames
             if frame.get('type') == 'stream'
         )
+        if binding['output_schema'].get('x-marie-capture') == 'inline-document-v1':
+            from marie.plugins.datasource_capture import capture_documents
+
+            records = await asyncio.to_thread(capture_documents, binding, records)
         count = await admit_datasource_items(
             self._datasource_pool,
             binding,
@@ -443,7 +450,11 @@ class MariePluginDaemonExecutor(MarieExecutor):
                 payload,
                 request_id,
                 organization_id=envelope['organizationId'],
-                workspace_id=envelope['workspaceId'],
+                workspace_id=(
+                    DEFAULT_TENANT_UUID
+                    if claims.get('organization_install') is True
+                    else envelope['workspaceId']
+                ),
                 user_id=envelope['userId'],
                 runtime_policy=envelope['runtimePolicy'],
                 redact_output=True,

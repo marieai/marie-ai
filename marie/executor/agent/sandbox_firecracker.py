@@ -170,8 +170,10 @@ class FirecrackerProvider:
                 await allocation.remember({'settled': True})
                 ready = True
                 if run:
+                    run.ready_at = monotonic()
+                    run.boot_ms = elapsed_ms(started)
                     run.logger.info(
-                        '[agent] Firecracker ready duration_ms=%d', elapsed_ms(started)
+                        '[agent] Firecracker ready duration_ms=%d', run.boot_ms
                     )
                     run.stage = 'execution'
         finally:
@@ -213,12 +215,9 @@ class FirecrackerProvider:
                     if 'tools' in request:
                         if tool_dispatch is None or session.package is None:
                             raise ValueError('Missing repository tool dispatcher')
-                        complete = None
-                        if self.complete:
-                            selected = json.loads(session.package[0])['modelId']
-                            complete = partial(self.complete, selected)
-                            if run := current_run.get():
-                                complete = partial(run.relay, complete)
+                        complete = self.complete
+                        if complete and (run := current_run.get()):
+                            complete = partial(run.relay_model, complete)
                         raw = await exchange_tools(
                             session.guest,
                             session.key,

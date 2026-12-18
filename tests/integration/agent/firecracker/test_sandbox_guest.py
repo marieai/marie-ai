@@ -348,3 +348,99 @@ def test_transient_seal_failure_recovers_without_restart(tmp_path: Any) -> None:
         assert runner.recorded(key)
         assert supervisor._status(key, True) == 'disposed'
         assert runner.cleaned(key)
+
+
+async def test_relay_uses_the_admitted_model_after_a_member_change() -> None:
+    from deploy.firecracker import sandbox_channel as channel
+
+    boot = Boot.create(
+        {
+            'target': {'contract': 'repository_agent'},
+            'max_input_bytes': 512,
+            'max_output_bytes': 512,
+        },
+        str(uuid4()),
+    )
+    key = boot.key
+    selected = []
+
+    async def complete(model: str, body: bytes) -> bytes:
+        selected.append(model)
+        return b'{}'
+
+    async def advance(event: dict) -> tuple[bytes, tuple[bytes, bytes]] | None:
+        if len(selected) == 1:
+            return b'{}', (b'{"modelId":"second"}', b'wheel')
+        return None
+
+    async def dispatch(*args: object) -> str:
+        raise AssertionError('Unexpected tool call')
+
+    def guest(sock: socket.socket) -> None:
+        with sock:
+            for index, secret in enumerate((key, channel._proof(key, b'next'))):
+                for role in (b'manifest', b'wheel', b'request'):
+                    channel._receive(sock, secret, role, 512)
+                tag = bytes([index * 2])
+                channel._send(sock, secret, b'event' + tag, b'M{"model":"other"}', 512)
+                channel._receive(sock, secret, b'model-reply' + tag, 512)
+                channel._send(
+                    sock, secret, b'event' + bytes([index * 2 + 1]), b'R{}', 512
+                )
+
+    with ThreadPoolExecutor() as pool:
+        left, right = socket.socketpair()
+        with left:
+            left.settimeout(2)
+            right.settimeout(2)
+            peer = pool.submit(guest, right)
+            result = await channel.exchange_tools(
+                left,
+                key,
+                boot,
+                b'{}',
+                (b'{"modelId":"parent"}', b'wheel'),
+                ToolChannel(
+                    dispatch,
+                    lambda _: None,
+                    advance,
+                    (b'{"modelId":"first"}', b'wheel'),
+                ),
+                complete=complete,
+            )
+            peer.result(timeout=2)
+    assert result == b'{}'
+    assert selected == ['first', 'second']
+
+
+async def test_worker_waits_only_for_terminal_cleanup_before_admission() -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from marie.executor.agent.sandbox_worker import AttemptWorker
+
+    worker = object.__new__(AttemptWorker)
+    worker.permit = asyncio.Lock()
+    worker._finishing = False
+    worker._claim = AsyncMock(side_effect=PermissionError)
+    context = MagicMock()
+    context.invocation_metadata.return_value = [('marie-proof', 'test')]
+    context.send_initial_metadata = AsyncMock()
+    request = SimpleNamespace(
+        header=SimpleNamespace(exec_endpoint='/agent/execute'), parameters={}
+    )
+    async with worker.permit:
+        await worker.handle(None, [request], context)
+        context.send_initial_metadata.assert_awaited_once_with(
+            (('marie-admission', 'BUSY_UNCLAIMED'),)
+        )
+        worker._finishing = True
+        next_job = asyncio.create_task(worker.handle(None, [request], context))
+        await asyncio.sleep(0)
+        assert not next_job.done()
+        worker._claim.assert_not_awaited()
+    await next_job
+    worker._claim.assert_awaited_once()
+    context.send_initial_metadata.assert_awaited_with((('marie-admission', 'REFUSED'),))
+    assert not worker.permit.locked()

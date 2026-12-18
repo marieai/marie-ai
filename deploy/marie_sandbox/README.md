@@ -103,6 +103,11 @@ Select `workloads: [default, invoice]` on a self-hosted release and set `input_r
 
 Use your existing `agent_executor` and `/agent/execute` route. The [minimal deployment](repository-agent-deployment.yml) leaves out the `sandbox` block. One worker handles ordinary requests, chat, tools and scheduled saved agents. Explicit sandbox deployments remain restricted to their selected workloads.
 
+The [repository worker configuration](repository-agent-deployment.yml) sends OTLP traces to the local collector on port 4317. Set `with.traces_exporter_host` and `with.traces_exporter_port` to the collector address reachable from the worker. Enable `with.tracing` on the worker even when the gateway already exports traces. Restart the worker after changing these settings.
+
+For a new saved-agent turn, check **Event details → Open trace** as a platform administrator. Each attempt has its own `agent.invoke` trace. Model calls, skill activations and tool dispatches share its trace ID, DAG, job and attempt. Tool execution time excludes authorization and can be shorter than the dispatch span. Session records remain available when the collector is offline. The worker excludes prompts, replies, skill instructions and tool arguments from these spans.
+
+
 Provide the worker's scheduler PostgreSQL job store and match the gateway's `llm_queue.fabric_group_id` to the Studio Runtime Fabric group ID.
 
 **Single-user development host.** From the Marie-AI checkout, run the [local Firecracker installer](../firecracker/README.md#run-a-saved-agent-on-a-single-user-development-host) once as the worker user.
@@ -136,7 +141,9 @@ Install Studio’s `20261215_agent_packages_settings` migration to admit package
 
 A named schema requires a JSON object. The worker validates the model reply and the output of any guardrail that modifies it. Successful runs store the accepted reply in `job.output.text` and its parsed object in `job.output.structured`. Conversation runs also retain the accepted text in the transcript and checkpoint. A malformed reply fails before publication. For a guardrail block, a conversation records the guardrail notice and a workflow node requiring a structured result fails.
 
-The worker and guest independently verify the manifest and wheel. Package frames have separate limits of 64 KiB for the manifest and 4 MiB for the wheel. The guest accepts the three generated Python modules and checks their source digests before launching Python inside Box. A missing file, a digest mismatch, or an unsupported package contract fails the run. The launcher accepts Python 3.12 single agents with supported tools and an empty skill list on self-hosted Firecracker.
+The worker and guest independently verify the manifest and wheel. Package frames have separate limits of 64 KiB for the manifest and 4 MiB for the wheel. The guest accepts the three generated Python modules and checks their source digests before launching Python inside Box. A missing file, a digest mismatch, or an unsupported package contract fails the run. For saved Python 3.12 agents, choose tools in Studio under **Composition**. Under **Definition**, copy up to eight instruction-only skills from the Skill Library. Studio includes the instructions in the verified agent package. Adding or removing assignments requires a save and a new session. The Firecracker image stays the same. Scripts, files and tool grants from the library are excluded. The worker checks each requested tool against the organization’s live grants.
+
+To try this in Studio, open **Agents → New Agent → Invoice review planner → Use example**. Save and start a session, then select **Try sample input** and send it. The example asks the agent to check available workflow nodes and their defaults. Inspect the skill activation and tool calls in the turn trace.
 
 For named specialists, deploy the updated Studio generator, scheduler, worker and a rebuilt self-hosted Firecracker guest together. Give each saved member a call description. The scheduler pins the package digest and tool grants for every occurrence in `agent_member_bundle` and includes the bundle digest in the attempt input. Retain the referenced directories until all active and suspended jobs have finished.
 
@@ -169,7 +176,7 @@ Install the runtime receipt table from [revision 134](../../config/psql/schema/1
 
 ### Scheduled agent conversations
 
-Install the full scheduler bundle through [revision 133](../../config/psql/schema/133_agent_thread_assistant.sql). It installs the shared conversation records in the same database as the scheduler. An independent client can run this flow with only the runtime and scheduler schemas.
+Install the full scheduler bundle through [revision 142](../../config/psql/schema/142_agent_checkpoints.sql). It installs the shared conversation records in the same database as the scheduler. An independent client can run this flow with only the runtime and scheduler schemas.
 
 | Runtime record | Purpose |
 | --- | --- |
@@ -183,7 +190,19 @@ Install the full scheduler bundle through [revision 133](../../config/psql/schem
 
 A scheduled turn takes its model from the thread’s saved assistant. Studio’s Chat Assistant setting and then its system AI default supply the model when the assistant has none. The scheduler stores that choice on each new job. The default workload sends the model ID to its configured inference endpoint. Standalone agent profiles can supply their own model when running independently of Studio.
 
-The winning attempt saves the guarded reply, tool summaries and Strands conversation snapshot in the transaction that publishes the job result. A new guest can continue the next turn. The worker keeps at most 128 messages and 48 KiB, removing complete older turns. When one valid turn alone exceeds the checkpoint budget, the worker drops its intermediate tool data and keeps the prompt and reply. A reply that still exceeds the budget leaves a short placeholder in model context. The transcript retains the guarded reply. The submitted message limit is 16 KiB. Size the application input and output limits for the full request and response. Only the scheduled default agent accepts the worker-supplied `session` field. Tool arguments and results stay in the snapshot and can be sent to the configured model on later turns. The transcript records call IDs, tool names and outcomes. Blocked or escalated replies leave previous context unchanged. A rewritten answer replaces this turn's raw output and tool data.
+The default workload and newly generated single-agent Studio packages use Strands `SnapshotSessionManager` for scheduled conversations. Each guest stages one thread in memory. The worker supplies the thread ID and restores the last completed snapshot from PostgreSQL. The winning attempt saves its snapshot, guarded reply and tool summaries in the same transaction as the job result. The guest has no database access. Graph and swarm sessions retain the scheduler's existing conversation and member handoff behavior.
+
+The checkpoint carries messages, agent state, model state, sliding-window state and inactive interrupt state. The worker retains authority over previous messages. Instructions and tool grants come from the current authorized deployment. Pending tool decisions use the separate review checkpoint. Blocked or escalated replies leave the previous snapshot intact. When output guards rewrite a reply, the worker keeps the prior state and stores only the prompt and guarded reply for that turn.
+
+The worker keeps at most 128 messages and 48 KiB, first removing complete older turns. It can omit large tool data and substitute placeholders for oversized prompts and replies. If state still exceeds the budget, publication fails and the previous snapshot remains available. The transcript retains the guarded reply and tool summaries. Tool arguments and results in the snapshot can reach the configured model on later turns. Size both sandbox limits for the full request and response.
+
+For rollout, upgrade the scheduler and workers and rebuild the guest with the updated `marie-agent` package before generating new packages in Studio. Save an agent again and start a new session to pick up the new generated entry point. Existing packages retain their original entry point. Message-only snapshots are readable when the ownership and deployment binding still match. A guest image change can change that binding. Keep the original deployment available to finish existing sessions or start new ones on the updated deployment.
+
+#### Optional checkpoint history
+
+By default, only the latest snapshot is saved. To retain a bounded history, set `MARIE_AGENT_SESSION_CHECKPOINTS` on all agent workers to a count from 1 to 100 and grant them SELECT, INSERT and DELETE on `marie_runtime.agent_checkpoint`. The count includes the current completed turn. Successful publication prunes older snapshots for that thread. Setting the count to zero stops recording history. Prior copies remain until explicitly purged or the thread is deleted. Protect these records like the live snapshot.
+
+A trusted operator can list retained turn IDs by thread in descending `sequence_id` order and call `marie_runtime.restore_agent_checkpoint(organization_id, user_id, thread_id, turn_id)` using the authenticated owner's identifiers. Grant EXECUTE only to the operator role with the requisite table privileges. The function returns true only for an idle, active thread with active membership and matching snapshot ownership. It changes the context used by the next turn. It leaves the transcript, tool side effects and completed jobs intact.
 
 When upgrading a worker from the encrypted prototype, remove `checkpoint_key_env` from its sandbox configuration. Existing transcripts remain readable. To continue an encrypted prototype thread, convert its snapshot offline with the original key and deployment binding, or start a new thread. The worker preserves an unreadable snapshot.
 
@@ -321,7 +340,7 @@ For AgentCore's default architecture, build with `docker buildx build --platform
 
 For `default`, the job supplies the model ID. Configure the inference URL and egress destination in `profiles/default/box.toml` and the matching host, port, and path in `policy.dw`. Bind `OPENAI_API_KEY` to the Box **service** through the deployment's secret store. The Box gateway injects the credential for the approved destination. The example host is a placeholder. The Python and echo workloads run offline.
 
-### Run a Marie agent with skills and remote executors
+### Run the standalone default profile with filesystem skills and remote executors
 
 The default entry point imports `Agent` and `openai_model` from `marie.agent`. To enable filesystem skills, place the approved `<skill-name>/SKILL.md` directories under `profiles/default/skills/`. Set `MARIE_SKILLS_DIR = "{{profile_dir}}/skills"` in the profile's `[agent.env]` table and add `"{{profile_dir}}/skills"` to its filesystem read list. The Strands `AgentSkills` plugin advertises these skills to the model.
 

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from uuid import UUID
 
+from marie.agent.turn_session import session_state
 from psycopg.types.json import Jsonb
 
 from deploy.marie_sandbox.protocol import bounded_text
@@ -122,7 +123,12 @@ class AgentTurn:
     claim: Claim
     session: str = field(repr=False, default='null')
     calls: list[dict] = field(default_factory=list)
+    skills: tuple[str, ...] = ()
+    restored: bool = False
+    state: dict = field(default_factory=dict, repr=False)
     current: list[dict] = field(default_factory=list, repr=False)
+    private_turns: list[dict] = field(default_factory=list, repr=False)
+    composition_result: dict | None = field(default=None, repr=False)
 
     def _checkpoint_owner(self) -> dict[str, str]:
         return {
@@ -168,40 +174,98 @@ class AgentTurn:
                 raise PermissionError(
                     'Agent snapshot does not match this thread and deployment'
                 )
-            turn.session = bounded_text(_encode(snapshot).decode())
+            session_state(snapshot)
+            # These display records must never become model context.
+            turn.private_turns = snapshot.pop('compositionTurns', [])
+            turn.restored = True
+        else:
+            snapshot = {
+                **SNAPSHOT_HEADER,
+                'created_at': datetime.now(timezone.utc).isoformat(),
+                'data': {'messages': []},
+            }
+        # Only the host supplies the stable Strands ID. Keep membership and binding metadata private.
+        snapshot['app_data'] = {'session_id': str(turn.thread)}
+        turn.session = bounded_text(_encode(snapshot).decode())
         return turn
 
     def accept(self, raw: str, task: str) -> str:
         """Validate the current turn before sending the answer to output guards."""
         snapshot = json.loads(raw)
-        if not isinstance(snapshot, dict) or any(
-            snapshot.get(k) != v for k, v in SNAPSHOT_HEADER.items()
-        ):
-            raise ValueError('Unexpected Strands snapshot')
+        state = session_state(snapshot)
         try:
             current = snapshot['data']['messages']
             answer, self.calls = _messages(current, task)
         except (KeyError, TypeError, IndexError) as exc:
             raise ValueError('Invalid Strands messages') from exc
+        # Strands loads inline instructions inside the guest. Only count a
+        # named activation when both the package and SDK state confirm it.
+        if self.skills:
+            activated = state.get('state', {}).get('agent_skills', {})
+            names = (
+                activated.get('activated_skills', [])
+                if isinstance(activated, dict)
+                else []
+            )
+            by_id = {call['tool_call_id']: call for call in self.calls}
+            for message in current:
+                for block in message['content']:
+                    use = block.get('toolUse')
+                    if use and use['name'] == 'skills':
+                        call = by_id[use['toolUseId']]
+                        name = use['input'].get('skill_name')
+                        if (
+                            name in self.skills
+                            and isinstance(names, list)
+                            and name in names
+                        ):
+                            call['tool_name'] = f'skill:{name}'
+                        else:
+                            call['tool_success'] = False
+        self.state = state
         self.current = current
         return answer
+
+    def accept_composition(self, members: list[dict], tools: list[dict]) -> None:
+        """Attach host-observed member results to this private turn only."""
+        # Distinct members can reuse a model-issued ID. Never attribute an
+        # ambiguous call to the wrong visit or violate the receipt index.
+        ids = [tool['callId'] for tool in tools]
+        unique = [tool for tool in tools if ids.count(tool['callId']) == 1]
+        self.calls = [
+            {
+                'tool_call_id': tool['callId'],
+                'tool_name': tool['name'],
+                'tool_success': tool['success'],
+            }
+            for tool in unique
+        ]
+        self.composition_result = {
+            'turnId': str(self.message),
+            'attemptId': str(self.claim.claim_input.run_attempt_id),
+            'members': members,
+            'tools': unique,
+        }
 
     def _checkpoint(self, reply: str) -> tuple[bytes, list[dict]]:
         current, calls = self.current, self.calls
         if not current:
             raise ValueError('Missing completed agent answer')
+        previous = json.loads(self.session)
+        state = self.state
         if current[-1]['content'] != [{'text': reply}]:
             # Output guards changed the answer. Drop the raw reply and tool data.
+            # Changes to state can also carry the unguarded reply.
+            state = session_state(previous) if previous else {}
             calls = []
             current = [current[0], {'role': 'assistant', 'content': [{'text': reply}]}]
-        previous = json.loads(self.session)
         history = previous['data']['messages'] if previous else []
         messages = history + current
         snapshot = {
             **SNAPSHOT_HEADER,
             'owner': self._checkpoint_owner(),
             'created_at': datetime.now(timezone.utc).isoformat(),
-            'data': {'messages': messages},
+            'data': {**state, 'messages': messages},
         }
         raw = _encode(snapshot)
         if history and (len(raw) > CHECKPOINT_LIMIT or len(messages) > 128):
@@ -232,10 +296,32 @@ class AgentTurn:
                     'content': [{'text': f'[Long {label} saved in transcript]'}],
                 }
                 raw = _encode(snapshot)
+        if len(raw) > CHECKPOINT_LIMIT:
+            raise ValueError('Agent state exceeds the session checkpoint limit')
+        # Preserve the conversation first. Keep only as much inspection data
+        # as fits the existing bounded snapshot after the output guards pass.
+        records = self.private_turns.copy()
+        if self.composition_result and current is self.current:
+            records.append(self.composition_result)
+        kept = []
+        remaining = CHECKPOINT_LIMIT - len(raw) - len(b',"compositionTurns":[]')
+        for record in reversed(records):
+            size = len(_encode(record)) + bool(kept)
+            if size <= remaining:
+                kept.append(record)
+                remaining -= size
+        if kept:
+            snapshot['compositionTurns'] = list(reversed(kept))
+            raw = _encode(snapshot)
         return raw, calls
 
     async def publish(
-        self, tx: AsyncPostgresConnection, reply: str, status: str
+        self,
+        tx: AsyncPostgresConnection,
+        reply: str,
+        status: str,
+        *,
+        checkpoint_limit: int = 0,
     ) -> None:
         """Append once in the same transaction as result publication."""
         c = self.claim.claim_input
@@ -274,3 +360,22 @@ class AgentTurn:
             c.run_attempt_id,
             Jsonb(entries),
         )
+        if blob is not None and checkpoint_limit:
+            # The thread UPDATE above serializes publication with restores.
+            await tx.execute(
+                """INSERT INTO marie_runtime.agent_checkpoint (thread_id,turn_id,snapshot)
+                   VALUES (%s,%s,%s)""",
+                self.thread,
+                self.message,
+                blob,
+            )
+            await tx.execute(
+                """DELETE FROM marie_runtime.agent_checkpoint WHERE thread_id=%s
+                   AND sequence_id IN (
+                       SELECT sequence_id FROM marie_runtime.agent_checkpoint
+                       WHERE thread_id=%s ORDER BY sequence_id DESC OFFSET %s
+                   )""",
+                self.thread,
+                self.thread,
+                checkpoint_limit,
+            )

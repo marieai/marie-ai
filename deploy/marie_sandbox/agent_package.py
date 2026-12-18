@@ -116,7 +116,6 @@ def validate_manifest(raw: bytes, org: str, agent: str, digest: str) -> dict:
         'factory': module + '.agent:build_agent',
         'requiresPython': '>=3.12,<3.13',
         'requirements': ['marie-agent[openai]==0.1.0'],
-        'skills': [],
     }
     if (
         type(manifest.get('schemaVersion')) is not int
@@ -127,11 +126,12 @@ def validate_manifest(raw: bytes, org: str, agent: str, digest: str) -> dict:
             'allowStepTools',
             'reviewAllTools',
             'reportsUsage',
+            'skillDescriptions',
             'members',
             'composition',
         }
         != expected.keys()
-        | {'modelId', 'wheel', 'sourceFiles', 'sourceDigest', 'tools'}
+        | {'modelId', 'wheel', 'sourceFiles', 'sourceDigest', 'tools', 'skills'}
         or type(manifest.get('reportsUsage', False)) is not bool
         or any(manifest[k] != v for k, v in expected.items())
     ):
@@ -141,12 +141,43 @@ def validate_manifest(raw: bytes, org: str, agent: str, digest: str) -> dict:
     model_name(manifest['modelId'])
     model_selection(manifest)
     assigned_tools(manifest)
+    # Skills are instruction-only data inside the verified module. Never load
+    # paths, URLs, scripts or additional tool grants from the manifest.
+    skills = manifest['skills']
+    if (
+        not isinstance(skills, list)
+        or len(skills) > 8
+        or any(
+            not isinstance(name, str)
+            or len(name) > 64
+            or not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', name)
+            for name in skills
+        )
+        or len(set(skills)) != len(skills)
+        or (skills and 'composition' in manifest)
+    ):
+        raise ValueError('Invalid packaged skill names')
     if 'composition' in manifest and (
         not isinstance(manifest['composition'], dict) or not manifest.get('members')
     ):
         raise ValueError('Invalid composition manifest')
     if 'members' in manifest:
         _validate_members(manifest['members'])
+    if 'skillDescriptions' in manifest:
+        descriptions = manifest['skillDescriptions']
+        if (
+            not skills
+            or not isinstance(descriptions, dict)
+            or set(descriptions) != set(skills)
+            or any(
+                not isinstance(value, str)
+                or not value.strip()
+                or len(value) > 1024
+                or '\0' in value
+                for value in descriptions.values()
+            )
+        ):
+            raise ValueError('Invalid packaged skill descriptions')
     sources = manifest['sourceFiles']
     if (
         not isinstance(sources, dict)

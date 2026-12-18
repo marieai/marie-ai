@@ -69,7 +69,7 @@ async def current_tool_binding(
     tool: str,
     from_step: bool,
     fabric_group_id: str | None,
-) -> str:
+) -> tuple[str, dict | None]:
     binding = await conn.fetchval(
         'SELECT marie_runtime.agent_package_tool_allowed(%s,%s,%s,%s,%s)',
         org,
@@ -78,9 +78,20 @@ async def current_tool_binding(
         from_step,
         fabric_group_id,
     )
-    if not binding:
-        raise PermissionError('The selected library tool is unavailable to this run')
-    return binding
+    if binding:
+        return binding, None
+    if not from_step and await conn.fetchval(
+        "SELECT to_regprocedure('marie_runtime.agent_mcp_tool_allowed(uuid,uuid,uuid)') IS NOT NULL"
+    ):
+        remote = await conn.fetchval(
+            'SELECT marie_runtime.agent_mcp_tool_allowed(%s,%s,%s)',
+            org,
+            agent,
+            UUID(tool),
+        )
+        if remote:
+            return remote['name'], remote
+    raise PermissionError('The selected library tool is unavailable to this run')
 
 
 async def _admit_tools(
@@ -104,18 +115,25 @@ async def _admit_tools(
     bindings = set()
     grants = []
     for ident, from_step in effective.items():
-        binding = await current_tool_binding(
+        binding, remote = await current_tool_binding(
             conn, org, agent, ident, from_step, fabric_group_id
         )
-        if binding not in BOX_TOOLS and binding not in {
-            'get_node_defaults',
-            'get_node_types',
-        }:
+        if (
+            remote is None
+            and binding not in BOX_TOOLS
+            and binding
+            not in {
+                'get_node_defaults',
+                'get_node_types',
+            }
+        ):
             raise ValueError('No installed handler for the granted tool')
         if binding in bindings:
             raise ValueError('Duplicate model-facing tool name')
         bindings.add(binding)
         grant = {'toolId': ident, 'binding': binding, 'fromStep': from_step}
+        if remote is not None:
+            grant['mcp'] = remote
         if manifest.get('reviewAllTools') or ident in reviewed:
             grant['requireApproval'] = True
         grants.append(grant)
@@ -440,9 +458,9 @@ async def load_member_package(
         read_package, package_root(), org, row['agentId'], row['manifestDigest']
     )
     for grant in row['grants']:
-        current = await current_tool_binding(
+        current, remote = await current_tool_binding(
             conn, org, agent_id, grant['toolId'], grant['fromStep'], group
         )
-        if current != grant['binding']:
+        if current != grant['binding'] or remote != grant.get('mcp'):
             raise PermissionError('Member tool binding changed')
     return raw, wheel, row['grants']

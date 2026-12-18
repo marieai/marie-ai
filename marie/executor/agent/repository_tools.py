@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from functools import cache
 from typing import Any
 
 from jsonschema import Draft202012Validator
+from referencing import Registry
 
+from deploy.marie_sandbox.protocol import MAX_TEXT_BYTES
 from deploy.marie_sandbox.tool_contract import (
     BOX_TOOLS,
     InvalidToolArguments,
@@ -47,11 +50,18 @@ def _spec(binding: str) -> tuple[Any, dict]:
     }
 
 
+def _descriptor(grant: dict) -> dict:
+    if 'mcp' in grant:
+        remote = grant['mcp']
+        return {key: remote[key] for key in ('name', 'description', 'inputSchema')}
+    return _spec(grant['binding'])[1]
+
+
 def tool_descriptors(grants: list[dict]) -> list[dict]:
     descriptors = [
         {
             'toolId': grant['toolId'],
-            **_spec(grant['binding'])[1],
+            **_descriptor(grant),
             **({'requireApproval': True} if grant.get('requireApproval') else {}),
         }
         for grant in grants
@@ -68,10 +78,49 @@ def call_repository_tool(binding: str, arguments: dict) -> dict:
     return json.loads(_planner_tools()[binding](**arguments))
 
 
-def validate_repository_tool_arguments(binding: str, arguments: dict) -> None:
+def validate_repository_tool_arguments(
+    binding: str, arguments: dict, remote: dict | None = None
+) -> None:
     """Validate arguments before recording an actual call."""
-    _, spec = _spec(binding)
-    if not Draft202012Validator(spec['inputSchema']).is_valid(arguments):
+    schema = (remote or _spec(binding)[1])['inputSchema']
+    # Untrusted MCP schemas must never trigger network retrieval of external refs.
+    if not Draft202012Validator(schema, registry=Registry()).is_valid(arguments):
         raise InvalidToolArguments(
             f'Invalid arguments for {binding}. Check the tool input schema and retry.'
         )
+
+
+async def call_mcp_tool(
+    remote: dict, connection: dict, arguments: dict, allow_private: bool
+) -> str | dict:
+    """Keep credentials and network access on the host side of the tool channel."""
+    from marie.mcp.client import MCPClient
+    from marie.mcp.service import validate_mcp_url
+
+    await asyncio.to_thread(validate_mcp_url, connection['url'], allow_private)
+    try:
+        reply = await MCPClient().call_tool(
+            server_id=remote['serverId'],
+            url=connection['url'],
+            headers=connection['headers'] or None,
+            tool_name=remote['name'],
+            arguments=arguments,
+        )
+    except Exception:
+        # Transport errors can include URLs or sensitive headers.
+        return {'error': 'MCP server request failed.'}
+    result = reply.result
+    if result.get('isError'):
+        return {'error': 'MCP tool reported an error.'}
+    text = '\n'.join(
+        part['text'] for part in result.get('content', []) if part.get('type') == 'text'
+    )
+    if not text and result.get('structuredContent') is not None:
+        text = json.dumps(result['structuredContent'], ensure_ascii=False)
+    if (
+        not text
+        or len(json.dumps({'result': text}, ensure_ascii=False).encode())
+        > MAX_TEXT_BYTES
+    ):
+        return {'error': 'MCP result is empty, unsupported or too large.'}
+    return text

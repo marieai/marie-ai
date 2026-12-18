@@ -254,7 +254,9 @@ async def run_claimed_application(
         # Substitute the disposable scheduler schema and canary guest at the host boundary.
         deployment = sandbox_contracts.AttemptDeployment.from_config(sandbox)
         monkeypatch.setattr(
-            sandbox_contracts.AttemptDeployment, 'for_saved_agents', lambda: deployment
+            sandbox_contracts.AttemptDeployment,
+            'for_saved_agents',
+            lambda *, timeout_seconds=None: deployment,
         )
     nodes, servers = [], []
     try:

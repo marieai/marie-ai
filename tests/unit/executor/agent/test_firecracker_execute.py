@@ -184,7 +184,7 @@ async def test_local_release_uses_installed_contract_and_requires_valid_assets(
     assert binding.contract == 'repository_agent'
     executor = AgentExecutor(
         model=ReplyModel('available'),
-        backend_config={'base_url': 'http://127.0.0.1:4000/v1'},
+        backend_config={'base_url': 'http://127.0.0.1:4000/v1', 'timeout_seconds': 180},
     )
     try:
         if changed_asset == 'permissions':
@@ -199,6 +199,7 @@ async def test_local_release_uses_installed_contract_and_requires_valid_assets(
         executor.configure_attempt_worker()
         assert executor._attempt_worker.host_id == socket.gethostname()
         assert executor._attempt_worker.provider.complete.port == 4000
+        assert executor._attempt_worker.config.timeout_seconds == 180
         docs = DocList[TextDoc]([TextDoc(text='Hello')])
         with pytest.raises(PermissionError, match='claimed sandbox'):
             await executor.execute_endpoint(

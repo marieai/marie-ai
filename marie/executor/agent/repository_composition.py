@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from time import monotonic
+from time import monotonic, time
 from typing import TYPE_CHECKING
 from uuid import uuid5
 
@@ -43,6 +43,8 @@ class CompositionRun(SpecialistRun):
         self.sibling: Segment | None = None
         self.pair: list[dict] = []
         self.answer: str | None = None
+        self.member_outputs: list[dict] = []
+        self.tool_outputs: list[dict] = []
         self.start_time = self.visit_time = monotonic()
         self.timeout_reason = 'timeout'
         self.reason = 'failed'
@@ -130,6 +132,34 @@ class CompositionRun(SpecialistRun):
             task['roster'] = {m['name']: m['description'] for m in self.roster.values()}
         return bounded_text(json.dumps(task, ensure_ascii=False))
 
+    async def dispatch(self, call: str, tool: str, arguments: dict) -> dict | str:
+        visit = self.review.visit_id
+        result = await super().dispatch(call, tool, arguments)
+        # Box receipts do not contain the tool's output. Never store the permit.
+        if 'session' in self.root and not (
+            isinstance(result, dict) and result.get('executeInBox')
+        ):
+            grant = next(g for g in self.review.grants if g['toolId'] == tool)
+            self.tool_outputs.append(
+                {
+                    'visitId': visit,
+                    'callId': call,
+                    'name': grant['binding'],
+                    'input': arguments,
+                    'output': result,
+                    'success': not (isinstance(result, dict) and 'error' in result),
+                }
+            )
+        return result
+
+    def _member_output(self, visit: dict, text: str) -> None:
+        if 'session' in self.root:
+            task = json.loads(visit['task'])
+            task.pop('history', None)
+            self.member_outputs.append(
+                {'visitId': visit['id'], 'input': task, 'output': text}
+            )
+
     async def _segment(self, continuation: dict | None = None) -> Segment:
         payload, files = await super()._segment(continuation)
         if (
@@ -184,7 +214,12 @@ class CompositionRun(SpecialistRun):
         self.visit_time = monotonic()
         self.state['memberElapsed'] = 0
         self.state['visits'].append(
-            {'id': k, 'name': self.roster[k]['name'], 'visitId': self.review.visit_id}
+            {
+                'id': k,
+                'name': self.roster[k]['name'],
+                'visitId': self.review.visit_id,
+                'startedAtMs': round(time() * 1000),
+            }
         )
         self._start_visit(self.review.visits[0], False, direct=True)
         self.activity.invocation.set_attribute(
@@ -213,6 +248,8 @@ class CompositionRun(SpecialistRun):
         # A checkpoint must always correspond to exactly one outstanding visit.
         if (
             others
+            # The local VM has one model relay, bound to a single participant.
+            and not getattr(self.worker.provider, 'complete', None)
             and self._independent(first)
             and self._independent(others[0])
             and others[0] not in self.plan.descendants[first]
@@ -262,7 +299,19 @@ class CompositionRun(SpecialistRun):
         )
 
     def _finish_visit(self, state: str, index: int = -1) -> None:
-        usage = self.activities[index].usage
+        activity = self.activities[index]
+        if (
+            self.review.composition
+            and '/' not in activity.attributes['marie.member_path']
+        ):
+            for visit in reversed(self.state['visits']):
+                if visit['visitId'] == activity.attributes['marie.visit_id']:
+                    if 'startedAtMs' in visit:
+                        visit['durationMs'] = max(
+                            0, round(time() * 1000) - visit['startedAtMs']
+                        )
+                    break
+        usage = activity.usage
         if usage:
             self.activities[0].observe({'usage': usage}, rollup=True)
         super()._finish_visit(state, index)
@@ -277,6 +326,7 @@ class CompositionRun(SpecialistRun):
         ):
             raise PermissionError('Unexpected composition result')
         text = bounded_text(event['text'])
+        self._member_output(visit, text)
         output = member['model']['output']
         value = (
             _structured_answer(output['schema'], text)
@@ -298,6 +348,7 @@ class CompositionRun(SpecialistRun):
         }:
             raise ValueError('Invalid handoff')
         message = bounded_text(args['message'])
+        self._member_output(self.review.visits[-1], message)
         source = self.review.member['path'][0]
         (target,) = [
             k

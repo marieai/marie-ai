@@ -5,13 +5,14 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from marie.agent import Agent
-from marie.agent import repository_tools as guest
-from marie.executor.agent.repository_tools import call_repository_tool, tool_descriptors
+from marie.agent.turn_session import TurnSession
 from strands.models import Model
 
+from marie.agent import Agent
+from marie.agent import repository_tools as guest
 from marie.executor.agent.repository_activity import ToolActivity, invocation_span
 from marie.executor.agent.repository_review import ReviewPending, pending_call
+from marie.executor.agent.repository_tools import call_repository_tool, tool_descriptors
 from tests.fixtures.agent_traces import agent_traces as agent_traces
 
 
@@ -34,7 +35,11 @@ class ReviewModel(Model):
         else:
             call = {'name': 'get_node_defaults', 'toolUseId': 'lookup'}
             yield {'contentBlockStart': {'start': {'toolUse': call}}}
-            yield {'contentBlockDelta': {'delta': {'toolUse': {'input': '{"method":"BRANCH"}'}}}}
+            yield {
+                'contentBlockDelta': {
+                    'delta': {'toolUse': {'input': '{"method":"BRANCH"}'}}
+                }
+            }
         yield {'contentBlockStop': {}}
         yield {'messageStop': {'stopReason': 'end_turn' if result else 'tool_use'}}
 
@@ -42,7 +47,9 @@ class ReviewModel(Model):
 @pytest.mark.parametrize('approved', [True, False])
 def test_fresh_agent_review(approved, monkeypatch, agent_traces):
     ident = str(uuid4())
-    grants = [{'toolId': ident, 'binding': 'get_node_defaults', 'requireApproval': True}]
+    grants = [
+        {'toolId': ident, 'binding': 'get_node_defaults', 'requireApproval': True}
+    ]
     descriptors = tool_descriptors(grants)
     calls = []
 
@@ -51,16 +58,25 @@ def test_fresh_agent_review(approved, monkeypatch, agent_traces):
         calls.append(request)
         return {'result': 'accepted'}
 
-    def build():
-        tools = guest.repository_tools([{'toolId': ident, 'enabled': True}], False, descriptors)
-        return Agent(model=ReviewModel(), tools=tools, callback_handler=None,
-                     **guest.repository_options(guest.RepositoryHooks(descriptors)))
+    def build(session):
+        tools = guest.repository_tools(
+            [{'toolId': ident, 'enabled': True}], False, descriptors
+        )
+        return Agent(
+            model=ReviewModel(),
+            tools=tools,
+            callback_handler=None,
+            **session.options(),
+            **guest.repository_options(guest.RepositoryHooks(descriptors)),
+        )
 
     monkeypatch.setattr(guest, '_exchange', exchange)
-    with build() as agent:
+    with build(TurnSession('null')) as agent:
         result = agent('Find defaults')
         assert result.stop_reason == 'interrupt'
-        snapshot = json.loads(json.dumps(agent.take_snapshot(preset='session').to_dict()))
+        snapshot = json.loads(
+            json.dumps(agent.take_snapshot(preset='session').to_dict())
+        )
     assert not calls
     call = pending_call(snapshot, grants)
     assert call['arguments'] == {'method': 'BRANCH'}
@@ -83,7 +99,8 @@ def test_fresh_agent_review(approved, monkeypatch, agent_traces):
 
     claim.run_attempt_id = uuid4()
     review.call = call
-    with invocation_span(item), build() as new_agent:
+    session = TurnSession('null')
+    with invocation_span(item), build(session) as new_agent:
         resumed = ToolActivity(item, review)
         if not approved:
             resumed.reject()
@@ -96,6 +113,8 @@ def test_fresh_agent_review(approved, monkeypatch, agent_traces):
             },
         )
         assert str(result).strip() == ('success' if approved else 'error')
+        state = session.completed('Find defaults')['data']['interrupt_state']
+        assert not state['activated'] and not state['interrupts']
     proposal, decision = [
         s for s in agent_traces.get_finished_spans() if s.name == 'agent.tool.dispatch'
     ]
@@ -126,7 +145,10 @@ def test_fresh_agent_review(approved, monkeypatch, agent_traces):
 
 @pytest.mark.parametrize('binding', ['file_read', 'file_edit', 'file_write', 'shell'])
 def test_system_tools_never_run_on_worker(binding):
-    assert tool_descriptors([{'binding': binding, 'toolId': str(uuid4())}])[0]['name'] == binding
+    assert (
+        tool_descriptors([{'binding': binding, 'toolId': str(uuid4())}])[0]['name']
+        == binding
+    )
     with pytest.raises(PermissionError):
         call_repository_tool(binding, {})
 
@@ -142,32 +164,47 @@ def test_specialist_interrupt_restores_evidence_without_replaying_parent() -> No
             assert member['description'] in tool_specs[0]['description']
             prompts.append(messages[-1]['content'][0])
             async for event in super().stream(messages):
-                if 'contentBlockStart' in event and 'toolUse' in event['contentBlockStart']['start']:
+                if (
+                    'contentBlockStart' in event
+                    and 'toolUse' in event['contentBlockStart']['start']
+                ):
                     event['contentBlockStart']['start']['toolUse']['name'] = name
-                if 'contentBlockDelta' in event and 'toolUse' in event['contentBlockDelta']['delta']:
-                    event['contentBlockDelta']['delta']['toolUse']['input'] = '{"task":"Lookup"}'
+                if (
+                    'contentBlockDelta' in event
+                    and 'toolUse' in event['contentBlockDelta']['delta']
+                ):
+                    event['contentBlockDelta']['delta']['toolUse']['input'] = (
+                        '{"task":"Lookup"}'
+                    )
                 yield event
 
     def build():
         observer = guest.RepositoryHooks([])
         tools = observer.specialists([member])
-        return Agent(model=Parent(), tools=tools, callback_handler=None,
-                     **guest.repository_options(observer))
+        return Agent(
+            model=Parent(),
+            tools=tools,
+            callback_handler=None,
+            **guest.repository_options(observer),
+        )
 
     with build() as agent:
         assert agent('Private parent context').stop_reason == 'interrupt'
-        snapshot = json.loads(json.dumps(agent.take_snapshot(preset='session').to_dict()))
+        snapshot = json.loads(
+            json.dumps(agent.take_snapshot(preset='session').to_dict())
+        )
     from marie.executor.agent.repository_review import specialist_call
 
     bundle = {'members': [{'path': [member['id']]}]}
     assert specialist_call(snapshot, bundle, [])['task'] == 'Lookup'
     with pytest.raises(PermissionError, match='Unadmitted specialist'):
         specialist_call(snapshot, bundle, [str(uuid4())])
-    interrupt, = snapshot['data']['interrupt_state']['interrupts']
+    (interrupt,) = snapshot['data']['interrupt_state']['interrupts']
     with build() as resumed:
-        result = guest.resume_agent(resumed, {
-            'snapshot': snapshot, 'interruptId': interrupt, 'evidence': 'Receipt 42'
-        })
+        result = guest.resume_agent(
+            resumed,
+            {'snapshot': snapshot, 'interruptId': interrupt, 'evidence': 'Receipt 42'},
+        )
     assert str(result).strip() == 'success'
     assert len(prompts) == 2
     assert prompts[-1]['toolResult']['content'] == [{'text': 'Receipt 42'}]

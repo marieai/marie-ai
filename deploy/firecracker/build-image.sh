@@ -80,8 +80,9 @@ if [[ -f "$root/usr/local/bin/marie-plugin-daemon" ]]; then
 fi
 install -m 644 "$repo/packages/marie-agent/src/marie/agent_composition.py" "$root/opt/agent/lib/python3.12/site-packages/marie/"
 install -m 644 "$repo/packages/marie-agent/src/marie/agent/__init__.py" "$root/opt/agent/lib/python3.12/site-packages/marie/agent/"
-install -m 644 "$repo/packages/marie-agent/src/marie/agent/repository_tools.py" \
-    "$root/opt/agent/lib/python3.12/site-packages/marie/agent/repository_tools.py"
+install -m 644 "$repo"/packages/marie-agent/src/marie/agent/{repository_tools,turn_session}.py \
+    "$root/opt/agent/lib/python3.12/site-packages/marie/agent/"
+install -D -m 644 "$src/../marie_sandbox/profiles/default/agent.py" "$root/opt/workloads/default/agent.py"
 install -m 644 "$repo"/packages/marie-agent/src/marie/agent/tools/filesystem/{file_edit,file_read,file_write,shell}.py \
     "$root/opt/agent/lib/python3.12/site-packages/marie/agent/tools/filesystem/"
 install -d -m 755 "$root/opt/workloads/repository-agent"
@@ -122,11 +123,22 @@ TOML
 fi
 chmod 755 "$root"
 chmod -R a+rX "$root/app/deploy" "$root/mnt"
+# Precompile immutable dependencies. Agent packages still arrive per invocation.
+python=python3
+if [[ -x "$repo/.venv/bin/python" ]]; then python="$repo/.venv/bin/python"; fi
+if [[ -d "$root/opt/agent/lib/python3.12/site-packages" ]]; then
+    compiler="$python"
+    if ! "$compiler" -c 'import sys; sys.exit(sys.version_info[:2] != (3, 12))'; then
+        compiler=python3.12
+    fi
+    # The guest drops to uid 1000. Keep only the bytecode world readable.
+    (umask 022; "$compiler" -m compileall -q -j 2 --invalidation-mode unchecked-hash -s "$root" -p / \
+        "$root/opt/agent/lib/python3.12/site-packages" \
+        "$root/opt/runtime/lib/python3.12/site-packages" "$root/usr/lib/python3.12" "$root/app")
+fi
 mksquashfs "$root" "$out/rootfs" -noappend -all-root -no-xattrs -processors 2 -comp zstd -mkfs-time 0 -all-time 0 -no-progress >/dev/null
 (cd "$out" && sha256sum kernel rootfs firecracker jailer > SHA256SUMS)
 
-python=python3
-if [[ -x "$repo/.venv/bin/python" ]]; then python="$repo/.venv/bin/python"; fi
 (cd "$repo" && "$python" -m deploy.firecracker.profile "$out" --sandbox "$profile")
 (cd "$repo" && "$python" -m deploy.marie_sandbox.release "$out/releases/$profile.json" \
     --firecracker "$out" --opt "$root/opt")

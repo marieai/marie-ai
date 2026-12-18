@@ -7,21 +7,21 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
+
+from deploy.marie_sandbox.agent_package import package_root, read_package, sha256
 from marie.query_planner.agent_turn import plan_agent_turn
+from marie.query_planner.base import PlannerInfo, QueryPlan
+from marie.query_planner.mapper import JobMetadata
+from marie.scheduler.agent_models import bind_agent_models
 from marie.scheduler.models import WorkInfo
+from marie.scheduler.planner_util import query_plan_work_items
 from marie.scheduler.state import WorkState
+from tests.fixtures.agent_traces import agent_traces as agent_traces
+from tests.fixtures.agent_traces import export_attempts
 from tests.integration.agent.firecracker.conftest import local_node as local_node
 from tests.integration.agent.firecracker.test_claimed_sandbox import (
     run_claimed_application,
 )
-
-from deploy.marie_sandbox.agent_package import package_root, read_package, sha256
-from marie.query_planner.base import PlannerInfo, QueryPlan
-from marie.query_planner.mapper import JobMetadata
-from marie.scheduler.agent_models import bind_agent_models
-from marie.scheduler.planner_util import query_plan_work_items
-from tests.fixtures.agent_traces import agent_traces as agent_traces
-from tests.fixtures.agent_traces import export_attempts
 from tests.integration.scheduler.test_sandbox_allocations import db as db
 
 
@@ -132,6 +132,7 @@ async def test_studio_saved_package(
     )
     admitted = await pool.fetchrow(
         f"""SELECT j.dag_id, j.id, r.run_attempt_id, j.output->'structured' AS structured,
+                   j.output->'agentMetrics' AS metrics,
                    r.binding#>>'{{target,manifest_digest}}' AS manifest_digest
             FROM {store.schema}.job j
             JOIN {store.schema}.execution_resource r ON r.job_id=j.id
@@ -140,6 +141,12 @@ async def test_studio_saved_package(
         fixture['manifestDigest'],
     )
     assert admitted['manifest_digest'] == fixture['manifestDigest']
+    if 'branch-defaults' in manifest.get('skillDescriptions', {}):
+        metrics = admitted['metrics']
+        assert metrics['bootMs'] > 0
+        assert metrics['skill']['name'] == 'branch-defaults'
+        assert metrics['skill']['method'] == 'bm25'
+        assert metrics['skill']['score'] > 0
     assert admitted['structured'] == (
         {'count': 4294967297, 'status': None}
         if structured and not fixture['expectFailure']

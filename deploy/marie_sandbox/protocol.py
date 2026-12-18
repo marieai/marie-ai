@@ -135,6 +135,7 @@ def invocation(
         return value
     if not isinstance(value, dict) or value.keys() - {
         'session',
+        'selected_skill',
         'model',
         'tools',
         'continuation',
@@ -152,6 +153,15 @@ def invocation(
     ):
         raise ValueError('Invalid Box workload')
     declared = contract_for(value['workload'])
+    if 'selected_skill' in value:
+        name = value['selected_skill']
+        if (
+            declared.binding_kind != 'repository_agent'
+            or not isinstance(name, str)
+            or not 1 <= len(name) <= 64
+            or not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', name)
+        ):
+            raise ValueError('Invalid saved skill selection')
     if 'tools' in value:
         if declared.binding_kind != 'repository_agent':
             raise ValueError('Only saved agents accept granted tools')

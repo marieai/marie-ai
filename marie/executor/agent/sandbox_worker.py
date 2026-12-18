@@ -14,6 +14,7 @@ from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from functools import partial
 from pathlib import Path
+from time import time_ns
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -41,6 +42,7 @@ from marie.executor.agent.repository_progress import current_run, track_run
 from marie.executor.agent.repository_review import ReviewPending, ToolReview
 from marie.executor.agent.repository_specialists import SpecialistRun
 from marie.executor.agent.repository_tools import (
+    call_mcp_tool,
     call_repository_tool,
     tool_descriptors,
     validate_repository_tool_arguments,
@@ -53,6 +55,7 @@ from marie.executor.agent.sandbox_contracts import (
 )
 from marie.executor.agent.sandbox_provider import Allocation, Provider
 from marie.executor.agent.sandbox_recovery import Lifecycle
+from marie.executor.agent.skill_router import select_skill
 from marie.logging_core.mdc import MDC
 from marie.scheduler.repository_agents import authorized_package, current_tool_binding
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
@@ -160,6 +163,21 @@ class AttemptWorker:
         )
         if any(b.contract not in allowed for b in config.bindings):
             raise ValueError('Wrong sandbox contract for executor')
+        self.checkpoint_limit = int(os.getenv('MARIE_AGENT_SESSION_CHECKPOINTS', '0'))
+        if not 0 <= self.checkpoint_limit <= 100:
+            raise ValueError(
+                'MARIE_AGENT_SESSION_CHECKPOINTS must be between 0 and 100'
+            )
+        from marie.mcp.service import allow_private_hosts
+
+        self.allow_private_mcp = allow_private_hosts(
+            local_worker=bool(os.getenv('MARIE_LOCAL_FIRECRACKER_DIR'))
+        )
+        if self.allow_private_mcp:
+            _LOG.warning(
+                'MCP SSRF protection is relaxed on this worker. Private and loopback '
+                'hosts are reachable. Set MARIE_MCP_ALLOW_PRIVATE_HOSTS=false to block them.'
+            )
         self.config = config
         self.incarnation = uuid4()
         self.host_id = socket.gethostname()
@@ -167,6 +185,7 @@ class AttemptWorker:
         self._owned_pool = AsyncPostgresConnectionPool()
         self.lifecycle = Lifecycle(self._owned_pool, config.schema_name)
         self.permit = asyncio.Lock()
+        self._finishing = False
         self._recovery: asyncio.Task | None = None
         self._connect_lock = asyncio.Lock()
 
@@ -309,6 +328,23 @@ class AttemptWorker:
                 profile_digest=item.binding.image_digest,
                 invoke=invoke,
             )
+        if (run := current_run.get()) and run.skills:
+            started = time_ns()
+            run.match = await asyncio.to_thread(select_skill, task, run.skills)
+            if run.match:
+                run.record_skill(
+                    run.match.name,
+                    run.match.method,
+                    score=run.match.score,
+                    started=started,
+                )
+                request['selected_skill'] = run.match.name
+                run.logger.info(
+                    '[agent] Skill selected name=%s method=%s score=%s',
+                    run.match.name,
+                    run.match.method,
+                    run.match.score,
+                )
         grants = parameters['payload'].get('agent_tool_grants', [])
         dispatch = None
         activity = None
@@ -413,6 +449,16 @@ class AttemptWorker:
             # Output guardrails consume text for ordinary structured responses.
             answer = result.decode('utf-8')
         answer = turn.accept(answer, task) if turn else answer
+        if turn and composition:
+            turn.accept_composition(
+                composition.member_outputs, composition.tool_outputs
+            )
+        if turn and run:
+            for call in turn.calls:
+                if call['tool_success'] and call['tool_name'].startswith('skill:'):
+                    run.record_skill(
+                        call['tool_name'][6:], 'strands', call_id=call['tool_call_id']
+                    )
         if turn and bundle:
             names = {
                 'ask_' + m['path'][0].replace('-', ''): m['name']
@@ -440,7 +486,7 @@ class AttemptWorker:
         arguments: dict,
         *,
         activity: ToolActivity,
-    ) -> dict:
+    ) -> dict | str:
         identity = tool_id(identity)
         target = item.binding.target
         if target.contract != 'repository_agent':
@@ -476,7 +522,7 @@ class AttemptWorker:
                 )
                 if grant is None:
                     raise PermissionError('Tool is outside the admitted step grants')
-                binding = await current_tool_binding(
+                binding, remote = await current_tool_binding(
                     tx,
                     org,
                     agent_id,
@@ -486,7 +532,7 @@ class AttemptWorker:
                 )
                 if isinstance(binding, str):
                     span.set_attribute('marie.tool.binding', binding)
-                if binding != grant['binding']:
+                if binding != grant['binding'] or remote != grant.get('mcp'):
                     raise PermissionError(
                         'Library tool binding changed after admission'
                     )
@@ -512,7 +558,20 @@ class AttemptWorker:
                     is None
                 ):
                     raise PermissionError('Expired repository tool attempt')
-                validate_repository_tool_arguments(binding, arguments)
+                validate_repository_tool_arguments(binding, arguments, remote)
+                if remote:
+                    # The catalog holds the registration lock until commit. Keep
+                    # its connection details out of the job, VM, trace and snapshot.
+                    connection = await tx.fetchrow(
+                        f"""SELECT url, CASE WHEN auth_type='static_headers' THEN headers END AS headers
+                             FROM {self.config.schema_name}.mcp_server_registrations
+                             WHERE id=%s AND workspace_id=%s AND is_enabled AND status='active'
+                             FOR SHARE""",
+                        UUID(remote['serverId']),
+                        remote['workspaceId'],
+                    )
+                    if not connection:
+                        raise PermissionError('MCP registration is unavailable')
                 if grant.get('requireApproval'):
                     if activity.review is None:
                         raise PermissionError('Missing tool approval')
@@ -527,13 +586,21 @@ class AttemptWorker:
                 span.set_attribute('tool.name', binding)
                 authorized = True
                 span.add_event('agent.tool.decision', {'decision': 'allow'})
-                if binding not in BOX_TOOLS:
+                if remote:
+                    span.set_attribute('marie.mcp.server_id', remote['serverId'])
+                elif binding not in BOX_TOOLS:
                     span.add_event('agent.tool.call')
-                    activity.started_tool(binding)
+                    activity.started_tool(binding, call_id)
                     result = call_repository_tool(binding, arguments)
             # Commit the one-use authorization before returning a guest permit.
-            if binding in BOX_TOOLS:
-                activity.started_tool(binding)
+            if remote:
+                span.add_event('agent.tool.call')
+                activity.started_tool(binding, call_id, mcp=True)
+                result = await call_mcp_tool(
+                    remote, connection, arguments, self.allow_private_mcp
+                )
+            elif binding in BOX_TOOLS:
+                activity.started_tool(binding, call_id)
                 activity.pending = (call_id, span)
                 span.add_event('agent.tool.call')
                 return {'executeInBox': binding}
@@ -658,14 +725,19 @@ class AttemptWorker:
         headers = dict(context.invocation_metadata())
         if not headers.get('marie-proof'):
             raise PermissionError('Sandbox requires a scheduler dispatch')
-        if self.permit.locked():
-            await context.send_initial_metadata(
-                (('marie-admission', 'BUSY_UNCLAIMED'),)
-            )
-            return request
-        async with self.permit, AsyncExitStack() as log_scope:
-            params = dict(request.parameters)
+        async with AsyncExitStack() as log_scope:
             try:
+                # Terminal reporting releases scheduler capacity before the VM
+                # is disposed. Allow a brief overlap only during that teardown.
+                if self.permit.locked() and not self._finishing:
+                    raise Busy()
+                try:
+                    async with asyncio.timeout(1):
+                        await log_scope.enter_async_context(self.permit)
+                except TimeoutError as exc:
+                    raise Busy() from exc
+                self._finishing = False
+                params = dict(request.parameters)
                 item = await self._claim(handler, params, endpoint, headers)
             except Busy:
                 await context.send_initial_metadata(
@@ -708,7 +780,7 @@ class AttemptWorker:
                             run.logger.info(
                                 '[agent] Session %s history=%s',
                                 turn.thread,
-                                'restored' if turn.session != 'null' else 'new',
+                                'restored' if turn.restored else 'new',
                             )
                     schema = None
                     reports_usage = False
@@ -722,6 +794,10 @@ class AttemptWorker:
                             str(target.agent_id),
                             target.manifest_digest,
                         )
+                        if turn is not None:
+                            turn.skills = tuple(manifest['skills'])
+                        run.model_id = manifest['modelId']
+                        run.skills = manifest.get('skillDescriptions', {})
                         reports_usage = (
                             manifest.get('reportsUsage', False)
                             and item.binding.runtime.provider == 'self_hosted'
@@ -819,6 +895,8 @@ class AttemptWorker:
                     winner = {'on_complete': 'done'}
                     if output is not None:
                         winner.update(output)
+                    if run and outcome == 'completed' and (metrics := run.metrics()):
+                        winner['agentMetrics'] = metrics
                 else:
                     result = await handler._executor.execute_plugin_attempt(
                         item, docs, params
@@ -839,6 +917,7 @@ class AttemptWorker:
                                 tx,
                                 turn_answer.text,
                                 turn_answer.tags.get('status', 'blocked'),
+                                checkpoint_limit=self.checkpoint_limit,
                             )
                         if item.binding.route != APPLICATION and (
                             handler._executor.storage_enabled
@@ -862,6 +941,7 @@ class AttemptWorker:
                         params['payload'], 'return_ocr', default=False
                     ):
                         result['metadata'].pop('ocr', None)
+                self._finishing = True
                 await handler._record_successful_job(
                     job, requests, attributes, result, expected_attempt=expected
                 )
@@ -893,6 +973,7 @@ class AttemptWorker:
                         return request
                     if run:
                         run.finish('failed', exc)
+                    self._finishing = True
                     await handler._record_failed_job(
                         job,
                         requests,

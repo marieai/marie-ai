@@ -220,7 +220,7 @@ class AttemptDeployment(SandboxAuthority, frozen=True):
         return options
 
     @classmethod
-    def for_saved_agents(cls) -> Self:
+    def for_saved_agents(cls, *, timeout_seconds: float | None = None) -> Self:
         """Use only the repository launcher from the host's installed release."""
         from deploy.firecracker.profile import APPLICATION_PROFILE, LOCAL_PROFILE
 
@@ -252,9 +252,10 @@ class AttemptDeployment(SandboxAuthority, frozen=True):
                 'Restart AgentExecutor. See deploy/firecracker/README.md '
                 'under "Troubleshoot a missing local release".'
             )
-        return cls._resolve(
-            {'release': name, 'workloads': ['repository-agent']}, None, directory
-        )
+        options = {'release': name, 'workloads': ['repository-agent']}
+        if timeout_seconds is not None:
+            options['timeout_seconds'] = timeout_seconds
+        return cls._resolve(options, None, directory)
 
     @classmethod
     def from_config(

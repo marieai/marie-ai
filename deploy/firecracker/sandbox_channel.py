@@ -168,7 +168,7 @@ async def exchange_tools(
     package: tuple[bytes, bytes],
     dispatch: ToolChannel,
     *,
-    complete: Callable[[bytes], Awaitable[bytes]] | None = None,
+    complete: Callable[[str, bytes], Awaitable[bytes]] | None = None,
 ) -> bytes:
     """Handle repository tool calls on the worker loop until the signed guest result arrives."""
     if boot.binding['target']['contract'] != 'repository_agent':
@@ -176,7 +176,18 @@ async def exchange_tools(
     if dispatch.initial_package:
         package = dispatch.initial_package
 
+    selected_model = None
+
     async def send(data: bytes, files: tuple[bytes, bytes]) -> None:
+        nonlocal selected_model
+        # Only host-admitted files select the model. A handoff can change it.
+        if complete is not None:
+            manifest = decode_json(files[0], MANIFEST_LIMIT)
+            if not isinstance(manifest, dict) or not isinstance(
+                manifest.get('modelId'), str
+            ):
+                raise ProtocolError('Missing admitted model')
+            selected_model = manifest['modelId']
         await asyncio.to_thread(_send_invocation, sock, key, boot, data, files)
         if dispatch.sibling and (peer := dispatch.sibling()):
             await asyncio.to_thread(
@@ -204,14 +215,14 @@ async def exchange_tools(
         if event[:1] == b'M':
             if (
                 complete is None
-                or dispatch.advance
+                or selected_model is None
                 or completions >= 16
                 or sequence == limit
             ):
                 raise ProtocolError('Model relay unavailable')
             completions += 1
             async with timeout():
-                response = await complete(event[1:])
+                response = await complete(selected_model, event[1:])
                 await asyncio.to_thread(
                     _send, sock, key, b'model-reply' + index, response, MAX_WIRE_BYTES
                 )
@@ -244,6 +255,7 @@ async def exchange_tools(
             async with timeout():
                 await send(*following)
             seen.clear()
+            completions = 0
             continue
         if 'callId' in request:
             call_id = request['callId']

@@ -171,3 +171,53 @@ def test_mcp_uses_backend_database_settings(monkeypatch: pytest.MonkeyPatch) -> 
     assert _default_db_config()['hostname'] == 'gateway.invalid'
     monkeypatch.setenv('POSTGRES_HOSTNAME', 'postgres.invalid')
     assert _default_db_config()['hostname'] == 'postgres.invalid'
+
+
+@pytest.mark.asyncio
+async def test_private_hosts_warn_once_and_allow_multiple_mcp_servers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    warnings: list[str] = []
+    monkeypatch.setattr("marie.mcp.service.logger.warning", warnings.append)
+    monkeypatch.setenv("MARIE_MCP_ALLOW_PRIVATE_HOSTS", "true")
+    client = StubClient()
+    service = MCPServerService(repo=StubRepo(), client=client)
+    assert len(warnings) == 1
+    assert "SSRF" in warnings[0]
+    assert "MARIE_MCP_ALLOW_PRIVATE_HOSTS=false" in warnings[0]
+
+    for url in (
+        "http://127.0.0.1:8000/mcp",
+        "http://127.0.0.1:8001/other",
+        "http://[::1]:8000/mcp",
+        "http://192.168.1.1:8000/mcp",
+    ):
+        await service.test_draft(MCPServerTestRequest(name="Test", url=url))
+    assert len(client.test_calls) == 4
+    assert len(warnings) == 1
+
+    monkeypatch.setenv("MARIE_MCP_ALLOW_PRIVATE_HOSTS", "false")
+    strict = MCPServerService(repo=StubRepo(), client=client)
+    assert len(warnings) == 1
+    with pytest.raises(ValueError, match="private or local"):
+        await strict.discover_tools("server-1")
+    assert not client.discover_calls
+
+
+@pytest.mark.asyncio
+async def test_private_hosts_still_reject_unsafe_destinations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MARIE_MCP_ALLOW_PRIVATE_HOSTS", "true")
+    client = StubClient()
+    service = MCPServerService(repo=StubRepo(), client=client)
+    for url in (
+        "http://169.254.169.254/mcp",
+        "http://[fe80::1]/mcp",
+        "http://[::ffff:169.254.169.254]/mcp",
+        "http://0.0.0.0/mcp",
+        "http://user@127.0.0.1/mcp",
+    ):
+        with pytest.raises(ValueError):
+            await service.test_draft(MCPServerTestRequest(name="Test", url=url))
+    assert not client.test_calls

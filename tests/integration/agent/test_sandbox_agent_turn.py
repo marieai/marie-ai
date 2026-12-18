@@ -9,6 +9,7 @@ import json
 import runpy
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
@@ -25,6 +26,7 @@ from marie.executor.agent.sandbox_worker import _CURRENT, AttemptWorker
 from marie.query_planner.agent_turn import plan_agent_turn
 from marie.query_planner.base import PlannerInfo, QueryPlanRegistry
 from marie.scheduler.planner_util import query_plan_work_items
+from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 from tests.agent.reply_model import ReplyModel
 from tests.events.runtime_identity import SEED_MEMBER
 from tests.integration.agent.test_scheduled_agent_workflows import submission
@@ -78,7 +80,11 @@ class Application(FixtureProvider):
             return 'private-tool-value'
 
         def agent(**kwargs):
-            return Agent(**{**kwargs, 'tools': [lookup]})
+            current = Agent(**{**kwargs, 'tools': [lookup]})
+            self.session_id = current.session_id
+            self.previous_count = current.state.get('count')
+            current.state.set('count', (self.previous_count or 0) + 1)
+            return current
 
         output = io.StringIO()
         with (
@@ -130,9 +136,15 @@ async def test_agent_continuity_across_workers(monkeypatch, sandbox_releases):
             """INSERT INTO marie_runtime.agent_execution
                (id,model,visibility,organization_id,created_by_id,allow_step_tools)
                VALUES (%s,'agent-choice','personal',%s,%s,false)""",
-            assistant, org, user,
+            assistant,
+            org,
+            user,
         )
-        await tx.execute('UPDATE marie_runtime.agent_thread SET assistant_id=%s WHERE id=%s', assistant, thread)
+        await tx.execute(
+            'UPDATE marie_runtime.agent_thread SET assistant_id=%s WHERE id=%s',
+            assistant,
+            thread,
+        )
         turn_dags = set()
         for index, task in enumerate(('Look up demo', 'Confirm receipt')):
             message = uuid4()
@@ -167,7 +179,9 @@ async def test_agent_continuity_across_workers(monkeypatch, sandbox_releases):
                 await tx.execute(
                     'UPDATE marie_runtime.agent_thread SET pending_turn_id=%s', message
                 )
-            created, admitted = await repo.create_dag_with_jobs(work.dag_id, plan, jobs, work)
+            created, admitted = await repo.create_dag_with_jobs(
+                work.dag_id, plan, jobs, work
+            )
             assert created
             assert admitted == work.dag_id and admitted not in turn_dags
             turn_dags.add(admitted)
@@ -266,6 +280,8 @@ async def test_agent_continuity_across_workers(monkeypatch, sandbox_releases):
                     )
                 finally:
                     _CURRENT.reset(token)
+                assert worker.provider.session_id == str(thread)
+                assert worker.provider.previous_count == (1 if index else None)
                 assert worker.provider.calls == (0 if index else 1)
                 if index:
                     assert len(model.requests[0]) == 5
@@ -428,3 +444,154 @@ app.run(transport="stdio")
         'status',
     }
     assert 'count' in json.dumps(messages[2]['content'])
+
+
+async def test_session_checkpoint_retention_and_restore() -> None:
+    org, user, thread = uuid4(), uuid4(), uuid4()
+    restore = 'SELECT marie_runtime.restore_agent_checkpoint(%s,%s,%s,%s)'
+
+    async with (
+        owned_database() as (_, tx, config),
+        contextlib.AsyncExitStack() as stack,
+    ):
+        pool = AsyncPostgresConnectionPool()
+        await pool.initialize(config)
+        stack.push_async_callback(pool.close)
+        await tx.execute(
+            "INSERT INTO marie_runtime.organization(id,name,slug,owner_id) VALUES (%s,'Org',%s,%s)",
+            org,
+            str(org),
+            user,
+        )
+        await tx.execute(SEED_MEMBER, org, user, 'member')
+        await tx.execute(
+            'INSERT INTO marie_runtime.agent_thread(id,organization_id,user_id) VALUES (%s,%s,%s)',
+            thread,
+            org,
+            user,
+        )
+        turns = [uuid4() for _ in range(4)]
+        for index, message in enumerate(turns):
+            job = uuid4()
+            claim = SimpleNamespace(
+                binding_digest='binding',
+                claim_input=SimpleNamespace(
+                    organization_id=org, job_id=job, run_attempt_id=uuid4()
+                ),
+            )
+            await tx.execute(
+                'UPDATE marie_runtime.agent_thread SET pending_turn_id=%s,pending_job_id=%s WHERE id=%s',
+                message,
+                job,
+                thread,
+            )
+            if index == 3:
+                assert not await tx.fetchval(restore, org, user, thread, turns[2])
+            turn = await AgentTurn.load(pool, claim, message)
+            turn.accept(
+                json.dumps(
+                    {
+                        'schema_version': '1.0',
+                        'scope': 'agent',
+                        'data': {
+                            'state': {'count': index},
+                            'messages': [
+                                {'role': 'user', 'content': [{'text': 'hello'}]},
+                                {'role': 'assistant', 'content': [{'text': 'reply'}]},
+                            ],
+                        },
+                    }
+                ),
+                'hello',
+            )
+            if index == 3:
+                with pytest.raises(RuntimeError, match='rollback'):
+                    async with tx.transaction():
+                        await turn.publish(tx, 'reply', 'completed', checkpoint_limit=2)
+                        raise RuntimeError('rollback')
+                assert not await tx.fetchval(
+                    'SELECT 1 FROM marie_runtime.agent_checkpoint WHERE turn_id=%s',
+                    message,
+                )
+                assert await tx.fetchval(
+                    'SELECT 1 FROM marie_runtime.agent_checkpoint WHERE turn_id=%s',
+                    turns[1],
+                )
+            async with tx.transaction():
+                await turn.publish(
+                    tx, 'reply', 'completed', checkpoint_limit=2 if index else 0
+                )
+            if not index:
+                assert not await tx.fetchval(
+                    'SELECT count(*) FROM marie_runtime.agent_checkpoint'
+                )
+        assert (
+            await tx.fetchval('SELECT count(*) FROM marie_runtime.agent_checkpoint')
+            == 2
+        )
+        assert not await tx.fetchval(restore, org, user, thread, turns[1])
+        assert not await tx.fetchval(restore, uuid4(), user, thread, turns[2])
+        assert not await tx.fetchval(restore, org, uuid4(), thread, turns[2])
+        assert not await tx.fetchval(restore, org, user, uuid4(), turns[2])
+        assert await tx.fetchval(restore, org, user, thread, turns[2])
+        saved = json.loads(
+            await tx.fetchval('SELECT agent_snapshot FROM marie_runtime.agent_thread')
+        )
+        assert saved['data']['state'] == {'count': 2}
+        assert len(saved['data']['messages']) == 6
+        assert (
+            await tx.fetchval('SELECT count(*) FROM marie_runtime.agent_message') == 4
+        )
+        await tx.execute(
+            "UPDATE marie_runtime.organization_membership SET status='suspended' WHERE user_id=%s",
+            user,
+        )
+        assert not await tx.fetchval(restore, org, user, thread, turns[3])
+        await tx.execute('DELETE FROM marie_runtime.agent_thread WHERE id=%s', thread)
+        assert not await tx.fetchval(
+            'SELECT count(*) FROM marie_runtime.agent_checkpoint'
+        )
+
+
+def test_composition_inspection_respects_output_guards_and_snapshot_budget() -> None:
+    claim = SimpleNamespace(
+        binding_digest='a' * 64, claim_input=SimpleNamespace(run_attempt_id=uuid4())
+    )
+    turn = AgentTurn(uuid4(), uuid4(), uuid4(), claim)
+    turn.accept(
+        json.dumps(
+            {
+                'schema_version': '1.0',
+                'scope': 'agent',
+                'data': {
+                    'messages': [
+                        {'role': 'user', 'content': [{'text': 'hello'}]},
+                        {'role': 'assistant', 'content': [{'text': 'reply'}]},
+                    ]
+                },
+            }
+        ),
+        'hello',
+    )
+    member = {'visitId': str(uuid4()), 'input': {}, 'output': 'private'}
+    tool = dict(
+        visitId=member['visitId'],
+        callId='call',
+        name='lookup',
+        success=True,
+        input={},
+        output='private',
+    )
+    turn.accept_composition([member], [tool])
+    raw, calls = turn._checkpoint('reply')
+    assert calls == [dict(tool_call_id='call', tool_name='lookup', tool_success=True)]
+    (record,) = json.loads(raw)['compositionTurns']
+    assert record['members'] == [member] and record['tools'] == [tool]
+    assert record['attemptId'] == str(claim.claim_input.run_attempt_id)
+    assert record['turnId'] == str(turn.message)
+    raw, calls = turn._checkpoint('filtered')
+    assert calls == [] and b'private' not in raw and b'reply' not in raw
+    turn.accept_composition([dict(member, output='x' * CHECKPOINT_LIMIT)], [tool, tool])
+    raw, calls = turn._checkpoint('reply')
+    assert calls == [] and 'compositionTurns' not in json.loads(raw)
+    assert len(raw) <= CHECKPOINT_LIMIT and b'reply' in raw

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
-from time import monotonic
+from time import monotonic, time
 
 from opentelemetry import trace
 from opentelemetry.context import Context
@@ -46,9 +46,23 @@ def invocation_span(item: Allocation) -> Iterator[Span]:
         record_exception=False,
         set_status_on_exception=False,
     ) as span:
+        run = current_run.get()
+        if run:
+            run.attributes = run_attributes(item)
+            if span.is_recording():
+                run.trace_id = trace.format_trace_id(span.get_span_context().trace_id)
+            if run.model_id:
+                span.set_attribute('llm.model_name', run.model_id)
         span.add_event('agent.invocation.start')
         try:
             yield span
+            if run:
+                if run.boot_ms is not None:
+                    span.set_attribute('marie.sandbox.boot_ms', run.boot_ms)
+                if run.first_request_ms is not None:
+                    span.set_attribute(
+                        'marie.sandbox.ready_to_model_ms', run.first_request_ms
+                    )
         except (Exception, asyncio.CancelledError) as exc:
             span.add_event('agent.invocation.failed')
             span.set_status(StatusCode.ERROR, type(exc).__name__)
@@ -63,24 +77,36 @@ class ToolActivity:
         self.pending: tuple[str, Span] | None = None
         self.seen: set[str] = set()
         self.usage: dict[str, int] = {}
-        self.tool: tuple[str, float] | None = None
+        self.tool: tuple[str, float, int, str, bool] | None = None
 
-    def started_tool(self, binding: str) -> None:
+    def started_tool(self, binding: str, call_id: str, *, mcp: bool = False) -> None:
         if run := current_run.get():
             run.tool_calls += 1
             run.stage = 'tool'
             run.logger.info('[agent] Tool started name=%s', binding)
-            self.tool = (binding, monotonic())
+            self.tool = (binding, monotonic(), round(time() * 1000), call_id, mcp)
 
     def finished_tool(self, status: str) -> None:
         if self.tool and (run := current_run.get()):
-            binding, started = self.tool
+            binding, started, timestamp, call_id, mcp = self.tool
             self.tool = None
+            duration = elapsed_ms(started)
+            if len(run.tool_timings) < 256:
+                run.tool_timings.append(
+                    {
+                        'callId': call_id,
+                        'name': binding,
+                        'source': 'mcp' if mcp else 'builtin',
+                        'startedAtMs': timestamp,
+                        'durationMs': duration,
+                        'success': status == 'success',
+                    }
+                )
             run.logger.info(
                 '[agent] Tool finished name=%s status=%s duration_ms=%d',
                 binding,
                 status,
-                elapsed_ms(started),
+                duration,
             )
             run.stage = 'execution'
 

@@ -218,6 +218,12 @@ def test_reject_mismatched_or_unsupported_artifacts(package_paths):
     for overrides in (
         {'requiresPython': '>=3.11'},
         {'tools': ['unadmitted']},
+        {'skills': ['../unsafe']},
+        {'skills': ['duplicate', 'duplicate']},
+        {'skills': [{'path': 'file'}]},
+        {'skills': ['one'], 'skillDescriptions': {'other': 'Unassigned'}},
+        {'skills': ['one'], 'skillDescriptions': {'one': '  '}},
+        {'skills': ['one'], 'skillDescriptions': {'one': 'x' * 1025}},
         {'wheel': {**manifest['wheel'], 'size': WHEEL_LIMIT + 1}},
     ):
         modified = json.dumps({**manifest, **overrides}).encode()
@@ -303,7 +309,9 @@ async def test_repository_session_grants_and_pin(
     async with pool.acquire() as conn:
         job = {'organization_id': org, 'data': {'metadata': deepcopy(metadata)}}
         with pytest.raises(PermissionError, match='unavailable'):
-            await bind_agent_models(conn, [deepcopy(job)], agent_turn=True, fabric_group_id='other')
+            await bind_agent_models(
+                conn, [deepcopy(job)], agent_turn=True, fabric_group_id='other'
+            )
         await bind_agent_models(conn, [job], agent_turn=True, fabric_group_id='default')
         bound = job['data']['metadata']
         assert bound['agent_package_digest'] == digest
@@ -381,6 +389,13 @@ async def test_repository_session_grants_and_pin(
         await pool.fetchval("SELECT agent_snapshot FROM marie_runtime.agent_thread")
     )
     assert snapshot['owner']['thread_id'] == str(thread)
+    assert set(snapshot['data']) == {
+        'messages',
+        'state',
+        'conversation_manager_state',
+        'model_state',
+        'interrupt_state',
+    }
     assert [m['role'] for m in snapshot['data']['messages']] == ['user', 'assistant']
 
     # The model accepts only requests whose history contains “canary”. This
@@ -409,7 +424,9 @@ async def test_repository_session_grants_and_pin(
         },
     }
     async with pool.acquire() as conn:
-        await bind_agent_models(conn, [next_job], agent_turn=True, fabric_group_id='default')
+        await bind_agent_models(
+            conn, [next_job], agent_turn=True, fabric_group_id='default'
+        )
     assert next_job['data']['metadata']['agent_package_digest'] == digest
     second = tmp_path / 'next'
     second.mkdir()

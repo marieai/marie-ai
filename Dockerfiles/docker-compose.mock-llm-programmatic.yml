@@ -38,3 +38,23 @@ services:
     labels:
       - "com.marie-ai.service=aimock-programmatic"
       - "com.marie-ai.description=Programmatic mock LLM server with custom handlers"
+
+  # Optional, independent fixture for the Strands agent examples and Studio.
+  aimock-mcp:
+    profiles: ["mcp"]
+    build:
+      context: ./aimock/programmatic
+    network_mode: host
+    environment:
+      AIMOCK_HOST: "127.0.0.1"
+      AIMOCK_PORT: ${AIMOCK_MCP_PORT:-4013}
+    volumes:
+      - ./aimock/fixtures/mcp/tools.json:/fixtures/mcp/tools.json:ro
+    command: ["node", "agent-mcp.mjs"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+process.env.AIMOCK_PORT+'/health').then(r=>process.exit(r.ok?0:1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 3s
+    restart: unless-stopped

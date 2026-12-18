@@ -4,6 +4,16 @@ Scheduled agents run the workload selected from the installed sandbox release. F
 
 Use the `default` workload for text and conversations. The `invoice` workload adds PDF input and durable human review on the same worker. [Invoice review and resume](durable-suspension.md)
 
+## Match saved agent skills
+
+Studio includes skill names and descriptions in each newly saved package. Resave an older agent to enable automatic matching. AgentExecutor ranks only that agent's assigned skills before the first model request. A leading `/skill-name` selects an assigned skill directly. With no match or a tie, Strands can load instructions on demand. Skill instructions grant no tools.
+
+The worker uses in-memory BM25 by default. For the optional Zvec full-text backend, install `zvec==0.9.0` in the worker environment and set `MARIE_SKILL_SEARCH=zvec` before starting the worker. This creates a temporary index per lookup. With up to eight assigned skills, the default avoids index setup. Both backends use only names and descriptions for indexing.
+
+Build the guest with Python 3.12 available on the build host. The image includes precompiled runtime dependencies. Studio supplies the agent package and its assignments when the task runs. Restart the gateway and agent worker when updating the manifest and guest protocol. Start a fresh session after changing the guest image to avoid reusing a checkpoint bound to the previous image.
+
+In Studio, select the agent event to inspect startup time and individual model calls when using the local relay. Select the skill event to inspect the selection method and score. BM25 scores measure relevance within the assigned set of skills.
+
 ## Operate the supervisor
 
 Use the [host configuration](../../infrastructure/firecracker/README.md) for the runtime and state directories. Provision Linux KVM, a cgroup-v2 subtree with cpu, memory and pids enabled, a root-owned private state directory and a protected Unix socket directory accessible to the worker group. Reserve a distinct non-root UID/GID per VM slot. See the [Firecracker jailer](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/jailer.md) and [production host setup](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/prod-host-setup.md).
@@ -111,6 +121,11 @@ Point it to an OpenAI-compatible HTTP loopback endpoint such as
 a credential. The worker forwards the model ID from each admitted package
 unchanged. The guest cannot change it or choose its own host.
 
+On the shared AgentExecutor, set `backend_config.timeout_seconds` to allow
+enough time for the whole saved-agent turn, including model requests and
+tool calls. The default is 60 seconds and the maximum is 300 seconds.
+Restart the worker after changing this setting.
+
 In Studio, choose the default model under **Settings → AI → Features → Chat assistant and agent execution**.
 Save the agent to pick up a changed model. A gateway alias can stay the same
 when its upstream deployment changes.
@@ -125,6 +140,14 @@ chat, tools and ordinary workflow calls on the same worker. See the
 
 The worker hosts a private supervisor at `control.sock`. The guest relays bounded
 non-streaming requests over its authenticated VM channel. The host forwards requests only to the configured chat completions endpoint.
+For graphs and swarms the host selects the model from each admitted member package.
+The local relay serves one member at a time, including independent graph branches.
+Each user turn has one scheduler job. Inspect member visits, skill matches, model
+calls and tool calls under that job's trace. Swarm transfers appear on the
+sending member. The session owner can inspect recent member inputs, outputs and
+host tool results while they fit in the private checkpoint. The worker omits
+conversation history from member details and strips inspection records before
+restoring model context. Shared spans contain identifiers and timings only.
 
 ### Run a disposable canary
 

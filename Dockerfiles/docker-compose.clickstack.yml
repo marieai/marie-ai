@@ -104,7 +104,7 @@ services:
   # Observability UI connected to external marie-clickhouse
   # Uses the native DocumentDB gateway on marie-psql-server for state storage
   hyperdx:
-    image: docker.hyperdx.io/hyperdx/hyperdx:latest
+    image: docker.hyperdx.io/hyperdx/hyperdx:2.49.0
     entrypoint: ["/bin/sh", "/etc/hyperdx/start-hyperdx.sh"]
     volumes:
       - ./config/clickstack/start-hyperdx.sh:/etc/hyperdx/start-hyperdx.sh:ro
@@ -113,11 +113,12 @@ services:
     restart: unless-stopped
     # Lets HyperDX reach the M3 Forge API on the Docker host as "marie-studio", so alert webhooks
     # can be sent back to it (http://marie-studio:3500/api/alert-callbacks). The host resolves the
-    # same name through /etc/hosts, so one URL works from both sides. A literal private IP or
-    # "localhost" would be rejected by HyperDX's webhook URL validation; a hostname is not.
+    # same name through /etc/hosts, so one URL works from both sides.
     extra_hosts:
       - "marie-studio:host-gateway"
     environment:
+      # HyperDX checks the resolved address when delivering private callbacks.
+      - WEBHOOK_HOSTNAME_ALLOWLIST=marie-studio
       - CLICKHOUSE_USER=${CLICKHOUSE_USER:-marie}
       - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD:?Supply the existing marie system password}
       # Native DocumentDB gateway credentials are separate from the SQL administrator.
@@ -145,7 +146,7 @@ services:
           memory: ${HYPERDX_MEMORY_RESERVATION:-512M}
 
   hyperdx-init:
-    image: docker.hyperdx.io/hyperdx/hyperdx:latest
+    image: docker.hyperdx.io/hyperdx/hyperdx:2.49.0
     user: "0:0"
     depends_on:
       hyperdx:
