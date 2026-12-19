@@ -2,10 +2,16 @@ FROM ghcr.io/documentdb/documentdb/documentdb-local:pg17-1.2.0@sha256:1d40546ccf
 
 USER root
 
-# Install maintenance tools without upgrading the base image's PostgreSQL server.
+# The pinned pg_repack package is no longer in the live PGDG repository.
 RUN set -eux; \
     repack_postgres_version="$(dpkg-query -W -f='${Version}' postgresql-17)"; \
-    /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y; \
+    printf '%s\n' \
+        'Types: deb' \
+        'URIs: https://apt-archive.postgresql.org/pub/repos/apt' \
+        'Suites: trixie-pgdg-archive' \
+        'Components: main' \
+        'Signed-By: /usr/share/postgresql-common/pgdg/apt.postgresql.org.gpg' \
+        > /etc/apt/sources.list.d/pgdg-archive.sources; \
     apt-get update; \
     apt-get install -y --no-install-recommends --no-remove \
         "postgresql-17=${repack_postgres_version}" \

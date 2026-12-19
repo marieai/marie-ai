@@ -49,11 +49,28 @@ CLASSIFIER_REGISTRY = {
 
 
 def is_component_enabled(
-    config: Optional[dict[str, Any]], default: bool = True
+    config: Optional[Union[dict[str, Any], list[dict[str, Any]]]],
+    default: bool = True,
 ) -> bool:
-    """Return whether a pipeline component is enabled in its configuration."""
+    """Return whether a pipeline component is enabled in its configuration.
+
+    Args:
+        config: Component config. Either a single dict or a list of dicts
+            (e.g. ``page_classifier`` declares multiple classifiers).
+        default: Value used when ``config`` is None or a dict lacks ``enabled``.
+
+    Returns:
+        For a list, True if any entry is enabled (entries default to enabled,
+        matching ``setup_classifiers``); otherwise the dict's ``enabled`` value.
+    """
     if config is None:
         return default
+    if isinstance(config, list):
+        return any(
+            bool(entry.get("enabled", True))
+            for entry in config
+            if isinstance(entry, dict)
+        )
     return bool(config.get("enabled", default))
 
 
