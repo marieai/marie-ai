@@ -6,25 +6,19 @@ separate producer/publication example and standalone guest qualification.
 
 This example uses two ordinary scheduler executions and one assigned Studio approval. An upstream application submits an invoice number, immutable document ID, revision and total in minor units. The first job prepares the note. Its successful fenced completion stores the note in `job.output` and emits a CloudEvent in the same transaction. The human-review target verifies that output and puts the exact note in the assigned reviewer's Studio queue.
 
-Approving the note admits a second job on `agent_executor://agent/run`. Its registered action returns a publication receipt containing the reviewed text, source job and DAG, document revision and proposal digest. The receipt is the example's business output. Rejection ends the workflow at the review. While the request is pending, there is no publication job and no worker reserved for the review.
+Approving the note admits a second job on `invoice_proposal_executor://invoice/publish`. The invoice worker returns a publication receipt containing the reviewed text, source job and DAG, document revision and proposal digest. The receipt is the example's business output. Rejection ends the workflow at the review. While the request is pending, there is no publication job and no worker reserved for the review.
 
-CloudEvents owns review triggering and workflow continuation. The registered
-`human_review` target creates the request; `ai.marie.review.completed.v1` routes
-an approved decision to the registered agent target. Studio's decision API only
-records the human response. It does not call a dedicated HITL trigger or scheduler
-resume endpoint. The older polling HITL executor nodes are a separate path.
+The `human_review` target creates the assigned request. Studio records the reviewer's decision. An `ai.marie.review.completed.v1` event admits the publication workflow after approval.
 
-## Install and register the executors
+## Install and register the invoice executor
 
-Use the same Marie-AI release on the scheduler, gateway and workers. In a repository checkout, install the example wheel on the scheduler and proposal worker. Build the publication action with the shared plugin runtime. Install the resulting archive at a versioned, read-only path on the agent workers.
+Install the example on the scheduler and invoice worker using the same Marie-AI release.
 
 ```bash
-uv pip install --no-deps ./packages/marie-workflow-examples ./packages/marie-plugin-daemon/python_runtime
-python -m marie_workflow_examples.invoice.build_plugin invoice-note-v1.zip
-sha256sum invoice-note-v1.zip
+uv pip install --no-deps ./packages/marie-workflow-examples
 ```
 
-Enable the event bus under the gateway's `with` settings. Add `invoice-proposal` to `job_scheduler_kwargs.query_planners.planners`. The scheduler must consume the queue used in the registrations below. The planner publishes a single immutable JSON node whose revision and definition digest are checked on admission.
+Enable the event bus under the gateway's `with` settings. Add `invoice-proposal` to `job_scheduler_kwargs.query_planners.planners`. The scheduler must consume the queue used in the registrations below. The module registers two one-node plans, `invoice-proposal` and `invoice-publication`. The scheduler checks the revision and definition digest of each plan on admission.
 
 ```yaml
 event_bus:
@@ -36,7 +30,7 @@ job_scheduler_kwargs:
         py_module: marie_workflow_examples.invoice.planner
 ```
 
-Merge the producer and publication route into the flow for the selected fabric. Use the ordinary plugin-capable `agent_executor` registration. Its embedded plugin daemon needs the `marie-plugin-daemon` executable and `uv`. Give the process read access to the installed archive. Keep executor RPCs on the trusted fabric and reserve the publication action for the approval-bound registration.
+Register the invoice worker on the selected fabric. It serves both endpoints. Keep worker RPCs on the trusted fabric and grant publication through the approval-bound registration.
 
 ```yaml
 executors:
@@ -44,19 +38,6 @@ executors:
     uses:
       jtype: InvoiceProposalExecutor
       py_modules: [marie_workflow_examples.invoice.executor]
-  - name: agent_executor
-    uses:
-      jtype: AgentExecutor
-      py_modules: [marie.executor.agent.agent_executor]
-      with:
-        plugins:
-          - package: marie/invoice-note
-            path: /opt/marie/plugins/invoice-note-v1.zip
-            actions: [publish]
-        agent_routes:
-          invoice-note@v1:
-            package: marie/invoice-note
-            action: publish
 ```
 
 ## Register the workflow for the organization
@@ -83,9 +64,9 @@ jq '.publication_source' invoice-registrations.json |
   registry source put invoice-published - --kind workflow
 ```
 
-In Studio, open **Automation → Event subscriptions** as an administrator of the organization. Create the four subscriptions from `invoice-registrations.json.rules`. For each one, use the generated name and event pattern, select its registered destination, and set its input path to `$.data`. Record the UUID of the `invoice-results` rule for the reviewer application. To change a subscription later, edit it by name.
+In Studio, open **Automation → Event subscriptions** as an administrator of the organization. Create the four subscriptions from `invoice-registrations.json.rules`. For each one, use the generated name and event pattern, select its registered destination, and set its input path to `$.data`. Record the UUID of the `invoice-results` rule for the reviewer application. For an existing installation, update the `invoice-publish` target and `invoice-published` source from the new manifest. Edit the existing `invoice-publish` subscription and select the current version of its DAG destination before accepting further reviews. Deliveries already pinned to the retired target cannot run.
 
-The proposal source projects the job and DAG IDs, organization, document identity, revision, note and digest. The publication rule matches the authoritative review source, `invoice-review` binding and `approve` decision. The adapter reads back the approved snapshot, checks organization, assignee, binding and revision, and presents that original data to the action. Keep each rule and both the producing job and delivery evidence for the lifetime of outstanding reviews. [Event target and source registration](../../docs/event-bus-targets.md)
+The proposal source projects the job and DAG IDs, organization, document identity, revision, note and digest. The publication rule matches the authoritative review source, `invoice-review` binding and `approve` decision. The adapter reads back the approved snapshot, checks organization, assignee, binding and revision, and passes that original data to the publication job. Keep each rule and both the producing job and delivery evidence for the lifetime of outstanding reviews. [Event target and source registration](../../docs/event-bus-targets.md)
 
 The `invoice-results` log destination receives a CloudEvent for each completed invoice review. After approval, the successful publication job commits its receipt and an `example.invoice.published.v1` CloudEvent in one transaction. The event carries the receipt in `data` and the review UUID in `causationid`. With an organization credential granted `events:read`, the reviewer application server can read both events from `GET /api/events/rules/{invoice-results-rule-id}/deliveries`.
 
@@ -116,7 +97,7 @@ Open the assigned approval in Studio. It should show **Invoice INV-17 totals USD
 
 ## Verify locally
 
-Use a disposable local PostgreSQL instance. The test creates and drops a database and exercises the actual packaged plugin through the embedded daemon. It uses the runtime review tables and writes the final response in SQL to exercise the same completion trigger as the UI.
+Use a disposable local PostgreSQL instance. The test creates and drops a database and runs the proposal and publication endpoints on the invoice executor. It uses the runtime review tables and writes the final response in SQL to exercise the same completion trigger as the UI.
 
 ```bash
 MARIE_EVENT_BUS_TEST_PORT=5433 python -m pytest -q packages/marie-workflow-examples/tests tests/integration/agent/test_invoice_approval.py
@@ -124,7 +105,7 @@ MARIE_EVENT_BUS_TEST_PORT=5433 python -m pytest -q packages/marie-workflow-examp
 
 ### Exercise the gateway and Studio completion together
 
-The cross-service test submits both invoices through the external reviewer's HTTP interface. It runs the event gateway, event router, PostgreSQL, proposal executor, Studio HITL inbox and signed waitpoint, and the packaged publication action. It stops routing before each decision and restarts it afterward, then checks the reviewer's history for the rejection and the approved publication receipt.
+The cross-service test submits both invoices through the external reviewer's HTTP interface. It runs the event gateway, event router, PostgreSQL, invoice executor, Studio HITL inbox and signed waitpoint. It stops routing before each decision and restarts it afterward, then checks the reviewer's history for the rejection and the approved publication receipt.
 
 Use a disposable PostgreSQL server and a Studio checkout with dependencies
 installed. Generate its Prisma client and build the database package first:
@@ -136,7 +117,7 @@ DOTENV_CONFIG_PATH=/dev/null \
   pnpm --filter @marie/db exec prisma generate
 pnpm --filter @marie/db build
 
-# From the Marie-AI checkout, with the example and plugin runtime installed.
+# From the Marie-AI checkout, with the example installed.
 MARIE_EVENT_BUS_TEST_PORT=5433 \
   MARIE_STUDIO_TEST_CHECKOUT=/path/to/marie-studio \
   python -m pytest -q tests/integration/agent/test_invoice_studio.py
@@ -147,7 +128,7 @@ removes the database afterward. A pending review has no active job and no
 publication job. Approval produces one publication job and the reviewed receipt;
 rejection produces none.
 
-The test serves the reviewer, gateway and Studio HITL routes over loopback HTTP. It issues a test user session and drives scheduler attempts directly. A deployment trial also exercises organization sign-in, scheduler polling and worker discovery. The invoice publication uses the ordinary host agent executor. Firecracker guest execution has a separate test below.
+The test serves the reviewer, gateway and Studio HITL routes over loopback HTTP. It issues a test user session and drives scheduler attempts directly. A deployment trial also exercises organization sign-in, scheduler polling and worker discovery. Firecracker guest execution has a separate test below.
 
 The optional Firecracker test image exercises PDF extraction and native Strands tool interruption in one VM followed by snapshot restoration in a fresh VM. It is a guest protocol test with a simulated approval response. Build it on an x86_64 KVM test host using the tools in the [Firecracker deployment guide](README.md).
 

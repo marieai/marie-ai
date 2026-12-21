@@ -93,7 +93,7 @@ In Studio create a subscription with this pattern, mapped input and target. The 
 }
 ```
 
-The dispatcher verifies the pinned revision and digest and submits the graph through the scheduler. A `job` registration takes `queue`, `planner` and `fabric_group_id`. The transformed input is available to planners and executors in `metadata.event_input` and to job inspection in `run_config`. The delivery supplies the authenticated organization and occurrence context. The registration supplies the planner and fabric. DAG, job and agent targets store their admission receipts in the scheduler transaction that creates the DAG and children. A retry recovers that receipt. An intentional replay has a new delivery ID.
+The dispatcher verifies the pinned revision and digest and submits the graph through the scheduler. A `job` registration takes `queue`, `planner` and `fabric_group_id`. The transformed input is available to planners and executors in `metadata.event_input` and to job inspection in `run_config`. The delivery supplies the authenticated organization and occurrence context. The registration supplies the planner and fabric. DAG and job targets store their admission receipts in the scheduler transaction that creates the DAG and children. A retry recovers that receipt. An intentional replay has a new delivery ID.
 
 ## Publish when a named DAG node succeeds
 
@@ -135,15 +135,15 @@ unset workflow_token
 
 A successful fenced node transition and the projected event commit in the same transaction. The scheduler checks that the submitted credential still has an active grant for the registration, owner and source. For a DAG admitted through an event target, use `target_binding` with its registered admission alias. The hook verifies that admission's reserved execution identity. Project durable document IDs and references from the actual completion output or workflow input. Native chains propagate correlation and immediate cause and allow up to 16 hops.
 
-## Human review and agents
+## Human review and workflow admission
 
 Register a `human_review` target with a runtime `assigned_user_id` and `title`. Map the committed `document_id`, integer `document_revision`, `dag_id` and `job_id` to the target. Return the reviewed fields and durable references in the producing executor's explicit `job_output` object. The scheduler persists that object with the successful attempt. Marie verifies the active reviewer membership, producing job ownership and values against that output before writing an approval request to `marie_runtime.hitl_request`. A producing job inherits review scope from its authenticated event registration or scoped gateway credential. The delivery receipt includes `review_id`.
 
-Register an `agent` with `queue`, `fabric_group_id`, a versioned `agent_ref` such as `field-suggestion@v2` and a matching `revision` of `v2`. Configure that exact route on the agent executor and pin its deployment artifact. The dispatcher submits an `agent_executor://agent/run` node with the delivery ID as its idempotency key. The scheduler receipt confirms admission. The agent runtime executes the tools and manages subsequent retries.
+To run a workflow after approval, register a `dag` target with the published planner, revision, definition digest, queue and fabric. Set `approval_binding` to the registered review alias. Subscribe to `ai.marie.review.completed.v1` from `urn:marie:review:<organization UUID>`, match `data.decision` on `approve` and `data.binding` on the review alias, and map `$.data` to the DAG. The dispatcher retrieves the original reviewed output. The scheduler checks the final decision, organization, binding and document revision again when admitting the workflow. Keep the producing job, review and delivery evidence while reviews are outstanding. [Invoice publication example](../deploy/firecracker/invoice-workflow.md)
 
-For an agent requiring human approval, set `approval_binding` to the registered review alias. Scheduler bootstrap installs the completion trigger on the shared review table.
+Existing `agent` destinations using a worker-local `agent_ref` must be replaced with published DAG registrations. Update the subscription to pin the new destination and update any workflow source that names the old planner or node. A DAG can invoke a saved Studio agent through an `AGENT` step. The scheduler resolves its agent ID and authorized package from the runtime database and dispatches it to `agent_executor://agent/execute`.
 
-For a new suspended job, subscribe to `ai.marie.review.completed.v1` from `urn:marie:review:<organization UUID>`. Configure the event pattern with `data.decision` matching `approve` and `data.binding` matching the review alias. Map `$.data` to the agent. The completion trigger checks the original delivery and receipt, current assignee and membership, final recorded response and immutable review payload. The agent adapter checks the evidence and document revision again before admission. The review decision and its native event commit together, including when the public publishing quota is exhausted. An organization subscription can resume the current wait through its pinned organization destination. Retain the delivery and ownership evidence for the lifetime of the review.
+For an already suspended job, use the organization's registered `resume` destination to continue its wait after approval.
 
 ## Register incoming and outgoing webhooks
 

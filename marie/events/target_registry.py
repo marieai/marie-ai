@@ -26,12 +26,14 @@ _DESCRIPTOR = """jsonb_strip_nulls(jsonb_build_object('id',id,'alias',alias,'typ
     'organization_id',organization_id,'enabled',enabled,'revision',revision,'binding_digest',binding_digest,'managed_by',managed_by,
     'url',CASE WHEN managed_by<>'operator' THEN spec->>'url' END,
     'timeout_seconds',CASE WHEN managed_by<>'operator' THEN spec->'timeout_seconds' END))"""
+_RETIRED_AGENT_TARGET = (
+    'The agent event target was retired. Register a published DAG instead.'
+)
 MESSAGING_TRANSPORTS = frozenset({'native', 'rabbitmq', 'otel', 'grpc_stream'})
 _REQUIRED = {
     'messaging': {'transport'},
     'job': {'queue', 'planner', 'fabric_group_id'},
     'dag': {'queue', 'planner', 'fabric_group_id', 'revision', 'plan_sha256'},
-    'agent': {'queue', 'fabric_group_id', 'agent_ref', 'revision'},
     'human_review': {'assigned_user_id', 'title'},
     'resume': {'queue', 'fabric_group_id'},
     'http': {'url'},
@@ -41,8 +43,7 @@ _REQUIRED = {
 _OPTIONAL = {
     'messaging': {'fabric_group_id'},
     'job': {'priority'},
-    'dag': {'priority'},
-    'agent': {'priority', 'approval_binding'},
+    'dag': {'priority', 'approval_binding'},
     'resume': {'approval_binding'},
     'http': {'timeout_seconds'},
     'grpc': {'timeout_seconds'},
@@ -121,6 +122,8 @@ def validate_registration(spec: dict, *, self_service: bool = False) -> dict:
     kind = spec['type']
     if self_service and kind not in ('log', 'http'):
         raise PermissionError('This target type requires provisioning authority')
+    if kind == 'agent':
+        raise ValueError(_RETIRED_AGENT_TARGET)
     if kind not in _REQUIRED:
         raise ValueError('Unknown target type')
     allowed = _REQUIRED[kind] | _OPTIONAL.get(kind, set()) | {'type'}
@@ -143,12 +146,7 @@ def validate_registration(spec: dict, *, self_service: bool = False) -> dict:
             raise ValueError('Unknown messaging transport')
         if 'fabric_group_id' in saved:
             _alias(saved['fabric_group_id'])
-    if kind == 'agent':
-        if '@' not in saved['agent_ref'] or saved['agent_ref'].rsplit('@', 1)[1] != str(
-            saved['revision']
-        ):
-            raise ValueError('Agent reference must pin the registered revision')
-    if kind in ('agent', 'resume') and 'approval_binding' in saved:
+    if 'approval_binding' in saved:
         _alias(saved['approval_binding'])
     if kind == 'human_review':
         saved['assigned_user_id'] = _uuid(saved['assigned_user_id'])
@@ -364,6 +362,8 @@ async def resolve_registration(
         or record['spec']['type'] != target.get('type')
     ):
         raise TargetRejected('Event target is unavailable in this scope')
+    if record['spec']['type'] == 'agent':
+        raise TargetRejected(_RETIRED_AGENT_TARGET)
     binding = _binding(record['spec'], org)
     digest = _digest(binding)
     if (

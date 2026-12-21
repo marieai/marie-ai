@@ -28,6 +28,9 @@ dependencies = [
     "strands-agents>=1.69.0,<2",
 ]
 
+[project.scripts]
+agent = "marie.agent_package_cli:main"
+
 [project.optional-dependencies]
 memory = ["mem0ai>=2.0,<3"]
 openai = [

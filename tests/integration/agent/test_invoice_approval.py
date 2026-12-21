@@ -1,9 +1,6 @@
-"""Run the registered producer, Studio decision and embedded publication action."""
+"""Run the registered producer, Studio decision and approved publication workflow."""
 
 import asyncio
-import os
-import shutil
-import subprocess
 from uuid import UUID, uuid4
 
 import pytest
@@ -15,7 +12,6 @@ pytest.importorskip('marie_workflow_examples')
 from marie_workflow_examples.invoice import (
     planner,  # noqa: F401 – publish the configured definition
 )
-from marie_workflow_examples.invoice.build_plugin import build
 from marie_workflow_examples.invoice.executor import InvoiceProposalExecutor
 from marie_workflow_examples.invoice.registrations import manifest
 
@@ -24,7 +20,6 @@ from marie.events.publish import emit
 from marie.events.routing import EventRouter
 from marie.events.targets import TargetRejected
 from marie.events.webhook_sources import provision_source
-from marie.executor.agent import AgentExecutor
 from marie.job.common import JobInfo, JobStatus
 from marie.job.gateway_job_distributor import GatewayJobDistributor
 from marie.serve.runtimes.worker.request_handling import WorkerRequestHandler
@@ -32,42 +27,11 @@ from tests.events.conftest import ORG
 from tests.events.conftest import event_database as event_database
 from tests.events.runtime_identity import INSERT_REVIEW_VOTE, SEED_MEMBER
 from tests.events.test_targets_postgres import runtime as runtime
-from tests.integration.plugins.test_agent_executor_embedded import (
-    DAEMON_DIR,
-    _daemon_address,
-)
 
 
 @pytest.fixture
-def publication_executor(tmp_path, monkeypatch):
-    pytest.importorskip('marie_plugins.runtime')
-    if shutil.which('uv') is None or shutil.which('go') is None:
-        pytest.skip('The embedded plugin daemon needs Go and uv')
-    binary = os.getenv('MARIE_TEST_PLUGIN_DAEMON_BIN')
-    if not binary:
-        binary = str(tmp_path / 'marie-plugin-daemon')
-        subprocess.run(
-            ['go', 'build', '-o', binary, './cmd/server'], cwd=DAEMON_DIR, check=True
-        )
-    monkeypatch.delenv('MARIE_PLUGIN_DAEMON_URL', raising=False)
-    monkeypatch.setenv('MARIE_PLUGIN_DAEMON_BIN', binary)
-    monkeypatch.setenv('MARIE_PLUGIN_STORAGE_ROOT', str(tmp_path / 'storage'))
-    archive = tmp_path / 'invoice-note-v1.zip'
-    build(archive)
-    with AgentExecutor(
-        enable_conversation_store=False,
-        plugin_daemon_addr=_daemon_address(),
-        plugins=[
-            {
-                'package': 'marie/invoice-note',
-                'path': str(archive),
-                'actions': ['publish'],
-            }
-        ],
-        agent_routes={
-            'invoice-note@v1': {'package': 'marie/invoice-note', 'action': 'publish'}
-        },
-    ) as executor:
+def invoice_executor():
+    with InvoiceProposalExecutor() as executor:
         yield executor
 
 
@@ -139,7 +103,7 @@ async def match_pending_events(router: EventRouter) -> None:
 @pytest.mark.asyncio
 @pytest.mark.timeout(180)
 async def test_invoice_requires_final_approval_of_the_producing_revision(
-    runtime, publication_executor
+    runtime, invoice_executor
 ):
     scheduler, pool, dispatch, _ = runtime
     member = uuid4()
@@ -199,8 +163,7 @@ async def test_invoice_requires_final_approval_of_the_producing_revision(
             "SELECT id,dag_id FROM marie_scheduler.job WHERE data->>'event_binding'='invoice-producer' AND data#>>'{run_config,document_revision}'=%s",
             str(revision),
         )
-        with InvoiceProposalExecutor() as producer:
-            attempt, proposed = await execute_job(pool, job, dag, producer)
+        attempt, proposed = await execute_job(pool, job, dag, invoice_executor)
         assert proposed['note'] == 'Invoice INV-17 totals USD 119.25.'
         assert await finish(scheduler.repository, job, dag, attempt, proposed)
         assert not await finish(scheduler.repository, job, dag, attempt, proposed)
@@ -279,17 +242,18 @@ async def test_invoice_requires_final_approval_of_the_producing_revision(
         )  # retry after admission but before delivery acknowledgement
         assert await pool.fetchval(count_publications) == 1
         publish_dag = UUID(receipt['execution_id'])
-        publish_job, args = await pool.fetchrow(
-            "SELECT id,data#>'{metadata,op_params}' FROM marie_scheduler.job WHERE dag_id=%s",
+        publish_job, metadata = await pool.fetchrow(
+            "SELECT id,data->'metadata' FROM marie_scheduler.job WHERE dag_id=%s",
             publish_dag,
         )
-        assert args['idempotency_key'] == str(approved['id'])
-        assert args['input'] == snapshot
+        assert metadata['ref_id'] == str(approved['id'])
+        assert metadata['event_input'] == snapshot
+        assert metadata['on'] == 'invoice_proposal_executor://invoice/publish'
         attempt, published = await execute_job(
-            pool, publish_job, publish_dag, publication_executor
+            pool, publish_job, publish_dag, invoice_executor
         )
         retry, same = await execute_job(
-            pool, publish_job, publish_dag, publication_executor
+            pool, publish_job, publish_dag, invoice_executor
         )
         assert published == same
         assert (

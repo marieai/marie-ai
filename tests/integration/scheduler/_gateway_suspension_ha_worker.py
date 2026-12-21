@@ -417,6 +417,8 @@ async def _serve(settings: dict) -> None:
         capacity_task = asyncio.create_task(observe_capacity())
     router = _capacity_router(scheduler, lifecycle_events) if executor_capacity else None
     await scheduler.start()
+    if settings.get('database_auth'):
+        APIKeyManager.use_database(scheduler.repository)
 
     class ObservedDispatcher(SchedulerTargetDispatcher):
         async def __call__(self, delivery_id, *args, **kwargs):

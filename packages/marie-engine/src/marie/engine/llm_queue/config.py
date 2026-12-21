@@ -5,6 +5,7 @@ import socket
 import uuid
 import warnings
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit
 
@@ -47,6 +48,7 @@ class LlmQueueProducerConfig:
                 valkey_url,
                 os.getenv("LLM_QUEUE_URL"),
                 os.getenv("LLM_QUEUE_VALKEY_URL"),
+                env_queue_url_file=os.getenv("LLM_QUEUE_URL_FILE"),
                 canonical_name="queue_url",
                 legacy_name="valkey_url",
                 canonical_env_name="LLM_QUEUE_URL",
@@ -188,6 +190,7 @@ class LlmQueueRuntimeConfig:
                 valkey_url,
                 os.getenv("LLM_QUEUE_URL"),
                 os.getenv("LLM_QUEUE_VALKEY_URL"),
+                env_queue_url_file=os.getenv("LLM_QUEUE_URL_FILE"),
                 canonical_name="queue_url",
                 legacy_name="valkey_url",
                 canonical_env_name="LLM_QUEUE_URL",
@@ -259,6 +262,7 @@ def _resolve_queue_url(
     env_queue_url: Optional[str] = None,
     env_valkey_url: Optional[str] = None,
     *,
+    env_queue_url_file: Optional[str] = None,
     canonical_name: str,
     legacy_name: str,
     canonical_env_name: Optional[str] = None,
@@ -295,6 +299,14 @@ def _resolve_queue_url(
                     DeprecationWarning,
                     stacklevel=3,
                 )
+        elif path := _nonempty(env_queue_url_file):
+            selected_name = "LLM_QUEUE_URL_FILE"
+            try:
+                selected_url = Path(path).read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeError):
+                raise ValueError("Could not read LLM_QUEUE_URL_FILE.") from None
+            if "\n" in selected_url:
+                raise ValueError("LLM_QUEUE_URL_FILE must contain a single URL.")
         elif selected_env_valkey_url:
             selected_name = legacy_env_name
             selected_url = selected_env_valkey_url

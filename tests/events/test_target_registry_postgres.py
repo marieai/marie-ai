@@ -8,7 +8,7 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import tuple_row
 from psycopg.types.json import Jsonb
 
-from marie.events.target_registry import TargetRejected
+from marie.events.target_registry import TargetRejected, _binding, _digest
 from marie.events.targets import SchedulerTargetDispatcher
 from marie.storage.database.postgres_pool import AsyncPostgresConnectionPool
 from tests.events.conftest import SCHEMA
@@ -92,6 +92,44 @@ def test_bootstrap_enforces_operator_target_specs(
             with pytest.raises(psycopg.errors.CheckViolation) as error:
                 conn.execute(sql, args)
             assert error.value.diag.constraint_name == constraint
+
+
+async def test_retired_agent_registration_is_readable_but_cannot_dispatch(registry):
+    control, worker, scope = registry
+    alias = 'retired-' + uuid4().hex
+    spec = {
+        'type': 'agent',
+        'queue': 'checks',
+        'fabric_group_id': 'test',
+        'agent_ref': 'invoice-note@v1',
+        'revision': 'v1',
+    }
+    with pytest.raises(ValueError, match='retired'):
+        await control.provision(alias, spec, **scope)
+
+    org = scope['organization_id']
+    digest = _digest(_binding(spec, org))
+    (reg_id,) = await control.pool.fetchrow(
+        "INSERT INTO marie_runtime.event_target_registration "
+        "(organization_id,alias,spec,managed_by,binding_digest) "
+        "VALUES (%s,%s,%s,'operator',%s) RETURNING id",
+        org,
+        alias,
+        Jsonb(spec),
+        digest,
+    )
+    assert any(row['alias'] == alias for row in await control.list_targets(**scope))
+    target = {'id': alias, 'type': 'agent', 'binding': alias}
+    with pytest.raises(TargetRejected, match='retired'):
+        await control.validate_target(target, **scope)
+    with pytest.raises(TargetRejected, match='retired'):
+        await worker(
+            uuid4(),
+            {**target, 'binding_id': str(reg_id), 'binding_digest': digest},
+            {'id': 'approval', 'source': '/test'},
+            {},
+            **scope,
+        )
 
 
 async def test_organization_alias_isolation_and_live_replacement(registry):

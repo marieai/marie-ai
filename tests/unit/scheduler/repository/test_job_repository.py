@@ -335,6 +335,7 @@ async def test_create_tables_includes_gateway_runtime_tables() -> None:
     )
     assert "CREATE TABLE IF NOT EXISTS marie_scheduler.job_attempt" in schema_query
     assert "CONSTRAINT organization_nonzero_id CHECK" in schema_query
+    assert "CREATE TABLE IF NOT EXISTS marie_runtime.federated_identity" in schema_query
     assert (
         "CREATE TABLE IF NOT EXISTS marie_scheduler.resource_workflow_binding"
         in schema_query

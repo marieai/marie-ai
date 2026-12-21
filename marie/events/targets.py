@@ -169,7 +169,7 @@ class SchedulerTargetDispatcher(TargetRegistry):
                 payload,
                 organization_id=organization_id,
             )
-        if kind in {'job', 'dag', 'agent'}:
+        if kind in {'job', 'dag'}:
             return await self._admit(delivery_id, target, binding, event, payload)
         if kind == 'resume':
             return await self._resume(delivery_id, binding, event, payload)
@@ -305,7 +305,6 @@ class SchedulerTargetDispatcher(TargetRegistry):
             uuid5(NAMESPACE_URL, f"marie:event-binding:{target['binding_digest']}")
         )
         key = f'delivery:{delivery_id}'
-        planner = binding.get('planner', queue)
         work = build_work_info(
             RunRequest(run_key=key, job_name=queue),
             sensor_id,
@@ -339,7 +338,7 @@ class SchedulerTargetDispatcher(TargetRegistry):
                     raise ValueError
             except (ValueError, KeyError, TypeError):
                 raise TargetRejected(
-                    'A review and document revision are required for this agent'
+                    'A review and document revision are required for this workflow'
                 ) from None
             if (
                 event.get('id') != review_id
@@ -375,7 +374,7 @@ class SchedulerTargetDispatcher(TargetRegistry):
             'fabric_group_id': binding['fabric_group_id'],
             'ref_type': 'event_delivery',
             'ref_id': delivery_id,
-            'planner': planner,
+            'planner': binding['planner'],
             'event_input': payload,
         }
         work.data['event_binding'] = target['binding']
@@ -387,10 +386,10 @@ class SchedulerTargetDispatcher(TargetRegistry):
         }
         work.routing_fabric_group_id = binding['fabric_group_id']
         work.priority = int(binding.get('priority', 0))
-        if binding['type'] in {'dag', 'agent'}:
+        if binding['type'] == 'dag':
             from marie.events.workflows import pinned_plan
 
-            work._event_plan = pinned_plan(binding, work.id, payload, delivery_id)
+            work._event_plan = pinned_plan(binding, work.id)
         execution = await self.scheduler.submit_sensor_job(work)
         if execution != work.id:
             raise RuntimeError('Scheduler did not confirm the reserved execution')

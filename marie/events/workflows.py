@@ -2,46 +2,12 @@
 
 from __future__ import annotations
 
-from uuid import UUID, uuid5
-
 from marie.events.targets import TargetRejected, _digest
 from marie.query_planner.base import QueryPlan, QueryPlanRegistry
 from marie.query_planner.template import instantiate_query_plan
 
 
-def pinned_plan(
-    binding: dict, execution_id: str, payload: dict, delivery_id: str
-) -> QueryPlan:
-    if binding['type'] == 'agent':
-        from marie.executor.agent.plugin_models import AgentPluginRequest
-
-        try:
-            request = AgentPluginRequest(
-                agent_ref=binding['agent_ref'],
-                input=payload,
-                idempotency_key=delivery_id,
-            )
-        except ValueError as error:
-            raise TargetRejected(
-                'Agent input is not accepted by its execution profile'
-            ) from error
-        return QueryPlan.model_validate(
-            {
-                'nodes': [
-                    {
-                        'task_id': str(uuid5(UUID(execution_id), 'agent')),
-                        'query_str': 'Run registered agent',
-                        'definition': {
-                            'method': 'EXECUTOR_ENDPOINT',
-                            'endpoint': 'agent_executor://agent/run',
-                            'params': request.model_dump(
-                                mode='json', exclude_none=True
-                            ),
-                        },
-                    }
-                ]
-            }
-        )
+def pinned_plan(binding: dict, execution_id: str) -> QueryPlan:
     meta = QueryPlanRegistry.get_metadata(binding['planner'])
     if not meta or meta.source_type != 'json' or not meta.plan_definition:
         raise TargetRejected('Published workflow definition is unavailable')

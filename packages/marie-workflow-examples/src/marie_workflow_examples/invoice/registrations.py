@@ -11,6 +11,9 @@ from marie.events.target_registry import _digest
 def manifest(org: UUID, reviewer: UUID, queue: str, fabric: str) -> dict:
     """Build the invoice workflow's destinations, emissions, and subscriptions."""
     plan = json.loads(files(__package__).joinpath('plan.json').read_text())
+    publication = json.loads(
+        files(__package__).joinpath('publication-plan.json').read_text()
+    )
     submitted = f'urn:marie:organization:{org}:invoice-submitted'
     proposed = f'urn:example:invoice:{org}:proposed'
     published = f'urn:example:invoice:{org}:published'
@@ -31,10 +34,11 @@ def manifest(org: UUID, reviewer: UUID, queue: str, fabric: str) -> dict:
             'title': 'Review the proposed invoice note',
         },
         'invoice-publish': {
-            'type': 'agent',
+            'type': 'dag',
             'queue': queue,
             'fabric_group_id': fabric,
-            'agent_ref': 'invoice-note@v1',
+            'planner': 'invoice-publication',
+            'plan_sha256': _digest(publication),
             'revision': 'v1',
             'approval_binding': 'invoice-review',
         },
@@ -66,8 +70,8 @@ def manifest(org: UUID, reviewer: UUID, queue: str, fabric: str) -> dict:
         'source': published,
         'type': 'example.invoice.published.v1',
         'queue': queue,
-        'planner': queue,
-        'node': 'Run registered agent',
+        'planner': 'invoice-publication',
+        'node': 'Publish approved invoice note',
         'target_binding': 'invoice-publish',
         'input_path': '$.output',
     }

@@ -119,7 +119,7 @@ Install the complete numbered SQL bundle before initializing Studio. An empty ca
 
 ### Install workspace identity on an empty database
 
-Use the matching runtime and Studio bundles together. Apply the entire runtime schema, then run Studio setup. The identity tables in [102_shared_runtime_identity.sql](102_shared_runtime_identity.sql) precede the MCP functions. Studio's `workspace-identity.sql` creates the runtime identity and personal Admin grant in the same transaction as a workspace. Publishing the execution catalog preserves those rows. Deleting a workspace archives its identity.
+Use the matching runtime and Studio bundles together. Apply the entire runtime schema, then run Studio setup. The identity tables in [102_shared_runtime_identity.sql](102_shared_runtime_identity.sql) precede the MCP functions. [145_federated_identity.sql](145_federated_identity.sql) binds immutable provider subjects to organization memberships. Studio's `workspace-identity.sql` creates the runtime identity and personal Admin grant in the same transaction as a workspace. Publishing the execution catalog preserves those rows. Deleting a workspace archives its identity.
 
 Suspending organization membership suspends that user's workspace grants. Restoring organization membership leaves those grants suspended. Until the team membership screen is available, a trusted administrator must review and reactivate each workspace membership explicitly. Review existing keys before restoring access because an enabled key can resolve again once access returns.
 
@@ -154,7 +154,7 @@ Fresh installations use the normal scheduler and Studio bootstrap. For an existi
 
 If the tables and functions already exist but the runtime destinations are empty and the publisher is missing, only step 3 is needed. Verify the agent and model records after publication. Restore any custom grants on replaced objects.
 
-Start the gateway with the full bundle through revision 144 in its configured schema directory. It checks the numbered files on disk before connecting to apply the upgrade and records the version after successful installation. Do not manually update `marie_scheduler.version`.
+Start the gateway with the full bundle through revision 145 in its configured schema directory. It checks the numbered files on disk before connecting to apply the upgrade and records the version after successful installation. Do not manually update `marie_scheduler.version`.
 
 ## Deployment Ownership
 

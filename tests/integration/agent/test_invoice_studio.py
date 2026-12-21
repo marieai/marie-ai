@@ -21,7 +21,6 @@ from psycopg.conninfo import conninfo_to_dict
 
 pytest.importorskip('marie_workflow_examples')
 
-from marie_workflow_examples.invoice.executor import InvoiceProposalExecutor
 from marie_workflow_examples.invoice.registrations import manifest
 from marie_workflow_examples.invoice.reviewer.app import create_app
 from marie_workflow_examples.invoice.reviewer.client import ReviewerClient
@@ -40,7 +39,7 @@ from tests.integration.agent.test_invoice_approval import (
     finish,
 )
 from tests.integration.agent.test_invoice_approval import (
-    publication_executor as publication_executor,
+    invoice_executor as invoice_executor,
 )
 
 
@@ -117,7 +116,7 @@ async def studio_http(
 @pytest.mark.asyncio
 @pytest.mark.timeout(180)
 async def test_cloud_events_invoice_uses_studio_http_decision(
-    studio_checkout, runtime, event_database, publication_executor, monkeypatch
+    studio_checkout, runtime, event_database, invoice_executor, monkeypatch
 ) -> None:
     scheduler, pool, dispatch, _ = runtime
     dsn = event_database[0]
@@ -214,8 +213,7 @@ async def test_cloud_events_invoice_uses_studio_http_decision(
                     "SELECT id,dag_id FROM marie_scheduler.job WHERE data->>'event_binding'='invoice-producer' AND data#>>'{run_config,document_revision}'=%s",
                     str(revision),
                 )
-                with InvoiceProposalExecutor() as producer:
-                    attempt, proposed = await execute_job(pool, job, dag, producer)
+                attempt, proposed = await execute_job(pool, job, dag, invoice_executor)
                 assert await finish(scheduler.repository, job, dag, attempt, proposed)
                 review, snapshot = await wait_for(
                     "SELECT r.id,r.request_payload FROM marie_runtime.hitl_request r JOIN marie_scheduler.event_delivery d ON d.id=r.id WHERE r.job_id=%s AND d.status='succeeded'",
@@ -359,7 +357,7 @@ async def test_cloud_events_invoice_uses_studio_http_decision(
                     "SELECT id,dag_id FROM marie_scheduler.job WHERE data->>'event_binding'='invoice-publish'"
                 )
                 attempt, receipt = await execute_job(
-                    pool, publish_job, publish_dag, publication_executor
+                    pool, publish_job, publish_dag, invoice_executor
                 )
                 assert receipt['source_job_id'] == str(job)
                 assert receipt['note'] == snapshot['note']

@@ -179,15 +179,15 @@ def test_resolve_endpoint_routes_agent_application() -> None:
     distributor = GatewayJobDistributor(
         deployment_nodes={
             "agent_executor": [
-                {"endpoint": "/agent/run"},
+                {"endpoint": "/agent/execute"},
             ],
         }
     )
 
     assert distributor._resolve_endpoint(
         "job-a",
-        "agent_executor://agent/run",
-    ) == ("agent_executor", "/agent/run")
+        "agent_executor://agent/execute",
+    ) == ("agent_executor", "/agent/execute")
 
 
 async def test_repository_refresh_dispatches_saved_source_without_file_payload():

@@ -4,12 +4,29 @@ import pytest
 
 pytest.importorskip('marie_workflow_examples')
 
+from marie_workflow_examples.invoice.registrations import manifest
+
 from marie.events.workflows import pinned_plan
 from marie.query_planner.base import QueryPlanRegistry
 from marie.query_planner.model import PlannerConf, QueryPlannersConf
 
 
-def test_producer_registration_can_only_schedule_the_proposal():
+@pytest.mark.parametrize(
+    'binding,query,endpoint',
+    [
+        (
+            'invoice-producer',
+            'Prepare invoice note',
+            'invoice_proposal_executor://invoice/propose',
+        ),
+        (
+            'invoice-publish',
+            'Publish approved invoice note',
+            'invoice_proposal_executor://invoice/publish',
+        ),
+    ],
+)
+def test_registration_schedules_only_its_pinned_step(binding, query, endpoint):
     config = QueryPlannersConf(
         planners=[
             PlannerConf(
@@ -19,25 +36,11 @@ def test_producer_registration_can_only_schedule_the_proposal():
         ]
     )
     assert not QueryPlanRegistry.initialize_from_config(config)['failed']
-    meta = QueryPlanRegistry.get_metadata('invoice-proposal')
+    spec = manifest(uuid4(), uuid4(), 'checks', 'test')['targets'][binding]
+    meta = QueryPlanRegistry.get_metadata(spec['planner'])
     assert meta is not None and meta.source_type == 'json'
-    from marie_workflow_examples.invoice.planner import PLAN
-
-    from marie.events.targets import _digest
-
-    execution = str(uuid4())
-    plan = pinned_plan(
-        {
-            'type': 'dag',
-            'planner': 'invoice-proposal',
-            'revision': 'v1',
-            'plan_sha256': _digest(PLAN),
-        },
-        execution,
-        {},
-        str(uuid4()),
-    )
+    plan = pinned_plan(spec, str(uuid4()))
     (node,) = plan.nodes
-    assert node.query_str == 'Prepare invoice note'
-    assert node.definition.endpoint == 'invoice_proposal_executor://invoice/propose'
+    assert node.query_str == query
+    assert node.definition.endpoint == endpoint
     assert node.dependencies == []

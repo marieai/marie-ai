@@ -13,7 +13,6 @@ dependencies = []
 
 [project.optional-dependencies]
 server = ["marie-ai>=5.2.5"]
-build-plugin = ["marie-plugin-runtime==0.1.0"]
 guest = ["marie-agent[openai]", "pypdf==7.2.0", "cryptography"]
 reviewer = ["fastapi>=0.110,<1", "httpx>=0.27,<1", "uvicorn>=0.27,<1"]
 

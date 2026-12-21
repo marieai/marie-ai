@@ -130,6 +130,10 @@ async def runtime(event_database, monkeypatch):
                 'marie.scheduler.planner_util.plan_to_yaml', lambda _: None
             )
             grant = {'organization_id': str(ORG)}
+            followup = {'nodes': [plan['nodes'][0]]}
+            assert QueryPlanRegistry.register_from_json(
+                name + '_followup', followup, version='v2'
+            )
             targets = {
                 'validate': {
                     'type': 'dag',
@@ -140,9 +144,10 @@ async def runtime(event_database, monkeypatch):
                     'fabric_group_id': 'test',
                 },
                 'suggest': {
-                    'type': 'agent',
+                    'type': 'dag',
                     'queue': 'checks',
-                    'agent_ref': 'suggestion@v2',
+                    'planner': name + '_followup',
+                    'plan_sha256': _digest(followup),
                     'revision': 'v2',
                     'fabric_group_id': 'test',
                 },
@@ -154,6 +159,7 @@ async def runtime(event_database, monkeypatch):
                 await dispatch.provision(alias, spec, **grant)
             yield scheduler, pool, dispatch, name
         finally:
+            QueryPlanRegistry.unregister_by_id(name + '_followup')
             QueryPlanRegistry.unregister_by_id(name)
     finally:
         await pool.close()
@@ -166,7 +172,7 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
     trigger = str(uuid4())
     for pattern, binding, kind in [
         (trigger, 'validate', 'dag'),
-        ('fields.validated', 'suggest', 'agent'),
+        ('fields.validated', 'suggest', 'dag'),
     ]:
         await router.save_rule(
             ORG,
@@ -324,12 +330,12 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
         and next_row['event']['mariedepth'] == 1
     )
     await router.deliver(next_row)
-    agent_data = await pool.fetchval(
+    downstream = await pool.fetchval(
         "SELECT data FROM marie_scheduler.job WHERE data->>'event_binding'='suggest'"
     )
-    assert agent_data['metadata']['op_params']['agent_ref'] == 'suggestion@v2'
-    assert agent_data['metadata']['op_params']['input'] == {'revision': 4}
-    assert agent_data['metadata']['op_params']['idempotency_key'] == str(next_row['id'])
+    assert downstream['metadata']['planner'] == name + '_followup'
+    assert downstream['metadata']['event_input'] == {'revision': 4}
+    assert downstream['metadata']['ref_id'] == str(next_row['id'])
     assert (
         await pool.fetchval(
             "SELECT state::text FROM marie_scheduler.job WHERE dag_id=%s AND data#>>'{metadata,name}'='Render document'",
@@ -413,7 +419,7 @@ async def test_publish_from_dag_and_recover_accepted_downstream(runtime, monkeyp
 
 @pytest.mark.asyncio
 async def test_scoped_review_final_transition_admits_only_approved_input(runtime):
-    scheduler, pool, _, _ = runtime
+    scheduler, pool, _, name = runtime
     from psycopg.types.json import Jsonb
 
     member = uuid4()
@@ -443,13 +449,16 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
         **scope,
     )
     await dispatch.provision(
-        'approve-agent',
+        'approved-workflow',
         {
-            'type': 'agent',
+            'type': 'dag',
             'queue': 'checks',
             'fabric_group_id': 'test',
-            'agent_ref': 'approved@v1',
-            'revision': 'v1',
+            'planner': name + '_followup',
+            'plan_sha256': _digest(
+                QueryPlanRegistry.get_metadata(name + '_followup').plan_definition
+            ),
+            'revision': 'v2',
             'approval_binding': 'review',
         },
         **scope,
@@ -471,25 +480,25 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
             ],
         },
     )
-    agent_rule = await router.save_rule(
+    followup_rule = await router.save_rule(
         ORG,
         {
-            'name': 'approved agent',
+            'name': 'approved workflow',
             'pattern': {
                 'type': ['ai.marie.review.completed.v1'],
                 'data': {'decision': ['approve']},
             },
             'targets': [
                 {
-                    'type': 'agent',
+                    'type': 'dag',
                     'id': 'granted',
-                    'binding': 'approve-agent',
+                    'binding': 'approved-workflow',
                     'input_path': '$.data',
                 }
             ],
         },
     )
-    agent = agent_rule['targets'][0]
+    followup = followup_rule['targets'][0]
     for decision in ('reject', 'approve'):
         original = {
             'document_id': 'd17',
@@ -553,7 +562,11 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
         }
         with pytest.raises(TargetRejected, match='Final approval'):
             await dispatch(
-                uuid4(), agent, {'source': '/note', 'id': 'invented'}, asserted, **scope
+                uuid4(),
+                followup,
+                {'source': '/note', 'id': 'invented'},
+                asserted,
+                **scope,
             )
         await pool.execute(
             "UPDATE marie_runtime.hitl_request SET status='in_review',response_data=%s,responded_by=%s WHERE id=%s",
@@ -637,7 +650,7 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
             with pytest.raises(TargetRejected):
                 await dispatch(
                     uuid4(),
-                    agent,
+                    followup,
                     {'source': '/note', 'id': 'forged'},
                     asserted,
                     **scope,
@@ -660,10 +673,10 @@ async def test_scoped_review_final_transition_admits_only_approved_input(runtime
                 UUID(str(approved['id'])),
             )
             stored = await pool.fetchval(
-                "SELECT data->'metadata'->'op_params' FROM marie_scheduler.job WHERE dag_id=%s",
+                "SELECT data->'metadata'->'event_input' FROM marie_scheduler.job WHERE dag_id=%s",
                 UUID(admission['execution_id']),
             )
-            assert stored['input'] == original
+            assert stored == original
             assert await router.claim() is None
 
 

@@ -1,10 +1,53 @@
 import warnings
+from pathlib import Path
 from traceback import format_exception
 from unittest import mock
 
 import pytest
 from marie.engine.batch_processor import BatchProcessor
-from marie.engine.llm_queue.config import LlmQueueRuntimeConfig
+from marie.engine.llm_queue.config import LlmQueueProducerConfig, LlmQueueRuntimeConfig
+
+
+@pytest.mark.parametrize("config_type", [LlmQueueRuntimeConfig, LlmQueueProducerConfig])
+def test_queue_url_file_loads_generated_client_url(
+    tmp_path: Path, config_type: type[LlmQueueRuntimeConfig | LlmQueueProducerConfig]
+) -> None:
+    path = tmp_path / "queue-url"
+    path.write_text("redis://user:test-token@queue:6379/0\n")
+    with mock.patch.dict("os.environ", {"LLM_QUEUE_URL_FILE": str(path)}, clear=True):
+        config = config_type.from_env()
+
+    assert config.queue_url == "redis://user:test-token@queue:6379/0"
+    assert "test-token" not in repr(config)
+
+
+def test_queue_url_file_does_not_override_explicit_or_canonical_url(
+    tmp_path: Path,
+) -> None:
+    env = {"LLM_QUEUE_URL_FILE": str(tmp_path / "missing")}
+    with mock.patch.dict("os.environ", env, clear=True):
+        config = LlmQueueRuntimeConfig.from_env(queue_url="redis://explicit")
+        assert config.queue_url == "redis://explicit"
+
+    env["LLM_QUEUE_URL"] = "redis://canonical"
+    with mock.patch.dict("os.environ", env, clear=True):
+        assert LlmQueueRuntimeConfig.from_env().queue_url == "redis://canonical"
+
+
+@pytest.mark.parametrize(
+    "contents", [None, "", "http://user:test-token@queue", "redis://a\nredis://b"]
+)
+def test_queue_url_file_rejects_bad_input_without_leaking_or_falling_back(
+    tmp_path: Path, contents: str | None
+) -> None:
+    path = tmp_path / "queue-url"
+    if contents is not None:
+        path.write_text(contents)
+    env = {"LLM_QUEUE_URL_FILE": str(path), "LLM_QUEUE_VALKEY_URL": "redis://legacy"}
+    with mock.patch.dict("os.environ", env, clear=True):
+        with pytest.raises(ValueError, match="LLM_QUEUE_URL_FILE") as error:
+            LlmQueueRuntimeConfig.from_env()
+    assert "test-token" not in "".join(format_exception(error.value))
 
 
 def test_queue_config_prefers_canonical_url_and_normalizes_it():

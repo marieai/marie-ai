@@ -40,9 +40,22 @@ distribute the existing client connection file securely instead.
 ## Configure every gateway and worker
 
 Store the client connection file outside Git with mode 0600 on each client host.
-Load it into that host's existing deployment secret/environment configuration.
 Use a reachable hostname in the URL on remote hosts, retaining the same credentials.
-For a shell-launched deployment, optionally load the generated URL:
+
+The PyCharm `marie gateway-FILE` profile reads the generated client file directly.
+For a host gateway or worker, set the same variable to the local path.
+
+```bash
+export LLM_QUEUE_URL_FILE=/mnt/data/marie-ai/security/valkey/clients/queue-url
+```
+
+An explicit URL or a nonempty `LLM_QUEUE_URL` takes precedence over the file.
+Remove stale overrides from the run profile and its inherited environment.
+The file must contain one `redis://` or `rediss://` URL. Restart the client after
+changing it. If startup reports `dispatch_store_unavailable`, check the profile
+against the bundle used by the running Valkey container before changing PostgreSQL.
+
+For Compose, load the generated URL into the existing deployment environment.
 
 ```bash
 export LLM_QUEUE_URL="$(cat "$VALKEY_SECURITY_DIR/clients/queue-url")"

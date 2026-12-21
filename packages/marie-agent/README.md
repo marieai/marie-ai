@@ -4,6 +4,22 @@
 Marie server and gateway. Applications can supply a Strands model and choose
 their own tools.
 
+## Run a Studio download
+
+Extract the ZIP from **Agent Repository → Download package**. Review the code
+before running it. This command executes on your machine outside the sandbox.
+Set `MODEL_URL` (or `OPENAI_BASE_URL`) and `OPENAI_API_KEY` in your shell for
+a gateway that serves the saved model. In the extracted folder, run
+
+```bash
+uv sync --locked
+uv run agent "Summarize this delivery notice."
+```
+
+Use `uv run agent` for a prompt or pipe a text file into the command.
+Use `--system-message` to supply runtime instructions. For Studio-managed
+tools, delegation, and graph or swarm members, use **Start session** in Studio.
+
 ## Run the simple agent
 
 Install the package with OpenAI-compatible model support in a Python 3.12

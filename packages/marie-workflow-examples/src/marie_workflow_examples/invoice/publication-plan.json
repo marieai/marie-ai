@@ -1,0 +1,13 @@
+{
+  "nodes": [
+    {
+      "task_id": "publish",
+      "query_str": "Publish approved invoice note",
+      "definition": {
+        "method": "EXECUTOR_ENDPOINT",
+        "endpoint": "invoice_proposal_executor://invoice/publish",
+        "params": {}
+      }
+    }
+  ]
+}
