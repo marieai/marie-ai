@@ -217,6 +217,9 @@ def test_reject_mismatched_or_unsupported_artifacts(package_paths):
         package_sources(raw, wheel[:-1], binding(raw))
     for overrides in (
         {'requiresPython': '>=3.11'},
+        {'requirements': ['marie-agent[openai]>=0.1.0']},
+        {'requirements': ['marie-agent[openai]==0.1.0', 'extra']},
+        {'requirements': []},
         {'tools': ['unadmitted']},
         {'skills': ['../unsafe']},
         {'skills': ['duplicate', 'duplicate']},

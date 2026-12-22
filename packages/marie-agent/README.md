@@ -20,6 +20,32 @@ Use `uv run agent` for a prompt or pipe a text file into the command.
 Use `--system-message` to supply runtime instructions. For Studio-managed
 tools, delegation, and graph or swarm members, use **Start session** in Studio.
 
+## Define a Studio agent
+
+Studio generates a definition and exports its bound `build` method. The same
+definition can build a fresh agent for each conversation.
+
+```python
+from marie.agent import AgentDefinition, ModelConfig
+
+definition = AgentDefinition(
+    name="Receiving clerk",
+    model=ModelConfig(model_id="delivery-model", temperature=0),
+    instructions=("Review the delivery notice.", "Report missing quantities."),
+)
+
+build_agent = definition.build
+```
+
+Set `MODEL_URL` and `OPENAI_API_KEY` before calling `build_agent("Runtime instructions")`.
+The factory applies the runtime system message, admitted tool descriptors,
+assigned skills, specialist agents and session options. A tool mentioned in
+the prompt still needs a saved assignment and a matching runtime grant.
+
+For structured responses, supply `schema_name` and `output_schema`. The SDK
+requests strict JSON from the model. The Studio package runner also validates
+the returned document before emitting it.
+
 ## Run the simple agent
 
 Install the package with OpenAI-compatible model support in a Python 3.12

@@ -80,7 +80,7 @@ if [[ -f "$root/usr/local/bin/marie-plugin-daemon" ]]; then
 fi
 install -m 644 "$repo/packages/marie-agent/src/marie/agent_composition.py" "$root/opt/agent/lib/python3.12/site-packages/marie/"
 install -m 644 "$repo/packages/marie-agent/src/marie/agent/__init__.py" "$root/opt/agent/lib/python3.12/site-packages/marie/agent/"
-install -m 644 "$repo"/packages/marie-agent/src/marie/agent/{repository_tools,turn_session}.py \
+install -m 644 "$repo"/packages/marie-agent/src/marie/agent/{definition,package_runner,repository_tools,turn_session}.py \
     "$root/opt/agent/lib/python3.12/site-packages/marie/agent/"
 install -D -m 644 "$src/../marie_sandbox/profiles/default/agent.py" "$root/opt/workloads/default/agent.py"
 install -m 644 "$repo"/packages/marie-agent/src/marie/agent/tools/filesystem/{file_edit,file_read,file_write,shell}.py \
