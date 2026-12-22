@@ -23,8 +23,8 @@ WORKLOAD = 'repository-agent'
 MANIFEST_LIMIT = 64 * 1024
 WHEEL_LIMIT = 4 * 1024 * 1024
 EXPANDED_LIMIT = 4 * 1024 * 1024
-PYTHON_FILES = ('__init__.py', '__main__.py', 'agent.py')
-SOURCE_FILES = (*PYTHON_FILES, 'pyproject.toml')
+SOURCE_FILES = {'__init__.py', 'agent.py', 'pyproject.toml'}
+HELPER_PATH = re.compile(r'(?:tools|models|prompts)/[a-z_][a-z0-9_]{0,63}\.py')
 
 
 def sha256(data: bytes) -> str:
@@ -107,18 +107,24 @@ def validate_manifest(raw: bytes, org: str, agent: str, digest: str) -> dict:
         raise ValueError('Excessive package manifest nesting') from error
     if not isinstance(manifest, dict):
         raise ValueError('Invalid package manifest')
+    version = manifest.get('schemaVersion')
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError('Unsupported agent package or wrong recipient')
+    factories = [module + '.agent:build_agent']
+    if version == 2 and 'composition' not in manifest:
+        factories.append(module + '.agent:definition')
     expected = {
-        'schemaVersion': 1,
+        'schemaVersion': version,
         'organizationId': str(UUID(org)),
         'agentId': str(UUID(agent)),
         'moduleName': module,
         'entryPoint': module,
-        'factory': module + '.agent:build_agent',
+        'factory': manifest.get('factory'),
         'requiresPython': '>=3.12,<3.13',
         'requirements': ['marie-agent[openai]==0.1.0'],
     }
     if (
-        type(manifest.get('schemaVersion')) is not int
+        manifest.get('factory') not in factories
         or manifest.keys()
         - {
             'modelSettings',
@@ -178,10 +184,13 @@ def validate_manifest(raw: bytes, org: str, agent: str, digest: str) -> dict:
             )
         ):
             raise ValueError('Invalid packaged skill descriptions')
+    required = SOURCE_FILES | {'__main__.py'} if version == 1 else SOURCE_FILES
     sources = manifest['sourceFiles']
     if (
         not isinstance(sources, dict)
-        or set(sources) != set(SOURCE_FILES)
+        or not required.issubset(sources)
+        or len(sources) > len(required) + 32
+        or any(not HELPER_PATH.fullmatch(name) for name in sources.keys() - required)
         or any(
             not isinstance(v, str) or not re.fullmatch('[0-9a-f]{64}', v)
             for v in sources.values()
@@ -231,7 +240,16 @@ def read_package(root: Path, org: str, agent: str, digest: str) -> tuple[bytes, 
     """Read a pinned artifact from an operator-mounted, read-only organization store."""
     folder, raw, manifest = read_manifest(root, org, agent, digest)
     descriptor = manifest['wheel']
-    wheel = _read_file(folder / descriptor['filename'], descriptor['size'])
+    dist = folder / 'dist'
+    try:
+        mode = dist.lstat().st_mode
+    except FileNotFoundError:
+        # Older immutable packages store the wheel alongside the manifest.
+        dist = folder
+    else:
+        if not stat.S_ISDIR(mode):
+            raise ValueError('Expected a regular agent package directory')
+    wheel = _read_file(dist / descriptor['filename'], descriptor['size'])
     if len(wheel) != descriptor['size'] or sha256(wheel) != descriptor['sha256']:
         raise ValueError('Package wheel digest mismatch')
     return raw, wheel
@@ -263,7 +281,8 @@ def package_sources(
         raise ValueError('Package wheel digest mismatch')
     module = manifest['moduleName']
     dist = module + '-0.dist-info'
-    allowed = {f'{module}/{p}' for p in PYTHON_FILES} | {
+    python_files = [name for name in manifest['sourceFiles'] if name.endswith('.py')]
+    allowed = {f'{module}/{p}' for p in python_files} | {
         f'{dist}/{p}' for p in ('METADATA', 'WHEEL', 'RECORD')
     }
     with zipfile.ZipFile(io.BytesIO(wheel)) as archive:
@@ -295,9 +314,11 @@ def package_sources(
                 'Package wheel metadata does not match the runtime contract'
             )
         files = {}
-        for name in PYTHON_FILES:
+        for name in python_files:
             value = _archive_file(archive, f'{module}/{name}')
             if sha256(value) != manifest['sourceFiles'][name]:
                 raise ValueError('Agent source bytes do not match manifest')
             files[f'{module}/{name}'] = value
+    if manifest['schemaVersion'] == 2:
+        files['manifest.json'] = raw
     return files

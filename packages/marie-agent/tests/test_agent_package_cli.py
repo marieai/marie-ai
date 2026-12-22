@@ -34,6 +34,15 @@ def test_piped_task_and_child_exit_code(
     assert json.loads(command.kwargs["input"])["task"] == "first\nsecond"
 
 
+def test_sdk_runtime(package: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+    Path("manifest.json").write_text(
+        json.dumps({"entryPoint": MODULE, "schemaVersion": 2})
+    )
+    monkeypatch.setattr(sys, "argv", ["agent", "Check orders"])
+    assert main() == 7
+    assert package.call_args.args == ([sys.executable, "-m", "marie.agent.runtime"],)
+
+
 def test_prompt(package: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "argv", ["agent", "--system-message", "Be brief."])
     monkeypatch.setattr(sys, "stdin", Mock(isatty=lambda: True, readline=lambda: "Hi"))
@@ -51,6 +60,7 @@ def test_prompt(package: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
         {"members": [{"name": "Reviewer"}]},
         {"composition": {"kind": "graph"}},
         {"entryPoint": "other_module"},
+        {"schemaVersion": 3},
     ],
 )
 def test_rejects_unsupported_exports(package: Mock, extra: dict) -> None:

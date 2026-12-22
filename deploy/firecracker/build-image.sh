@@ -82,6 +82,9 @@ install -m 644 "$repo/packages/marie-agent/src/marie/agent_composition.py" "$roo
 install -m 644 "$repo/packages/marie-agent/src/marie/agent/__init__.py" "$root/opt/agent/lib/python3.12/site-packages/marie/agent/"
 install -m 644 "$repo"/packages/marie-agent/src/marie/agent/{definition,package_runner,repository_tools,turn_session}.py \
     "$root/opt/agent/lib/python3.12/site-packages/marie/agent/"
+install -d -m 755 "$root/opt/agent/lib/python3.12/site-packages/marie/agent/runtime"
+install -m 644 "$repo"/packages/marie-agent/src/marie/agent/runtime/{__init__,__main__}.py \
+    "$root/opt/agent/lib/python3.12/site-packages/marie/agent/runtime/"
 install -D -m 644 "$src/../marie_sandbox/profiles/default/agent.py" "$root/opt/workloads/default/agent.py"
 install -m 644 "$repo"/packages/marie-agent/src/marie/agent/tools/filesystem/{file_edit,file_read,file_write,shell}.py \
     "$root/opt/agent/lib/python3.12/site-packages/marie/agent/tools/filesystem/"

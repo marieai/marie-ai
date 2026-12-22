@@ -395,7 +395,12 @@ class CompositionRun(SpecialistRun):
             return await super().advance(event)
         else:
             self._complete(self.review.visits.pop(), event)
-        return await self._graph_step() if isinstance(self.plan, GraphPlan) else None
+        if not isinstance(self.plan, GraphPlan):
+            return None
+        following = await self._graph_step()
+        if following is not None:
+            await self.record('running')
+        return following
 
     def _result(self) -> bytes:
         text = bounded_text(self.answer)

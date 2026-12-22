@@ -184,7 +184,22 @@ def test_only_read_pinned_private_objects(
         read_package(mount, org, agent, digest)
     folder.unlink()
     shutil.copytree(package_paths[0], folder)
-    assert read_package(mount, org, agent, digest)[0] == raw
+    original = read_package(mount, org, agent, digest)
+    assert original[0] == raw
+    dist = folder / 'dist'
+    name = manifest['wheel']['filename']
+    if not dist.exists():
+        dist.mkdir()
+        (folder / name).rename(dist / name)
+    assert read_package(mount, org, agent, digest) == original
+    (dist / name).rename(folder / name)
+    with pytest.raises(FileNotFoundError):
+        read_package(mount, org, agent, digest)
+    dist.rmdir()
+    assert read_package(mount, org, agent, digest) == original
+    dist.symlink_to(folder)
+    with pytest.raises(ValueError, match='directory'):
+        read_package(mount, org, agent, digest)
     other = str(uuid4())
     shutil.copytree(package_paths[0], organization_root(other, mount) / suffix)
     with pytest.raises(ValueError, match='recipient'):
@@ -202,7 +217,8 @@ def test_reject_mismatched_or_unsupported_artifacts(package_paths):
     raw = (folder / 'manifest.json').read_bytes()
     manifest = json.loads(raw)
     org, agent = manifest['organizationId'], manifest['agentId']
-    wheel = (folder / manifest['wheel']['filename']).read_bytes()
+    wheel_dir = folder / 'dist' if (folder / 'dist').is_dir() else folder
+    wheel = (wheel_dir / manifest['wheel']['filename']).read_bytes()
 
     def binding(raw_manifest):
         return {
@@ -210,12 +226,45 @@ def test_reject_mismatched_or_unsupported_artifacts(package_paths):
             'target': {'agent_id': agent, 'manifest_digest': sha256(raw_manifest)},
         }
 
-    assert len(package_sources(raw, wheel, binding(raw))) == 3
+    files = package_sources(raw, wheel, binding(raw))
+    expected = {
+        f"{manifest['moduleName']}/{name}"
+        for name in manifest['sourceFiles']
+        if name.endswith('.py')
+    }
+    if manifest['schemaVersion'] == 2:
+        assert '__main__.py' not in manifest['sourceFiles']
+        assert files['manifest.json'] == raw
+        expected.add('manifest.json')
+    assert set(files) == expected
+    for name in (
+        '__main__.py' if manifest['schemaVersion'] == 2 else 'launcher.py',
+        'tools/../other.py',
+        'other/module.py',
+        'models/data.txt',
+        'prompts/a/b.py',
+    ):
+        sources = {**manifest['sourceFiles'], name: sha256(b'')}
+        invalid = json.dumps(
+            {
+                **manifest,
+                'sourceFiles': sources,
+                'sourceDigest': sha256(
+                    json.dumps(sources, sort_keys=True, separators=(',', ':')).encode()
+                ),
+            }
+        ).encode()
+        with pytest.raises(ValueError, match='source digests'):
+            validate_manifest(invalid, org, agent, sha256(invalid))
     with pytest.raises(ValueError, match='recipient'):
         validate_manifest(raw, agent, org, sha256(raw))
     with pytest.raises(ValueError, match='digest'):
         package_sources(raw, wheel[:-1], binding(raw))
     for overrides in (
+        {'schemaVersion': 3},
+        {'schemaVersion': True},
+        {'factory': manifest['moduleName'] + '.agent:other'},
+        {'factory': 'other.agent:build_agent'},
         {'requiresPython': '>=3.11'},
         {'requirements': ['marie-agent[openai]>=0.1.0']},
         {'requirements': ['marie-agent[openai]==0.1.0', 'extra']},

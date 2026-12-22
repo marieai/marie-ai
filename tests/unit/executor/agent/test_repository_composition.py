@@ -6,6 +6,7 @@ import pytest
 from marie.agent import build_composition
 from strands import Agent
 from strands.multiagent import Status
+
 from tests.agent.reply_model import ReplyModel
 
 
@@ -184,3 +185,15 @@ def test_join_policy_while_one_path_is_still_unresolved(join: str) -> None:
         assert plan.ready(state) == {'result': {'left': 'first', 'right': 'second'}}
         plan.complete(state, 'result', 'done', {})
     assert not plan.ready(state)
+
+
+def test_descriptions_are_detached_from_the_execution_plan() -> None:
+    members, graph, outputs = delivery()
+    for plan in (build_composition(members, graph, outputs=outputs), swarm()):
+        snapshot = plan.describe()
+        assert snapshot['composition'] == plan.spec
+        assert snapshot['members'] == list(plan.members.values())
+        snapshot['members'][0]['name'] = 'edited'
+        snapshot['composition']['kind'] = 'changed'
+        assert plan.describe()['members'][0]['name'] != 'edited'
+        assert plan.spec['kind'] in {'graph', 'swarm'}

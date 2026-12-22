@@ -20,6 +20,37 @@ Use `uv run agent` for a prompt or pipe a text file into the command.
 Use `--system-message` to supply runtime instructions. For Studio-managed
 tools, delegation, and graph or swarm members, use **Start session** in Studio.
 
+## Author a Python agent
+
+Implement `build_agent(*, model, tools)` in `agent.py`. Return a native Strands
+`Agent`, `Graph` or `Swarm`. Configure the behavior, local tools and hooks there.
+Use the injected model for the deployment's selected model and endpoint.
+
+Studio saves the import root (`entryPoint`) and the qualified `factory` in
+`manifest.json`. Format 2 packages use `marie.agent.runtime`. A developer
+can edit the factory and helpers without implementing the executor protocol.
+The SDK validates the request before importing a Python factory and handles
+session history and token reporting. A graph or swarm receives earlier
+messages as context. Intermediate graph state stays within the invocation.
+
+From a trusted Studio export with `MODEL_URL` and `OPENAI_API_KEY` set,
+run a task with `uv run --locked agent "Review the order."`. To test the
+JSON protocol for a Python factory directly, run
+
+```bash
+echo '{"task":"Review the order.","system_message":"Follow the saved instructions."}' | uv run --locked python -m marie.agent.runtime --entrypoint agent:build_agent
+```
+
+Omit `--entrypoint` to use the saved factory. Supplying it checks the saved
+export and cannot redirect execution to another module. A visual single agent
+exports `agent:definition`. Studio compositions with managed members run
+through the member scheduler. Existing format 1 packages retain their own
+`__main__.py` until saved again.
+
+When releasing changes to the runner, rebuild the Studio export wheels and
+the Firecracker guest from the same SDK checkout. Update the guest before
+deploying packages that call a new SDK entry point.
+
 ## Define a Studio agent
 
 Studio generates a definition and exports its bound `build` method. The same

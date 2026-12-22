@@ -89,11 +89,21 @@ class RepositoryHooks(HookProvider):
     def after_turn(self, event: AfterInvocationEvent) -> None:
         metrics = getattr(event.result, "metrics", None)
         usage = getattr(metrics, "accumulated_usage", {}) or {}
-        self.usage = {
-            k: usage[k]
-            for k in ("inputTokens", "outputTokens", "totalTokens")
-            if type(usage.get(k)) is int and 0 <= usage[k] < 2**63
-        }
+        self.usage = _counters(usage)
+
+
+def _counters(usage: dict) -> dict[str, int]:
+    return {
+        k: usage[k]
+        for k in ("inputTokens", "outputTokens", "totalTokens")
+        if type(usage.get(k)) is int and 0 <= usage[k] < 2**63
+    }
+
+
+def report_usage(usage: dict) -> None:
+    """Report completed token counts and wait for the executor acknowledgment."""
+    if counters := _counters(usage):
+        _exchange({"usage": counters})
 
 
 def repository_options(observer: RepositoryHooks) -> dict:

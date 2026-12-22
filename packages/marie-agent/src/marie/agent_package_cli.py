@@ -33,6 +33,10 @@ def main() -> int:
         r"studio_agent_[a-f0-9]{64}", str(manifest.get("entryPoint"))
     ):
         parser.error("Expected a Studio agent entry point in manifest.json.")
+    version = manifest.get("schemaVersion", 1)
+    if type(version) is not int or version not in (1, 2):
+        parser.error("Unsupported Studio agent package format.")
+    launcher = "marie.agent.runtime" if version == 2 else manifest["entryPoint"]
     tools = manifest.get("tools", [])
     if not isinstance(tools, list) or any(
         not isinstance(tool, dict) or not isinstance(tool.get("enabled"), bool)
@@ -69,7 +73,7 @@ def main() -> int:
 
     request = {"task": task, "system_message": args.system_message}
     result = subprocess.run(
-        [sys.executable, "-m", manifest["entryPoint"]],
+        [sys.executable, "-m", launcher],
         input=json.dumps(request) + "\n",
         encoding="utf-8",
         env={**os.environ, "MODEL_URL": url, "PYTHONIOENCODING": "utf-8"},

@@ -7,6 +7,7 @@ coordinator must apply the same rules as the generated Python package.
 from __future__ import annotations
 
 import math
+from copy import deepcopy
 from graphlib import TopologicalSorter
 from typing import Any
 
@@ -27,7 +28,18 @@ def swarm_options(spec: dict) -> dict:
     }
 
 
-class SwarmPlan:
+class _Composition:
+    members: dict[str, dict]
+    spec: dict
+
+    def describe(self) -> dict[str, Any]:
+        """Export the roster and authored topology without model instances or mutable plan state."""
+        return deepcopy(
+            {"members": list(self.members.values()), "composition": self.spec}
+        )
+
+
+class SwarmPlan(_Composition):
     def __init__(self, members: dict, spec: dict, seconds: float | None) -> None:
         counts = {"maxTransfers", "maxTurns", "window", "minUnique"}
         if (
@@ -85,7 +97,7 @@ def _valid_scalar(field: dict, value: object) -> bool:
     ) and ("enum" not in field or value in field["enum"])
 
 
-class GraphPlan:
+class GraphPlan(_Composition):
     def __init__(self, members: dict, spec: dict, outputs: dict | None) -> None:
         if (
             spec.keys() != {"kind", "inputs", "result", "nodes", "edges"}
@@ -97,6 +109,7 @@ class GraphPlan:
         ):
             raise ValueError("Invalid graph")
         self.spec = spec
+        self.members = members
         self.nodes = {n["id"]: n for n in spec["nodes"]}
         if self.nodes.keys() != members.keys() or len(self.nodes) != len(spec["nodes"]):
             raise ValueError("Expected one node per member")

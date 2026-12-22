@@ -156,3 +156,25 @@ async def test_model_failure_has_no_exception_body(item, agent_traces):
     for span in (model, root):
         assert span.status.status_code.name == 'ERROR'
         assert 'private' not in span.to_json()
+
+
+@pytest.mark.asyncio
+async def test_graph_records_new_visits_before_final_result() -> None:
+    from unittest.mock import Mock
+
+    from marie.agent_composition import GraphPlan
+
+    graph = object.__new__(CompositionRun)
+    graph.activities = [SimpleNamespace(pending=False)]
+    graph.pair = []
+    graph.plan = object.__new__(GraphPlan)
+    graph.review = SimpleNamespace(visits=[{'id': 'first'}])
+    graph._complete = Mock()
+    segment = (b'next', {})
+    graph._graph_step = AsyncMock(side_effect=[segment, None])
+    graph.record = AsyncMock()
+    assert await graph.advance({}) == segment
+    graph.record.assert_awaited_once_with('running')
+    graph.review.visits.append({'id': 'last'})
+    assert await graph.advance({}) is None
+    graph.record.assert_awaited_once_with('running')
