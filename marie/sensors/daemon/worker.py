@@ -434,6 +434,14 @@ class SensorWorker:
     # SENSOR EVALUATION
     # =========================================================================
 
+    def accepts_sensor(self, sensor: dict[str, Any]) -> bool:
+        """Leave managed evidence acquisition to its dedicated admission worker."""
+        return sensor.get(
+            'target_job_name'
+        ) != 'topics_issue_sweep' and sensor_targets_fabric(
+            sensor, self._fabric_group_id
+        )
+
     async def _evaluate_all_sensors(self) -> None:
         """Evaluate all active sensors."""
         if not self._storage:
@@ -443,7 +451,7 @@ class SensorWorker:
         sensors = [
             sensor
             for sensor in await self._storage.get_active_sensors()
-            if sensor_targets_fabric(sensor, self._fabric_group_id)
+            if self.accepts_sensor(sensor)
         ]
 
         if not sensors:
@@ -497,7 +505,7 @@ class SensorWorker:
             if (
                 not current
                 or current['status'] != 'active'
-                or not sensor_targets_fabric(current, self._fabric_group_id)
+                or not self.accepts_sensor(current)
             ):
                 return
             if not repository_sensor(current) and (
@@ -863,7 +871,7 @@ class SensorWorker:
 
         for tick in started_ticks:
             sensor = await self._storage.get_sensor(tick['sensor_id'])
-            if sensor and sensor_targets_fabric(sensor, self._fabric_group_id):
+            if sensor and self.accepts_sensor(sensor):
                 await self._evaluate_sensor_with_tick(sensor)
 
     async def _recover_tick(self, tick: Dict[str, Any]) -> None:

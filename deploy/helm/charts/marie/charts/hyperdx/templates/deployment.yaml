@@ -17,6 +17,9 @@ spec:
       labels:
         {{- include "hyperdx.selectorLabels" . | nindent 8 }}
       annotations:
+        {{- if .Values.config.systemWebhookUrl }}
+        checksum/system-webhook: {{ .Files.Get "files/system-webhook.cjs" | sha256sum }}
+        {{- end }}
         checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
@@ -30,7 +33,21 @@ spec:
         - name: hyperdx
           image: {{ include "hyperdx.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if .Values.config.systemWebhookUrl }}
+          volumeMounts:
+            - name: system-webhook
+              mountPath: /etc/hyperdx
+              readOnly: true
+          {{- end }}
           env:
+            {{- if .Values.config.systemWebhookUrl }}
+            - name: NODE_OPTIONS
+              value: "--require=/etc/hyperdx/system-webhook.cjs"
+            - name: MARIE_ALERT_CALLBACK_URL
+              value: {{ .Values.config.systemWebhookUrl | quote }}
+            - name: WEBHOOK_HOSTNAME_ALLOWLIST
+              value: {{ (urlParse .Values.config.systemWebhookUrl).hostname | quote }}
+            {{- end }}
             - name: DOCUMENTDB_PASSWORD
               {{- if .Values.mongo.password }}
               value: {{ .Values.mongo.password | quote }}
@@ -82,6 +99,12 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+      {{- if .Values.config.systemWebhookUrl }}
+      volumes:
+        - name: system-webhook
+          configMap:
+            name: {{ include "hyperdx.fullname" . }}-system-webhook
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

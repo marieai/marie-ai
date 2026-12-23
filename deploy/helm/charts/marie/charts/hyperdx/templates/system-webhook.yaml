@@ -1,0 +1,15 @@
+{{- if and .Values.enabled .Values.config.systemWebhookUrl }}
+{{- if ne .Values.image.tag "2.49.0" }}
+{{- fail "Pin hyperdx.image.tag to 2.49.0 for the M3 Forge system webhook" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "hyperdx.fullname" . }}-system-webhook
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "hyperdx.labels" . | nindent 4 }}
+data:
+  system-webhook.cjs: |
+    {{- .Files.Get "files/system-webhook.cjs" | nindent 4 }}
+{{- end }}

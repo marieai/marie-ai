@@ -185,12 +185,19 @@ def validate_manifest(raw: bytes, org: str, agent: str, digest: str) -> dict:
         ):
             raise ValueError('Invalid packaged skill descriptions')
     required = SOURCE_FILES | {'__main__.py'} if version == 1 else SOURCE_FILES
+    # Older wheels keep skills inline. Only declared v2 skills may carry a Markdown file.
+    skill_files = (
+        {f'skills/{name}/SKILL.md' for name in skills} if version == 2 else set()
+    )
     sources = manifest['sourceFiles']
     if (
         not isinstance(sources, dict)
         or not required.issubset(sources)
         or len(sources) > len(required) + 32
-        or any(not HELPER_PATH.fullmatch(name) for name in sources.keys() - required)
+        or any(
+            not HELPER_PATH.fullmatch(name)
+            for name in sources.keys() - required - skill_files
+        )
         or any(
             not isinstance(v, str) or not re.fullmatch('[0-9a-f]{64}', v)
             for v in sources.values()
@@ -281,8 +288,10 @@ def package_sources(
         raise ValueError('Package wheel digest mismatch')
     module = manifest['moduleName']
     dist = module + '-0.dist-info'
-    python_files = [name for name in manifest['sourceFiles'] if name.endswith('.py')]
-    allowed = {f'{module}/{p}' for p in python_files} | {
+    module_files = [
+        name for name in manifest['sourceFiles'] if name.endswith(('.py', '/SKILL.md'))
+    ]
+    allowed = {f'{module}/{p}' for p in module_files} | {
         f'{dist}/{p}' for p in ('METADATA', 'WHEEL', 'RECORD')
     }
     with zipfile.ZipFile(io.BytesIO(wheel)) as archive:
@@ -314,7 +323,7 @@ def package_sources(
                 'Package wheel metadata does not match the runtime contract'
             )
         files = {}
-        for name in python_files:
+        for name in module_files:
             value = _archive_file(archive, f'{module}/{name}')
             if sha256(value) != manifest['sourceFiles'][name]:
                 raise ValueError('Agent source bytes do not match manifest')

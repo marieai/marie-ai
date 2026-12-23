@@ -387,6 +387,8 @@ services:
       - "marie-studio:host-gateway"
     environment:
       # HyperDX checks the resolved address when delivering private callbacks.
+      - MARIE_ALERT_CALLBACK_URL=${MARIE_ALERT_CALLBACK_URL:-http://marie-studio:3500/api/alert-callbacks}
+      - NODE_OPTIONS=--require=/etc/hyperdx/system-webhook.cjs
       - WEBHOOK_HOSTNAME_ALLOWLIST=marie-studio
       - MONGO_URI=mongodb://${DOCUMENTDB_USERNAME:-marie}:${DOCUMENTDB_PASSWORD:-${POSTGRES_PASSWORD}}@marie-psql-server:27017/hyperdx?authMechanism=SCRAM-SHA-256
       - CLICKHOUSE_USER=${CLICKHOUSE_USER:-marie}
@@ -404,6 +406,7 @@ services:
     volumes:
       - hyperdx_data:/var/lib/hyperdx
       - ./config/clickstack/start-hyperdx.sh:/etc/hyperdx/start-hyperdx.sh:ro
+      - ./deploy/helm/charts/marie/charts/hyperdx/files/system-webhook.cjs:/etc/hyperdx/system-webhook.cjs:ro
       - ./deploy/helm/charts/marie/charts/hyperdx/files/default-sources.json:/etc/hyperdx/default-sources.json:ro
     networks:
       - marie_default

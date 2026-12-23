@@ -108,6 +108,7 @@ services:
     entrypoint: ["/bin/sh", "/etc/hyperdx/start-hyperdx.sh"]
     volumes:
       - ./config/clickstack/start-hyperdx.sh:/etc/hyperdx/start-hyperdx.sh:ro
+      - ./deploy/helm/charts/marie/charts/hyperdx/files/system-webhook.cjs:/etc/hyperdx/system-webhook.cjs:ro
       - ./deploy/helm/charts/marie/charts/hyperdx/files/default-sources.json:/etc/hyperdx/default-sources.json:ro
     container_name: marie-hyperdx
     restart: unless-stopped
@@ -118,6 +119,8 @@ services:
       - "marie-studio:host-gateway"
     environment:
       # HyperDX checks the resolved address when delivering private callbacks.
+      - MARIE_ALERT_CALLBACK_URL=${MARIE_ALERT_CALLBACK_URL:-http://marie-studio:3500/api/alert-callbacks}
+      - NODE_OPTIONS=--require=/etc/hyperdx/system-webhook.cjs
       - WEBHOOK_HOSTNAME_ALLOWLIST=marie-studio
       - CLICKHOUSE_USER=${CLICKHOUSE_USER:-marie}
       - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD:?Supply the existing marie system password}

@@ -230,7 +230,7 @@ def test_reject_mismatched_or_unsupported_artifacts(package_paths):
     expected = {
         f"{manifest['moduleName']}/{name}"
         for name in manifest['sourceFiles']
-        if name.endswith('.py')
+        if name.endswith(('.py', '/SKILL.md'))
     }
     if manifest['schemaVersion'] == 2:
         assert '__main__.py' not in manifest['sourceFiles']
@@ -243,6 +243,9 @@ def test_reject_mismatched_or_unsupported_artifacts(package_paths):
         'other/module.py',
         'models/data.txt',
         'prompts/a/b.py',
+        'skills/../SKILL.md',
+        'skills/undeclared-skill/SKILL.md',
+        'skills/review-model-spend/scripts/run.py',
     ):
         sources = {**manifest['sourceFiles'], name: sha256(b'')}
         invalid = json.dumps(

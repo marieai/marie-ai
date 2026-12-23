@@ -22,6 +22,9 @@ service:
 
 config:
   logLevel: info
+  # Set to the same provider-reachable MARIE_ALERT_CALLBACK_URL used by Studio.
+  # The catch-all adapter requires the tested HyperDX 2.49.0 worker.
+  systemWebhookUrl: ""
   # URL browsers use to reach HyperDX; it redirects here after sign-in
   frontendUrl: "http://localhost:8080"
 
