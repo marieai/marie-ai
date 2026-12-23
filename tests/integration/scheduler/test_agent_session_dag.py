@@ -108,6 +108,7 @@ async def test_session_turns_use_independent_dags(
                 work.routing_fabric_group_id = 'default'
             dag = await service.submit(work)
             assert dag == work.id and dag not in history
+            assert work._agent_thread_id == thread
             # Even a new submission ID with queue deduplication disabled cannot
             # claim the same reserved message or leave a second DAG behind.
             duplicate = work.model_copy(

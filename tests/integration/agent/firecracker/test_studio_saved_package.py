@@ -94,6 +94,9 @@ async def test_studio_saved_package(
         assert [g['binding'] for g in member['grants']] == (
             [] if session else ['get_node_defaults']
         )
+    elif 'managed web canary' in metadata['op_params']['task']:
+        assert session and os.getenv('MARIE_TEST_LIVE_WEB_TOOLS') == '1'
+        assert {g['binding'] for g in metadata['agent_tool_grants']} == {'web_search', 'web_fetch'}
     elif 'workspace canary' in metadata['op_params']['task']:
         assert session
         expected = {'file_read', 'file_write', 'file_edit'}
@@ -155,6 +158,14 @@ async def test_studio_saved_package(
     spans = agent_traces.get_finished_spans()
     (root,) = [s for s in spans if s.name == 'agent.invoke']
     tools = [s for s in spans if s.name == 'agent.tool.dispatch']
+    if 'managed web canary' in metadata['op_params']['task']:
+        assert admitted['metrics']['searchDetailsVersion'] == 1
+        (search,) = [t for t in tools if t.attributes.get('tool.name') == 'web_search']
+        assert search.attributes['marie.search.provider'] == 'Exa'
+        assert search.attributes['marie.search.result_count'] == 1
+        assert search.attributes['marie.search.retry_count'] == 0
+        assert 'Strands Agents SDK documentation' not in search.to_json()
+        assert 'https://' not in str(search.attributes)
     parent = root
     if spec and fixture['expectFailure']:
         expected = (
@@ -196,6 +207,12 @@ async def test_studio_saved_package(
         assert parent.parent.span_id == root.context.span_id
         assert parent.attributes['marie.specialist'] == 'Reader'
         assert len(tools) == (3 if scratch else 0 if session else 1)
+    session_id = admitted['dag_id']
+    if session:
+        session_id = await pool.fetchval(
+            'SELECT thread_id FROM marie_runtime.agent_message WHERE id=%s',
+            UUID(metadata['ref_id']),
+        )
     for span in [root, *tools]:
         assert span.attributes['marie.organization_id'] == str(organization)
         is_child = bool(span.attributes.get('marie.visit_id'))
@@ -206,7 +223,7 @@ async def test_studio_saved_package(
         assert span.attributes['marie.run_attempt_id'] == str(
             admitted['run_attempt_id']
         )
-        assert span.attributes['session.id'] == str(admitted['dag_id'])
+        assert span.attributes['session.id'] == str(session_id)
         assert span.attributes['marie.dag_id'] == str(admitted['dag_id'])
         assert span.end_time > span.start_time
         assert metadata['op_params']['task'] not in span.to_json()

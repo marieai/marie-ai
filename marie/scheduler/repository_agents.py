@@ -12,6 +12,7 @@ from deploy.marie_sandbox.model_contract import model_selection
 from deploy.marie_sandbox.protocol import bounded_text
 from deploy.marie_sandbox.tool_contract import (
     BOX_TOOLS,
+    WEB_TOOLS,
     effective_tool_ids,
     step_ids,
     tool_id,
@@ -120,6 +121,7 @@ async def _admit_tools(
         )
         if (
             remote is None
+            and binding not in WEB_TOOLS
             and binding not in BOX_TOOLS
             and binding
             not in {

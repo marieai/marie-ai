@@ -18,6 +18,7 @@ from marie.executor.agent.repository_activity import ToolActivity
 from marie.executor.agent.repository_progress import current_run
 from marie.executor.agent.repository_review import ToolReview
 from marie.executor.agent.repository_tools import tool_descriptors
+from marie.executor.agent.repository_tracing import agent_tracer
 from marie.scheduler.repository_agents import authorized_package, load_member_package
 
 if TYPE_CHECKING:
@@ -60,7 +61,7 @@ class SpecialistRun:
                 'marie.grant_count': len(member['grants']),
             }
         )
-        child.invocation = trace.get_tracer('marie.agent.runtime').start_span(
+        child.invocation = agent_tracer('marie.agent.runtime').start_span(
             'agent.member' if direct else 'agent.specialist',
             context=trace.set_span_in_context(parent),
             attributes={**child.attributes, 'openinference.span.kind': 'AGENT'},

@@ -5,11 +5,11 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from marie.agent import Agent
+from marie.agent import repository_tools as guest
 from marie.agent.turn_session import TurnSession
 from strands.models import Model
 
-from marie.agent import Agent
-from marie.agent import repository_tools as guest
 from marie.executor.agent.repository_activity import ToolActivity, invocation_span
 from marie.executor.agent.repository_review import ReviewPending, pending_call
 from marie.executor.agent.repository_tools import call_repository_tool, tool_descriptors
@@ -53,7 +53,7 @@ def test_fresh_agent_review(approved, monkeypatch, agent_traces):
     descriptors = tool_descriptors(grants)
     calls = []
 
-    def exchange(request):
+    def exchange(request, *, output=None):
         resumed.begin(request['callId'], request['toolId']).end()
         calls.append(request)
         return {'result': 'accepted'}
@@ -208,3 +208,83 @@ def test_specialist_interrupt_restores_evidence_without_replaying_parent() -> No
     assert str(result).strip() == 'success'
     assert len(prompts) == 2
     assert prompts[-1]['toolResult']['content'] == [{'text': 'Receipt 42'}]
+
+
+@pytest.mark.parametrize('approved', [None, True, False])
+def test_managed_factory_tools(
+    approved: bool | None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import io
+    import sys
+
+    from marie.agent import package_runner
+
+    module = 'studio_agent_' + 'a' * 64
+    ident = str(uuid4())
+    reviewed = approved is not None
+    grants = [
+        {'toolId': ident, 'binding': 'get_node_defaults', 'requireApproval': reviewed}
+    ]
+    manifest = {
+        'schemaVersion': 2,
+        'moduleName': module,
+        'entryPoint': module,
+        'factory': module + '.agent:build_agent',
+        'modelId': 'saved',
+        'tools': [{'toolId': ident, 'enabled': True, 'requireApproval': reviewed}],
+    }
+
+    def build_agent(*, model: Model, tools: list) -> Agent:
+        print('developer output')
+        return Agent(model=model, tools=tools, callback_handler=None)
+
+    monkeypatch.setenv('MODEL_URL', 'http://example.invalid/v1')
+    monkeypatch.setattr(package_runner, 'openai_model', lambda *a, **kw: ReviewModel())
+    monkeypatch.setitem(
+        sys.modules, module + '.agent', SimpleNamespace(build_agent=build_agent)
+    )
+    request = {
+        'task': 'Find defaults',
+        'session': 'null',
+        'session_output_limit': 4000,
+        'tools': tool_descriptors(grants),
+    }
+
+    def invoke() -> list[dict]:
+        reply = json.dumps({'result': 'x' * 8000})
+        monkeypatch.setattr(
+            sys, 'stdin', io.StringIO(json.dumps(request) + '\n' + reply + '\n{}\n')
+        )
+        package_runner.run_package(manifest)
+        streams = capsys.readouterr()
+        assert 'developer output' in streams.err
+        return [json.loads(line) for line in streams.out.splitlines()]
+
+    if reviewed:
+        (paused,) = invoke()
+        snapshot = paused['checkpoint']
+        call = pending_call(snapshot, grants)
+        request['continuation'] = {
+            'snapshot': snapshot,
+            'interruptId': call['interrupt_id'],
+            'approved': approved,
+        }
+    frames = invoke()
+    if approved is not False:
+        assert frames[0] == {
+            'callId': 'lookup',
+            'toolId': ident,
+            'arguments': {'method': 'BRANCH'},
+        }
+    else:
+        assert all('callId' not in frame for frame in frames)
+    completed = json.loads(frames[-1]['result'])['data']
+    assert 'system_prompt' not in completed
+    messages = completed['messages']
+    assert len(messages) == 4
+    assert messages[1]['content'][0]['toolUse']['name'] == 'get_node_defaults'
+    result = messages[2]['content'][0]['toolResult']
+    assert result['status'] == ('error' if approved is False else 'success')
+    assert 'x' * 8000 not in frames[-1]['result']

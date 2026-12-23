@@ -107,6 +107,11 @@ The [repository worker configuration](repository-agent-deployment.yml) sends OTL
 
 For a new saved-agent turn, check **Event details → Open trace** as a platform administrator. Each attempt has its own `agent.invoke` trace. Model calls, skill activations and tool dispatches share its trace ID, DAG, job and attempt. Tool execution time excludes authorization and can be shorter than the dispatch span. Session records remain available when the collector is offline. The worker excludes prompts, replies, skill instructions and tool arguments from these spans.
 
+**Workspace attribution.** A shared OTLP receiver cannot verify organization labels. To make saved-agent spans visible in the correct workspace, configure the [dedicated ClickHouse writer](../../config/clickhouse/workspace-isolation/README.md#saved-agent-writer) and set `MARIE_AGENT_TRACE_WRITER` to its private JSON file in the worker environment. Keep tracing enabled. Restart AgentExecutor and look for `Saved-agent tracing enabled with the scoped ClickHouse writer`. The worker gets the organization from its claimed attempt and validates the job workspace against the active runtime catalog. Without a matching workspace the trace has organization scope only.
+
+**Web Search.** Select a `web_search` call in the session turn trace or in Observability. Each span records the provider, result count, tool retries and any safe provider error. Two searches requested by the model are separate calls. MCP event-stream reconnects do not count as search retries. The Exa adapter currently makes one search attempt per call.
+
+Only the submitting user can inspect the query and source links from a retained private session record. The worker omits them from shared telemetry and strips URL credentials, query strings and fragments from the link list. Set `OPENINFERENCE_HIDE_INPUTS=true` to omit search queries from trace details or `OPENINFERENCE_HIDE_OUTPUTS=true` to omit links. Set `OPENINFERENCE_HIDE_LLM_TOOLS=true` to hide both. The Studio API also honors these settings when displaying retained details. These controls apply to trace inspection. They do not erase model history or prevent a reply from citing a source.
 
 Provide the worker's scheduler PostgreSQL job store and match the gateway's `llm_queue.fabric_group_id` to the Studio Runtime Fabric group ID.
 

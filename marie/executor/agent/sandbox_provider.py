@@ -28,6 +28,8 @@ class Allocation:
     provider_data: dict
     remember: Callable[[dict], Awaitable[None]]
     dag_id: str | None = None
+    workspace_id: str | None = None
+    submission_trace_context: dict[str, str] | None = None
 
 
 class CleanupProvider(Protocol):

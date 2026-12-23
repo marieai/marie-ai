@@ -14,6 +14,23 @@ Build the guest with Python 3.12 available on the build host. The image includes
 
 In Studio, select the agent event to inspect startup time and individual model calls when using the local relay. Select the skill event to inspect the selection method and score. BM25 scores measure relevance within the assigned set of skills.
 
+## Give a saved agent web access
+
+The worker handles two independent tools over the existing tool channel. Firecracker stays isolated. Python in the guest cannot make direct requests to websites.
+
+1. Install scheduler SQL through revision 146 and run Studio database setup with the matching tool catalog. Rebuild the guest with the SDK that accepts tool assignments for Python factories. Restart the gateway and AgentExecutor after updating their code and configuration.
+2. In **Agents → Tool Library**, check that **Web Search** and **Web Fetch** are enabled. In **Infrastructure → Runtime Fabric → Default → Sandbox**, publish only the tools you want available on that runtime and save. These switches apply across organizations using the runtime. Neither tool is published by default on a new runtime.
+3. In **Agent Repository**, edit the agent. Open **Composition → Library → Tools → Web & API**, add the tools, choose whether calls need approval, then save and start a new session. A Python factory must pass the supplied tools to a single Strands agent with `Agent(model=model, tools=tools)`. Remove any local tool registered under the same name before deploying.
+4. Ask the agent to search for the Strands SDK documentation, read a public HTTPS documentation page and cite the URL. Verify both calls in the turn trace.
+
+**Web Search** sends up to 512 characters to [Exa MCP](https://exa.ai/docs/get-started/exa-mcp) and returns up to five titles, links and excerpts. It never follows the links. Keyless access is rate limited. For authenticated usage, supply `EXA_API_KEY` to AgentExecutor through the worker environment. The credential stays on the worker.
+
+**Web Fetch** sends a GET to a public HTTPS hostname on port 443. Each redirect (up to three) goes through the same destination checks. It rejects IP literals, URL credentials and non-public addresses. It reads up to 512 KiB of uncompressed HTML, text, Markdown or JSON and returns up to 10,000 characters. Each web call has a 15-second budget.
+
+Keep secrets, personal data and private document content out of queries and URLs. Treat returned content as untrusted. Restrict worker egress at the network boundary, including internal services on publicly routed addresses. Use per-call review when requests need inspection.
+
+If a tool is unavailable, check the catalog, runtime selection and assignment separately. A tunnel 403 from a package-local HTTP client means the request still came from the guest. A provider error on a managed call warrants checking worker HTTPS access and provider usage limits.
+
 ## Operate the supervisor
 
 Use the [host configuration](../../infrastructure/firecracker/README.md) for the runtime and state directories. Provision Linux KVM, a cgroup-v2 subtree with cpu, memory and pids enabled, a root-owned private state directory and a protected Unix socket directory accessible to the worker group. Reserve a distinct non-root UID/GID per VM slot. See the [Firecracker jailer](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/jailer.md) and [production host setup](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/docs/prod-host-setup.md).

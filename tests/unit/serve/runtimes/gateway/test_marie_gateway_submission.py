@@ -78,11 +78,32 @@ async def test_submission_persists_http_context_instead_of_caller_context() -> N
         response = await gateway.handle_job_submit_command(message)
         context = span.get_span_context()
         assert span.attributes['marie.submission_id'] == response.parameters['job_id']
+        assert span.attributes['session.id'] == response.parameters['job_id']
     carrier = submitted[0].data['submission_trace_context']
     assert carrier['traceparent'] == (
         f'00-{context.trace_id:032x}-{context.span_id:016x}-{int(context.trace_flags):02x}'
     )
     assert message['submission_trace_context'] == {'traceparent': 'caller-controlled'}
+    provider.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_submission_uses_admitted_thread_for_session_only() -> None:
+    from opentelemetry.sdk.trace import TracerProvider
+
+    gateway, _ = build_gateway()
+    thread = UUID('3134bdb9-5477-40d9-990c-c5a19b26426d')
+
+    async def admit(work: Any) -> str:
+        work._agent_thread_id = thread
+        return work.id
+
+    gateway.job_scheduler.submit_job = admit
+    provider = TracerProvider()
+    with provider.get_tracer('test').start_as_current_span('POST /api/v1/invoke') as span:
+        response = await gateway.handle_job_submit_command(submission_message())
+        assert span.attributes['session.id'] == str(thread)
+        assert span.attributes['marie.submission_id'] == response.parameters['job_id']
     provider.shutdown()
 
 

@@ -265,7 +265,7 @@ class SyntheticHandler(BaseHTTPRequestHandler):
             choice['message']['content'] = (
                 'evidence 2' if 'lookup canary 2' in prompts else 'evidence 1'
             )
-        elif 'workspace canary' in prompts:
+        elif 'workspace canary' in prompts or 'managed web canary' in prompts:
             path = {'path': 'report.txt'}
             steps = [
                 ('file_write', {**path, 'content': 'before'}, {'bytes_written': 6}),
@@ -276,7 +276,13 @@ class SyntheticHandler(BaseHTTPRequestHandler):
                 ),
                 ('file_read', path, {'content': 'after'}),
             ]
-            if 'without shell' not in prompts:
+            if 'managed web canary' in prompts:
+                page = 'https://strandsagents.com/docs/user-guide/harness/tools/web-access/'
+                steps = [
+                    ('web_search', {'query': 'Strands Agents SDK documentation', 'max_results': 1}, {}),
+                    ('web_fetch', {'url': page}, {'url': page}),
+                ]
+            elif 'without shell' not in prompts:
                 steps.append(
                     (
                         'shell',
@@ -293,6 +299,11 @@ class SyntheticHandler(BaseHTTPRequestHandler):
                 expected = steps[len(replies) - 1][2]
                 try:
                     result = json.loads(replies[-1]['content'])
+                    if 'managed web canary' in prompts:
+                        if len(replies) == 1 and not result.get('results'):
+                            raise ValueError
+                        if len(replies) == 2 and 'Strands' not in result.get('text', ''):
+                            raise ValueError
                     if any(result.get(k) != v for k, v in expected.items()):
                         raise ValueError
                 except (ValueError, TypeError, AttributeError):

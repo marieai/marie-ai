@@ -95,15 +95,18 @@ class TurnSession(InMemoryStorage):
         if self._saved is None:
             raise ValueError("Missing Strands session snapshot")
         snapshot = json.loads(self._saved)
-        data = snapshot["data"]
-        # Always use the current authorized instructions from the package and worker.
-        data.pop("system_prompt", None)
-        session_state(snapshot)
-        messages = data["messages"]
-        for i in reversed(range(len(messages))):
-            if messages[i]["role"] == "user" and messages[i]["content"] == [
-                {"text": task}
-            ]:
-                data["messages"] = messages[i:]
-                return snapshot
-        raise ValueError("Incomplete conversation turn")
+        return completed_turn(snapshot, task)
+
+
+def completed_turn(snapshot: dict, task: str) -> dict:
+    """Return just this turn, excluding runtime instructions and pending actions."""
+    data = snapshot["data"]
+    # Always use the current authorized instructions from the package and worker.
+    data.pop("system_prompt", None)
+    session_state(snapshot)
+    messages = data["messages"]
+    for i in reversed(range(len(messages))):
+        if messages[i]["role"] == "user" and messages[i]["content"] == [{"text": task}]:
+            data["messages"] = messages[i:]
+            return snapshot
+    raise ValueError("Incomplete conversation turn")

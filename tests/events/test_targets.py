@@ -6,7 +6,7 @@ import hmac
 import socket
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import grpc
@@ -17,8 +17,47 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
-from marie.events.targets import TargetRejected
+from marie.events.targets import SchedulerTargetDispatcher, TargetRejected
 from marie.events.transports import PublicResolver, send_grpc, send_webhook
+
+
+@pytest.mark.asyncio
+async def test_admission_records_trigger_from_envelope_not_workflow_input() -> None:
+    scheduler = MagicMock()
+    conn = scheduler.repository._pool.acquire.return_value.__aenter__.return_value
+    conn.fetchval = AsyncMock(return_value=None)
+    scheduler.submit_sensor_job = AsyncMock(side_effect=lambda work: work.id)
+    dispatcher = SchedulerTargetDispatcher(scheduler, None, fabric_group_id='main')
+    event = {
+        'id': str(uuid4()),
+        'source': 'urn:marie:review',
+        'type': 'ai.marie.review.completed.v1',
+        'data': {'unrelated': 'do not copy'},
+    }
+    delivery = str(uuid4())
+    receipt = await dispatcher._admit(
+        delivery,
+        {'binding_digest': 'digest', 'binding': 'processor'},
+        {
+            'type': 'job',
+            'queue': 'review',
+            'planner': 'review',
+            'organization_id': str(uuid4()),
+            'fabric_group_id': 'main',
+        },
+        event,
+        {'type': 'untrusted', 'event_origin': {'id': 'untrusted'}},
+    )
+    work = scheduler.submit_sensor_job.await_args.args[0]
+    assert work.data['event_origin'] == {
+        'id': event['id'],
+        'source': event['source'],
+        'type': event['type'],
+        'correlationid': delivery,
+        'depth': 0,
+    }
+    assert work.data['metadata']['ref_id'] == delivery
+    assert receipt == {'execution_id': work.id, 'delivery_id': delivery}
 
 
 def test_public_registration_rejects_executable_fields():

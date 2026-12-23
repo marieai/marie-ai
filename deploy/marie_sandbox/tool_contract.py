@@ -11,6 +11,7 @@ MAX_TOOLS = 32
 MAX_TOOL_CALLS = 64
 # One authorization and one guest receipt per call, plus usage and a checkpoint.
 MAX_TOOL_FRAMES = 2 * MAX_TOOL_CALLS + 2
+WEB_TOOLS = frozenset({'web_search', 'web_fetch'})
 BOX_TOOLS = frozenset({'file_read', 'file_write', 'file_edit', 'shell'})
 
 

@@ -69,7 +69,13 @@ def run_package(manifest: dict[str, Any], *, entrypoint: str | None = None) -> N
     ):
         raise ValueError("Entry point differs from the saved package")
     if factory == f"{module}.agent:build_agent":
-        run_factory(module, model_id=model_id)
+        run_factory(
+            module,
+            model_id=model_id,
+            assignments=manifest.get("tools", []),
+            allow_step_tools=manifest.get("allowStepTools", False),
+            review_all=manifest.get("reviewAllTools", False),
+        )
         return
     with redirect_stdout(sys.stderr):
         definition = import_module(".agent", module).definition
@@ -145,7 +151,14 @@ def run_agent(definition: AgentDefinition) -> None:
         _write_result(text, framed=observer is not None)
 
 
-def run_factory(package: str, *, model_id: str) -> None:
+def run_factory(
+    package: str,
+    *,
+    model_id: str,
+    assignments: list[dict] | None = None,
+    allow_step_tools: bool = False,
+    review_all: bool = False,
+) -> None:
     """Run the package's build_agent factory for one AgentExecutor or local task."""
     from marie.agent.turn_session import session_state
     from strands import Agent
@@ -155,14 +168,44 @@ def run_factory(package: str, *, model_id: str) -> None:
     from strands.types import Snapshot
 
     request = _read_request(model_id)
-    if (
-        request.get("tools")
-        or request.get("selected_skill")
-        or "continuation" in request
-    ):
-        raise ValueError(
-            "This package has no assigned tools, skills or pending approvals"
+    if request.get("selected_skill"):
+        raise ValueError("Python factories do not support assigned skills")
+    descriptors = request.get("tools", [])
+    observer = None
+    tools = []
+    if assignments or "tools" in request or "continuation" in request:
+        from marie.agent.repository_tools import (
+            RepositoryHooks,
+            repository_options,
+            repository_tools,
+            resume_agent,
+            session_tool_snapshot,
         )
+        from marie.agent.turn_session import completed_turn
+
+        if not isinstance(descriptors, list) or any(
+            not isinstance(item, dict)
+            or not item.get("toolId")
+            or not item.get("name")
+            or item["name"] == "handoff_to_agent"
+            for item in descriptors
+        ):
+            raise ValueError("Invalid factory tool descriptors")
+        tools = repository_tools(assignments or [], allow_step_tools, descriptors)
+        reviewed = {t["toolId"] for t in assignments or [] if t.get("requireApproval")}
+        if any(
+            (review_all or d["toolId"] in reviewed)
+            and d.get("requireApproval") is not True
+            for d in descriptors
+        ):
+            raise ValueError("Tool grant is missing required approval")
+        if tools and "session" in request:
+            limit = request.get("session_output_limit")
+            if type(limit) is not int or limit < 1:
+                raise ValueError("Expected a positive tool session output limit")
+        observer = RepositoryHooks(descriptors)
+        if "continuation" in request and not observer.reviewed:
+            raise ValueError("No reviewed tools for this continuation")
     task = request["task"]
     instructions = request.get("system_message") or ""
     previous = json.loads(request["session"]) if "session" in request else None
@@ -175,19 +218,46 @@ def run_factory(package: str, *, model_id: str) -> None:
     with redirect_stdout(sys.stderr):
         build_agent = import_module(".agent", package).build_agent
         model = openai_model(model_id, base_url=os.environ["MODEL_URL"], stream=False)
-        agent = build_agent(model=model, tools=[])
+        agent = build_agent(model=model, tools=tools.copy())
+        if tools:
+            if not isinstance(agent, Agent):
+                raise ValueError(
+                    "Tool Library assignments require a single Strands Agent"
+                )
+            if any(
+                agent.tool_registry.registry.get(tool.tool_name) is not tool
+                for tool in tools
+            ):
+                raise ValueError(
+                    "Pass the assigned tools to Agent(tools=tools) without replacing them"
+                )
+            agent.hooks.add_hook(observer)
+            options = repository_options(observer)
+            if "tool_executor" in options:
+                agent.tool_executor = options["tool_executor"]
         if isinstance(agent, Agent):
             if history:
                 agent.load_snapshot(Snapshot.from_dict(previous))
             if instructions:
                 agent.system_prompt = instructions + "\n" + (agent.system_prompt or "")
-            result = agent(task)
+            result = (
+                resume_agent(agent, request["continuation"])
+                if "continuation" in request
+                else agent(task)
+            )
         elif isinstance(agent, (Graph, Swarm)):
             context = json.dumps(history, ensure_ascii=False) if history else ""
             result = agent("\n".join(filter(None, [instructions, context, task])))
         else:
             raise TypeError("build_agent must return an Agent, Graph or Swarm")
 
+    if tools:
+        from marie.agent.repository_tools import report_turn
+
+        report_turn(observer, agent, result)
+        if result.stop_reason == "interrupt":
+            return
+    with redirect_stdout(sys.stderr):
         if isinstance(result, MultiAgentResult):
             if result.status != Status.COMPLETED:
                 raise RuntimeError("Composition did not finish")
@@ -199,7 +269,12 @@ def run_factory(package: str, *, model_id: str) -> None:
         text = str(result).removesuffix("\n")
         if not text.strip():
             raise ValueError("Agent returned empty text")
-        if "session" in request:
+        if "session" in request and tools:
+            snapshot = completed_turn(
+                agent.take_snapshot(preset="session").to_dict(), task
+            )
+            text = session_tool_snapshot(snapshot, request["session_output_limit"])
+        elif "session" in request:
             if isinstance(agent, Agent):
                 completed = agent.take_snapshot(preset="session").to_dict()
                 completed["data"].pop("system_prompt", None)
@@ -212,7 +287,7 @@ def run_factory(package: str, *, model_id: str) -> None:
             ]
             text = json.dumps(completed, ensure_ascii=False, separators=(",", ":"))
 
-    if "tools" in request:
+    if "tools" in request and not tools:
         from marie.agent.repository_tools import report_usage
 
         report_usage(usage)

@@ -32,12 +32,12 @@ async def tools_catalog(db):
             CREATE TABLE marie_runtime.fabric_groups (
                 group_id text PRIMARY KEY, is_enabled boolean DEFAULT true, metadata jsonb);
         """)
-        for name in ('139_shared_catalog.sql', '140_agent_catalog.sql'):
+        for name in ('139_shared_catalog.sql', '140_agent_catalog.sql', '146_agent_web_tools.sql'):
             await pool.execute((schema / name).read_text())
         await pool.execute(
             "INSERT INTO marie_runtime.agent_tool_grants(tool_id,visibility,binding) "
             "SELECT gen_random_uuid(),'system',binding FROM unnest("
-            "ARRAY['get_node_defaults','get_node_types','file_read','file_write']) binding"
+            "ARRAY['get_node_defaults','get_node_types','file_read','file_write','web_search','web_fetch']) binding"
         )
         rows = await pool.fetch(
             'SELECT tool_id,binding FROM marie_runtime.agent_tool_grants'
@@ -359,3 +359,62 @@ async def test_admission_and_live_tool_call(
     )
     with pytest.raises(PermissionError, match='Expired'):
         await call(item, types, {})
+
+
+async def test_web_dispatch_rechecks_each_grant(
+    db, admitted_tools, tools_catalog, monkeypatch, agent_traces
+):
+    from unittest.mock import AsyncMock
+
+    from marie.executor.agent import repository_web
+
+    pool, _ = db
+    org, agent, data, manifest = admitted_tools
+    search, fetch = tools_catalog['web_search'], tools_catalog['web_fetch']
+    async with pool.acquire() as tx, tx.transaction():
+        with pytest.raises(PermissionError):
+            await _admit_tools(tx, org, agent, manifest, [search], 'guest')
+        await tx.execute(
+            "UPDATE marie_runtime.fabric_groups SET metadata=%s::jsonb WHERE group_id='guest'",
+            json.dumps({'agentSystemTools': ['web_search', 'web_fetch']}),
+        )
+        for owner, runtime in [(uuid4(), 'guest'), (org, 'other')]:
+            with pytest.raises(PermissionError):
+                await _admit_tools(tx, owner, agent, manifest, [search], runtime)
+        grants = await _admit_tools(tx, org, agent, manifest, [search, fetch], 'guest')
+    data['metadata']['agent_tool_grants'] = grants
+    data['metadata']['op_params']['step_tool_ids'] = [search, fetch]
+    worker, item = await claim_attempt(db, admitted_tools)
+    for phase in ('launching', 'ready', 'running'):
+        await worker.lifecycle.check(item.claim, phase)
+    activity = ToolActivity(item, None)
+    execute = AsyncMock(return_value={'text': 'private web result'})
+    monkeypatch.setattr(repository_web, 'call_web_tool', execute)
+
+    async def call(ident: str, arguments: dict) -> dict | str:
+        return await worker._dispatch_repository_tool(
+            item, str(uuid4()), ident, arguments, activity=activity
+        )
+
+    query = {'query': 'private search term'}
+    with pytest.raises(ValueError):
+        await call(search, {**query, 'url': 'https://example.org'})
+    execute.assert_not_awaited()
+    assert await call(search, query) == execute.return_value
+    execute.assert_awaited_once_with('web_search', query)
+    attrs = agent_traces.get_finished_spans()[-1].attributes
+    assert attrs['marie.search.provider'] == 'Exa'
+    assert attrs['marie.search.retry_count'] == 0
+    assert attrs['marie.search.result_count'] == 0
+    await pool.execute(
+        "UPDATE marie_runtime.fabric_groups SET metadata=%s::jsonb WHERE group_id='guest'",
+        json.dumps({'agentSystemTools': ['web_fetch']}),
+    )
+    with pytest.raises(PermissionError):
+        await call(search, query)
+    args = {'url': 'https://example.org/private-path'}
+    assert await call(fetch, args) == execute.return_value
+    execute.assert_awaited_with('web_fetch', args)
+    assert execute.await_count == 2
+    for span in agent_traces.get_finished_spans():
+        assert 'private' not in span.to_json()

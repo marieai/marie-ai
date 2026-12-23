@@ -2208,13 +2208,14 @@ class MarieServerGateway(CompositeServer):
                 gateway_instance_id=self.gateway_instance_id,
             )
 
-            # Tag the active ASGI span with session.id = job_id (the dag_id)
-            # so ClickHouse materializes oi_session_id for session grouping.
+            # Admission resolves the agent thread. Other workflows group by DAG.
             from opentelemetry import trace as otel_trace
 
             active_span = otel_trace.get_current_span()
             if active_span and active_span.is_recording():
-                active_span.set_attribute("session.id", job_id)
+                active_span.set_attribute(
+                    "session.id", str(work_info._agent_thread_id or job_id)
+                )
                 active_span.set_attribute("marie.submission_id", job_id)
 
             response = Response()

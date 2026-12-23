@@ -18,6 +18,7 @@ class WorkInfo(BaseModel):
     _observed_acquisition_lease: tuple[str, float] | None = PrivateAttr(default=None)
     # Set only by trusted admission code; excluded from wire requests and serialized separately by the repository.
     _organization_id: UUID | None = PrivateAttr(default=None)
+    _agent_thread_id: UUID | None = PrivateAttr(default=None)
     _job_event_scope: JobEventScope | None = PrivateAttr(default=None)
     _job_event_depth: int = PrivateAttr(default=0)
     _publish_accepted_event: bool = PrivateAttr(default=False)

@@ -379,6 +379,7 @@ class SchedulerTargetDispatcher(TargetRegistry):
         }
         work.data['event_binding'] = target['binding']
         work.data['event_origin'] = {
+            'type': event.get('type'),
             'source': event['source'],
             'id': event['id'],
             'correlationid': event.get('correlationid') or delivery_id,

@@ -13,6 +13,7 @@ from referencing import Registry
 from deploy.marie_sandbox.protocol import MAX_TEXT_BYTES
 from deploy.marie_sandbox.tool_contract import (
     BOX_TOOLS,
+    WEB_TOOLS,
     InvalidToolArguments,
     validate_descriptors,
 )
@@ -37,6 +38,10 @@ def _system_tools() -> dict:
 
 
 def _spec(binding: str) -> tuple[Any, dict]:
+    if binding in WEB_TOOLS:
+        from marie.executor.agent.repository_web import DESCRIPTORS
+
+        return None, DESCRIPTORS[binding]
     installed = (_system_tools() if binding in BOX_TOOLS else _planner_tools()).get(
         binding
     )
@@ -74,6 +79,8 @@ def call_repository_tool(binding: str, arguments: dict) -> dict:
     """Invoke a planner operation. Only the Box process may execute system tools."""
     if binding in BOX_TOOLS:
         raise PermissionError('System tools require the Box workspace')
+    if binding in WEB_TOOLS:
+        raise PermissionError('Web tools require managed dispatch')
     validate_repository_tool_arguments(binding, arguments)
     return json.loads(_planner_tools()[binding](**arguments))
 

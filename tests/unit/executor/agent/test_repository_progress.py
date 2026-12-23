@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from marie.instrumentation.context import inject_trace_context
+from opentelemetry import trace
 
 from marie.executor.agent.repository_activity import ToolActivity, invocation_span
 from marie.executor.agent.repository_composition import CompositionRun
@@ -103,6 +105,67 @@ def test_member_usage_counted_once_when_rolled_up(item, caplog):
         assert not next_run.usage
         next_run.finish('waiting_for_review')
     assert 'Run waiting_for_review' in caplog.text
+
+
+def test_submission_and_transport_links_are_distinct(item, agent_traces) -> None:
+    tracer = trace.get_tracer(__name__)
+    with tracer.start_as_current_span('submit'):
+        item.submission_trace_context = inject_trace_context()
+        with invocation_span(item):
+            pass
+    with tracer.start_as_current_span('transport'):
+        with invocation_span(item):
+            pass
+    item.submission_trace_context = {'traceparent': 'invalid'}
+    with invocation_span(item):
+        pass
+
+    first, submission, retry, transport, invalid = agent_traces.get_finished_spans()
+    assert first.parent is retry.parent is invalid.parent is None
+    assert len(first.links) == 1
+    assert first.links[0].attributes['marie.link.kind'] == 'submission'
+    assert [(link.attributes['marie.link.kind'], link.context.span_id) for link in retry.links] == [
+        ('submission', submission.context.span_id),
+        ('transport', transport.context.span_id),
+    ]
+    assert not invalid.links
+
+
+async def test_conversation_groups_distinct_turn_traces(item, agent_traces):
+    thread = str(uuid4())
+    dags = [str(uuid4()), str(uuid4())]
+    origins = {dag: (uuid4().hex, uuid4().hex[:16]) for dag in dags}
+    for dag, (trace_id, span_id) in origins.items():
+        item.submission_trace_context = {'traceparent': f'00-{trace_id}-{span_id}-01'}
+        item.dag_id = dag
+        item.claim.claim_input.job_id = uuid4()
+        item.claim.claim_input.run_attempt_id = uuid4()
+        with track_run(logging.getLogger(__name__), item) as run:
+            run.session_id = thread
+            with invocation_span(item):
+                await run.relay(AsyncMock(return_value=b'ok'), b'task')
+                activity = ToolActivity(item, None)
+                activity.begin('lookup', 'lookup').end()
+    spans = agent_traces.get_finished_spans()
+    assert len(spans) == 6
+    assert {s.attributes['session.id'] for s in spans} == {thread}
+    traces = {
+        s.attributes['marie.dag_id']: s.context.trace_id
+        for s in spans
+        if s.name == 'agent.invoke'
+    }
+    assert set(traces) == set(dags)
+    assert len(set(traces.values())) == 2
+    for span in spans:
+        dag = span.attributes['marie.dag_id']
+        assert traces[dag] == span.context.trace_id
+        if span.name == 'agent.invoke':
+            assert span.parent is None
+            (link,) = span.links
+            assert link.attributes == {'marie.link.kind': 'submission'}
+            assert (f'{link.context.trace_id:032x}', f'{link.context.span_id:016x}') == origins[dag]
+        else:
+            assert not span.links
 
 
 async def test_session_and_export_share_attempt_and_private_content_is_excluded(

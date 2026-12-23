@@ -15,6 +15,7 @@ from httpx import HTTPStatusError
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
+from marie.executor.agent.repository_tracing import agent_tracer
 from marie.executor.agent.sandbox_provider import Allocation
 from marie.executor.agent.skill_router import SkillMatch
 
@@ -37,6 +38,7 @@ class AgentProgress:
     usage: dict[str, int] = field(default_factory=dict)
 
     attributes: dict[str, str] = field(default_factory=dict)
+    session_id: str | None = None
     trace_id: str | None = None
     model_id: str | None = None
     skills: dict[str, str] = field(default_factory=dict, repr=False)
@@ -47,6 +49,7 @@ class AgentProgress:
     model_ms: list[int] = field(default_factory=list)
     model_started_ms: list[int] = field(default_factory=list)
     tool_timings: list[dict] = field(default_factory=list)
+    searches: list[dict] = field(default_factory=list, repr=False)
     member_spans: dict[str, trace.Span] = field(default_factory=dict, repr=False)
 
     def metrics(self) -> dict:
@@ -61,6 +64,9 @@ class AgentProgress:
         if self.model_ms:
             metrics['modelMs'] = self.model_ms
             metrics['modelStartedAtMs'] = self.model_started_ms
+        if self.searches:
+            # A missing private projection must never fall back to raw model history.
+            metrics['searchDetailsVersion'] = 1
         if self.tool_timings:
             metrics['toolTimings'] = self.tool_timings
         if self.usage:
@@ -84,7 +90,7 @@ class AgentProgress:
         visit_id: str | None = None,
     ) -> None:
         """Record selection or a validated in-guest receipt without instructions."""
-        with trace.get_tracer('marie.agent.runtime').start_as_current_span(
+        with agent_tracer('marie.agent.runtime').start_as_current_span(
             'agent.skill.activate',
             context=trace.set_span_in_context(self.member_spans[visit_id])
             if visit_id
@@ -129,7 +135,7 @@ class AgentProgress:
         start = monotonic()
         self.model_started_ms.append(round(time() * 1000))
         visit = next(reversed(self.member_spans), None)
-        with trace.get_tracer('marie.agent.runtime').start_as_current_span(
+        with agent_tracer('marie.agent.runtime').start_as_current_span(
             'agent.model.call',
             context=trace.set_span_in_context(self.member_spans[visit])
             if visit

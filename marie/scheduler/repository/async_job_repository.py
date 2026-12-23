@@ -74,7 +74,7 @@ from marie.storage.submission.types import SubmissionDocument
 from marie.utils.scheduler_trace import scheduler_trace
 
 DEFAULT_SCHEMA = "marie_scheduler"
-SCHEDULER_SCHEMA_VERSION = 145
+SCHEDULER_SCHEMA_VERSION = 146
 
 _WORK_INFO_COLUMNS = (
     "id, name, priority, state, retry_limit, start_after, "
@@ -3534,7 +3534,7 @@ class AsyncJobRepository:
                     has_routes=bool(llm_routes),
                     fabric_group_id=work_info.routing_fabric_group_id,
                     schema=DEFAULT_SCHEMA,
-                ):
+                ) as thread_id:
                     await conn.execute(
                         insert_jobs(DEFAULT_SCHEMA), Jsonb(serialized_nodes)
                     )
@@ -3554,6 +3554,7 @@ class AsyncJobRepository:
                     )
                     if len(inserted) != len(route_records):
                         raise RuntimeError('routing_manifest_insert_incomplete')
+        work_info._agent_thread_id = thread_id
         return True, str(row[0])
 
     async def read_llm_job_route(self, work_unit_id: str) -> Dict[str, Any] | None:

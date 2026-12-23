@@ -247,6 +247,17 @@ class AgentTurn:
             'tools': unique,
         }
 
+    def attach_searches(self, searches: list[dict]) -> None:
+        """Keep host-observed search details outside model history and public metrics."""
+        if self.composition_result is None:
+            self.composition_result = {
+                'turnId': str(self.message),
+                'attemptId': str(self.claim.claim_input.run_attempt_id),
+                'members': [],
+                'tools': [],
+            }
+        self.composition_result['searches'] = searches
+
     def _checkpoint(self, reply: str) -> tuple[bytes, list[dict]]:
         current, calls = self.current, self.calls
         if not current:

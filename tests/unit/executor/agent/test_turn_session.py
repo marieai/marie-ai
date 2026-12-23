@@ -134,3 +134,16 @@ def test_restore_manager_and_model_state_and_discard_rewritten_state() -> None:
     assert saved['state'] == {'counter': 1}
     assert saved['model_state'] == {'cursor': 'prior'}
     assert b'unapproved' not in blob
+
+
+def test_search_details_stay_out_of_model_history_and_guarded_replies() -> None:
+    worker = turn()
+    worker.claim.claim_input = SimpleNamespace(run_attempt_id=uuid4())
+    worker.accept(json.dumps(invoke('null', 1)), 'next')
+    searches = [{'callId': 'id', 'search': {'query': 'private search'}}]
+    worker.attach_searches(searches)
+    saved = json.loads(worker._checkpoint('ok')[0])
+    assert saved['compositionTurns'][0]['searches'] == searches
+    assert 'private search' not in json.dumps(saved['data'])
+    guarded, _ = worker._checkpoint('blocked')
+    assert b'private search' not in guarded

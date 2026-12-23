@@ -29,7 +29,13 @@ def test_runtime_uses_saved_factory(
     run = Mock()
     monkeypatch.setattr(package_runner, "run_factory", run)
     main()
-    run.assert_called_once_with(MODULE, model_id="saved-alias")
+    run.assert_called_once_with(
+        MODULE,
+        model_id="saved-alias",
+        assignments=[],
+        allow_step_tools=False,
+        review_all=False,
+    )
 
 
 @pytest.mark.parametrize(

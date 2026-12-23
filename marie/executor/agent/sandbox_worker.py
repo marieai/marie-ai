@@ -19,6 +19,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from jsonschema import Draft202012Validator
+from marie.instrumentation.tenant_scope import TelemetryScope, using_telemetry_scope
 from opentelemetry.trace import StatusCode
 
 from deploy.marie_sandbox.agent_package import package_root, read_manifest
@@ -31,6 +32,7 @@ from deploy.marie_sandbox.protocol import (
 )
 from deploy.marie_sandbox.tool_contract import (
     BOX_TOOLS,
+    WEB_TOOLS,
     ToolChannel,
     effective_tool_ids,
     tool_id,
@@ -47,6 +49,7 @@ from marie.executor.agent.repository_tools import (
     tool_descriptors,
     validate_repository_tool_arguments,
 )
+from marie.executor.agent.repository_tracing import configure_agent_tracing
 from marie.executor.agent.sandbox_allocation import APPLICATION, Busy, digest, snapshot
 from marie.executor.agent.sandbox_contracts import (
     AttemptDeployment,
@@ -163,6 +166,8 @@ class AttemptWorker:
         )
         if any(b.contract not in allowed for b in config.bindings):
             raise ValueError('Wrong sandbox contract for executor')
+        if 'repository_agent' in allowed:
+            configure_agent_tracing()
         self.checkpoint_limit = int(os.getenv('MARIE_AGENT_SESSION_CHECKPOINTS', '0'))
         if not 0 <= self.checkpoint_limit <= 100:
             raise ValueError(
@@ -454,6 +459,8 @@ class AttemptWorker:
                 composition.member_outputs, composition.tool_outputs
             )
         if turn and run:
+            if run.searches:
+                turn.attach_searches(run.searches)
             for call in turn.calls:
                 if call['tool_success'] and call['tool_name'].startswith('skill:'):
                     run.record_skill(
@@ -588,7 +595,7 @@ class AttemptWorker:
                 span.add_event('agent.tool.decision', {'decision': 'allow'})
                 if remote:
                     span.set_attribute('marie.mcp.server_id', remote['serverId'])
-                elif binding not in BOX_TOOLS:
+                elif binding not in BOX_TOOLS and binding not in WEB_TOOLS:
                     span.add_event('agent.tool.call')
                     activity.started_tool(binding, call_id)
                     result = call_repository_tool(binding, arguments)
@@ -599,6 +606,39 @@ class AttemptWorker:
                 result = await call_mcp_tool(
                     remote, connection, arguments, self.allow_private_mcp
                 )
+            elif binding in WEB_TOOLS:
+                from marie.executor.agent.repository_web import (
+                    call_web_tool,
+                    search_details,
+                )
+
+                span.add_event('agent.tool.call')
+                activity.started_tool(binding, call_id)
+                result = await call_web_tool(binding, arguments)
+                if binding == 'web_search':
+                    details = search_details(arguments, result)
+                    span.set_attribute('marie.search.provider', details['provider'])
+                    span.set_attribute(
+                        'marie.search.result_count', details['resultCount']
+                    )
+                    span.set_attribute(
+                        'marie.search.retry_count', details['retryCount']
+                    )
+                    if 'error' in details:
+                        span.set_attribute('marie.search.error', details['error'])
+                    if run := current_run.get():
+                        run.searches.append(
+                            {
+                                'callId': call_id,
+                                'success': 'error' not in details,
+                                'search': details,
+                                **(
+                                    {'visitId': activity.attributes['marie.visit_id']}
+                                    if 'marie.visit_id' in activity.attributes
+                                    else {}
+                                ),
+                            }
+                        )
             elif binding in BOX_TOOLS:
                 activity.started_tool(binding, call_id)
                 activity.pending = (call_id, span)
@@ -660,6 +700,8 @@ class AttemptWorker:
         async with self.pool.acquire() as tx, tx.transaction():
             job_row = await tx.fetchrow(
                 f"""SELECT j.organization_id, j.dag_id,
+                j.data->'submission_trace_context' AS submission_trace_context,
+                j.data#>>'{{metadata,workspace_id}}' AS workspace_id,
                 j.data#>'{{metadata,agent_member_bundle}}' AS bundle FROM {self.lifecycle.s}.job j
                JOIN {self.lifecycle.s}.job_attempt a ON a.job_id=j.id WHERE j.id=%s
                AND a.run_attempt_id=%s AND a.metadata->'sandbox'->>'proof'=%s""",
@@ -678,7 +720,17 @@ class AttemptWorker:
             selector, identity = snapshot({'metadata': payload})
             org = job_row['organization_id']
             repository = None
+            workspace = None
             if selector == 'repository-agent':
+                if job_row.get('workspace_id') and os.getenv(
+                    'MARIE_AGENT_TRACE_WRITER'
+                ):
+                    workspace = await tx.fetchval(
+                        '''SELECT id::text FROM marie_runtime.workspace_identity
+                           WHERE organization_id=%s AND id::text=%s AND status='active' ''',
+                        org,
+                        job_row['workspace_id'],
+                    )
                 agent = UUID(payload['op_params']['agent_id'])
                 message = (
                     UUID(payload['ref_id'])
@@ -713,7 +765,10 @@ class AttemptWorker:
             )
             claim, row = await self.lifecycle.store.claim_and_record(tx, c, binding)
         return replace(
-            self.lifecycle.restore(row, claim), dag_id=str(job_row['dag_id'])
+            self.lifecycle.restore(row, claim),
+            dag_id=str(job_row['dag_id']),
+            workspace_id=workspace,
+            submission_trace_context=job_row.get('submission_trace_context'),
         )
 
     async def handle(self, handler: Any, requests: list, context: Any) -> Any:
@@ -760,6 +815,10 @@ class AttemptWorker:
             run = None
             try:
                 if item.binding.target.contract == 'repository_agent':
+                    scope = TelemetryScope(
+                        str(claim.claim_input.organization_id), item.workspace_id or ''
+                    )
+                    log_scope.enter_context(using_telemetry_scope(scope))
                     run = log_scope.enter_context(
                         track_run(getattr(handler, 'logger', _LOG), item)
                     )
@@ -777,6 +836,7 @@ class AttemptWorker:
                             UUID(params['payload']['ref_id']),
                         )
                         if run:
+                            run.session_id = str(turn.thread)
                             run.logger.info(
                                 '[agent] Session %s history=%s',
                                 turn.thread,

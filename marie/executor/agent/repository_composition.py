@@ -145,8 +145,9 @@ class CompositionRun(SpecialistRun):
                     'visitId': visit,
                     'callId': call,
                     'name': grant['binding'],
-                    'input': arguments,
-                    'output': result,
+                    # Search details are captured under the worker privacy policy.
+                    'input': {} if grant['binding'] == 'web_search' else arguments,
+                    'output': {} if grant['binding'] == 'web_search' else result,
                     'success': not (isinstance(result, dict) and 'error' in result),
                 }
             )

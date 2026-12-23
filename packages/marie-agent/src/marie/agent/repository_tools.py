@@ -8,7 +8,7 @@ import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, TextIO
 
 from marie.agent.tools import AgentTool, ToolMetadata, ToolOutput
 from strands.hooks import (
@@ -22,8 +22,12 @@ from strands.types import Snapshot
 from strands.types.tools import ToolResult, ToolUse
 
 
-def _exchange(request: dict) -> dict:
-    print(json.dumps(request, ensure_ascii=False, allow_nan=False), flush=True)
+def _exchange(request: dict, *, output: TextIO | None = None) -> dict:
+    print(
+        json.dumps(request, ensure_ascii=False, allow_nan=False),
+        file=output,
+        flush=True,
+    )
     reply = json.loads(sys.stdin.readline(65537))
     if not isinstance(reply, dict):
         raise ValueError("Invalid dispatch reply")
@@ -185,6 +189,8 @@ class _RepositoryTool(AgentTool):
             parameters=descriptor["inputSchema"],
         )
         self.channel = channel
+        # Keep the protocol pipe when authored Python redirects stdout to stderr.
+        self.output = sys.stdout
 
     @property
     def metadata(self) -> ToolMetadata:
@@ -197,7 +203,8 @@ class _RepositoryTool(AgentTool):
         # Hold the pipe through the receipt, including when Strands schedules parallel calls.
         with self.channel:
             reply = _exchange(
-                {"callId": call_id, "toolId": self.tool_id, "arguments": arguments}
+                {"callId": call_id, "toolId": self.tool_id, "arguments": arguments},
+                output=self.output,
             )
             if reply == {"result": {"executeInBox": self.name}}:
                 result = _call_workspace_tool(self.name, arguments)
@@ -205,7 +212,8 @@ class _RepositoryTool(AgentTool):
                     {
                         "receipt": call_id,
                         "status": "error" if result.is_error else "success",
-                    }
+                    },
+                    output=self.output,
                 )
                 return result
         if reply.keys() == {"error"} and isinstance(reply["error"], str):

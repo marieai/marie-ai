@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from time import monotonic, time
 
+from marie.instrumentation.context import submission_trace_links
 from opentelemetry import trace
 from opentelemetry.context import Context
 from opentelemetry.trace import Span, StatusCode
@@ -17,6 +18,7 @@ from marie.executor.agent.repository_review import (
     ToolReview,
     pending_call,
 )
+from marie.executor.agent.repository_tracing import agent_tracer
 from marie.executor.agent.sandbox_provider import Allocation
 
 
@@ -30,18 +32,29 @@ def run_attributes(item: Allocation) -> dict[str, str]:
     }
     if item.dag_id:
         attributes['marie.dag_id'] = item.dag_id
-        attributes['session.id'] = item.dag_id
+    # Only a validated AgentTurn spans multiple DAGs. Workflow agents stay DAG-scoped.
+    run = current_run.get()
+    session_id = (run.session_id if run else None) or item.dag_id
+    if session_id:
+        attributes['session.id'] = session_id
     return attributes
 
 
 @contextmanager
 def invocation_span(item: Allocation) -> Iterator[Span]:
-    """Keep each leased attempt independent, linking any enclosing transport span."""
+    """Link each independent attempt to its submission and active transport."""
+    links = submission_trace_links(getattr(item, 'submission_trace_context', None))
     parent = trace.get_current_span().get_span_context()
-    with trace.get_tracer('marie.agent.runtime').start_as_current_span(
+    if parent.is_valid and all(
+        (link.context.trace_id, link.context.span_id)
+        != (parent.trace_id, parent.span_id)
+        for link in links
+    ):
+        links.append(trace.Link(parent, attributes={'marie.link.kind': 'transport'}))
+    with agent_tracer('marie.agent.runtime').start_as_current_span(
         'agent.invoke',
         context=Context(),
-        links=[trace.Link(parent)] if parent.is_valid else [],
+        links=links,
         attributes={**run_attributes(item), 'openinference.span.kind': 'AGENT'},
         record_exception=False,
         set_status_on_exception=False,
@@ -114,7 +127,7 @@ class ToolActivity:
         if self.pending or call_id in self.seen:
             raise PermissionError('Repeated call or missing Box receipt')
         self.seen.add(call_id)
-        span = trace.get_tracer('marie.agent.tools').start_span(
+        span = agent_tracer('marie.agent.tools').start_span(
             'agent.tool.dispatch',
             context=trace.set_span_in_context(self.invocation),
             attributes={

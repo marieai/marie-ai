@@ -154,7 +154,9 @@ Fresh installations use the normal scheduler and Studio bootstrap. For an existi
 
 If the tables and functions already exist but the runtime destinations are empty and the publisher is missing, only step 3 is needed. Verify the agent and model records after publication. Restore any custom grants on replaced objects.
 
-Start the gateway with the full bundle through revision 145 in its configured schema directory. It checks the numbered files on disk before connecting to apply the upgrade and records the version after successful installation. Do not manually update `marie_scheduler.version`.
+[146_agent_web_tools.sql](146_agent_web_tools.sql) registers the managed web tool bindings. Apply it before Studio publishes the web tools. The runtime grants neither tool by default.
+
+Start the gateway with the full bundle through revision 146 in its configured schema directory. It checks the numbered files on disk before connecting to apply the upgrade and records the version after successful installation. Do not manually update `marie_scheduler.version`.
 
 ## Deployment Ownership
 

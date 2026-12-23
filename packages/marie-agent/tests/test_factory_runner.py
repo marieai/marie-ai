@@ -127,3 +127,68 @@ def test_local_factory_keeps_import_and_callback_output_off_stdout(
     output = capsys.readouterr()
     assert output.out == "hello"
     assert output.err == "imported\nconstructed\n"
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["unknown", "missing", "duplicate", "disabled", "approval", "handoff", "limit"],
+)
+def test_factory_rejects_invalid_grants_before_import(
+    monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    assignment = {
+        "toolId": "saved",
+        "enabled": change != "disabled",
+        "requireApproval": change == "approval",
+    }
+    descriptor = {
+        "toolId": "unexpected" if change == "unknown" else "saved",
+        "name": "handoff_to_agent" if change == "handoff" else "file_read",
+        "description": "Read a file",
+        "inputSchema": {"type": "object"},
+    }
+    request = {"task": "hello", "session": "null", "tools": [descriptor]}
+    if change != "limit":
+        request["session_output_limit"] = 4096
+    if change == "missing":
+        request["tools"] = []
+    if change == "duplicate":
+        request["tools"].append(descriptor)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request)))
+    with pytest.raises(ValueError):
+        package_runner.run_factory(
+            "never_import", model_id="saved", assignments=[assignment]
+        )
+
+
+@pytest.mark.parametrize("kind", [Graph, Swarm, Agent])
+def test_factory_rejects_unsupported_or_dropped_tools(
+    kind: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = {
+        "task": "hello",
+        "tools": [
+            {
+                "toolId": "saved",
+                "name": "file_read",
+                "description": "Read",
+                "inputSchema": {},
+            }
+        ],
+    }
+    monkeypatch.setenv("MODEL_URL", "http://example.invalid/v1")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request)))
+    monkeypatch.setattr(package_runner, "openai_model", MagicMock())
+    agent = MagicMock(spec=kind)
+    if kind is Agent:
+        agent.tool_registry = SimpleNamespace(registry={})
+    monkeypatch.setitem(
+        sys.modules, "example.agent", SimpleNamespace(build_agent=lambda **kw: agent)
+    )
+    with pytest.raises(ValueError, match="single Strands Agent|assigned tools"):
+        package_runner.run_factory(
+            "example",
+            model_id="saved",
+            assignments=[{"toolId": "saved", "enabled": True}],
+        )
+    agent.assert_not_called()

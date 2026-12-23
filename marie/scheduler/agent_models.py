@@ -25,31 +25,33 @@ async def bind_agent_submission(
     has_routes: bool,
     fabric_group_id: str | None,
     schema: str,
-) -> AsyncIterator[None]:
+) -> AsyncIterator[UUID | None]:
     """Bind models before job insertion and attach the inserted job to its pending message."""
+    thread_id = None
     is_turn = metadata.get('ref_type') == 'agent_turn'
     if is_turn:
         if metadata.get('planner') != 'agent_turn' or len(jobs) != 1 or has_routes:
             raise ValueError('Expected a single scheduled agent turn')
         child = jobs[0]['data']['metadata']
-        if (
-            child.get('ref_type') != 'agent_turn'
-            or child.get('ref_id') != metadata.get('ref_id')
-            or not await conn.fetchval(
-                """SELECT id FROM marie_runtime.agent_thread
-                   WHERE pending_turn_id=%s AND organization_id=%s
-                     AND pending_job_id IS NULL AND NOT is_archived
-                   FOR UPDATE""",
-                UUID(metadata['ref_id']),
-                jobs[0]['organization_id'],
-            )
+        if child.get('ref_type') != 'agent_turn' or child.get('ref_id') != metadata.get(
+            'ref_id'
         ):
+            raise PermissionError('Unavailable agent turn')
+        thread_id = await conn.fetchval(
+            """SELECT id FROM marie_runtime.agent_thread
+               WHERE pending_turn_id=%s AND organization_id=%s
+                 AND pending_job_id IS NULL AND NOT is_archived
+               FOR UPDATE""",
+            UUID(metadata['ref_id']),
+            jobs[0]['organization_id'],
+        )
+        if not thread_id:
             raise PermissionError('Unavailable agent turn')
 
     await bind_agent_models(
         conn, jobs, agent_turn=is_turn, fabric_group_id=fabric_group_id
     )
-    yield
+    yield thread_id
     if is_turn:
         await _bind_pending_turn(conn, jobs[0], schema)
 
