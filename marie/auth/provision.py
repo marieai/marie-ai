@@ -8,8 +8,6 @@ import hashlib
 import os
 import re
 import secrets
-import stat
-import tempfile
 from pathlib import Path
 from uuid import UUID
 
@@ -20,6 +18,8 @@ from marie.auth.api_key_manager import KeyGenerator
 from marie.auth.boot_check import validate_auth_at_startup
 from marie.constants import __config_dir__
 from marie.excepts import BadConfigSource, RuntimeFailToStart
+from marie.secret_store.m3forge import publish_private_file, read_private_file
+from marie.secret_store.m3forge import security_dir as _m3forge_security_dir
 
 DEFAULT_ENV_FILE = Path(__config_dir__) / '.env'
 DATABASE_SETTINGS = {
@@ -106,17 +106,6 @@ async def _install_schema(dsn: str) -> None:
         await pool.close()
 
 
-def _m3forge_security_dir() -> Path:
-    directory = os.environ.get('M3FORGE_SECURITY_DIR')
-    if directory:
-        return Path(directory)
-    return (
-        Path(os.environ.get('DATA_DIR') or '/mnt/data/marie-ai')
-        / 'security'
-        / 'm3forge'
-    )
-
-
 def _workspace_secret_path() -> Path | None:
     if configured := os.environ.get('WORKSPACE_KEY_SECRET'):
         if (
@@ -137,39 +126,16 @@ def _workspace_secret_path() -> Path | None:
 
 
 def _ensure_workspace_secret(path: Path) -> None:
-    # Match M3Forge's file format and publish with an exclusive link so that
-    # concurrent M3Forge activation can only see a complete secret.
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if not path.exists():
-        with tempfile.NamedTemporaryFile(
-            dir=path.parent, prefix='.workspace-key-'
-        ) as temp:
-            temp.write(secrets.token_hex(32).encode('ascii'))
-            temp.flush()
-            os.fsync(temp.fileno())
-            try:
-                os.link(temp.name, path)
-            except FileExistsError:
-                pass
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, 'rb') as stream:
-        info = os.fstat(fd)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_mode & 0o077
-            or info.st_uid != os.getuid()
-        ):
-            raise ValueError(
-                'M3Forge signing secret must be a private file owned by the M3Forge user'
-            )
-        if not re.fullmatch(rb'[0-9a-f]{64}', stream.read(65)):
-            raise ValueError(
-                'Restore the original M3Forge signing secret before bootstrap'
-            )
+        publish_private_file(path, secrets.token_hex(32).encode('ascii'))
+    if not re.fullmatch(rb'[0-9a-f]{64}', read_private_file(path, 65)):
+        raise ValueError('Restore the original M3Forge signing secret before bootstrap')
 
 
 def bootstrap(connection: psycopg.Connection, output: Path, fabric: str) -> UUID:
-    """Prepare the M3Forge signing secret and enroll the first infrastructure key."""
+    """Prepare M3Forge credentials and enroll the first infrastructure key."""
+    from marie.events.signing_keys import bootstrap_key, key_path
+
     if not fabric or fabric != fabric.strip():
         raise ValueError('Supply a fabric ID')
     if output.is_symlink() or output.exists():
@@ -186,6 +152,14 @@ def bootstrap(connection: psycopg.Connection, output: Path, fabric: str) -> UUID
     if signing_file and output.resolve() == signing_file.resolve():
         raise ValueError(
             'Choose separate files for the gateway token and M3Forge signing secret'
+        )
+    webhook_file = key_path()
+    if webhook_file and (
+        output.resolve() == webhook_file.resolve()
+        or (signing_file and signing_file.resolve() == webhook_file.resolve())
+    ):
+        raise ValueError(
+            'Choose separate files for the webhook key and other credentials'
         )
     with connection.transaction():
         connection.execute(
@@ -223,6 +197,10 @@ def bootstrap(connection: psycopg.Connection, output: Path, fabric: str) -> UUID
         )
         if signing_file:
             _ensure_workspace_secret(signing_file)
+        if connection.execute(
+            """SELECT to_regclass('marie_runtime.event_webhook_key_identity') IS NOT NULL"""
+        ).fetchone()[0]:
+            bootstrap_key(connection)
         # A failed exclusive write rolls back enrollment. Never replace an existing file.
         fd = os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         with os.fdopen(fd, 'w', encoding='ascii') as stream:
@@ -247,7 +225,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         const=True,
         type=Path,
         metavar='FILE',
-        help='Initialize the gateway database and prepare both credentials under DATA_DIR/security/m3forge. FILE overrides the gateway token path.',
+        help='Initialize the gateway database and prepare M3Forge credentials under DATA_DIR/security/m3forge. FILE overrides the gateway token path.',
     )
     source.add_argument(
         '--token-env',
@@ -312,6 +290,15 @@ def run(args: argparse.Namespace) -> None:
             'Load the gateway token into MARIE_GATEWAY_API_KEY on the M3Forge API service.'
         )
         print('Enter MARIE_GATEWAY_API_KEY in the Gateway credential field.')
+        from marie.events.signing_keys import key_path
+
+        if webhook_file := key_path():
+            if webhook_file.is_file():
+                print(f'M3Forge webhook encryption key at {webhook_file}.')
+            else:
+                print(
+                    'Webhook key unavailable. Verify the schema and restore any existing key.'
+                )
         if signing_file := _workspace_secret_path():
             print(f'M3Forge workspace signing secret ready at {signing_file}.')
             print(

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import AsyncExitStack
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import psycopg
@@ -310,8 +310,7 @@ async def test_publish_route_archive_replay_and_organization_isolation(
 
 
 @pytest.mark.asyncio
-async def test_signed_provider_source_publishes_once(event_database, monkeypatch):
-    import base64
+async def test_signed_provider_source_publishes_once(event_database, webhook_key):
     import hashlib
     import hmac
     import secrets
@@ -322,10 +321,6 @@ async def test_signed_provider_source_publishes_once(event_database, monkeypatch
     address = conninfo_to_dict(dsn)
     pool = AsyncPostgresConnectionPool()
     secret = secrets.token_hex(32)
-    monkeypatch.setenv(
-        'MARIE_EVENT_WEBHOOK_MASTER_KEY',
-        base64.urlsafe_b64encode(secrets.token_bytes(32)).decode(),
-    )
     await pool.initialize(
         dict(
             hostname=address['host'],
@@ -361,12 +356,17 @@ async def test_signed_provider_source_publishes_once(event_database, monkeypatch
         signature = (
             'sha256=' + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
         )
-        headers = {'X-Marie-Signature': signature, 'Content-Type': 'application/json'}
+        headers = {'Webhook-Signature': signature, 'Content-Type': 'application/json'}
         path = f'/api/events/webhooks/{source_id}'
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url='http://gateway.test'
         ) as client:
             assert (await client.post(path, content=raw)).status_code == 401
+            assert (
+                await client.post(
+                    path, content=raw, headers={'X-Provider-Signature': signature}
+                )
+            ).status_code == 401
             assert (
                 await client.post(path, content=raw + b' ', headers=headers)
             ).status_code == 401
@@ -378,6 +378,19 @@ async def test_signed_provider_source_publishes_once(event_database, monkeypatch
                 duplicate.json()['event_id'] == eid
                 and duplicate.json()['status'] == 'duplicate'
             )
+            await pool.execute(
+                """UPDATE marie_runtime.event_source_registration
+                   SET spec=spec || '{"signature_header":"X-Provider-Signature"}'::jsonb
+                   WHERE id=$1""",
+                source_id,
+            )
+            assert (
+                await client.post(path, content=raw, headers=headers)
+            ).status_code == 401
+            custom = await client.post(
+                path, content=raw, headers={'x-provider-signature': signature}
+            )
+            assert custom.status_code == 200 and custom.json()['event_id'] == eid
         record = await pool.fetchval(
             'SELECT payload::text FROM marie_scheduler.event_bus_lookup($1,$2)',
             org,
@@ -392,9 +405,8 @@ async def test_signed_provider_source_publishes_once(event_database, monkeypatch
 
 @pytest.mark.asyncio
 async def test_studio_manages_subscriptions_on_running_gateways(
-    event_database, monkeypatch
+    event_database, monkeypatch, webhook_key
 ):
-    import base64
     import secrets
 
     dsn, org = event_database
@@ -418,10 +430,6 @@ async def test_studio_manages_subscriptions_on_running_gateways(
     )
     ordinary_service = KeyGenerator.generate_key('mas_')
     APIKeyManager.add_key(dict(name='gateway-client', api_key=ordinary_service))
-    monkeypatch.setenv(
-        'MARIE_EVENT_WEBHOOK_MASTER_KEY',
-        base64.urlsafe_b64encode(secrets.token_bytes(32)).decode(),
-    )
     async with AsyncExitStack() as stack:
         stack.push_async_callback(pool.close)
         clients = []
@@ -561,6 +569,25 @@ async def test_studio_manages_subscriptions_on_running_gateways(
             ),
         )
         assert reply.status_code == 200, reply.text
+        assert (
+            await pool.fetchval(
+                "SELECT actor_id FROM marie_runtime.event_webhook_secret_history WHERE registration_id=$1",
+                UUID(reply.json()['id']),
+            )
+            == user
+        )
+        assert (
+            await first.put(
+                '/api/events/sources/webhook/scanner',
+                headers=admin,
+                json=dict(
+                    type='scan.v1',
+                    id_path='$.id',
+                    data_path='$.data',
+                    signing_secret=secrets.token_hex(24),
+                ),
+            )
+        ).status_code == 403
         listed = await second.get('/api/events/sources', headers=admin)
         assert secret not in listed.text and any(
             entry['id'] == reply.json()['id'] for entry in listed.json()

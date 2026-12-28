@@ -71,6 +71,7 @@ async def bus(request):
             '110_event_target_registry.sql',
             '111_event_source_registry.sql',
             '113_event_scope.sql',
+            '148_event_operations.sql',
         ]:
             if hasattr(request, 'param') and int(migration[:3]) > request.param:
                 continue
@@ -1174,3 +1175,37 @@ async def test_replay_stops_if_its_organization_is_removed(bus, monkeypatch):
         await bus.router.replay(
             bus.org, rule['id'], {'from': 0, 'to': 100, 'dry_run': True}
         )
+
+
+async def test_router_records_idle_progress_and_http_success_code(bus):
+    await bus.router.save_rule(bus.org, bus.body)
+    await bus.publish(1)
+    await bus.router.match_pending()
+    row = await bus.router.claim()
+    row['target']['type'] = 'http'
+    await bus.router._finish(row, receipt={'status': 204})
+    assert await bus.pool.fetchval(
+        'SELECT target_code FROM marie_scheduler.event_delivery_attempt WHERE delivery_id=$1',
+        row['id'],
+    ) == '204'
+    assert bus.router.last_success_at is None
+    task = asyncio.create_task(bus.router.run())
+    try:
+        async with asyncio.timeout(5):
+            while bus.router.last_success_at is None:
+                await asyncio.sleep(0.01)
+    finally:
+        bus.router.stop()
+        await task
+    assert bus.router.last_success_at > 0
+
+
+async def test_failed_scan_does_not_refresh_router_progress(bus, monkeypatch):
+    async def fail() -> int:
+        bus.router.stop()
+        raise RuntimeError('scan failed')
+
+    bus.router.last_success_at = 123.0
+    monkeypatch.setattr(bus.router, 'match_pending', fail)
+    await bus.router.run()
+    assert bus.router.last_success_at == 123.0

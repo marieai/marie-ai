@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import json
 import os
 import secrets
@@ -15,7 +14,7 @@ from psycopg.conninfo import conninfo_to_dict
 from tests.events.runtime_identity import seed_runtime_key
 
 
-def test_operator_registration_commands(event_database, tmp_path):
+def test_operator_registration_commands(event_database, tmp_path, webhook_key):
     dsn, org = event_database
     with psycopg.connect(dsn) as conn:
         _, key_id, _ = seed_runtime_key(conn, org)
@@ -26,9 +25,6 @@ def test_operator_registration_commands(event_database, tmp_path):
         PGPORT=db['port'],
         PGDATABASE=db['dbname'],
         PGUSER=db['user'],
-        MARIE_EVENT_WEBHOOK_MASTER_KEY=base64.urlsafe_b64encode(
-            os.urandom(32)
-        ).decode(),
     )
     source = f'urn:test:{org}:workflow'
     principal = str(uuid4())
@@ -136,7 +132,7 @@ def test_operator_registration_commands(event_database, tmp_path):
     with psycopg.connect(dsn) as conn:
         for table in ('event_source_registration', 'event_target_registration'):
             sql = psycopg.sql.SQL(
-                'SELECT signing_ciphertext FROM marie_runtime.{} WHERE signing_ciphertext IS NOT NULL'
+                'SELECT signing_ciphertext FROM marie_runtime.{} r JOIN marie_runtime.event_webhook_secret s ON s.id=r.id AND s.direction=r.signing_direction AND s.organization_id=r.organization_id'
             ).format(psycopg.sql.Identifier(table))
             (cipher,) = conn.execute(sql).fetchone()
             assert len(cipher) > len(secret) and secret.encode() not in cipher

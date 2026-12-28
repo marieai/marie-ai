@@ -23,16 +23,19 @@ The gateway can start with an empty key registry. M3Forge needs an infrastructur
    marie gateway-key --bootstrap
    ```
 
-   The command installs the gateway SQL bundle if needed and prepares two owner-only files in a private directory. The default layout is
+   The command installs the gateway SQL bundle if needed and prepares three owner-only files in a private directory. The default layout is
 
    ```text
    /mnt/data/marie-ai/security/m3forge/   0700
    ├── gateway-token                     0600
-   └── workspace-key-secret              0600
+   ├── workspace-key-secret              0600
+   └── event-webhook-master-key          0600
    ```
 
    * `gateway-token` holds the first deployment token. The M3Forge API uses it for infrastructure calls. PostgreSQL stores the digest and display prefix. The token grants `gateway:service` and `runtime-observability` for the selected fabric. It cannot submit jobs.
    * `workspace-key-secret` holds 32 random bytes encoded as hex. M3Forge uses this file to derive workspace submission keys. Keep it private to the API and seed processes. Avoid mounting the entire data directory into unrelated containers.
+
+   * `event-webhook-master-key` protects per-registration signing secrets. The Studio API, gateway, delivery workers and trusted event CLI must use the same key. The default works automatically on a shared host with the same service user. For separate hosts, mount just this file at an absolute `MARIE_EVENT_WEBHOOK_MASTER_KEY_FILE` path owned by the service user with mode `0400` or `0600`. An explicit `MARIE_EVENT_WEBHOOK_MASTER_KEY` takes precedence. Either override skips automatic file creation.
 
    Set `DATA_DIR` to change the data root or `M3FORGE_SECURITY_DIR` to select an absolute credential directory. Use the same settings for bootstrap and local development. An explicit `--bootstrap FILE` overrides the gateway token path only. `WORKSPACE_KEY_SECRET_FILE` overrides the signing file path. If `WORKSPACE_KEY_SECRET` is already set, the command skips signing file creation. A valid existing signing file is reused. Bootstrap refuses to overwrite a token file or issue a second deployment credential, even if the first was disabled.
 

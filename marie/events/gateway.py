@@ -367,12 +367,17 @@ def register_event_routes(
     ) -> Response:
         body = await _object(request)
         secret = body.pop('signing_secret', None)
+        if secret is not None and access.grant is not None:
+            raise HTTPException(403, 'Active organization administrator required')
         return _result(
             await access.router.dispatch.provision(
                 alias,
                 body,
                 organization_id=access.organization_id,
                 signing_secret=secret,
+                actor_id=UUID(access.operator.removeprefix('user:'))
+                if secret is not None
+                else None,
                 self_service=True,
             )
         )
@@ -410,6 +415,8 @@ def register_event_routes(
     ) -> Response:
         body = await _object(request)
         secret = body.pop('signing_secret', None)
+        if secret is not None and access.grant is not None:
+            raise HTTPException(403, 'Active organization administrator required')
         async with access.router.pool.acquire() as conn, conn.transaction():
             registration_id = await provision_source(
                 conn,
@@ -418,6 +425,9 @@ def register_event_routes(
                 body,
                 organization_id=access.organization_id,
                 signing_secret=secret,
+                actor_id=UUID(access.operator.removeprefix('user:'))
+                if secret is not None
+                else None,
                 self_service=True,
             )
         return _result(

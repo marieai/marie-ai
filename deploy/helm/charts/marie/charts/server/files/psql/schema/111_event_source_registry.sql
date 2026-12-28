@@ -69,11 +69,12 @@ CREATE TABLE IF NOT EXISTS marie_runtime.event_source_registration (
     kind text NOT NULL CHECK (kind IN ('external','workflow','webhook')),
     source text COLLATE "C" NOT NULL CHECK (octet_length(source) BETWEEN 1 AND 2048),
     spec jsonb NOT NULL CHECK (jsonb_typeof(spec)='object'),
-    signing_ciphertext bytea,
+    signing_direction text GENERATED ALWAYS AS (CASE WHEN kind='webhook' THEN 'inbound' END) STORED,
+    CONSTRAINT event_source_signing_secret FOREIGN KEY (organization_id,signing_direction,id)
+        REFERENCES marie_runtime.event_webhook_secret(organization_id,direction,id),
     enabled boolean NOT NULL DEFAULT true,
     self_service boolean NOT NULL DEFAULT false,
     updated_at timestamptz NOT NULL DEFAULT now(),
-    CHECK ((signing_ciphertext IS NOT NULL) = (kind = 'webhook')),
     CHECK (self_service OR lower(source) NOT LIKE 'urn:marie:webhook:%'),
     CHECK (NOT self_service OR (kind='webhook' AND source='urn:marie:webhook:' || organization_id::text || ':' || alias))
 );

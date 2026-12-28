@@ -109,11 +109,16 @@ async def test_webhook_signs_exact_bytes_and_rejects_private_resolution(monkeypa
         {'message': 'é'},
         True,
         signing_secret='shared-key',
+        next_secret='new-key',
     )
     assert result['status'] == 204 and transmitted['allow_redirects'] is False
     assert transmitted['headers']['X-Marie-Delivery-Id'] == 'occurrence'
+    assert transmitted['headers']['Webhook-Signature-Next'] == (
+        'sha256='
+        + hmac.new(b'new-key', transmitted['data'], hashlib.sha256).hexdigest()
+    )
     assert (
-        transmitted['headers']['X-Marie-Signature']
+        transmitted['headers']['Webhook-Signature']
         == 'sha256='
         + hmac.new(b'shared-key', transmitted['data'], hashlib.sha256).hexdigest()
     )

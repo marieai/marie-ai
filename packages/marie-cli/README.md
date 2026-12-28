@@ -31,8 +31,8 @@ to choose a different file. Run once before starting M3Forge.
 marie gateway-key --bootstrap
 ```
 
-Bootstrap installs the schema on an empty database and prepares `gateway-token`
-and `workspace-key-secret` under `/mnt/data/marie-ai/security/m3forge/`.
+Bootstrap installs the schema on an empty database and prepares `gateway-token`,
+`workspace-key-secret` and `event-webhook-master-key` under `/mnt/data/marie-ai/security/m3forge/`.
 To use another directory, set `M3FORGE_SECURITY_DIR` on both the CLI and M3Forge.
 Store only the gateway token in the `MARIE_GATEWAY_API_KEY` secret reference. See
 [Gateway credentials](../../docs/gateway-credentials.md) for setup and rotation.

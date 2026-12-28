@@ -1,4 +1,3 @@
-import base64
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -171,13 +170,9 @@ async def test_organization_alias_isolation_and_live_replacement(registry):
 
 
 async def test_organization_managed_https_key_rotation_is_private_and_live(
-    registry, monkeypatch
+    registry, monkeypatch, webhook_key
 ):
     control, worker, scope = registry
-    monkeypatch.setenv(
-        'MARIE_EVENT_WEBHOOK_MASTER_KEY',
-        base64.urlsafe_b64encode(bytes(range(32))).decode(),
-    )
     alias = 'receiver-' + uuid4().hex
     spec = {
         'type': 'http',
@@ -196,7 +191,7 @@ async def test_organization_managed_https_key_rotation_is_private_and_live(
     target = {'binding': alias, 'type': 'http', 'id': 'push'}
     pinned = await worker.validate_target(target, **scope)
     cfg, cipher = await control.pool.fetchrow(
-        'SELECT spec::text,signing_ciphertext FROM marie_runtime.event_target_registration WHERE id=$1',
+        'SELECT spec::text,signing_ciphertext FROM marie_runtime.event_target_registration t JOIN marie_runtime.event_webhook_secret k USING(organization_id,id) WHERE id=$1',
         descriptor['id'],
     )
     assert secret not in cfg and secret.encode() not in cipher
@@ -217,6 +212,24 @@ async def test_organization_managed_https_key_rotation_is_private_and_live(
     )
     await worker(uuid4(), pinned, event, event, **scope)
     assert send.await_args.kwargs == {'signing_secret': newer}
+    # Studio rotates without changing the target digest, including on queued deliveries.
+    async with control.pool.acquire() as conn, conn.transaction():
+        await conn.execute("SELECT set_config('marie.webhook_grace_seconds','1',true)")
+        await conn.execute(
+            '''UPDATE marie_runtime.event_webhook_secret
+               SET signing_ciphertext=$1,signing_expires_at=clock_timestamp()+interval '1.5 seconds' WHERE id=$2''',
+            cipher,
+            descriptor['id'],
+        )
+    await worker(uuid4(), pinned, event, event, **scope)
+    assert send.await_args.kwargs == {'signing_secret': newer, 'next_secret': secret}
+    assert '_previous_ciphertext' not in send.await_args.args[0]
+    await control.pool.execute('SELECT pg_sleep(1.05)')
+    await worker(uuid4(), pinned, event, event, **scope)
+    assert send.await_args.kwargs == {'signing_secret': secret}
+    await control.pool.execute('SELECT pg_sleep(0.5)')
+    with pytest.raises(RuntimeError, match='expired'):
+        await worker(uuid4(), pinned, event, event, **scope)
     await control.set_enabled(alias, False, self_service=True, **scope)
     with pytest.raises(TargetRejected):
         await worker(uuid4(), pinned, event, event, **scope)
@@ -227,7 +240,7 @@ async def test_organization_managed_https_key_rotation_is_private_and_live(
             self_service=True,
             **scope,
         )
-    assert send.await_count == 2
+    assert send.await_count == 4
 
 
 async def test_messaging_worker_requires_pinned_operator_binding(registry, tmp_path):
@@ -332,16 +345,12 @@ async def test_messaging_delivery_claim_respects_target_fabric(registry, tmp_pat
     )
 
 
-async def test_org_destination_pins_alias_and_credentials_once(registry, monkeypatch):
+async def test_org_destination_pins_alias_and_credentials_once(registry, webhook_key):
     from marie.events.signing_keys import unseal
     from marie.events.target_registry import resolve_registration
 
     control, _, scope = registry
     org, other_org = scope['organization_id'], uuid4()
-    monkeypatch.setenv(
-        'MARIE_EVENT_WEBHOOK_MASTER_KEY',
-        base64.urlsafe_b64encode(bytes(range(32))).decode(),
-    )
     alias = uuid4().hex
     secret = 'organization-test-signing-key'
     descriptor = await control.provision(

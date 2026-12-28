@@ -18,6 +18,10 @@ from google.protobuf import descriptor_pool, json_format, message_factory
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from marie.events.json_codec import dumps
+from marie.events.signing_keys import (
+    WEBHOOK_NEXT_SIGNATURE_HEADER,
+    WEBHOOK_SIGNATURE_HEADER,
+)
 from marie.events.targets import TargetRejected, native_json
 
 
@@ -84,7 +88,13 @@ class PublicResolver(aiohttp.abc.AbstractResolver):
 
 
 async def send_webhook(
-    binding, delivery_id, payload, transformed, *, signing_secret: str
+    binding,
+    delivery_id,
+    payload,
+    transformed,
+    *,
+    signing_secret: str,
+    next_secret: str | None = None,
 ):
     if not signing_secret:
         raise RuntimeError('Webhook signing credential unavailable')
@@ -93,12 +103,16 @@ async def send_webhook(
     ).encode()
     headers = {
         'X-Marie-Delivery-Id': delivery_id,
-        'X-Marie-Signature': 'sha256='
+        WEBHOOK_SIGNATURE_HEADER: 'sha256='
         + hmac.new(signing_secret.encode(), body, hashlib.sha256).hexdigest(),
         'Content-Type': (
             'application/json' if transformed else 'application/cloudevents+json'
         ),
     }
+    if next_secret:
+        headers[WEBHOOK_NEXT_SIGNATURE_HEADER] = (
+            'sha256=' + hmac.new(next_secret.encode(), body, hashlib.sha256).hexdigest()
+        )
     TraceContextTextMapPropagator().inject(headers)
     timeout = aiohttp.ClientTimeout(total=binding.get('timeout_seconds', 10))
     connector = aiohttp.TCPConnector(resolver=PublicResolver(), use_dns_cache=False)

@@ -1651,6 +1651,21 @@ class MarieServerGateway(CompositeServer):
             unit="{gateway}",
         )
 
+        def router_progress(_: Any) -> list[Observation]:
+            router = getattr(self, "event_router", None)
+            if router is None or router.last_success_at is None:
+                return []
+            return [
+                Observation(router.last_success_at, self._infrastructure_metric_scope)
+            ]
+
+        self.meter.create_observable_gauge(
+            name="marie_event_router_last_success",
+            callbacks=[router_progress],
+            description="Unix time of the last successful event matching, replay and claim cycle",
+            unit="s",
+        )
+
         def slots(key: str) -> list[Observation]:
             if (
                 self._metric_capacity_pool_id is None

@@ -27,6 +27,8 @@ async def run_bootstrap(
     env.pop('WORKSPACE_KEY_SECRET', None)
     env.pop('WORKSPACE_KEY_SECRET_FILE', None)
     env.pop('M3FORGE_SECURITY_DIR', None)
+    env.pop('MARIE_EVENT_WEBHOOK_MASTER_KEY', None)
+    env.pop('MARIE_EVENT_WEBHOOK_MASTER_KEY_FILE', None)
     env['DATA_DIR'] = str(destination.parent)
     env['MARIE_DEFAULT_MOUNT'] = str(destination.parent)
     env['MARIE_PSQL_DIR'] = __default_psql_dir__
@@ -251,6 +253,7 @@ async def test_default_bootstrap_directory(tmp_path: Path) -> None:
         assert {p.name for p in directory.iterdir()} == {
             'gateway-token',
             'workspace-key-secret',
+            'event-webhook-master-key',
         }
         for path in directory.iterdir():
             assert stat.S_IMODE(path.stat().st_mode) == 0o600

@@ -202,8 +202,17 @@ class SchedulerTargetDispatcher(TargetRegistry):
                 registration_id=target['binding_id'],
                 purpose='target',
             )
+            signatures = {'signing_secret': secret}
+            if previous := binding.pop('_previous_ciphertext', None):
+                signatures['next_secret'] = secret
+                signatures['signing_secret'] = unseal(
+                    previous,
+                    organization_id=str(organization_id),
+                    registration_id=target['binding_id'],
+                    purpose='target',
+                )
             return await send_webhook(
-                binding, delivery_id, payload, transformed, signing_secret=secret
+                binding, delivery_id, payload, transformed, **signatures
             )
         if kind != 'log':
             raise TargetRejected(f'Unsupported delivery target type: {kind}')

@@ -84,6 +84,7 @@ def test_all_infrastructure_metrics_include_fabric_gateway_and_process(
         "selection_count": {("executor", "node-a:5000"): 8},
     }
     gateway._setup_infrastructure_metrics()
+    gateway.event_router = SimpleNamespace(last_success_at=987.0)
     gateway._gateway_request_seconds.record(
         0.25,
         {
@@ -99,7 +100,8 @@ def test_all_infrastructure_metrics_include_fabric_gateway_and_process(
         for scope in resource.scope_metrics
         for metric in scope.metrics
     }
-    assert len(metrics) == 10
+    assert len(metrics) == 11
+    assert list(metrics["marie_event_router_last_success"].data.data_points)[0].value == 987.0
     assert (
         list(metrics["marie_executor_slot_observed_at"].data.data_points)[0].value
         == 1000.0
@@ -123,6 +125,15 @@ def test_all_infrastructure_metrics_include_fabric_gateway_and_process(
         for point in metric.data.data_points
     ]
     assert repeated_timestamps == [1000.0, 1000.0]
+    assert [
+        point.value
+        for resource in repeated.resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+        if metric.name == "marie_event_router_last_success"
+        for point in metric.data.data_points
+    ] == [987.0]
+    gateway.event_router = None
     gateway._slot_observed_at = time.monotonic() - 181
     data = reader.get_metrics_data()
     assert not any(
@@ -130,7 +141,7 @@ def test_all_infrastructure_metrics_include_fabric_gateway_and_process(
         for resource in data.resource_metrics
         for scope in resource.scope_metrics
         for metric in scope.metrics
-        if metric.name.startswith("marie_executor_slot_")
+        if metric.name.startswith("marie_executor_slot_") or metric.name == "marie_event_router_last_success"
     )
     gateway._slot_observed_at = time.monotonic()
     gateway._metric_capacity_pool_id = None

@@ -84,7 +84,7 @@ signature = hmac.digest(key, body, "sha256").hex()
 request = Request("http://127.0.0.1:8099/exports", data=body, headers={
     "Content-Type": "application/json",
     "X-Marie-Delivery-Id": delivery_id,
-    "X-Marie-Signature": "sha256=" + signature,
+    "Webhook-Signature": "sha256=" + signature,
 })
 
 urlopen(request).close()

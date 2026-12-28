@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import os
 from collections.abc import Iterator
 from pathlib import Path
@@ -47,6 +48,7 @@ def event_database(request: pytest.FixtureRequest) -> Iterator[tuple[str, UUID]]
                     '113_event_scope.sql',
                     '116_native_review_completion.sql',
                     '123_shared_review_trigger.sql',
+                    '148_event_operations.sql',
                 ):
                     if hasattr(request, 'param') and int(name[:3]) > request.param:
                         continue
@@ -62,3 +64,17 @@ def event_database(request: pytest.FixtureRequest) -> Iterator[tuple[str, UUID]]
             yield dsn, ORG
         finally:
             admin.execute(sql.SQL('DROP DATABASE {}').format(sql.Identifier(db)))
+
+
+@pytest.fixture(scope='module')
+def webhook_key(event_database: tuple[str, UUID]) -> Iterator[None]:
+    from marie.events.signing_keys import bootstrap_key
+
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv(
+            'MARIE_EVENT_WEBHOOK_MASTER_KEY',
+            base64.urlsafe_b64encode(os.urandom(32)).decode(),
+        )
+        with psycopg.connect(event_database[0]) as setup:
+            bootstrap_key(setup)
+        yield

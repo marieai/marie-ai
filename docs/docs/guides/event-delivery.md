@@ -7,7 +7,7 @@ A publisher can get an `accepted` receipt while its receiver is still offline. F
 
 ## Prepare the receiver
 
-Use a test organization, a gateway with the event bus and delivery worker running, and an empty SQLite database. The commands use Bash, curl, jq, the Marie Python environment and a trusted operator connection to the scheduler database (for example, via `PGSERVICE`). Provision the same deployment wrapping key, `MARIE_EVENT_WEBHOOK_MASTER_KEY`, to the operator CLI and gateway workers. Give the operator and the receiver a **separate**, shared UTF-8 signing secret of 16–4096 bytes.
+Use a test organization, a gateway with the event bus and delivery worker running, and an empty SQLite database. The commands use Bash, curl, jq, the Marie Python environment and a trusted operator connection to the scheduler database (for example, via `PGSERVICE`). The operator CLI and gateway workers must share the `event-webhook-master-key` file created by `marie gateway-key --bootstrap`. Give the operator and the receiver a **separate**, shared UTF-8 signing secret of 16–4096 bytes.
 
 On the receiver host, save the [Python receiver](/examples/export_receiver.py) as `export_receiver.py`. Start it with a mounted signing secret. Set up an HTTPS endpoint on port 443 that forwards `/exports` to this loopback process. Its hostname must resolve exclusively to public addresses and its certificate must be trusted by the worker. The worker follows no redirects. For a loopback-only exercise, use [Test a receiver after a lost reply](../getting-started/job-management/durable-execution.mdx#test-a-receiver-after-a-lost-reply).
 

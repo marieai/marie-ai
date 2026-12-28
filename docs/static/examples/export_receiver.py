@@ -70,7 +70,7 @@ class ExportReceiver(BaseHTTPRequestHandler):
             b'sha256=' + hmac.digest(self.signing_key, raw, 'sha256').hex().encode()
         )
         if not hmac.compare_digest(
-            expected, self.headers.get('X-Marie-Signature', '').encode()
+            expected, self.headers.get('Webhook-Signature', '').encode()
         ):
             self.send_error(401)
             return

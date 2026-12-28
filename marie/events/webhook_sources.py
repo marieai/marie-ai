@@ -20,7 +20,11 @@ from marie.events.envelope import (
 )
 from marie.events.json_codec import dumps, loads
 from marie.events.pattern import transform_input, validate_mapping
-from marie.events.signing_keys import seal, unseal
+from marie.events.signing_keys import (
+    WEBHOOK_SIGNATURE_HEADER,
+    save_registration_secret,
+    unseal,
+)
 from marie.storage.database.postgres_pool import AsyncPostgresConnection
 
 
@@ -33,9 +37,12 @@ class WebhookSource:
     data_path: str
     signature_header: str
     signing_secret: str = field(repr=False)
+    previous_secret: str | None = field(default=None, repr=False)
 
     @classmethod
-    def from_config(cls, conf: dict, *, signing_secret: str) -> WebhookSource:
+    def from_config(
+        cls, conf: dict, *, signing_secret: str, previous_secret: str | None = None
+    ) -> WebhookSource:
         org = UUID(str(conf['organization_id']))
         source = cls(
             org,
@@ -43,8 +50,9 @@ class WebhookSource:
             conf['type'],
             conf['id_path'],
             conf['data_path'],
-            conf.get('signature_header', 'X-Marie-Signature'),
+            conf.get('signature_header', WEBHOOK_SIGNATURE_HEADER),
             signing_secret,
+            previous_secret,
         )
         if not org.int:
             raise ValueError('A webhook source requires a non-nil owner')
@@ -63,11 +71,15 @@ class WebhookSource:
     def authenticated(self, body: bytes, supplied: str) -> bool:
         if not re.fullmatch(r'sha256=[a-f0-9]{64}', supplied):
             return False
-        expected = (
-            'sha256='
-            + hmac.new(self.signing_secret.encode(), body, hashlib.sha256).hexdigest()
-        )
-        return hmac.compare_digest(supplied, expected)
+        matched = False
+        for secret in (self.signing_secret, self.previous_secret):
+            if secret:
+                expected = (
+                    'sha256='
+                    + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+                )
+                matched |= hmac.compare_digest(supplied, expected)
+        return matched
 
     def normalize(self, raw: bytes) -> Entry:
         def unique(pairs: list[tuple]) -> dict:
@@ -110,6 +122,7 @@ async def provision_source(
     *,
     organization_id: UUID,
     signing_secret: str | None = None,
+    actor_id: UUID | None = None,
     self_service: bool = False,
 ) -> UUID:
     """Create or update one scoped registration, preserving its identity and enablement."""
@@ -181,7 +194,7 @@ async def provision_source(
             f'event-source:{organization_id}:{alias}',
         )
         existing = await conn.fetchrow(
-            """SELECT id,kind,source,self_service,signing_ciphertext
+            """SELECT id,kind,source,self_service
                  FROM marie_runtime.event_source_registration
                 WHERE organization_id=$1 AND alias=$2 FOR UPDATE""",
             organization_id,
@@ -190,31 +203,31 @@ async def provision_source(
         if existing:
             if (existing[1], existing[2], existing[3]) != (kind, source, self_service):
                 raise PermissionError('Existing source has a different identity')
-            registration_id, ciphertext = existing[0], existing[4]
+            registration_id = existing[0]
         else:
-            registration_id, ciphertext = uuid4(), None
+            registration_id = uuid4()
         if kind == 'webhook':
-            if signing_secret is not None:
-                ciphertext = seal(
-                    signing_secret,
-                    organization_id=organization_id,
-                    registration_id=registration_id,
-                    purpose='source',
-                )
-            elif ciphertext is None:
-                raise ValueError('Webhook registration requires a signing key')
+            await save_registration_secret(
+                conn,
+                organization_id,
+                registration_id,
+                'source',
+                alias,
+                signing_secret,
+                bool(existing),
+                actor_id,
+            )
         await conn.execute(
             """INSERT INTO marie_runtime.event_source_registration
-                       (id,organization_id,alias,kind,source,spec,signing_ciphertext,self_service)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
-                ON CONFLICT (id) DO UPDATE SET spec=EXCLUDED.spec, signing_ciphertext=EXCLUDED.signing_ciphertext""",
+                       (id,organization_id,alias,kind,source,spec,self_service)
+                VALUES (%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (id) DO UPDATE SET spec=EXCLUDED.spec""",
             registration_id,
             organization_id,
             alias,
             kind,
             source,
             Jsonb(config, dumps=dumps),
-            ciphertext,
             self_service,
         )
     return registration_id
@@ -268,15 +281,19 @@ async def load_webhook(
 ) -> WebhookSource | None:
     """Read an active provider and pin its registration through the containing publish transaction."""
     row = await conn.fetchrow(
-        """SELECT r.organization_id,r.source,r.spec,r.signing_ciphertext
+        """SELECT r.organization_id,r.source,r.spec,k.signing_ciphertext,
+                    CASE WHEN k.previous_until > statement_timestamp() THEN k.previous_ciphertext END
              FROM marie_runtime.event_source_registration r
+             JOIN marie_runtime.event_webhook_secret k
+               ON k.organization_id=r.organization_id AND k.direction=r.signing_direction AND k.id=r.id
             WHERE r.id=$1 AND r.enabled AND r.kind='webhook'
-            FOR SHARE OF r""",
+              AND (k.signing_expires_at IS NULL OR k.signing_expires_at > statement_timestamp())
+            FOR SHARE OF r,k""",
         registration_id,
     )
     if not row:
         return None
-    org, source, config, ciphertext = row
+    org, source, config, ciphertext, previous = row
     secret = unseal(
         ciphertext,
         organization_id=org,
@@ -290,4 +307,12 @@ async def load_webhook(
             source=source,
         ),
         signing_secret=secret,
+        previous_secret=unseal(
+            previous,
+            organization_id=org,
+            registration_id=registration_id,
+            purpose='source',
+        )
+        if previous
+        else None,
     )

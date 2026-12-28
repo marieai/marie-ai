@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import hmac
 import json
 import os
@@ -32,11 +31,7 @@ def external_event(source: str, occurrence: str = 'once') -> list[Entry]:
 
 
 @pytest.fixture
-async def source_db(event_database, monkeypatch):
-    monkeypatch.setenv(
-        'MARIE_EVENT_WEBHOOK_MASTER_KEY',
-        base64.urlsafe_b64encode(os.urandom(32)).decode(),
-    )
+async def source_db(event_database, webhook_key):
     async with await psycopg.AsyncConnection.connect(
         event_database[0], autocommit=True
     ) as raw:
@@ -103,7 +98,7 @@ async def test_organization_provider_rotation_revocation_and_ownership(source_db
         assert descriptor['id'] == str(id_)
         assert key not in str(descriptor) and 'ciphertext' not in str(descriptor)
     ciphertext = await conn.fetchval(
-        'SELECT signing_ciphertext FROM marie_runtime.event_source_registration WHERE id=$1',
+        'SELECT signing_ciphertext FROM marie_runtime.event_webhook_secret WHERE id=$1',
         first,
     )
     assert keys[0].encode() not in ciphertext

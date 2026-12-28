@@ -446,6 +446,7 @@ class EventRouter:
         self.concurrency = concurrency
         self._wake = asyncio.Event()
         self._stopped = False
+        self.last_success_at: float | None = None
 
     async def wake(self, payload: Any = None) -> None:
         self._wake.set()
@@ -738,6 +739,14 @@ class EventRouter:
         )
         if not isinstance(code, (int, str)) or len(str(code)) > 64:
             code = None
+        if (
+            error is None
+            and row.get('target', {}).get('type') == 'http'
+            and isinstance(receipt, dict)
+        ):
+            status_code = receipt.get('status')
+            if isinstance(status_code, int) and 200 <= status_code < 300:
+                code = status_code
         async with self.pool.acquire() as conn, conn.transaction():
             status = await conn.fetchval(
                 f'''UPDATE {_DB}.event_delivery SET status=CASE
@@ -812,14 +821,17 @@ class EventRouter:
         try:
             while not self._stopped:
                 self._wake.clear()
+                cycle_ok = True
                 processed = replay = False
                 try:
                     processed = await self.match_pending()
                 except Exception:
+                    cycle_ok = False
                     _LOG.exception('Event matching failed')
                 try:
                     replay = await self._advance_replay()
                 except Exception:
+                    cycle_ok = False
                     _LOG.exception('Event replay failed')
                 try:
                     while len(running) < self.concurrency and not self._stopped:
@@ -830,7 +842,11 @@ class EventRouter:
                         running.add(task)
                         task.add_done_callback(done)
                 except Exception:
+                    cycle_ok = False
                     _LOG.exception('Event delivery claim failed')
+                if cycle_ok:
+                    # A successful empty scan is progress even on a quiet bus.
+                    self.last_success_at = time.time()
                 if processed or replay:
                     continue
                 if not self._stopped:
