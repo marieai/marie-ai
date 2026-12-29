@@ -1,0 +1,31 @@
+# Add to ClickStack or all-in-one after applying the collector grants.
+# Use --project-directory . from the Marie-AI checkout.
+services:
+  otel-collector:
+    environment:
+      CLICKHOUSE_USERNAME: otel_public
+      CLICKHOUSE_PASSWORD: ${OTEL_PUBLIC_CLICKHOUSE_PASSWORD:?Set the otel_public password}
+
+  otel-scoped:
+    image: otel/opentelemetry-collector-contrib:0.149.0
+    command: ["--config=/etc/otel/scoped.yaml"]
+    restart: unless-stopped
+    logging:
+      driver: local
+    networks: [otel_scoped]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      OTEL_STUDIO_TOKEN: ${OTEL_STUDIO_TOKEN:?Set the private Studio OTLP token}
+      OTEL_AGENT_TOKEN: ${OTEL_AGENT_TOKEN:?Set the private worker OTLP token}
+      OTEL_SCOPED_CLICKHOUSE_PASSWORD: ${OTEL_SCOPED_CLICKHOUSE_PASSWORD:?Set the otel_scoped password}
+      OTEL_SCOPED_CLICKHOUSE_ENDPOINT: ${OTEL_SCOPED_CLICKHOUSE_ENDPOINT:-tcp://host.docker.internal:${CLICKHOUSE_NATIVE_PORT:-9000}}
+    volumes:
+      - ./deploy/helm/charts/marie/charts/otel-collector/files/scoped.yaml:/etc/otel/scoped.yaml:ro
+    ports:
+      - "127.0.0.1:4320:4320"
+      - "127.0.0.1:4321:4321"
+    mem_limit: 512m
+
+networks:
+  otel_scoped: {}

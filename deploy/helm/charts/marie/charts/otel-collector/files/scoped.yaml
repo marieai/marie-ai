@@ -1,0 +1,65 @@
+# Only trusted servers can submit verified ownership. No public receiver shares this exporter.
+extensions:
+  bearertokenauth/studio:
+    token: ${env:OTEL_STUDIO_TOKEN}
+  bearertokenauth/agent:
+    token: ${env:OTEL_AGENT_TOKEN}
+
+receivers:
+  otlp/studio:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4320
+        max_request_body_size: 10485760
+        auth:
+          authenticator: bearertokenauth/studio
+  otlp/agent:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4321
+        max_request_body_size: 10485760
+        auth:
+          authenticator: bearertokenauth/agent
+
+processors:
+  memory_limiter/scoped:
+    check_interval: 1s
+    limit_mib: 384
+    spike_limit_mib: 96
+
+exporters:
+  clickhouse/scoped:
+    endpoint: ${env:OTEL_SCOPED_CLICKHOUSE_ENDPOINT}
+    database: marie_scoped_ingest
+    username: otel_scoped
+    password: ${env:OTEL_SCOPED_CLICKHOUSE_PASSWORD}
+    create_schema: false
+    logs_table_name: logs
+    traces_table_name: spans
+    metrics_tables:
+      gauge: {name: metrics_gauge}
+      sum: {name: metrics_sum}
+      histogram: {name: metrics_histogram}
+      exponential_histogram: {name: metrics_exponential_histogram}
+      summary: {name: metrics_summary}
+    # The request must see exporter failures. Do not acknowledge a queued batch.
+    async_insert: false
+    sending_queue: {enabled: false}
+    retry_on_failure: {enabled: false}
+    timeout: 8s
+
+service:
+  extensions: [bearertokenauth/studio, bearertokenauth/agent]
+  pipelines:
+    logs/scoped:
+      receivers: [otlp/studio]
+      processors: [memory_limiter/scoped]
+      exporters: [clickhouse/scoped]
+    traces/scoped:
+      receivers: [otlp/studio, otlp/agent]
+      processors: [memory_limiter/scoped]
+      exporters: [clickhouse/scoped]
+    metrics/scoped:
+      receivers: [otlp/studio]
+      processors: [memory_limiter/scoped]
+      exporters: [clickhouse/scoped]

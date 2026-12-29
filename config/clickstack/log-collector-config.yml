@@ -1,11 +1,11 @@
 # ############### Log Collector Sidecar Configuration ###############
 #
-# Collects Docker container logs and forwards to ClickStack/HyperDX
+# Collects Docker container logs and forwards to the diagnostics Collector
 # Optimized for marie-ai log format:
 #   INFO   2026-01-12 14:59:55,272:            : PostgreSQLJobScheduler[]@ 7 Message here
 #
 # Data flow:
-#   Docker containers -> JSON logs -> OTel Collector -> HyperDX -> ClickHouse
+#   Docker containers -> JSON logs -> OTel Collector -> platform_telemetry.logs
 
 receivers:
   # Docker container logs (JSON format from Docker daemon)
@@ -19,30 +19,29 @@ receivers:
     start_at: end
     include_file_path: true
     include_file_name: true
-    multiline:
-      line_start_pattern: '^(INFO|WARN|ERROR|DEBUG|CRITICAL|FATAL|WARNI)'
-
+    # Each physical line is a Docker JSON envelope. Parse it before interpreting its message.
     operators:
-      # Parse Docker JSON log format first`1
+      # Parse Docker JSON log format first
       - type: json_parser
         id: docker_parser
         timestamp:
           parse_from: attributes.time
-          layout: '%Y-%m-%dT%H:%M:%S.%LZ'
-        on_error: send
+          layout_type: gotime
+          layout: '2006-01-02T15:04:05.999999999Z07:00'
+        on_error: send_quiet
 
       # Extract container ID from file path
       - type: regex_parser
         id: extract_container_id
         parse_from: attributes["log.file.path"]
         regex: '/var/lib/docker/containers/(?P<container_id>[a-f0-9]{64})/'
-        on_error: send
+        on_error: send_quiet
 
       # Move Docker 'log' field to body
       - type: move
         from: attributes.log
         to: body
-        on_error: send
+        on_error: send_quiet
 
       # ############### Marie-AI Log Format Parser ###############
       # Format: LEVEL   TIMESTAMP:            : COMPONENT[]@ THREAD MESSAGE
@@ -60,7 +59,7 @@ receivers:
         if: 'body matches "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"'
         parse_from: body
         regex: "(?P<job_id>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
-        on_error: send
+        on_error: send_quiet
 
       # Extract submission_id
       - type: regex_parser
@@ -68,7 +67,7 @@ receivers:
         if: 'body matches "submission_id"'
         parse_from: body
         regex: 'submission_id[:\s]+(?P<submission_id>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'
-        on_error: send
+        on_error: send_quiet
 
       # Extract job status from various message patterns
       - type: regex_parser
@@ -76,7 +75,7 @@ receivers:
         if: 'body matches "(?i)(completed|scheduled|started|succeeded|enqueued|failed|processed|SUCCEEDED|FAILED)"'
         parse_from: body
         regex: '(?i)(?:Job\s+)?(?P<job_status>completed|scheduled|started|succeeded|enqueued|failed|processed successfully|SUCCEEDED|FAILED)'
-        on_error: send
+        on_error: send_quiet
 
       # Extract executor name
       - type: regex_parser
@@ -84,7 +83,7 @@ receivers:
         if: 'body matches "_executor"'
         parse_from: body
         regex: '(?P<executor_name>\w+_executor)'
-        on_error: send
+        on_error: send_quiet
 
       # Extract entrypoint (executor://path format)
       - type: regex_parser
@@ -92,7 +91,7 @@ receivers:
         if: 'body matches "://document/"'
         parse_from: body
         regex: '(?P<entrypoint>\w+://document/\w+)'
-        on_error: send
+        on_error: send_quiet
 
       # ############### Extract Timing Information ###############
       # Extract duration in seconds (0.26s, 2.65s format)
@@ -101,7 +100,7 @@ receivers:
         if: 'body matches "[0-9.]+s "'
         parse_from: body
         regex: '(?:in\s+)?(?P<duration_seconds>[0-9.]+)s(?:\s|$|,)'
-        on_error: send
+        on_error: send_quiet
 
       # Extract timing breakdown (signal=0.011s, post-signal=0.010s)
       - type: regex_parser
@@ -109,7 +108,7 @@ receivers:
         if: 'body matches "signal="'
         parse_from: body
         regex: 'signal=(?P<signal_time>[0-9.]+)s.*?post-signal=(?P<post_signal_time>[0-9.]+)s'
-        on_error: send
+        on_error: send_quiet
 
       # Extract etcd timing
       - type: regex_parser
@@ -117,7 +116,7 @@ receivers:
         if: 'body matches "Etcd update"'
         parse_from: body
         regex: 'lease=(?P<etcd_lease_time>[0-9.]+)s\s+put=(?P<etcd_put_time>[0-9.]+)s\s+total=(?P<etcd_total_time>[0-9.]+)s'
-        on_error: send
+        on_error: send_quiet
 
       # ############### Extract Scheduler Information ###############
       # Extract DAG status
@@ -126,7 +125,7 @@ receivers:
         if: 'body matches "DAG status"'
         parse_from: body
         regex: 'DAG status:\s*(?P<dag_id>[0-9a-f-]+),\s*status=(?P<dag_status>\w+)'
-        on_error: send
+        on_error: send_quiet
 
       # Extract scheduling metrics
       - type: regex_parser
@@ -134,7 +133,7 @@ receivers:
         if: 'body matches "scheduled /"'
         parse_from: body
         regex: '(?P<scheduled_count>\d+)\s+scheduled\s*/\s*(?P<candidate_count>\d+)\s+candidates'
-        on_error: send
+        on_error: send_quiet
 
       # Extract available slots
       - type: regex_parser
@@ -142,7 +141,7 @@ receivers:
         if: 'body matches "Available slots"'
         parse_from: body
         regex: 'Available slots\s*\((?P<used_slots>\d+)/(?P<total_slots>\d+)\)'
-        on_error: send
+        on_error: send_quiet
 
       # ############### Extract Network/Deployment Info ###############
       # Extract deployment target (IP:port)
@@ -151,7 +150,7 @@ receivers:
         if: 'body matches "Sent request to"'
         parse_from: body
         regex: 'Sent request to (?P<target_host>[\d.]+):(?P<target_port>\d+) on deployment (?P<target_deployment>\w+)'
-        on_error: send
+        on_error: send_quiet
 
       # ############### Extract Event Information ###############
       # Extract event type from native_handler logs
@@ -160,7 +159,7 @@ receivers:
         if: 'body matches "\"event\":"'
         parse_from: body
         regex: '"event":\s*"(?P<event_type>[^"]+)"'
-        on_error: send
+        on_error: send_quiet
 
       # Extract api_key (first 10 chars for identification)
       - type: regex_parser
@@ -168,7 +167,7 @@ receivers:
         if: 'body matches "\"api_key\":"'
         parse_from: body
         regex: '"api_key":\s*"(?P<api_key>[^"]{10})'
-        on_error: send
+        on_error: send_quiet
 
       # Extract planner name
       - type: regex_parser
@@ -176,7 +175,7 @@ receivers:
         if: 'body matches "planner"'
         parse_from: body
         regex: "(?:planner['\"]?[:\\s]+['\"]?)(?P<planner_name>\\w+)"
-        on_error: send
+        on_error: send_quiet
 
       # ############### Severity Mapping ###############
       - type: severity_parser
@@ -190,7 +189,7 @@ receivers:
           info: ["INFO"]
           debug: ["DEBUG"]
 
-  # OTLP receiver for applications sending logs directly
+  # Additional diagnostic inputs never reach the scoped Collector
   otlp:
     protocols:
       grpc:
@@ -252,12 +251,6 @@ exporters:
     tls:
       insecure: true
 
-  # Debug exporter (for troubleshooting)
-  debug:
-    verbosity: basic
-    sampling_initial: 5
-    sampling_thereafter: 500
-
 extensions:
   health_check:
     endpoint: 0.0.0.0:13133
@@ -269,7 +262,7 @@ service:
     logs:
       receivers: [filelog/docker, otlp]
       processors: [memory_limiter, resource, transform, batch]
-      exporters: [otlphttp, debug]
+      exporters: [otlphttp]
 
   telemetry:
     logs:

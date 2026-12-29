@@ -43,7 +43,7 @@ clickhouse:
   host: ""
   httpPort: 8123
   database: telemetry
-  username: default
+  username: hyperdx_telemetry
   password: ""
 
 resources:

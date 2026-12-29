@@ -131,6 +131,48 @@ def test_submission_and_transport_links_are_distinct(item, agent_traces) -> None
     assert not invalid.links
 
 
+def test_submission_link_survives_scoped_agent_export(
+    item: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from marie.instrumentation.tenant_scope import TelemetryScope, using_telemetry_scope
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    from marie.executor.agent import repository_activity
+    from marie.executor.agent.repository_tracing import _ClaimBatch, encode_spans
+
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(_ClaimBatch(exporter))
+    monkeypatch.setattr(repository_activity, 'agent_tracer', provider.get_tracer)
+    scope = TelemetryScope(str(item.claim.claim_input.organization_id), str(uuid4()))
+    try:
+        tracer = provider.get_tracer('test')
+        with tracer.start_as_current_span('POST /api/v1/invoke') as gateway:
+            origin = gateway.get_span_context()
+            item.submission_trace_context = inject_trace_context()
+        with using_telemetry_scope(scope), invocation_span(item):
+            pass
+        provider.force_flush()
+        (span,) = exporter.get_finished_spans()
+        resource = encode_spans([span]).resource_spans[0]
+        saved = resource.scope_spans[0].spans[0]
+        assert not saved.parent_span_id
+        assert saved.trace_id.hex() != f'{origin.trace_id:032x}'
+        (link,) = saved.links
+        assert link.trace_id.hex() == f'{origin.trace_id:032x}'
+        assert link.span_id.hex() == f'{origin.span_id:016x}'
+        assert {a.key: a.value.string_value for a in link.attributes} == {
+            'marie.link.kind': 'submission'
+        }
+        attrs = {a.key: a.value.string_value for a in resource.resource.attributes}
+        assert attrs['marie.workspace_id'] == scope.workspace_id
+    finally:
+        provider.shutdown()
+
+
 async def test_conversation_groups_distinct_turn_traces(item, agent_traces):
     thread = str(uuid4())
     dags = [str(uuid4()), str(uuid4())]

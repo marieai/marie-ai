@@ -1,10 +1,4 @@
-# ############### OpenTelemetry Collector Configuration for ClickStack ###############
-#
-# This collector receives OTLP data and exports to ClickHouse for observability.
-# Used with docker-compose.clickstack.yml when running with --profile collector
-#
-# Data flow:
-#   Application -> OTLP -> OTel Collector -> ClickHouse -> HyperDX UI
+# Diagnostics only. Scoped application OTLP uses its own receiver and database.
 
 receivers:
   # OTLP receiver for logs, traces, and metrics
@@ -55,7 +49,27 @@ receivers:
       processes:
 
 processors:
-  # Batch processor for efficient exports
+  # Public OTLP is never authoritative for tenant ownership.
+  transform/untrusted:
+    error_mode: propagate
+    trace_statements:
+      - context: span
+        statements:
+          - delete_matching_keys(resource.attributes, "^(marie[._])?(organization_id|workspace_id|project_id|identity_state|identity_version)$$")
+          - delete_matching_keys(scope.attributes, "^(marie[._])?(organization_id|workspace_id|project_id|identity_state|identity_version)$$")
+          - delete_matching_keys(attributes, "^(marie[._])?(organization_id|workspace_id|project_id|identity_state|identity_version)$$")
+    log_statements:
+      - context: log
+        statements:
+          - delete_matching_keys(resource.attributes, "^(marie[._])?(organization_id|workspace_id|project_id|identity_state|identity_version)$$")
+          - delete_matching_keys(scope.attributes, "^(marie[._])?(organization_id|workspace_id|project_id|identity_state|identity_version)$$")
+          - delete_matching_keys(attributes, "^(marie[._])?(organization_id|workspace_id|project_id|identity_state|identity_version)$$")
+    metric_statements:
+      - context: datapoint
+        statements:
+          - delete_matching_keys(resource.attributes, "^(marie[._])?(organization_id|workspace_id|project_id|identity_state|identity_version)$$")
+          - delete_matching_keys(scope.attributes, "^(marie[._])?(organization_id|workspace_id|project_id|identity_state|identity_version)$$")
+          - delete_matching_keys(attributes, "^(marie[._])?(organization_id|workspace_id|project_id|identity_state|identity_version)$$")
   batch:
     send_batch_size: 100
     send_batch_max_size: 200
@@ -96,10 +110,10 @@ processors:
           - set(status.code, 1) where status.code == 0
 
 exporters:
-  # ClickHouse exporter for all telemetry data
+  # No route from these receivers into application storage.
   clickhouse:
     endpoint: tcp://marie-clickhouse:9000
-    database: telemetry
+    database: platform_telemetry
     username: ${env:CLICKHOUSE_USERNAME}
     password: ${env:CLICKHOUSE_PASSWORD}
     logs_table_name: logs
@@ -125,12 +139,6 @@ exporters:
       max_interval: 30s
       max_elapsed_time: 300s
 
-  # Debug exporter for troubleshooting
-  debug:
-    verbosity: basic
-    sampling_initial: 5
-    sampling_thereafter: 200
-
   # Prometheus exporter for metrics scraping
   prometheus:
     endpoint: 0.0.0.0:8889
@@ -142,35 +150,27 @@ extensions:
   health_check:
     endpoint: 0.0.0.0:13133
 
-  # Performance profiler
-  pprof:
-    endpoint: 0.0.0.0:1777
-
-  # zPages for debugging
-  zpages:
-    endpoint: 0.0.0.0:55679
-
 service:
-  extensions: [health_check, pprof, zpages]
+  extensions: [health_check]
 
   pipelines:
     # Logs pipeline
     logs:
       receivers: [otlp, filelog]
-      processors: [memory_limiter, resourcedetection, resource, batch]
-      exporters: [clickhouse, debug]
+      processors: [memory_limiter, transform/untrusted, resourcedetection, resource, batch]
+      exporters: [clickhouse]
 
     # Traces pipeline
     traces:
       receivers: [otlp]
-      processors: [memory_limiter, resourcedetection, resource, transform/status, batch]
-      exporters: [clickhouse, debug]
+      processors: [memory_limiter, transform/untrusted, resourcedetection, resource, transform/status, batch]
+      exporters: [clickhouse]
 
     # Metrics pipeline
     metrics:
       receivers: [otlp, hostmetrics]
-      processors: [memory_limiter, resourcedetection, resource, batch]
-      exporters: [clickhouse, prometheus, debug]
+      processors: [memory_limiter, transform/untrusted, resourcedetection, resource, batch]
+      exporters: [clickhouse, prometheus]
 
   telemetry:
     logs:

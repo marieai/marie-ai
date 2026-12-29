@@ -5,18 +5,28 @@ from __future__ import annotations
 import json
 import logging
 import os
+import ssl
+import weakref
 from collections.abc import Sequence
-from datetime import datetime, timezone
 from functools import cache
 from pathlib import Path
 
 import httpx
+from google.protobuf.message import DecodeError
 from marie.instrumentation.tenant_scope import (
+    TelemetryScope,
     current_telemetry_scope,
     scoped_attributes,
+    using_telemetry_scope,
 )
 from opentelemetry import trace
-from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.context import Context
+from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+    ExportTraceServiceResponse,
+)
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import ReadableSpan, Span, TracerProvider
 from opentelemetry.sdk.trace.export import (
     BatchSpanProcessor,
     SpanExporter,
@@ -26,53 +36,8 @@ from opentelemetry.sdk.trace.export import (
 _LOG = logging.getLogger(__name__)
 
 
-def _timestamp(ns: int) -> str:
-    seconds, nanos = divmod(ns, 10**9)
-    stamp = datetime.fromtimestamp(seconds, timezone.utc)
-    return f'{stamp:%Y-%m-%d %H:%M:%S}.{nanos:09d}'
-
-
-def _row(span: ReadableSpan) -> dict:
-    attrs = {k: str(v) for k, v in span.attributes.items()}
-    return {
-        'organization_id': attrs['marie.organization_id'],
-        'workspace_id': attrs['marie.workspace_id'],
-        'identity_state': attrs['marie.identity_state'],
-        'identity_version': int(attrs['marie.identity_version']),
-        'Timestamp': _timestamp(span.start_time),
-        'TraceId': trace.format_trace_id(span.context.trace_id),
-        'SpanId': trace.format_span_id(span.context.span_id),
-        'ParentSpanId': trace.format_span_id(span.parent.span_id)
-        if span.parent
-        else '',
-        'SpanName': span.name,
-        'SpanKind': span.kind.name.title(),
-        'ServiceName': span.resource.attributes.get('service.name', 'marie-executor'),
-        'ResourceAttributes': {k: str(v) for k, v in span.resource.attributes.items()},
-        'ScopeName': span.instrumentation_scope.name,
-        'ScopeVersion': span.instrumentation_scope.version or '',
-        'SpanAttributes': attrs,
-        'Duration': span.end_time - span.start_time,
-        'StatusCode': span.status.status_code.name.title(),
-        'StatusMessage': span.status.description or '',
-        'Events.Timestamp': [_timestamp(e.timestamp) for e in span.events],
-        'Events.Name': [e.name for e in span.events],
-        'Events.Attributes': [
-            {k: str(v) for k, v in (e.attributes or {}).items()} for e in span.events
-        ],
-        'Links.TraceId': [
-            trace.format_trace_id(l.context.trace_id) for l in span.links
-        ],
-        'Links.SpanId': [trace.format_span_id(l.context.span_id) for l in span.links],
-        'Links.TraceState': [l.context.trace_state.to_header() for l in span.links],
-        'Links.Attributes': [
-            {k: str(v) for k, v in (l.attributes or {}).items()} for l in span.links
-        ],
-    }
-
-
 class _AgentExporter(SpanExporter):
-    def __init__(self, url: str, user: str, password: str) -> None:
+    def __init__(self, url: str, token: str, ca_file: str | None = None) -> None:
         target = httpx.URL(url)
         if (
             not target.host
@@ -86,27 +51,47 @@ class _AgentExporter(SpanExporter):
             or target.userinfo
             or target.query
             or target.fragment
-            or not user
-            or not password
+            or target.path != '/'
+            or not token.strip()
         ):
             raise ValueError('Invalid agent trace destination')
         self.client = httpx.Client(
-            auth=(user, password), timeout=5, trust_env=False, follow_redirects=False
+            headers={
+                'Authorization': f'Bearer {token}',
+                'Content-Type': 'application/x-protobuf',
+            },
+            # Only retry connection establishment. A lost reply may follow a commit.
+            transport=httpx.HTTPTransport(
+                retries=1,
+                trust_env=False,
+                verify=ssl.create_default_context(cafile=ca_file),
+            ),
+            timeout=10,
+            trust_env=False,
+            follow_redirects=False,
         )
-        self.target = target
+        self.target = target.join('/v1/traces')
 
     def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
         try:
             response = self.client.post(
                 self.target,
-                params={
-                    'query': 'INSERT INTO marie_agent_ingest.spans FORMAT JSONEachRow'
-                },
-                content=''.join(json.dumps(_row(s)) + '\n' for s in spans),
+                content=encode_spans(spans).SerializeToString(),
             )
             response.raise_for_status()
+            if (
+                response.status_code != 200
+                or response.headers.get('content-type', '').split(';')[0]
+                != 'application/x-protobuf'
+            ):
+                return SpanExportResult.FAILURE
+            result = ExportTraceServiceResponse.FromString(response.content)
+            rejected = result.partial_success.rejected_spans
+            if rejected:
+                _LOG.warning('Agent Collector rejected %d spans', rejected)
+                return SpanExportResult.FAILURE
             return SpanExportResult.SUCCESS
-        except Exception as exc:
+        except (httpx.HTTPError, DecodeError, ValueError, TypeError) as exc:
             _LOG.warning(
                 'Agent trace export failed count=%d error=%s',
                 len(spans),
@@ -119,18 +104,41 @@ class _AgentExporter(SpanExporter):
 
 
 class _ClaimBatch(BatchSpanProcessor):
-    def on_end(self, span: ReadableSpan) -> None:
-        # Seal identity while still inside the claimed attempt. The export
-        # thread has no request context and may batch several organizations.
-        if current_telemetry_scope() is None:
+    def __init__(self, exporter: SpanExporter, max_export_batch_size: int = 64) -> None:
+        super().__init__(exporter, max_export_batch_size=max_export_batch_size)
+        self._claims: dict[tuple[int, int], TelemetryScope] = {}
+
+    def on_start(self, span: Span, parent_context: Context | None = None) -> None:
+        scope = current_telemetry_scope()
+        if scope is None:
             return
+        context = span.get_span_context()
+        key = (context.trace_id, context.span_id)
+        self._claims[key] = scope
+        # An abandoned span may be collected without invoking on_end.
+        weakref.finalize(span, self._claims.pop, key, None)
+
+    def on_end(self, span: ReadableSpan) -> None:
+        key = (span.context.trace_id, span.context.span_id)
+        scope = self._claims.pop(key, None)
+        if scope is None:
+            return
+        if current_telemetry_scope() not in (None, scope):
+            _LOG.warning('Discarded agent span ending under a different claim')
+            return
+        with using_telemetry_scope(scope):
+            resource = Resource(
+                scoped_attributes(span.resource.attributes),
+                schema_url=span.resource.schema_url,
+            )
+            attributes = scoped_attributes(span.attributes)
         super().on_end(
             ReadableSpan(
                 name=span.name,
                 context=span.context,
                 parent=span.parent,
-                resource=span.resource,
-                attributes=scoped_attributes(span.attributes),
+                resource=resource,
+                attributes=attributes,
                 events=span.events,
                 links=span.links,
                 kind=span.kind,
@@ -149,7 +157,15 @@ def _writer(path: str) -> TracerProvider:
             raise PermissionError(
                 'Agent trace writer configuration must be private (0600)'
             )
-        exporter = _AgentExporter(**json.load(source))
+        config = json.load(source)
+        if (
+            not isinstance(config, dict)
+            or not {'url', 'token'} <= config.keys()
+            or config.keys() - {'url', 'token', 'ca_file'}
+            or not all(isinstance(v, str) and v.strip() for v in config.values())
+        ):
+            raise ValueError('Agent trace writer requires Collector url and token')
+        exporter = _AgentExporter(**config)
     # Only the saved-agent instrumentation uses this provider. No OTLP
     # receiver, general application spans or client headers can select it.
     provider = TracerProvider(resource=trace.get_tracer_provider().resource)
@@ -161,21 +177,22 @@ def configure_agent_tracing() -> None:
     """Check an explicit writer configuration before accepting agent jobs."""
     path = os.environ.get('MARIE_AGENT_TRACE_WRITER')
     if not path:
+        if isinstance(trace.get_tracer_provider(), TracerProvider):
+            _LOG.warning(
+                'Saved-agent spans disabled: configure MARIE_AGENT_TRACE_WRITER'
+            )
         return
     if not isinstance(trace.get_tracer_provider(), TracerProvider):
-        _LOG.warning('Agent trace writer inactive. Enable tracing on AgentExecutor.')
-        return
+        raise RuntimeError('Agent trace writer requires tracing on AgentExecutor')
     _writer(path)
-    _LOG.info('Saved-agent tracing enabled with the scoped ClickHouse writer')
+    _LOG.info('Saved-agent tracing enabled with the scoped OTLP Collector')
 
 
 def agent_tracer(name: str) -> trace.Tracer:
     """Route claimed spans once, leaving other instrumentation on the collector."""
+    if current_telemetry_scope() is None:
+        return trace.get_tracer(name)
     path = os.environ.get('MARIE_AGENT_TRACE_WRITER')
-    if (
-        path
-        and current_telemetry_scope()
-        and isinstance(trace.get_tracer_provider(), TracerProvider)
-    ):
-        return _writer(path).get_tracer(name)
-    return trace.get_tracer(name)
+    if not path or not isinstance(trace.get_tracer_provider(), TracerProvider):
+        return trace.NoOpTracer()
+    return _writer(path).get_tracer(name)

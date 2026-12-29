@@ -587,7 +587,7 @@ clickhouse:
 # -----------------------------------------------------------------------------
 # OpenTelemetry Collector (telemetry ingestion into ClickHouse)
 # Receives OTLP from Marie services and writes logs, traces and metrics to the
-# ClickHouse "telemetry" database that marie-studio's Observability pages read.
+# operator-only platform_telemetry database. Enable scoped for Studio workloads.
 # -----------------------------------------------------------------------------
 otel-collector:
   enabled: false

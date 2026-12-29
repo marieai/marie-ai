@@ -33,9 +33,16 @@ spec:
             - --config=/etc/otel/config.yml
           env:
             - name: CLICKHOUSE_USERNAME
-              value: {{ .Values.clickhouse.username | quote }}
+              value: otel_public
             - name: CLICKHOUSE_PASSWORD
+            {{- if .Values.scoped.enabled }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "scoped.secretName is required" .Values.scoped.secretName }}
+                  key: OTEL_PUBLIC_CLICKHOUSE_PASSWORD
+            {{- else }}
               value: {{ .Values.clickhouse.password | quote }}
+            {{- end }}
           ports:
             - name: otlp-grpc
               containerPort: 4317

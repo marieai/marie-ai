@@ -1,22 +1,18 @@
 # ClickStack - Observability Stack for Marie AI
 
+For Studio and saved-agent ingestion, provision the [private OTLP Collector and restricted accounts](../clickhouse/workspace-isolation/README.md#collector-only-ingestion) before switching producers.
+
 ClickStack provides logs, traces, and metrics collection using OpenTelemetry and ClickHouse.
 
 ## Architecture
 
+```text
+Gateway, service SDKs and files → diagnostics Collector (4317/4318) → platform_telemetry
+Studio API and saved agents   → scoped Collector (4320/4321) → marie_scoped_ingest → telemetry
+HyperDX and Studio            → authorized reads from telemetry
 ```
-┌─────────────────┐     ┌─────────────────┐     ┌─────────────────┐
-│   Marie-AI      │     │  OTel Collector │     │   ClickHouse    │
-│   Gateway       │────▶│   (HyperDX)     │────▶│   (otel db)     │
-│   Executors     │     │   Port 4317     │     │   Port 8123     │
-└─────────────────┘     └─────────────────┘     └─────────────────┘
-                                                        │
-                                                        ▼
-                                                ┌─────────────────┐
-                                                │   HyperDX UI    │
-                                                │   Port 8080     │
-                                                └─────────────────┘
-```
+
+Send only diagnostics to 4317/4318. These ports bind to loopback by default. Migrate clients using the former HyperDX ports 4327/4328 according to their purpose. Send application records through authenticated Studio intake. The all-in-one profile also stops publishing the HyperDX Fluentd port. Convert any remaining Fluentd input to OTLP before cutover.
 
 ## Directory Structure
 
@@ -48,9 +44,14 @@ docker compose --env-file ./config/.env.dev \
   -f ./Dockerfiles/docker-compose.clickhouse.yml \
   --project-directory . up -d
 
-# Start ClickStack (HyperDX + OTel Collector)
+# Provision the accounts per the operator procedure before starting either Collector.
+# Supply the Collector credentials, both bearer tokens and HYPERDX_CLICKHOUSE_PASSWORD.
+bash config/clickhouse/workspace-isolation/prepare-collector.sh
+
+# Start ClickStack and the separate application Collector
 docker compose --env-file ./config/.env.dev \
   -f ./Dockerfiles/docker-compose.clickstack.yml \
+  -f ./Dockerfiles/docker-compose.otel-scoped.yml \
   --project-directory . up -d
 
 # Verify services
@@ -84,8 +85,9 @@ MARIE_OTEL_GRPC_MAX_MESSAGE_BYTES=134217728
 | HTTP Port | `8123` |
 | Native Port | `9000` |
 | Database | `telemetry` |
-| Username | `marie` |
-| Password | Existing deployment credential |
+| Studio application user | `studio_telemetry` |
+| HyperDX reader | `hyperdx_telemetry` |
+| Diagnostics database | `platform_telemetry` for operators only |
 
 **JDBC URL:**
 ```
@@ -94,7 +96,7 @@ jdbc:clickhouse://localhost:8123/telemetry
 
 **CLI:**
 ```bash
-docker exec -it marie-clickhouse clickhouse-client --user marie --database telemetry
+docker exec -it marie-clickhouse clickhouse-client --user studio_telemetry --database telemetry --password
 ```
 
 ### HyperDX UI
@@ -120,7 +122,7 @@ docker compose --project-directory . --env-file /mnt/data/marie-ai/config/.env \
 
 | Table | Description |
 |-------|-------------|
-| `telemetry.logs` | Application and system logs |
+| `telemetry.logs` | Authenticated application logs |
 | `telemetry.spans` | Distributed traces and spans |
 | `telemetry.metrics_gauge` | Point-in-time metric values |
 | `telemetry.metrics_sum` | Cumulative/delta counters |
@@ -163,7 +165,7 @@ SELECT
   toStartOfMinute(TimeUnix) as minute,
   sum(Count) as requests,
   avg(Sum / Count) * 1000 as avg_latency_ms
-FROM telemetry.metrics_histogram
+FROM platform_telemetry.metrics_histogram
 WHERE MetricName = 'marie_gateway_request_seconds'
   AND TimeUnix > now() - INTERVAL 1 HOUR
 GROUP BY minute
@@ -175,7 +177,7 @@ ORDER BY minute DESC;
 SELECT
   Attributes['executor'] as executor,
   max(Value) as capacity
-FROM telemetry.metrics_gauge
+FROM platform_telemetry.metrics_gauge
 WHERE MetricName = 'marie_executor_slot_capacity'
   AND TimeUnix > now() - INTERVAL 5 MINUTE
 GROUP BY executor;
@@ -189,7 +191,7 @@ Enable metrics export in your gateway config:
 jtype: MarieGateway
 with:
   metrics: true
-  metrics_exporter_host: localhost  # or marie-hyperdx in Docker
+  metrics_exporter_host: localhost  # or marie-otel-collector in Docker
   metrics_exporter_port: 4317
 
   tracing: true
@@ -223,15 +225,15 @@ export OTEL_SERVICE_NAME=marie-gateway
 grep -E "metrics|exporter" config/service/gateway.yml
 
 # 2. Check OTel collector is receiving data
-docker logs marie-hyperdx 2>&1 | grep "otlp" | tail -10
+docker logs marie-otel-collector 2>&1 | tail -10
 
-# 3. Test collector health
-curl http://localhost:13133/health
+# 3. Verify recent records as an operator
+clickhouse-client --query "SELECT max(TimeUnix) FROM platform_telemetry.metrics_gauge"
 ```
 
 ### Authentication failed
 
-Use the configured system account (`marie` by default) and its existing deployment credential. The container entrypoint owns that identity. The initialization SQL does not elevate a limited SQL user; an old limited account cannot grant itself new privileges. Fresh storage must be initialized with the configured system identity. Preserve application/provider configuration when replacing telemetry storage.
+Verify the dedicated service account and its deployed credential. Reserve the system account for provisioning. The container entrypoint owns that identity. The initialization SQL does not elevate a limited SQL user; an old limited account cannot grant itself new privileges. Fresh storage must be initialized with the configured system identity. Preserve application/provider configuration when replacing telemetry storage.
 
 ### Reset ClickHouse (WARNING: deletes all data)
 ```bash

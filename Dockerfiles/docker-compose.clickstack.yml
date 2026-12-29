@@ -39,15 +39,15 @@ services:
       driver: local
     command: ["--config=/etc/otel/config.yml"]
     environment:
-      - CLICKHOUSE_USERNAME=${CLICKHOUSE_USER:-marie}
-      - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD:-}
+      - CLICKHOUSE_USERNAME=otel_public
+      - CLICKHOUSE_PASSWORD=${OTEL_PUBLIC_CLICKHOUSE_PASSWORD:-}
       - DEPLOYMENT_ENV=${STACK_NAME:-dev}
     volumes:
       - ${PWD}/config/clickstack/otel-collector-config.yml:/etc/otel/config.yml:ro
     ports:
-      - "${OTEL_GRPC_PORT:-4317}:4317"        # OTLP gRPC receiver
-      - "${OTEL_HTTP_PORT:-4318}:4318"        # OTLP HTTP receiver
-      - "8889:8889"                            # Prometheus metrics
+      - "${OTEL_BIND_ADDRESS:-127.0.0.1}:${OTEL_GRPC_PORT:-4317}:4317"        # OTLP gRPC receiver
+      - "${OTEL_BIND_ADDRESS:-127.0.0.1}:${OTEL_HTTP_PORT:-4318}:4318"        # OTLP HTTP receiver
+      - "127.0.0.1:8889:8889"                            # Prometheus metrics
     networks:
       - marie_default
     # Note: otel-collector-contrib image is minimal (no curl/wget)
@@ -83,7 +83,6 @@ services:
     volumes:
       - ${PWD}/config/clickstack/log-collector-config.yml:/etc/otel/config.yml:ro
       - /var/lib/docker/containers:/var/lib/docker/containers:ro
-      - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
       - marie_default
     depends_on:
@@ -122,8 +121,8 @@ services:
       - MARIE_ALERT_CALLBACK_URL=${MARIE_ALERT_CALLBACK_URL:-http://marie-studio:3500/api/alert-callbacks}
       - NODE_OPTIONS=--require=/etc/hyperdx/system-webhook.cjs
       - WEBHOOK_HOSTNAME_ALLOWLIST=marie-studio
-      - CLICKHOUSE_USER=${CLICKHOUSE_USER:-marie}
-      - CLICKHOUSE_PASSWORD=${CLICKHOUSE_PASSWORD:?Supply the existing marie system password}
+      - CLICKHOUSE_USER=hyperdx_telemetry
+      - CLICKHOUSE_PASSWORD=${HYPERDX_CLICKHOUSE_PASSWORD:-}
       # Native DocumentDB gateway credentials are separate from the SQL administrator.
       - MONGO_URI=mongodb://${DOCUMENTDB_USERNAME:-marie}:${DOCUMENTDB_PASSWORD:-${POSTGRES_PASSWORD}}@marie-psql-server:27017/hyperdx?authMechanism=SCRAM-SHA-256
       - HYPERDX_LOG_LEVEL=${HYPERDX_LOG_LEVEL:-info}
@@ -131,8 +130,6 @@ services:
       - FRONTEND_URL=${FRONTEND_URL:-http://localhost:${HYPERDX_UI_PORT:-8080}}
     ports:
       - "${HYPERDX_UI_PORT:-8080}:${HYPERDX_APP_PORT:-8080}"  # HyperDX Web UI
-      - "${HYPERDX_OTEL_PORT:-4327}:4317"     # HyperDX OTLP gRPC (separate from main collector)
-      - "${HYPERDX_OTEL_HTTP_PORT:-4328}:4318" # HyperDX OTLP HTTP
     networks:
       - marie_default
     healthcheck:

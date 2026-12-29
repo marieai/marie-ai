@@ -1,6 +1,6 @@
 # OpenTelemetry Collector subchart values
 # Receives OTLP (gRPC 4317, HTTP 4318) and exports logs, traces and metrics to the
-# ClickHouse "telemetry" database. Mirrors the otel-collector service in
+# operator-only "platform_telemetry" database. Mirrors the otel-collector service in
 # Dockerfiles/docker-compose.clickstack.yml, without the Docker-host receivers.
 # Used by: marie-ai (telemetry), marie-studio (Observability, alerting)
 
@@ -24,8 +24,6 @@ service:
 clickhouse:
   host: ""
   nativePort: 9000
-  database: telemetry
-  username: default
   password: ""
   # How long telemetry is kept
   ttl: 72h
@@ -47,3 +45,9 @@ podAnnotations: {}
 nodeSelector: {}
 tolerations: []
 affinity: {}
+
+# Provision the scoped writer before enabling. Separate from public OTLP.
+scoped:
+  enabled: false
+  secretName: ""
+  tlsSecretName: ""
