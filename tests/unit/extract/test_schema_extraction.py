@@ -3,18 +3,21 @@ import json
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
 
-from marie.executor.extract import document_annotator_llm_executor as module
+from marie.executor.extract import document_annotator_executor as module
 from marie.executor.extract.document_annotator_llm_executor import (
     DocumentAnnotatorLLMExecutor,
 )
+from marie.executor.extract.schema_annotation import _read_schema_page_results
 from marie.extract.annotators import llm_annotator as annotator_module
 from marie.extract.annotators.llm_annotator import LLMAnnotator
 from marie.extract.annotators.util import _write_single_result
+from marie.prompt.schema_extraction import load_schema_definition
+from marie.storage import StorageManager
 
 
 @pytest.fixture
@@ -56,7 +59,7 @@ def definition(tmp_path: Path) -> Path:
 def test_saved_definition_loads_custom_prompt_and_reloads_current_files(
     definition: Path,
 ) -> None:
-    first_conf, first_prompt, first_schema = module._load_schema_definition(
+    first_conf, first_prompt, first_schema = load_schema_definition(
         str(definition), 'claims', 'extract'
     )
     assert first_conf['name'] == 'extract'
@@ -75,7 +78,7 @@ def test_saved_definition_loads_custom_prompt_and_reloads_current_files(
             }
         )
     )
-    _, next_prompt, next_schema = module._load_schema_definition(
+    _, next_prompt, next_schema = load_schema_definition(
         str(definition), 'claims', 'extract'
     )
     assert next_prompt.render().startswith('Updated ')
@@ -97,15 +100,11 @@ def test_base_prompt_uses_layout_schema_before_inherited_schema(
             }
         )
     )
-    _, prompt, schema = module._load_schema_definition(
-        str(definition), 'claims', 'extract'
-    )
+    _, prompt, schema = load_schema_definition(str(definition), 'claims', 'extract')
     assert prompt.file_path == str(definition / 'base/claim.j2')
     assert 'payer' in schema['properties']
     (profile / 'claim.output.json').unlink()
-    _, prompt, schema = module._load_schema_definition(
-        str(definition), 'claims', 'extract'
-    )
+    _, prompt, schema = load_schema_definition(str(definition), 'claims', 'extract')
     assert 'base' in schema['properties']
     assert '"base"' in prompt.render()
 
@@ -122,7 +121,7 @@ def test_saved_definition_requires_valid_schema(
     else:
         path.write_text(schema)
     with pytest.raises(ValueError, match='schema'):
-        module._load_schema_definition(str(definition), 'claims', 'extract')
+        load_schema_definition(str(definition), 'claims', 'extract')
 
 
 @pytest.mark.parametrize(
@@ -132,7 +131,7 @@ def test_saved_definition_rejects_invalid_profile(
     definition: Path, layout: str, key: str
 ) -> None:
     with pytest.raises(ValueError):
-        module._load_schema_definition(str(definition), layout, key)
+        load_schema_definition(str(definition), layout, key)
 
 
 def test_page_results_read_actual_annotator_files_and_map_absolute_pages(
@@ -167,7 +166,7 @@ def test_page_results_read_actual_annotator_files_and_map_absolute_pages(
         'json',
         '_t1',
     )
-    assert module._read_schema_page_results(str(tmp_path), [2, 5]) == [
+    assert _read_schema_page_results(str(tmp_path), [2, 5]) == [
         {'page': 2, 'data': {'payer': 'A'}},
         {'page': 5, 'data': {'payer': 'B'}},
         {'page': 5, 'data': {'payer': 'C'}},
@@ -178,18 +177,18 @@ def test_page_results_reject_empty_malformed_and_out_of_range_outputs(
     tmp_path: Path,
 ) -> None:
     with pytest.raises(ValueError, match='output'):
-        module._read_schema_page_results(str(tmp_path), [0])
+        _read_schema_page_results(str(tmp_path), [0])
     path = tmp_path / '00001.json'
     path.write_text('[]')
     with pytest.raises(ValueError, match='object'):
-        module._read_schema_page_results(str(tmp_path), [0])
+        _read_schema_page_results(str(tmp_path), [0])
     path.write_text('{bad')
     with pytest.raises(ValueError, match='JSON'):
-        module._read_schema_page_results(str(tmp_path), [0])
+        _read_schema_page_results(str(tmp_path), [0])
     path.unlink()
     (tmp_path / '00002.json').write_text('{}')
     with pytest.raises(ValueError, match='page'):
-        module._read_schema_page_results(str(tmp_path), [0])
+        _read_schema_page_results(str(tmp_path), [0])
 
 
 def test_annotator_output_directory_is_independent_of_configured_name(
@@ -224,6 +223,12 @@ def test_annotator_output_directory_is_independent_of_configured_name(
     (Path(first._scratch_root()) / 'runs/active').mkdir(parents=True)
     second._cleanup_orphaned_runs()
     assert (Path(first._scratch_root()) / 'runs/active').exists()
+
+
+def _schema_payload() -> dict:
+    return {
+        'op_params': {'layout': 'claims', 'key': 'extract', 'result_format': 'schema'}
+    }
 
 
 @pytest.fixture
@@ -295,7 +300,7 @@ def runtime(monkeypatch, definition: Path, tmp_path: Path):
     monkeypatch.setattr(LLMAnnotator, 'aannotate', annotate)
     writes = []
     monkeypatch.setattr(
-        module.StorageManager,
+        StorageManager,
         'write',
         lambda data, uri, **_kwargs: writes.append((data.read(), uri)) or True,
     )
@@ -305,6 +310,7 @@ def runtime(monkeypatch, definition: Path, tmp_path: Path):
 @pytest.mark.asyncio
 async def test_endpoint_persists_result_for_exact_dag_without_shared_outputs(
     runtime,
+    monkeypatch,
 ) -> None:
     executor, root, writes = runtime
     docs = [SimpleNamespace(asset_key='s3://bucket/doc.tif', pages=[2, 5])]
@@ -313,10 +319,14 @@ async def test_endpoint_persists_result_for_exact_dag_without_shared_outputs(
         'dag_id': 'dag-1',
         'ref_id': 'Doc.tif',
         'ref_type': 'extractor_document',
-        'payload': {'op_params': {'layout': 'claims', 'key': 'extract'}},
+        'payload': _schema_payload(),
     }
-    first = await executor.annotator_schema(docs, parameters)
-    second = await executor.annotator_schema(docs, {**parameters, 'dag_id': 'dag-2'})
+    shared = AsyncMock(wraps=executor._process_annotation_request)
+    monkeypatch.setattr(executor, '_process_annotation_request', shared)
+    first = await executor.annotator_llm(docs, parameters)
+    second = await executor.annotator_llm(docs, {**parameters, 'dag_id': 'dag-2'})
+    assert shared.await_count == 2
+    assert all(call.args[2] is LLMAnnotator for call in shared.await_args_list)
     assert first['status'] == second['status'] == 'success'
     assert writes[0][1].endswith('/extractor_document/doc/extraction/dag-1.json')
     result = json.loads(writes[0][0])
@@ -324,6 +334,15 @@ async def test_endpoint_persists_result_for_exact_dag_without_shared_outputs(
     assert result['model'] == 'configured-model'
     assert [size['page'] for size in result['pages']['sizes']] == [2, 5]
     assert [value['value'] for value in result['values']] == ['A', 'B']
+    parameters['payload']['op_params']['include_grounding'] = False
+    monkeypatch.setattr(
+        'marie.extract.extractor.schema_extraction_result.ground_text',
+        lambda *_a, **_kw: pytest.fail('unexpected source match'),
+    )
+    await executor.annotator_llm(docs, {**parameters, 'dag_id': 'dag-3'})
+    unlinked = json.loads(writes[2][0])
+    assert unlinked['pages'] == result['pages']
+    assert unlinked['values'] == [{**v, 'location': None} for v in result['values']]
     assert not (root / 'agent-output').exists()
 
 
@@ -359,11 +378,11 @@ async def test_endpoint_concurrent_runs_preserve_independent_outputs(
         'job_id': 'node-1',
         'ref_id': 'Doc.tif',
         'ref_type': 'extractor_document',
-        'payload': {'op_params': {'layout': 'claims', 'key': 'extract'}},
+        'payload': _schema_payload(),
     }
     await asyncio.gather(
         *[
-            executor.annotator_schema(
+            executor.annotator_llm(
                 [SimpleNamespace(asset_key='s3://bucket/doc.tif', pages=[2, 5])],
                 {**parameters, 'dag_id': dag_id},
             )
@@ -378,9 +397,7 @@ async def test_endpoint_concurrent_runs_preserve_independent_outputs(
 
 def test_default_workbench_profile_uses_shared_schema_prompt() -> None:
     root = Path(__file__).resolve().parents[3] / 'config/extract'
-    conf, prompt, schema = module._load_schema_definition(
-        str(root), 'workbench', 'extract'
-    )
+    conf, prompt, schema = load_schema_definition(str(root), 'workbench', 'extract')
     assert conf['name'] == 'extract'
     assert prompt.file_path == str(root / 'base/schema-extract.j2')
     rendered = prompt.render({'OCR_TEXT': 'Title: Statement'})
@@ -394,7 +411,7 @@ def test_saved_definition_rejects_path_keys_before_using_config(
     config = definition / 'TID-claims/annotator/config.yml'
     config.write_text(config.read_text().replace('  extract:', '  ../escape:'))
     with pytest.raises(ValueError, match='key'):
-        module._load_schema_definition(str(definition), 'claims', '../escape')
+        load_schema_definition(str(definition), 'claims', '../escape')
 
 
 def test_refinement_prompt_retains_internal_schema_binding(
@@ -406,9 +423,7 @@ def test_refinement_prompt_retains_internal_schema_binding(
     (definition / 'TID-claims/annotator/refine.j2').write_text(
         '{{ EXTRACTOR_SCHEMA }} {{ PREVIOUS_EXTRACTION }}'
     )
-    conf, prompt, _ = module._load_schema_definition(
-        str(definition), 'claims', 'extract'
-    )
+    conf, prompt, _ = load_schema_definition(str(definition), 'claims', 'extract')
     conf['model_config'].update(
         {'refine_passes': 1, 'refine_prompt_path': './refine.j2'}
     )
@@ -427,16 +442,16 @@ def test_refinement_prompt_retains_internal_schema_binding(
 @pytest.mark.asyncio
 async def test_endpoint_propagates_failed_upload(runtime, monkeypatch) -> None:
     executor, _, _ = runtime
-    monkeypatch.setattr(module.StorageManager, 'write', lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(StorageManager, 'write', lambda *_args, **_kwargs: False)
     with pytest.raises(RuntimeError, match='persist|write'):
-        await executor.annotator_schema(
+        await executor.annotator_llm(
             [SimpleNamespace(asset_key='s3://bucket/doc.tif', pages=[2, 5])],
             {
                 'job_id': 'node-1',
                 'dag_id': 'dag-1',
                 'ref_id': 'Doc.tif',
                 'ref_type': 'extractor_document',
-                'payload': {'op_params': {'layout': 'claims', 'key': 'extract'}},
+                'payload': _schema_payload(),
             },
         )
 
@@ -460,11 +475,11 @@ async def test_endpoint_requires_run_and_extractor_document_identity(
         'dag_id': 'dag-1',
         'ref_id': 'Doc.tif',
         'ref_type': 'extractor_document',
-        'payload': {'op_params': {'layout': 'claims', 'key': 'extract'}},
+        'payload': _schema_payload(),
         **overrides,
     }
     with pytest.raises(ValueError):
-        await executor.annotator_schema(
+        await executor.annotator_llm(
             [SimpleNamespace(asset_key='s3://bucket/doc.tif', pages=[2, 5])], parameters
         )
 
@@ -480,14 +495,14 @@ async def test_endpoint_annotation_failure_cannot_persist_success(
 
     monkeypatch.setattr(LLMAnnotator, 'aannotate', annotate)
     with pytest.raises(RuntimeError, match='model request failed'):
-        await executor.annotator_schema(
+        await executor.annotator_llm(
             [SimpleNamespace(asset_key='s3://bucket/doc.tif', pages=[2, 5])],
             {
                 'job_id': 'node-1',
                 'dag_id': 'dag-1',
                 'ref_id': 'Doc.tif',
                 'ref_type': 'extractor_document',
-                'payload': {'op_params': {'layout': 'claims', 'key': 'extract'}},
+                'payload': _schema_payload(),
             },
         )
     assert writes == []
@@ -515,14 +530,14 @@ async def test_per_page_extraction_rejects_missing_selected_page(
 
     monkeypatch.setattr(LLMAnnotator, 'aannotate', annotate)
     with pytest.raises(ValueError, match='Missing extraction output.*5'):
-        await executor.annotator_schema(
+        await executor.annotator_llm(
             [SimpleNamespace(asset_key='s3://bucket/doc.tif', pages=[2, 5])],
             {
                 'job_id': 'node-1',
                 'dag_id': 'dag-1',
                 'ref_id': 'Doc.tif',
                 'ref_type': 'extractor_document',
-                'payload': {'op_params': {'layout': 'claims', 'key': 'extract'}},
+                'payload': _schema_payload(),
             },
         )
     assert writes == []
@@ -550,14 +565,14 @@ async def test_per_table_extraction_preserves_multiple_units_on_selected_page(
             )
 
     monkeypatch.setattr(LLMAnnotator, 'aannotate', annotate)
-    response = await executor.annotator_schema(
+    response = await executor.annotator_llm(
         [SimpleNamespace(asset_key='s3://bucket/doc.tif', pages=[2, 5])],
         {
             'job_id': 'node-1',
             'dag_id': 'dag-1',
             'ref_id': 'Doc.tif',
             'ref_type': 'extractor_document',
-            'payload': {'op_params': {'layout': 'claims', 'key': 'extract'}},
+            'payload': _schema_payload(),
         },
     )
     assert response['status'] == 'success'
@@ -594,7 +609,7 @@ async def test_endpoint_isolates_and_cleans_temporary_run_artifacts(
         if failure == 'annotation':
             raise RuntimeError('injected annotation failure')
 
-    def fail_adapter(*_args):
+    def fail_adapter(*_args, **_kwargs):
         raise RuntimeError('injected adapter failure')
 
     monkeypatch.setattr(module, 'prepare_asset_directory', prepare)
@@ -604,24 +619,20 @@ async def test_endpoint_isolates_and_cleans_temporary_run_artifacts(
             schema_extraction_result, 'build_schema_extraction_result', fail_adapter
         )
     if failure == 'upload':
-        monkeypatch.setattr(
-            module.StorageManager, 'write', lambda *_args, **_kwargs: False
-        )
+        monkeypatch.setattr(StorageManager, 'write', lambda *_args, **_kwargs: False)
     docs = [SimpleNamespace(asset_key='s3://bucket/doc.tif', pages=[2, 5])]
     parameters = {
         'job_id': 'node-1',
         'dag_id': 'dag-1',
         'ref_id': 'Doc.tif',
         'ref_type': 'extractor_document',
-        'payload': {'op_params': {'layout': 'claims', 'key': 'extract'}},
+        'payload': _schema_payload(),
     }
     if failure:
         with pytest.raises(RuntimeError, match='injected|persist'):
-            await executor.annotator_schema(docs, parameters)
+            await executor.annotator_llm(docs, parameters)
     else:
-        assert (await executor.annotator_schema(docs, parameters))[
-            'status'
-        ] == 'success'
+        assert (await executor.annotator_llm(docs, parameters))['status'] == 'success'
     assert output_paths
     assert all(not path.parent.exists() for path in output_paths)
     assert not (root / 'agent-output').exists()
@@ -639,24 +650,24 @@ async def test_blocking_result_adapter_allows_event_loop_to_advance(
     adapter_started = asyncio.Event()
     release_adapter = threading.Event()
 
-    def blocking_adapter(*args):
+    def blocking_adapter(*args, **kwargs):
         loop.call_soon_threadsafe(adapter_started.set)
         if not release_adapter.wait(timeout=2):
             raise RuntimeError('event loop could not advance while adapter blocked')
-        return original_adapter(*args)
+        return original_adapter(*args, **kwargs)
 
     monkeypatch.setattr(
         schema_extraction_result, 'build_schema_extraction_result', blocking_adapter
     )
     task = asyncio.create_task(
-        executor.annotator_schema(
+        executor.annotator_llm(
             [SimpleNamespace(asset_key='s3://bucket/doc.tif', pages=[2, 5])],
             {
                 'job_id': 'node-1',
                 'dag_id': 'dag-1',
                 'ref_id': 'Doc.tif',
                 'ref_type': 'extractor_document',
-                'payload': {'op_params': {'layout': 'claims', 'key': 'extract'}},
+                'payload': _schema_payload(),
             },
         )
     )
@@ -675,18 +686,98 @@ def test_prompt_without_schema_placeholder_still_receives_the_schema(
     (definition / 'TID-claims/annotator/claim.j2').write_text(
         'Hand-written fields. {{ OCR_TEXT }}'
     )
-    _, prompt, _ = module._load_schema_definition(str(definition), 'claims', 'extract')
+    _, prompt, _ = load_schema_definition(str(definition), 'claims', 'extract')
     rendered = prompt.render({'OCR_TEXT': 'Acme'})
     assert rendered.startswith('Hand-written fields. Acme')
     assert rendered.count('"payer"') == 1
 
 
-@pytest.mark.parametrize('placeholder', ['{{ EXTRACTOR_SCHEMA }}', '{{EXTRACTOR_SCHEMA}}'])
+@pytest.mark.parametrize(
+    'placeholder', ['{{ EXTRACTOR_SCHEMA }}', '{{EXTRACTOR_SCHEMA}}']
+)
 def test_prompt_with_schema_placeholder_receives_the_schema_once(
     definition: Path, placeholder: str
 ) -> None:
     (definition / 'TID-claims/annotator/claim.j2').write_text(
         f'Fields: {placeholder} {{{{ OCR_TEXT }}}}'
     )
-    _, prompt, _ = module._load_schema_definition(str(definition), 'claims', 'extract')
+    _, prompt, _ = load_schema_definition(str(definition), 'claims', 'extract')
     assert prompt.render({'OCR_TEXT': 'Acme'}).count('"payer"') == 1
+
+
+@pytest.mark.asyncio
+async def test_workspace_preview_uses_generated_bundle_without_published_base_files(
+    runtime, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executor, _, writes = runtime
+    monkeypatch.setenv('MARIE_DEFAULT_MOUNT', str(tmp_path))
+    org = '00000000-0000-4000-8000-000000000001'
+    workspace = '00000000-0000-4000-8000-000000000002'
+    checkout = tmp_path / 'organizations' / org / workspace / 'config'
+    profile = checkout / 'extract/TID-claims/annotator'
+    profile.mkdir(parents=True)
+    (profile / 'config.yml').write_text(
+        'annotators:\n'
+        '  interpret:\n'
+        '    annotator_type: llm\n'
+        '    model_config:\n'
+        '      model_name: workspace-model\n'
+        '      prompt_path: ./interpret.j2\n'
+        '      expect_output: json\n'
+    )
+    prompt = profile / 'interpret.j2'
+    prompt.write_text('Custom instructions {{ OCR_DATA }} {{ EXTRACTOR_SCHEMA }}')
+    (profile / 'interpret.sys.j2').write_text('Use the saved schema.')
+    (profile / 'interpret.output.json').write_text(
+        '{"schema":{"type":"object","properties":{"payer":{"type":"string"}}}}'
+    )
+    docs = [SimpleNamespace(asset_key='s3://bucket/doc.tif', pages=[2, 5])]
+    parameters = {
+        'organization_id': org,
+        'workspace_id': workspace,
+        'job_id': 'node-1',
+        'dag_id': 'dag-1',
+        'ref_id': 'Doc.tif',
+        'ref_type': 'extractor_document',
+        'payload': {
+            'op_params': {
+                'layout': 'claims',
+                'key': 'interpret',
+                'workspace_preview': True,
+                'result_format': 'schema',
+            }
+        },
+    }
+    await executor.annotator_llm(docs, parameters)
+    assert json.loads(writes[0][0])['model'] == 'workspace-model'
+    assert not (
+        tmp_path / 'organizations' / org / '00000000-0000-0000-0000-000000000000'
+    ).exists()
+    for invalid in (None, '../other', '00000000-0000-0000-0000-000000000000'):
+        with pytest.raises(ValueError, match='workspace'):
+            await executor.annotator_llm(docs, {**parameters, 'workspace_id': invalid})
+    prompt.rename(tmp_path / 'external.j2')
+    prompt.symlink_to(tmp_path / 'external.j2')
+    with pytest.raises(ValueError, match='workspace'):
+        await executor.annotator_llm(docs, parameters)
+    assert len(writes) == 1
+
+
+def test_preview_keeps_sandbox_after_binding_schema_and_rejects_python_hooks(
+    definition: Path,
+) -> None:
+    from marie.prompt import PromptRenderError
+
+    profile = definition / 'TID-claims/annotator'
+    (profile / 'claim.j2').write_text('{{ OCR_DATA.__class__.__name__ }}')
+    _, prompt, _ = load_schema_definition(
+        str(definition), 'claims', 'extract', workspace_preview=True
+    )
+    with pytest.raises(PromptRenderError):
+        prompt.render({'OCR_DATA': 'sample'})
+    config = profile / 'config.yml'
+    config.write_text(config.read_text() + '    output_transform: example.handler\n')
+    with pytest.raises(ValueError, match='hooks'):
+        load_schema_definition(
+            str(definition), 'claims', 'extract', workspace_preview=True
+        )

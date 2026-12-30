@@ -13,6 +13,13 @@ DEFAULT_DISCOVERY_LEASE_SEC = 16
 DEFAULT_DISCOVERY_HEARTBEAT_SEC = 3.0
 
 
+def discovery_worker_host(host: str) -> str:
+    """Keep loopback workers local and advertise a routable IP for wildcard binds."""
+    if host in ("127.0.0.1", "localhost"):
+        return "127.0.0.1"
+    return get_internal_ip() if host == "0.0.0.0" else host
+
+
 def _discovery_lease_params(runtime_args) -> tuple[int, float]:
     """Resolve discovery lease TTL and heartbeat interval from runtime args."""
     ttl = getattr(runtime_args, "discovery_lease_sec", None)
@@ -105,32 +112,14 @@ class DiscoveryServiceMixin:
         self.logger.info(f"Registering service : {name}")
         for deployment_name, deployment_addresses in deployments_addresses.items():
             for deployment_address in deployment_addresses:
-                # TODO: we need to handle both internal and public IPs or have a way to distinguish between them
-                # TODO: Long term solution is to have a way to register both internal and public IPs at this same time
-                # When registering the deployment with ETCD, we need to ensure that IP can access from another machine
-                # get_internal_ip()  or   get_public_ip()
-
-                if "://" in deployment_address:
-                    scheme, address = deployment_address.split("://")
-                    ip, port = address.split(":")
-                    private_ip = get_internal_ip()
-                    deployment_address = f"{scheme}://{private_ip}:{port}"
-                else:
-                    ip, port = deployment_address.split(":")
-                    private_ip = get_internal_ip()
-                    deployment_address = f"{private_ip}:{port}"
-
+                # A worker bound only to loopback cannot serve its LAN address.
+                prefix, separator, address = deployment_address.rpartition("://")
+                ip, worker_port = address.rsplit(":", 1)
+                advertised = discovery_worker_host(ip)
+                single_ctrl_address = f"{advertised}:{worker_port}"
                 single_deployments_addresses = {
-                    deployment_name: [deployment_address]
-                }  # we keeping the original format
-                single_ctrl_address = deployment_address
-                if "://" in deployment_address:
-                    single_ctrl_address = deployment_address.split("://")[1]
-
-                # FIXME - this is a workaround for the fact that we are not able to register the same service with different addresses
-                # This needs to be reworked in the future to be able to handle Deployment without the gateway
-                # single_ctrl_address = ctrl_address
-
+                    deployment_name: [f"{prefix}{separator}{single_ctrl_address}"]
+                }
                 self.logger.info(
                     f"Registering deployment {deployment_name} with address {single_ctrl_address}"
                 )

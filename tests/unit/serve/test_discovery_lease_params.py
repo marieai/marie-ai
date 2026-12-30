@@ -47,3 +47,37 @@ def test_teardown_stops_owned_registry():
     assert registry.stopped is True
     assert owner._etcd_registry is None
     assert owner.sd_state == "stopped"
+
+
+def test_discovery_preserves_worker_bind_addresses(monkeypatch):
+    import json
+    from unittest.mock import Mock
+
+    from marie.serve import discovery
+
+    registry = Mock()
+    monkeypatch.setattr(discovery, 'EtcdServiceRegistry', lambda *a, **kw: registry)
+    monkeypatch.setattr(discovery, 'get_internal_ip', lambda: '192.0.2.5')
+    deployments = {
+        'annotator_llm_executor': ['grpc://127.0.0.1:60001'],
+        'extract_executor': ['localhost:60002'],
+        'agent_executor': ['grpc://0.0.0.0:60003'],
+        'other': ['grpc://192.0.2.10:60004'],
+    }
+    DiscoveryServiceMixin._setup_service_discovery_etcd(
+        SimpleNamespace(logger=Mock()),
+        name='gateway',
+        host='127.0.0.1',
+        port=60000,
+        runtime_args=SimpleNamespace(deployments_addresses=json.dumps(deployments)),
+    )
+    expected = {
+        'annotator_llm_executor': 'grpc://127.0.0.1:60001',
+        'extract_executor': '127.0.0.1:60002',
+        'agent_executor': 'grpc://192.0.2.5:60003',
+        'other': 'grpc://192.0.2.10:60004',
+    }
+    assert registry.register.call_count == len(expected)
+    for call, (name, address) in zip(registry.register.call_args_list, expected.items()):
+        assert call.args[1] == address.split('://')[-1]
+        assert json.loads(call.kwargs['metadata']) == {name: [address]}

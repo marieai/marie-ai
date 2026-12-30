@@ -9,6 +9,7 @@ import re
 from typing import Callable, Dict, FrozenSet, Optional
 
 from jinja2 import BaseLoader, Environment, Undefined, meta
+from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from marie.prompt.errors import PromptLoadError, PromptRenderError
 
@@ -110,6 +111,11 @@ _ENV = Environment(
 )
 
 
+_SANDBOX = ImmutableSandboxedEnvironment(
+    undefined=_SilentUndefined, keep_trailing_newline=True, autoescape=False
+)
+
+
 class PromptTemplate:
     """Prompt template with Jinja2 rendering, bare-var fallback, and introspection.
 
@@ -130,6 +136,7 @@ class PromptTemplate:
         "_jinja2_vars",
         "_bare_vars",
         "_compiled",
+        "_sandboxed",
     )
 
     def __init__(
@@ -140,6 +147,7 @@ class PromptTemplate:
         defaults: Optional[Dict[str, str]] = None,
         functions: Optional[Dict[str, Callable[[Dict[str, str]], str]]] = None,
         name: Optional[str] = None,
+        sandboxed: bool = False,
     ) -> None:
         if not source and source != "":
             raise PromptLoadError("Template source must not be None")
@@ -149,13 +157,15 @@ class PromptTemplate:
         self._functions = dict(functions) if functions else {}
         self._name = name
 
+        self._sandboxed = sandboxed
+        env = _SANDBOX if sandboxed else _ENV
         # Parse Jinja2 AST once
         try:
-            ast = _ENV.parse(source)
+            ast = env.parse(source)
             self._jinja2_vars: FrozenSet[str] = frozenset(
                 meta.find_undeclared_variables(ast)
             )
-            self._compiled = _ENV.from_string(source)
+            self._compiled = env.from_string(source)
         except Exception as exc:
             raise PromptRenderError(f"Failed to parse Jinja2 template: {exc}") from exc
 
@@ -388,6 +398,7 @@ class PromptTemplate:
             defaults=new_defaults,
             functions=new_functions,
             name=name if name is not None else self._name,
+            sandboxed=self._sandboxed,
         )
 
     @staticmethod

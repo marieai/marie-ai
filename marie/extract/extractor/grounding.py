@@ -4,7 +4,7 @@ import math
 import re
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 _FUZZY_THRESHOLD = 0.85
 
@@ -19,6 +19,7 @@ class NormBox(TypedDict):
 class OcrWord(TypedDict):
     text: str
     box: NormBox
+    line: NotRequired[int]
 
 
 class OcrPage(TypedDict):
@@ -33,6 +34,8 @@ class ValueLocation(TypedDict):
     bbox: NormBox
     match: Literal['exact', 'fuzzy', 'ambiguous']
     candidates: int
+    line_numbers: NotRequired[list[int]]
+    ocr_text: NotRequired[str]
 
 
 def _number(value: Any) -> float | None:
@@ -63,6 +66,14 @@ def parse_ocr_meta(metadata: object) -> list[OcrPage]:
         page = meta.get('page', index)
         if not isinstance(page, int) or isinstance(page, bool) or page < 0:
             page = index
+        # The OCR processor numbers lines independently of detector word IDs.
+        line_by_word = {}
+        lines = raw.get('lines')
+        for line in lines if isinstance(lines, list) else []:
+            if isinstance(line, dict) and isinstance(line.get('wordids'), list):
+                for word_id in line['wordids']:
+                    if isinstance(word_id, int):
+                        line_by_word[word_id] = line.get('line')
         words = []
         for word in raw.get('words', []) if isinstance(raw.get('words'), list) else []:
             if not isinstance(word, dict) or not isinstance(word.get('text'), str):
@@ -86,7 +97,14 @@ def parse_ocr_meta(metadata: object) -> list[OcrPage]:
                 normalized['x2'] > normalized['x1']
                 and normalized['y2'] > normalized['y1']
             ):
-                words.append({'text': word['text'], 'box': normalized})
+                item: OcrWord = {'text': word['text'], 'box': normalized}
+                word_id = word.get('id')
+                number = line_by_word.get(word_id) if isinstance(word_id, int) else None
+                if number is None:
+                    number = word.get('line')
+                if type(number) is int and number > 0:
+                    item['line'] = number
+                words.append(item)
         pages.append({'page': page, 'width': width, 'height': height, 'words': words})
     return pages
 
@@ -137,14 +155,15 @@ class _Candidate:
     exact: bool
     score: float
     bbox: NormBox
+    words: list[OcrWord]
 
 
 def _candidates_on_page(
     value: list[tuple[str, str]], page: OcrPage, numeric: bool = False
 ) -> list[_Candidate]:
     positions = [
-        (token, word['box'])
-        for word in page['words']
+        (token, index)
+        for index, word in enumerate(page['words'])
         for token in _tokenize(word['text'], numeric)
     ]
     numbers = [text for kind, text in value if kind == 'num']
@@ -175,6 +194,10 @@ def _candidates_on_page(
                 score = 1 - _levenshtein(candidate_text, text) / longest
                 if score < _FUZZY_THRESHOLD:
                     continue
+            words = [
+                page['words'][index] for index in dict.fromkeys(i for _, i in span)
+            ]
+            boxes = [word['box'] for word in words]
             candidates.append(
                 _Candidate(
                     page=page['page'],
@@ -182,11 +205,12 @@ def _candidates_on_page(
                     end=start + length,
                     exact=exact,
                     score=score,
+                    words=words,
                     bbox={
-                        'x1': min(box['x1'] for _, box in span),
-                        'y1': min(box['y1'] for _, box in span),
-                        'x2': max(box['x2'] for _, box in span),
-                        'y2': max(box['y2'] for _, box in span),
+                        'x1': min(box['x1'] for box in boxes),
+                        'y1': min(box['y1'] for box in boxes),
+                        'x2': max(box['x2'] for box in boxes),
+                        'y2': max(box['y2'] for box in boxes),
                     },
                 )
             )
@@ -234,7 +258,8 @@ def ground_text(
         ):
             chosen.append(candidate)
     first = chosen[0]
-    return {
+    lines = list(dict.fromkeys(word['line'] for word in first.words if 'line' in word))
+    location: ValueLocation = {
         'page': first.page,
         'bbox': first.bbox,
         'match': (
@@ -242,6 +267,10 @@ def ground_text(
         ),
         'candidates': len(chosen),
     }
+    if lines:
+        location['line_numbers'] = lines
+        location['ocr_text'] = ' '.join(word['text'] for word in first.words)
+    return location
 
 
 def ground_values(

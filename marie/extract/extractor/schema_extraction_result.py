@@ -66,6 +66,8 @@ def build_schema_extraction_result(
     ocr_metadata: object,
     dag_id: str,
     model: str,
+    *,
+    include_grounding: bool = True,
 ) -> dict:
     """Validate, merge and ground schema-shaped page extraction results.
 
@@ -151,7 +153,9 @@ def build_schema_extraction_result(
                     'confidence': None,
                     'row_index': row_index,
                     'occurrence_index': occurrence,
-                    'location': ground_text(
+                    'location': None
+                    if not include_grounding
+                    else ground_text(
                         value,
                         ocr_pages,
                         page,

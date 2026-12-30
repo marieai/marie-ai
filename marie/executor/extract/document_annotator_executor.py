@@ -1,16 +1,20 @@
+import asyncio
 import hashlib
 import json
 import os
-import random
-import time
 from pathlib import Path
 from typing import Any, Optional, Union
 
 import torch
 from docarray import DocList
-from marie.api.docs import AssetKeyDoc
+from omegaconf import OmegaConf
+
+from marie.api.docs import DOC_KEY_PAGE_NUMBER, AssetKeyDoc
 from marie.assets import AssetTracker
+from marie.constants import __config_dir__
 from marie.excepts import BatchExecutionError, RuntimeTerminated
+from marie.executor.extract.schema_annotation import SchemaAnnotation
+from marie.executor.extract.util import layout_config
 from marie.executor.marie_executor import MarieExecutor
 from marie.executor.mixin import StorageMixin
 from marie.executor.request_util import get_payload_features
@@ -20,16 +24,12 @@ from marie.extract.structures import UnstructuredDocument
 from marie.logging_core.logger import MarieLogger
 from marie.logging_core.mdc import MDC
 from marie.models.utils import torch_gc
+from marie.organization_paths import extract_root
 from marie.utils.asset_util import prepare_asset_directory, s3_asset_path, store_assets
 from marie.utils.docs import docs_from_asset, frames_from_docs
 from marie.utils.error import serialize_error
 from marie.utils.json import load_json_file
 from marie.utils.network import get_ip_address
-from omegaconf import OmegaConf
-
-from marie.constants import __config_dir__
-from marie.executor.extract.util import layout_config
-from marie.organization_paths import extract_root
 
 # Import marie-kernel for execution context support
 try:
@@ -141,49 +141,20 @@ class DocumentAnnotatorExecutor(MarieExecutor, StorageMixin):
         parameters: dict,
         annotator_class: AnnotatorClassType,
         *args,
+        schema: SchemaAnnotation | None = None,
         **kwargs,
-    ):
-        """
-        Common processing method for document annotation requests
-
-        :param docs: Documents to process
-        :param parameters: Request parameters
-        :param annotator_class: The annotator class to use (LLMAnnotator or LLMTableAnnotator)
-        :param args: Additional arguments
-        :param kwargs: Additional keyword arguments
-        :return: Response dictionary
-        """
-
-        if False:
-            # Simulate a long-running process with a random chance of cancellation
-            self.logger.info(
-                "Simulating long-running process with a random chance of cancellation"
-            )
-            self.logger.info(
-                "========================= SLEEPING ========================="
-            )
-            # if random.random() < 0.2:  # 20% chance to simulate async cancellation
-            #     raise asyncio.CancelledError("Simulated async task cancellation")
-
-            sec = random.randint(1, 2)
-            # sec = 0
-            # time.sleep(sec)  # this will trigger
-            for i in range(sec):
-                # await asyncio.sleep(1)
-                time.sleep(1)
-                self.logger.info(f"Sleeping... {i + 1}/{sec} seconds elapsed")
-
-            return {"status": "success", "message": "Documents annotated successfully"}
+    ) -> dict[str, Any]:
         ret_val = self._setup_request(docs, parameters)
         if ret_val is not None:
+            if schema is not None:
+                raise ValueError(str(ret_val))
             return ret_val
 
         # load documents from specified document asset key
-        doc: AssetKeyDoc = docs[0]
-        self.logger.info(f"doc.asset_key = {doc.asset_key}")
-        requested_pages = doc.pages
+        asset = docs[0]
+        requested_pages = asset.pages
         docs, local_downloaded_s3_path = docs_from_asset(
-            doc.asset_key, doc.pages, return_file_path=True
+            asset.asset_key, requested_pages, return_file_path=True
         )
         frames = frames_from_docs(docs)
 
@@ -199,49 +170,42 @@ class DocumentAnnotatorExecutor(MarieExecutor, StorageMixin):
         op_key = op_params.get("key")
         op_layout = op_params.get("layout")
 
-        # Extract purge_annotators from features (follows TextExtractionExecutor pattern)
-        pipeline_features = get_payload_features(payload, f_type="pipeline")
-        purge_annotators = []
-        for feat in pipeline_features:
-            if "purge_annotators" in feat:
-                purge_annotators = feat["purge_annotators"]
-                break
+        options: dict[str, Any] = {}
+        if schema is not None:
+            root = schema.root
+            annotator_conf = schema.config
+            options.update(prompt_template=schema.prompt, output_dir=schema.output_dir)
+            source_pages = [page.tags[DOC_KEY_PAGE_NUMBER] for page in docs]
+        else:
+            root = extract_root(parameters, self.root_config_dir)
+            cfg = layout_config(root, op_layout)
+            if op_key not in cfg.annotators:
+                raise ValueError(f"Invalid annotator key: {op_key}")
+            configured = cfg.annotators[op_key]
+            if not configured.get("enabled", True):
+                self.logger.info(
+                    f"Annotator '{op_key}' is disabled in config, skipping."
+                )
+                return {
+                    "status": "success",
+                    "runtime_info": self.runtime_info,
+                    "error": None,
+                }
+            configured['name'] = op_key
+            annotator_conf = OmegaConf.to_container(configured, resolve=True)
+            options['purge_annotators'] = []
+            for feature in get_payload_features(payload, f_type="pipeline"):
+                if "purge_annotators" in feature:
+                    options['purge_annotators'] = feature['purge_annotators']
+                    break
 
-        self.logger.info(f"Executing operation with params : {op_params}")
-        self.logger.info(f"Extracted op_key: {op_key}")
-        self.logger.info(f"Extracted op_layout: {op_layout}")
-
-        root = extract_root(parameters, self.root_config_dir)
-        cfg = layout_config(root, op_layout)
-
-        annotator_conf = None
-        for annotator in cfg.annotators:
-            if annotator == op_key:
-                annotator_conf = cfg.annotators[annotator]
-                # we need to set the name of the annotator as they are keys in conf
-                annotator_conf["name"] = annotator
-                break
-
-        if annotator_conf is None:
-            raise ValueError(f"Invalid annotator key: {op_key}")
-
-        # Skip disabled annotators - enabled defaults to True if not set
-        if not annotator_conf.get("enabled", True):
-            self.logger.info(f"Annotator '{op_key}' is disabled in config, skipping.")
-            return {
-                "status": "success",
-                "runtime_info": self.runtime_info,
-                "error": None,
-            }
-
-        annotator_conf = OmegaConf.to_container(annotator_conf, resolve=True)
-        root_asset_dir, frames_dir, metadata_file = prepare_asset_directory(
+        root_asset_dir, _, metadata_file = prepare_asset_directory(
             frames=frames,
             local_path=local_downloaded_s3_path,
             ref_id=ref_id,
             ref_type=ref_type,
             logger=self.logger,
-            restore_dirs=["agent-output"],
+            restore_dirs=None if schema is not None else ["agent-output"],
         )
         self.logger.info(f"root_asset_dir = {root_asset_dir}")
 
@@ -259,16 +223,23 @@ class DocumentAnnotatorExecutor(MarieExecutor, StorageMixin):
             ocr_meta=metadata["ocr"],
             unstructured_meta=unstructured_meta,
         )
-        self.logger.info(f"Doc : {doc}")
         self.logger.info(f"Doc page_count: {doc.page_count}")
 
         run_context = None
         if MARIE_KERNEL_AVAILABLE:
             backend = FileSystemStateBackend(base_path=root_asset_dir)
             ti = TaskInstanceRef(
-                tenant_id="default",
-                dag_name="annotation",
-                dag_id=job_id,
+                tenant_id=(
+                    str(
+                        parameters.get('project_id')
+                        or payload.get('project_id')
+                        or 'default'
+                    )
+                    if schema is not None
+                    else 'default'
+                ),
+                dag_name='schema_extract' if schema is not None else 'annotation',
+                dag_id=schema.dag_id if schema is not None else job_id,
                 task_id=op_key,
                 try_number=1,
             )
@@ -291,7 +262,7 @@ class DocumentAnnotatorExecutor(MarieExecutor, StorageMixin):
             ref_id=ref_id,
             ref_type=ref_type,
             requested_pages=requested_pages,
-            purge_annotators=purge_annotators,
+            **options,
         )
 
         if not getattr(annotator, "requires_frames", True):
@@ -300,6 +271,17 @@ class DocumentAnnotatorExecutor(MarieExecutor, StorageMixin):
 
         try:
             await annotator.aannotate(doc, frames)
+            if schema is not None:
+                result_uri = await asyncio.to_thread(
+                    schema.persist, annotator, source_pages, metadata['ocr']
+                )
+                return {
+                    'status': 'success',
+                    'runtime_info': self.runtime_info,
+                    'dag_id': schema.dag_id,
+                    'result_uri': result_uri,
+                    'error': None,
+                }
             del annotator
 
             dag_id = parameters.get("dag_id")
@@ -344,6 +326,9 @@ class DocumentAnnotatorExecutor(MarieExecutor, StorageMixin):
             except Exception:
                 pass
 
+            if schema is not None:
+                # A failed Workbench run must fail the DAG rather than publish empty values.
+                raise
             self.logger.error(f"Extract error : {error}", exc_info=True)
             error_type = type(
                 error.primary_error

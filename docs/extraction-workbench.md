@@ -69,10 +69,10 @@ Deploy the OCR executor under `extract_executor` and the LLM annotator under
 
 ```text
 extract_executor://document/extract
-  → annotator_llm_executor://annotator/schema
+  → annotator_llm_executor://annotator/llm
 ```
 
-The second deployment uses the existing class:
+The planner sets `result_format` to `schema` on the LLM annotation step. The worker validates the extracted fields and saves the result for this DAG. Deploy it with the existing executor class.
 
 ```yaml
 executors:

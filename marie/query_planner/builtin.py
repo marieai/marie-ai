@@ -20,6 +20,9 @@ from marie.query_planner.kb_repository_planner import (
     query_planner_repository_management,
 )
 from marie.query_planner.model import QueryPlannersConf
+from marie.query_planner.observability_pipeline_planner import (
+    query_planner_observability,
+)
 from marie.query_planner.ocr_planner import PLAN_ID as EXTRACT_PLAN_ID
 from marie.query_planner.ocr_planner import query_planner_extract
 from marie.query_planner.schema_extract_planner import PLAN_ID as SCHEMA_EXTRACT_PLAN_ID
@@ -64,6 +67,7 @@ def register_all_known_planners(query_planners_conf: QueryPlannersConf):
     QueryPlanRegistry.register(KB_INDEXING_PLAN_ID, query_planner_kb_indexing)
     QueryPlanRegistry.register('kb_index_content', query_planner_kb_index_content)
     QueryPlanRegistry.register('kb_datasource_sync', query_planner_kb_datasource_sync)
+    QueryPlanRegistry.register('observability_log_query', query_planner_observability)
     QueryPlanRegistry.register('kb_repository_refresh', query_planner_kb_repository)
     QueryPlanRegistry.register(
         'repository_management', query_planner_repository_management

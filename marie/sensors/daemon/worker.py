@@ -170,6 +170,12 @@ def build_job_data(
     rc = run_request.run_config or {}
     metadata: Dict[str, Any] = {k: rc[k] for k in _ENVELOPE_KEYS if k in rc}
     metadata["planner"] = rc.get("planner", run_request.job_name)
+    if run_request.job_name == 'observability_log_query':
+        metadata.update(
+            planner=run_request.job_name,
+            ref_type=run_request.job_name,
+            ref_id=run_request.run_key,
+        )
     if "project_id" not in metadata and "tenant_id" in rc:
         metadata["project_id"] = rc["tenant_id"]
     submission_sensor_id = sensor_id

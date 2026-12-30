@@ -174,3 +174,25 @@ def test_fuzzy_scan_skips_impossible_lengths_and_keeps_threshold_boundary(
     assert location['match'] == 'fuzzy'
     assert location['candidates'] == 1
     distance.assert_called_once_with(*comparison)
+
+
+def test_location_preserves_traditional_ocr_line_numbers_and_source_text() -> None:
+    from marie.extract.extractor.grounding import ground_text, parse_ocr_meta
+
+    pages = parse_ocr_meta(
+        [
+            {
+                'meta': {'imageSize': {'width': 100, 'height': 100}, 'page': 2},
+                'lines': [{'line': 7, 'wordids': [8, 9]}, {'line': 8, 'wordids': [10]}],
+                'words': [
+                    {'id': 8, 'line': 12, 'text': 'ACME', 'box': [1, 2, 10, 5]},
+                    {'id': 9, 'line': 12, 'text': 'Insurance', 'box': [12, 2, 30, 5]},
+                    {'id': 10, 'line': 15, 'text': 'Co.', 'box': [1, 12, 10, 5]},
+                ],
+            }
+        ]
+    )
+    location = ground_text('Acme Insurance Co', pages)
+    assert location['line_numbers'] == [7, 8]
+    assert location['ocr_text'] == 'ACME Insurance Co.'
+    assert ground_text('Acme', pages)['line_numbers'] == [7]

@@ -1,15 +1,6 @@
 """Extractor module for field and row extraction."""
 
-from marie.extract.extractor.schema_extractor import (
-    DocumentExtractionResult,
-    ExtractionResult,
-    ExtractorFieldDataType,
-    ExtractorFieldMethod,
-    ExtractorFieldOccurrence,
-    SchemaBasedExtractor,
-    SchemaField,
-    TrainingMode,
-)
+from typing import Any
 
 __all__ = [
     "SchemaBasedExtractor",
@@ -21,3 +12,12 @@ __all__ = [
     "ExtractionResult",
     "DocumentExtractionResult",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Load the Torch-backed extractor only when one of its names is used."""
+    if name not in __all__:
+        raise AttributeError(name)
+    from marie.extract.extractor import schema_extractor
+
+    return getattr(schema_extractor, name)

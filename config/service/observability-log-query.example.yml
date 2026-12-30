@@ -1,0 +1,21 @@
+# Deploy one approved schedule per isolated fabric with its own Vector sidecar.
+# Use the scheduler's internal sensor.id, not external_id or an organization ID.
+executors:
+  - name: observability_executor
+    uses:
+      jtype: ObservabilityExecutor
+      py_modules:
+        - marie.executor.observability_executor
+      with:
+        deployment_file: /etc/pipeline/deployment.json
+        sensor_id: ${{ ENV.LOG_PIPELINE_SENSOR_ID }}
+        clickhouse_url: ${{ ENV.LOG_READER_ORIGIN }}
+        reader_file: /run/organization-reader/reader.json
+        ingress_file: /run/pipeline-ingress/password
+        storage:
+          psql:
+            hostname: ${{ ENV.POSTGRES_HOST }}
+            port: 5432
+            username: ${{ ENV.POSTGRES_USER }}
+            password: ${{ ENV.POSTGRES_PASSWORD }}
+            database: ${{ ENV.POSTGRES_DB }}

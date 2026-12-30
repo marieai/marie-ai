@@ -31,7 +31,7 @@ from grpc_health.v1.health_pb2 import HealthCheckResponse
 from marie._docarray import DocumentArray, docarray_v2
 from marie.constants import __default_endpoint__
 from marie.excepts import BadConfigSource, RuntimeTerminated
-from marie.helper import get_full_version, get_internal_ip
+from marie.helper import get_full_version
 from marie.importer import ImportExtensions
 from marie.job.common import (
     RUNTIME_PARAMETER_KEYS,
@@ -48,6 +48,7 @@ from marie.job.dispatch_confirmation import (
 from marie.job.lease_cache import LeaseCache, is_poisoned_lease_client_error
 from marie.logging_core.mdc import MDC
 from marie.proto import jina_pb2
+from marie.serve.discovery import discovery_worker_host
 from marie.serve.discovery.base import ConnectionState
 from marie.serve.discovery.container import EtcdConfig
 from marie.serve.discovery.etcd_manager import (
@@ -57,7 +58,6 @@ from marie.serve.discovery.etcd_manager import (
 )
 from marie.serve.executors import BaseExecutor, __dry_run_endpoint__, close_executor
 from marie.serve.instrumentation import MetricsTimer
-from marie.serve.networking.utils import host_is_local
 from marie.serve.runtimes.worker.batch_queue import BatchQueue
 from marie.state.semaphore_store import SemaphoreReleaseResult, SemaphoreStore
 from marie.state.state_store import DesiredStore, StatusStore
@@ -178,7 +178,7 @@ class WorkerRequestHandler:
         runtime_name = kwargs.get("runtime_name", None)
         node_info['deployment_name'] = deployment_name
         host = node_info.get('host')
-        node_info['host'] = get_internal_ip() if host and host_is_local(host) else host
+        node_info['host'] = discovery_worker_host(host) if host else host
         self.node_info = node_info
 
         if self.meter:

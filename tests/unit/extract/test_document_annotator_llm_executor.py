@@ -28,11 +28,15 @@ from marie.serve.runtimes.worker.request_handling import WorkerRequestHandler
 from marie.types_core.request.data import DataRequest
 
 
-@pytest.mark.parametrize('endpoint', ['/annotator/llm', '/annotator/schema'])
+def test_llm_worker_exposes_one_annotation_route() -> None:
+    executor = object.__new__(DocumentAnnotatorLLMExecutor)
+    assert {
+        route for route in executor.requests if route.startswith('/annotator/')
+    } == {'/annotator/llm'}
+
+
 @pytest.mark.parametrize('pages', [None, [0, 3]])
-def test_worker_decodes_annotation_asset(
-    endpoint: str, pages: list[int] | None
-) -> None:
+def test_worker_decodes_annotation_asset(pages: list[int] | None) -> None:
     asset = AssetKeyDoc(asset_key='s3://example/document.tif', pages=pages)
     outgoing = DataRequest()
     outgoing.data.docs = DocList[AssetKeyDoc]([asset])
@@ -40,7 +44,7 @@ def test_worker_decodes_annotation_asset(
     worker = object.__new__(WorkerRequestHandler)
     worker._executor = object.__new__(DocumentAnnotatorLLMExecutor)
 
-    worker._setup_req_doc_array_cls([incoming], endpoint)
+    worker._setup_req_doc_array_cls([incoming], '/annotator/llm')
 
     decoded = incoming.docs[0]
     assert decoded.asset_key == asset.asset_key
@@ -73,8 +77,14 @@ def test_deployment_status_details_report_llm_mode(
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
-        ("true", "LLM request submission mode: queued-dispatch (LLM_QUEUE_ENABLED=true)"),
-        ("false", "LLM request submission mode: direct-batch (LLM_QUEUE_ENABLED=false)"),
+        (
+            "true",
+            "LLM request submission mode: queued-dispatch (LLM_QUEUE_ENABLED=true)",
+        ),
+        (
+            "false",
+            "LLM request submission mode: direct-batch (LLM_QUEUE_ENABLED=false)",
+        ),
     ],
 )
 @pytest.mark.parametrize(

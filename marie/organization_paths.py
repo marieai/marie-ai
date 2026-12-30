@@ -41,6 +41,30 @@ def extract_root(parameters: dict[str, Any], standalone: str) -> str:
     return str(organization_root(org) / 'config' / 'extract')
 
 
+def workspace_extract_root(parameters: dict[str, Any]) -> Path:
+    """Resolve a schema preview from the gateway-bound identity only."""
+    try:
+        org = UUID(str(parameters.get('organization_id')))
+        workspace = UUID(str(parameters.get('workspace_id')))
+    except ValueError as exc:
+        raise ValueError('Preview requires a valid organization and workspace') from exc
+    if not org.int or not workspace.int:
+        raise ValueError('Preview requires a nonzero organization and workspace')
+    root = (
+        default_mount().resolve()
+        / 'organizations'
+        / str(org)
+        / str(workspace)
+        / 'config'
+        / 'extract'
+    )
+    if root.resolve() != root or not root.is_dir():
+        raise ValueError(
+            'The workspace extraction checkout is unavailable on this worker'
+        )
+    return root
+
+
 def layout_directory(layout: str) -> str:
     """Keep each layout within the selected extraction repository."""
     if not layout or any(c in str(layout) for c in ('/', '\\', '\x00')):

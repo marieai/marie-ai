@@ -49,11 +49,13 @@ CLASSIFIER_REGISTRY = {
 
 
 def is_component_enabled(
-    config: Optional[dict[str, Any]], default: bool = True
+    config: dict[str, Any] | list[dict[str, Any]] | None, default: bool = True
 ) -> bool:
-    """Return whether a pipeline component is enabled in its configuration."""
+    """Classifier and indexer groups are enabled when any model is enabled."""
     if config is None:
         return default
+    if isinstance(config, list):
+        return any(model.get("enabled", default) for model in config)
     return bool(config.get("enabled", default))
 
 
