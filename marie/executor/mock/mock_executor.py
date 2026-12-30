@@ -4,9 +4,8 @@ import json
 import os
 import random
 import time
-from typing import Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, Union
 
-import torch
 from docarray import DocList
 
 from marie.api.docs import AssetKeyDoc
@@ -14,11 +13,11 @@ from marie.assets import AssetTracker
 from marie.executor.marie_executor import MarieExecutor
 from marie.logging_core.logger import MarieLogger
 from marie.logging_core.predefined import default_logger as logger
-from marie.models.utils import (
-    setup_torch_optimizations,
-)
 from marie.runtime import requests
 from marie.utils.network import get_ip_address
+
+if TYPE_CHECKING:
+    import torch
 
 
 class IntegrationExecutorMock(MarieExecutor):
@@ -29,7 +28,7 @@ class IntegrationExecutorMock(MarieExecutor):
         num_worker_preprocess: int = 4,
         storage: dict[str, Any] = None,
         pipeline: Optional[dict[str, Any]] = None,
-        dtype: Optional[Union[str, torch.dtype]] = None,
+        dtype: Optional[Union[str, "torch.dtype"]] = None,
         process_time: float = 3.0,
         failure_rate: float = 0.0,
         failure_mode: str = "exception",
@@ -62,20 +61,23 @@ class IntegrationExecutorMock(MarieExecutor):
         logger.info(f"Failure mode : {failure_mode}")
         logger.info(f"Kwargs : {kwargs}")
 
-        setup_torch_optimizations()
-
-        self.show_error = True  # show prediction errors
-        # sometimes we have CUDA/GPU support but want to only use CPU
-        use_cuda = torch.cuda.is_available()
-        if os.environ.get("MARIE_DISABLE_CUDA"):
-            use_cuda = False
+        self.show_error = True
         self.logger = MarieLogger(context=self.__class__.__name__)
+        use_cuda = False
+        if (
+            self._torch_available
+            and device != 'cpu'
+            and not os.environ.get('MARIE_DISABLE_CUDA')
+        ):
+            import torch
 
-        if not device:
-            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        if not use_cuda:
-            device = "cpu"
-        self.device = device
+            from marie.models.utils import setup_torch_optimizations
+
+            setup_torch_optimizations()
+            use_cuda = torch.cuda.is_available()
+            if use_cuda and not device:
+                device = torch.device('cuda')
+        self.device = device if use_cuda else 'cpu'
 
         # Mock behavior configuration
         self.process_time = process_time

@@ -25,12 +25,40 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      {{- include "marie.podSecurity" . | nindent 6 }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if .Values.global.hosted.enabled }}
+      # The web frontend can report ready while the API has no Mongo connection.
+      initContainers:
+        - name: wait-for-documentdb
+          {{- include "marie.containerSecurity" . | nindent 10 }}
+          image: {{ include "hyperdx.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["node", "-e"]
+          args:
+            - |
+              const net = require('node:net');
+              const [, host, port] = process.argv;
+              const deadline = Date.now() + 180000;
+              function check() {
+                const socket = net.createConnection({host, port: Number(port)});
+                socket.setTimeout(2000, () => socket.destroy(new Error('timeout')));
+                socket.once('connect', () => socket.destroy());
+                socket.once('error', () => {
+                  if (Date.now() >= deadline) process.exit(1);
+                  setTimeout(check, 1000);
+                });
+              }
+              check();
+            - {{ .Values.mongo.host | default (printf "%s-postgresql" .Release.Name) | quote }}
+            - {{ .Values.mongo.port | quote }}
+      {{- end }}
       containers:
         - name: hyperdx
+          {{- include "marie.containerSecurity" . | nindent 10 }}
           image: {{ include "hyperdx.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           {{- if .Values.config.systemWebhookUrl }}
@@ -49,7 +77,12 @@ spec:
               value: {{ (urlParse .Values.config.systemWebhookUrl).hostname | quote }}
             {{- end }}
             - name: DOCUMENTDB_PASSWORD
-              {{- if .Values.mongo.password }}
+              {{- if .Values.global.hosted.enabled }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.global.postgresql.auth.existingSecret }}
+                  key: documentdb-password
+              {{- else if .Values.mongo.password }}
               value: {{ .Values.mongo.password | quote }}
               {{- else }}
               valueFrom:
@@ -66,11 +99,21 @@ spec:
               value: "8080"
             - name: FRONTEND_URL
               value: {{ .Values.config.frontendUrl | quote }}
+            {{- if .Values.global.hosted.enabled }}
+            - name: CLICKHOUSE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "hosted HyperDX requires global.clickhouse.existingSecret" .Values.global.clickhouse.existingSecret }}
+                  key: hyperdx-password
+            - name: DEFAULT_CONNECTIONS
+              value: {{ include "hyperdx.defaultConnections" . | quote }}
+            {{- else }}
             - name: DEFAULT_CONNECTIONS
               valueFrom:
                 secretKeyRef:
                   name: {{ include "hyperdx.fullname" . }}
                   key: default-connections
+            {{- end }}
             - name: DEFAULT_SOURCES
               value: {{ include "hyperdx.defaultSources" . | quote }}
           ports:

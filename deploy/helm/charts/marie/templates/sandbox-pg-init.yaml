@@ -21,7 +21,7 @@ Ordering:
 
 Rendered only when sandbox.enabled=true.
 */}}
-{{- if .Values.sandbox.enabled }}
+{{- if and (not .Values.global.hosted.enabled) .Values.sandbox.enabled }}
 
 {{- $fullname := include "marie.fullname" . }}
 {{- $pgHost   := printf "%s-postgresql" .Release.Name }}

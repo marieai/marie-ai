@@ -16,10 +16,7 @@ spec:
       labels:
         {{- include "minio.selectorLabels" . | nindent 8 }}
     spec:
-      {{- with .Values.podSecurityContext }}
-      securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+      {{- include "marie.podSecurity" . | nindent 6 }}
       containers:
         - name: minio
           image: {{ include "minio.image" . }}
@@ -49,10 +46,7 @@ spec:
                 secretKeyRef:
                   name: {{ include "minio.secretName" . }}
                   key: {{ .Values.auth.rootPasswordKey }}
-          {{- with .Values.securityContext }}
-          securityContext:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+          {{- include "marie.containerSecurity" . | nindent 10 }}
           readinessProbe:
             httpGet:
               path: /minio/health/ready

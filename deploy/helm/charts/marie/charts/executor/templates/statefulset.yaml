@@ -63,10 +63,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "executor.serviceAccountName" $ }}
-      {{- with $.Values.podSecurityContext }}
-      securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+      {{- include "marie.podSecurity" $ | nindent 6 }}
       containers:
         - name: executor
           image: {{ include "executor.poolImage" (list $pool $.Values.global $.Chart.AppVersion) }}
@@ -74,16 +71,17 @@ spec:
           args:
             - server
             - --start
+            {{- if $.Values.global.hosted.enabled }}
+            - --env-file
+            - /dev/null
+            {{- end }}
             - --uses
             - {{ $pool.configFile | default "/etc/marie/config/service/extract/marie-extract-4.0.0.yml" | quote }}
           ports:
             - name: grpc
               containerPort: {{ $port }}
               protocol: TCP
-          {{- with $.Values.securityContext }}
-          securityContext:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+          {{- include "marie.containerSecurity" $ | nindent 10 }}
           envFrom:
             - configMapRef:
                 name: {{ $.Release.Name }}-config
@@ -94,6 +92,13 @@ spec:
             {{- end }}
             {{- end }}
           env:
+            {{- if $.Values.global.hosted.enabled }}
+            - name: MARIE_GATEWAY_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "hosted executor requires global.hosted.adminSecret" $.Values.global.hosted.adminSecret }}
+                  key: api_key
+            {{- end }}
             - name: POD_UID
               valueFrom:
                 fieldRef:
@@ -118,6 +123,12 @@ spec:
               value: "true"
             - name: MARIE_DEFAULT_MOUNT
               value: /etc/marie
+            {{- if $.Values.global.hosted.enabled }}
+            - name: HOME
+              value: /tmp
+            - name: NO_VERSION_CHECK
+              value: "1"
+            {{- end }}
             - name: MARIE_LOG_CONFIG
               value: docker
             - name: MARIE_DEPLOYMENT_NAME
@@ -238,12 +249,12 @@ spec:
             - name: RABBITMQ_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ printf "%s-rabbitmq" $.Release.Name }}
+                  name: {{ $rabbitmqAuth.existingSecret | default (printf "%s-rabbitmq" $.Release.Name) }}
                   key: rabbitmq-password
             - name: RABBIT_MQ_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ printf "%s-rabbitmq" $.Release.Name }}
+                  name: {{ $rabbitmqAuth.existingSecret | default (printf "%s-rabbitmq" $.Release.Name) }}
                   key: rabbitmq-password
             {{- else if $rabbitmqExternal.host }}
             - name: RABBITMQ_HOST
@@ -282,12 +293,12 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: {{ $minioAuth.existingSecret | default (printf "%s-minio" $.Release.Name) }}
-                  key: {{ $minioAuth.rootUserKey | default "root-user" }}
+                  key: {{ if $.Values.global.hosted.enabled }}app-user{{ else }}{{ $minioAuth.rootUserKey | default "root-user" }}{{ end }}
             - name: S3_SECRET_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ $minioAuth.existingSecret | default (printf "%s-minio" $.Release.Name) }}
-                  key: {{ $minioAuth.rootPasswordKey | default "root-password" }}
+                  key: {{ if $.Values.global.hosted.enabled }}app-password{{ else }}{{ $minioAuth.rootPasswordKey | default "root-password" }}{{ end }}
             {{- else if eq ($storage.type | default "") "s3" }}
             - name: S3_ENDPOINT_URL
               value: {{ $storageS3.endpoint | default $minioExternal.endpoint | quote }}

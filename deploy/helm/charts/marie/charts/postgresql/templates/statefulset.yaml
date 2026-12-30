@@ -20,14 +20,19 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:
-      {{- with .Values.podSecurityContext }}
-      securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+      {{- include "marie.podSecurity" . | nindent 6 }}
       containers:
         - name: postgresql
           image: {{ include "postgresql.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if .Values.global.hosted.enabled }}
+          # initdb needs ownership of its directory. A fresh CSI mount is group-writable.
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              mkdir -p "$DATA_PATH" "$DOCUMENTDB_LOG_DIR/postgres"
+              exec /usr/local/bin/marie-documentdb-entrypoint
+          {{- end }}
           ports:
             - name: postgresql
               containerPort: {{ .Values.service.port }}
@@ -36,6 +41,12 @@ spec:
               containerPort: {{ .Values.documentdb.port }}
               protocol: TCP
           env:
+            {{- if .Values.global.hosted.enabled }}
+            - name: DATA_PATH
+              value: /storage/pgdata
+            - name: DOCUMENTDB_LOG_DIR
+              value: /tmp/documentdb
+            {{- end }}
             - name: POSTGRES_USER
               value: {{ .Values.auth.username | default "postgres" | quote }}
             - name: POSTGRES_PASSWORD
@@ -58,10 +69,7 @@ spec:
                   key: documentdb-password
             - name: DOCUMENTDB_USAGE_TELEMETRY
               value: "false"
-          {{- with .Values.securityContext }}
-          securityContext:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+          {{- include "marie.containerSecurity" . | nindent 10 }}
           startupProbe:
             exec:
               command:
@@ -87,7 +95,7 @@ spec:
           {{- end }}
           volumeMounts:
             - name: data
-              mountPath: /data
+              mountPath: {{ ternary "/storage" "/data" .Values.global.hosted.enabled }}
             {{- if .Values.initdb.enabled }}
             - name: initdb
               mountPath: /docker-entrypoint-initdb.d/init.sql

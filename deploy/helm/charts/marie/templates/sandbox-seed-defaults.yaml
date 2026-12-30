@@ -16,7 +16,7 @@ Source:      marie/sandbox/seed.py
 
 Rendered only when sandbox.enabled=true.
 */}}
-{{- if .Values.sandbox.enabled }}
+{{- if and (not .Values.global.hosted.enabled) .Values.sandbox.enabled }}
 
 {{- $fullname := include "marie.fullname" . }}
 {{- $adminSecret := .Values.sandbox.seed.adminApiKeySecret | default (printf "%s-sandbox-admin" $fullname) }}

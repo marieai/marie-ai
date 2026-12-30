@@ -1,14 +1,4 @@
-# Snapshot: invoice-demo-v1
-#
-# A Snapshot is a versioned, reusable template for creating sandboxes.
-# It carries: chart reference, image digests, resource profile, seed manifest
-# references, and TTL defaults.  The Studio Snapshot catalog reads these files
-# and stores them in the snapshots table in Studio Postgres.
-#
-# This file is read by the Studio Sandbox Service (Slice 3: snapshot data model).
-# The ApplicationSet generator does NOT read snapshot.yaml; it only reads
-# sandboxes/*/sandbox.yaml.
-#
+# Studio reads this example as catalog metadata. Flux reconciles only approved release paths.
 id: invoice-demo-v1
 name: "Invoice Demo"
 version: "1.0.0"

@@ -61,3 +61,22 @@ Server service account name
 {{- default "default" .Values.global.serviceAccount.name }}
 {{- end }}
 {{- end }}
+
+{{- define "server.schedulerSql" -}}
+name: {{ include "server.fullname" . }}-scheduler-sql
+items:
+  {{- range $path, $_ := .Files.Glob "files/psql/**" }}
+  - key: {{ $path | replace "/" "__" }}
+    path: {{ trimPrefix "files/psql/" $path }}
+  {{- end }}
+{{- end }}
+
+{{/* ConfigMap data uses |- and therefore omits trailing line breaks. */}}
+{{- define "server.schedulerSqlDigest" -}}
+{{- $manifest := "" -}}
+{{- range $path, $_ := .Files.Glob "files/psql/**" -}}
+{{- $sql := regexReplaceAll "\\n+$" ($.Files.Get $path) "" -}}
+{{- $manifest = printf "%s%s %s\n" $manifest (trimPrefix "files/psql/" $path) (sha256sum $sql) -}}
+{{- end -}}
+{{- sha256sum $manifest -}}
+{{- end -}}

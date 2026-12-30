@@ -1,7 +1,7 @@
 {{- if and .Values.enabled .Values.queryExplorer.enabled (not .Values.schema.enabled) }}
 {{- fail "clickhouse.queryExplorer.enabled requires clickhouse.schema.enabled" }}
 {{- end }}
-{{- if and .Values.enabled .Values.schema.enabled (eq (include "marie.lifecycleSuspended" .) "false") }}
+{{- if and .Values.enabled .Values.schema.enabled (eq (include "marie.provisionInfrastructure" .) "true") }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -14,6 +14,12 @@ data:
 {{ .Files.Get "files/otel-schema.sql" | indent 4 }}
   telemetry-system.sql: |
 {{ .Files.Get "files/telemetry-system.sql" | indent 4 }}
+{{- if .Values.global.hosted.enabled }}
+  collector-roles.sql: |
+{{ .Files.Get "files/collector-roles.sql" | indent 4 }}
+  hosted-accounts.sh: |
+{{ .Files.Get "files/hosted-accounts.sh" | indent 4 }}
+{{- end }}
 {{- if .Values.queryExplorer.enabled }}
   views.sql: |
 {{ .Files.Get "files/query-explorer-views.sql" | indent 4 }}
@@ -42,6 +48,7 @@ spec:
         app.kubernetes.io/name: {{ include "clickhouse.name" . }}-schema
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
+      {{- include "marie.hostedJobPod" . | nindent 6 }}
       restartPolicy: OnFailure
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
@@ -49,6 +56,9 @@ spec:
       {{- end }}
       containers:
         - name: apply-schema
+          {{- if .Values.global.hosted.enabled }}
+          {{- include "marie.containerSecurity" . | nindent 10 }}
+          {{- end }}
           image: {{ include "clickhouse.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
@@ -57,7 +67,21 @@ spec:
             - name: CLICKHOUSE_USER
               value: {{ .Values.config.defaultUser | quote }}
             - name: CLICKHOUSE_PASSWORD
+              {{- if .Values.global.hosted.enabled }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "hosted ClickHouse requires global.clickhouse.existingSecret" .Values.global.clickhouse.existingSecret }}
+                  key: password
+            {{- range $name, $key := dict "OTEL_PUBLIC_CLICKHOUSE_PASSWORD" "collector-password" "HYPERDX_CLICKHOUSE_PASSWORD" "hyperdx-password" "STUDIO_CLICKHOUSE_PASSWORD" "studio-password" }}
+            - name: {{ $name }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.global.clickhouse.existingSecret }}
+                  key: {{ $key }}
+            {{- end }}
+              {{- else }}
               value: {{ .Values.config.defaultPassword | quote }}
+              {{- end }}
             {{- if .Values.queryExplorer.enabled }}
             - name: QUERY_READER_PASSWORD_FILE
               value: /run/query-reader/password
@@ -66,12 +90,15 @@ spec:
             - /bin/sh
             - -ec
             - |
-              until clickhouse-client --host "$CLICKHOUSE_HOST" --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --query "SELECT 1" >/dev/null 2>&1; do
+              until clickhouse-client --host "$CLICKHOUSE_HOST" --user "$CLICKHOUSE_USER" --query "SELECT 1" >/dev/null 2>&1; do
                 echo "waiting for ClickHouse at $CLICKHOUSE_HOST"
                 sleep 3
               done
-              clickhouse-client --host "$CLICKHOUSE_HOST" --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --multiquery < /schema/otel-schema.sql
-              clickhouse-client --host "$CLICKHOUSE_HOST" --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --multiquery < /schema/telemetry-system.sql
+              clickhouse-client --host "$CLICKHOUSE_HOST" --user "$CLICKHOUSE_USER" --multiquery < /schema/otel-schema.sql
+              clickhouse-client --host "$CLICKHOUSE_HOST" --user "$CLICKHOUSE_USER" --multiquery < /schema/telemetry-system.sql
+              {{- if .Values.global.hosted.enabled }}
+              /bin/sh /schema/hosted-accounts.sh
+              {{- end }}
               {{- if .Values.queryExplorer.enabled }}
               /bin/sh /schema/bootstrap.sh
               {{- end }}

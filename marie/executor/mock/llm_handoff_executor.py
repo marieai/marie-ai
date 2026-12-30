@@ -13,7 +13,6 @@ from marie.executor.marie_executor import MarieExecutor
 from marie.runtime import requests
 from marie.storage import StorageManager
 from marie.utils.asset_util import s3_asset_path
-from marie.utils.docs import docs_from_asset, frames_from_docs
 
 
 def _write_json(uri: str, value: dict[str, Any]) -> None:
@@ -38,6 +37,8 @@ class LlmHandoffExecutorMock(MarieExecutor):
     async def prepare(
         self, docs: DocList[AssetKeyDoc], parameters: dict[str, Any], **kwargs: Any
     ) -> dict[str, Any]:
+        from marie.utils.docs import docs_from_asset, frames_from_docs
+
         root = _asset_root(parameters)
         uri = f"{root}/{parameters['ref_id']}.meta.json"
         if await asyncio.to_thread(StorageManager.exists, uri):

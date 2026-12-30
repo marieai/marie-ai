@@ -241,6 +241,10 @@ setup_k3d() {
 
     # Check if cluster already exists
     if k3d cluster list 2>/dev/null | grep -q "${CLUSTER_NAME}"; then
+        if [[ "${K3D_ISOLATED:-false}" == true ]]; then
+            log_error "Refusing to reuse or replace an existing cluster"
+            return 1
+        fi
         log_warn "Cluster '${CLUSTER_NAME}' already exists"
         read -p "Delete and recreate? (y/N) " -n 1 -r
         echo
@@ -260,13 +264,22 @@ setup_k3d() {
         --servers 1
         --agents "${K3D_AGENTS}"
         --image "rancher/k3s:${K8S_VERSION}-k3s1"
-        --port "${HTTP_HOST_PORT}:30080@server:0"
-        --port "${GRPC_HOST_PORT}:30052@server:0"
         --k3s-arg "--disable=traefik@server:0"
         --wait
     )
 
-    if [[ "${EXPOSE_OPTIONAL_PORTS}" == "true" ]]; then
+    if [[ "${K3D_ISOLATED:-false}" == true ]]; then
+        [[ "${KUBECONFIG:-}" == /* && ! -e "$KUBECONFIG" && "$KUBECONFIG" != *:* ]] ||
+            { log_error "Set KUBECONFIG to a new, absolute file path"; return 1; }
+        k3d_args+=(--api-port 127.0.0.1:random --kubeconfig-update-default=false --kubeconfig-switch-context=false)
+        if [[ -n "${K3D_REGISTRY_USE:-}" ]]; then
+            k3d_args+=(--registry-use "$K3D_REGISTRY_USE")
+        fi
+    else
+        k3d_args+=(--port "${HTTP_HOST_PORT}:30080@server:0" --port "${GRPC_HOST_PORT}:30052@server:0")
+    fi
+
+    if [[ "${K3D_ISOLATED:-false}" != true && "${EXPOSE_OPTIONAL_PORTS}" == "true" ]]; then
         k3d_args+=(
             --port "${METRICS_HOST_PORT}:30090@server:0"
             --port "${CLICKHOUSE_HTTP_HOST_PORT}:30123@server:0"
@@ -277,6 +290,9 @@ setup_k3d() {
     fi
 
     k3d "${k3d_args[@]}"
+    if [[ "${K3D_ISOLATED:-false}" == true ]]; then
+        (umask 077; set -C; k3d kubeconfig get "$CLUSTER_NAME" > "$KUBECONFIG")
+    fi
 
     log_info "k3d cluster '${CLUSTER_NAME}' created successfully!"
 }
@@ -387,6 +403,8 @@ print_usage() {
     echo "  LOCAL_BIN=<path>      Install kind/k3d here if missing (default: ~/.local/bin)"
     echo "  KIND_VERSION=<ver>    kind version to install if missing (default: v0.24.0)"
     echo "  K3D_VERSION=<ver>     k3d version to install if missing (default: v5.7.5)"
+    echo "  K3D_ISOLATED=true     Require a new absolute KUBECONFIG and expose only the loopback API"
+    echo "  K3D_REGISTRY_USE      Attach a dedicated k3d registry in isolated mode"
     echo "  EXPOSE_OPTIONAL_PORTS=true|false"
     echo "  HTTP_HOST_PORT=<port> Marie HTTP host port (default: 8080)"
     echo "  GRPC_HOST_PORT=<port> Marie gRPC host port (default: 52000)"
@@ -473,6 +491,10 @@ echo ""
 run_kubectl get nodes -o wide
 
 echo ""
+if [[ "$1" == k3d && "${K3D_ISOLATED:-false}" == true ]]; then
+    log_info "Isolated cluster '${CLUSTER_NAME}' is ready without host service ports."
+    exit 0
+fi
 log_info "Cluster '${CLUSTER_NAME}' is ready for Marie Operator development!"
 echo ""
 echo "Next steps:"

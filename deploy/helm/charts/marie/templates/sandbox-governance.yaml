@@ -8,7 +8,7 @@ Includes:
   - Default-deny NetworkPolicy: allows intra-namespace + ingress-controller
     ingress, DNS egress, and optional egress allowlist entries.
 */}}
-{{- if .Values.sandbox.enabled }}
+{{- if and (not .Values.global.hosted.enabled) .Values.sandbox.enabled }}
 
 {{/* ----------------------------------------------------------------
   Namespace — PSA labels applied via a Namespace resource so Helm can

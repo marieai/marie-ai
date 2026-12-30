@@ -21,12 +21,14 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      {{- include "marie.podSecurity" . | nindent 6 }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       containers:
         - name: otel-collector
+          {{- include "marie.containerSecurity" . | nindent 10 }}
           image: {{ include "otel-collector.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
@@ -35,7 +37,12 @@ spec:
             - name: CLICKHOUSE_USERNAME
               value: otel_public
             - name: CLICKHOUSE_PASSWORD
-            {{- if .Values.scoped.enabled }}
+            {{- if .Values.global.hosted.enabled }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "hosted collector requires global.clickhouse.existingSecret" .Values.global.clickhouse.existingSecret }}
+                  key: collector-password
+            {{- else if .Values.scoped.enabled }}
               valueFrom:
                 secretKeyRef:
                   name: {{ required "scoped.secretName is required" .Values.scoped.secretName }}

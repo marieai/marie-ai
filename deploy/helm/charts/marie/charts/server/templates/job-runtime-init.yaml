@@ -1,0 +1,97 @@
+{{- $hosted := .Values.global.hosted }}
+{{- if and .Values.enabled $hosted.enabled (eq .Values.global.lifecycle.phase "migrating") }}
+{{- range $id := list $hosted.operation $hosted.environment }}
+{{- if or (not (kindIs "string" $id)) (not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" $id)) }}
+{{- fail "hosted operation and environment must be DNS labels" }}
+{{- end }}
+{{- end }}
+{{- if or (kindIs "string" $hosted.generation) (not (regexMatch "^[1-9][0-9]{0,17}$" (toString $hosted.generation))) }}
+{{- fail "hosted generation must be a positive integer" }}
+{{- end }}
+{{- if or (not (kindIs "string" $hosted.fingerprint)) (not (regexMatch "^[a-f0-9]{64}$" $hosted.fingerprint)) }}
+{{- fail "hosted fingerprint must be a lowercase SHA-256 hash" }}
+{{- end }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "server.fullname" . }}-runtime-init
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "server.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: runtime-init
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      {{- include "marie.hostedJobPod" . | nindent 6 }}
+      serviceAccountName: {{ include "server.serviceAccountName" . }}
+      restartPolicy: Never
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- include "marie.waitForPlatform" (dict "root" . "image" (include "server.image" .)) | nindent 6 }}
+      containers:
+        - name: runtime-init
+          {{- include "marie.containerSecurity" . | nindent 10 }}
+          image: {{ include "server.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["python", "-c"]
+          args:
+            - |
+              {{- required "missing runtime bootstrap" (.Files.Get "files/bootstrap-runtime.py") | nindent 14 }}
+          env:
+            - name: M3_ENVIRONMENT
+              value: {{ $hosted.environment | quote }}
+            - name: M3_OPERATION
+              value: {{ $hosted.operation | quote }}
+            - name: M3_GENERATION
+              value: {{ $hosted.generation | quote }}
+            - name: M3_FINGERPRINT
+              value: {{ $hosted.fingerprint | quote }}
+            - name: M3_IDENTITY
+              value: {{ printf "%s/%s" .Release.Namespace .Release.Name | quote }}
+            - name: M3_SQL_DIGEST
+              value: {{ include "server.schedulerSqlDigest" . | quote }}
+            - name: MARIE_PSQL_DIR
+              value: {{ .Values.config.psqlDir | quote }}
+            - name: MARIE_SCHEMA_DIR
+              value: {{ .Values.config.schemaDir | quote }}
+            - name: MARIE_CACHE_SKIP_LOAD
+              value: "true"
+            - name: MARIE_LOG_CONFIG
+              value: docker
+            - name: HOME
+              value: /tmp
+            - name: PGHOST
+              value: {{ printf "%s-postgresql" .Release.Name | quote }}
+            - name: PGPORT
+              value: "5432"
+            - name: PGUSER
+              value: {{ .Values.global.postgresql.auth.username | quote }}
+            - name: PGDATABASE
+              value: {{ .Values.global.postgresql.auth.database | quote }}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.global.postgresql.auth.existingSecret }}
+                  key: postgres-password
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: scheduler-sql
+              mountPath: {{ .Values.config.psqlDir | quote }}
+              readOnly: true
+      volumes:
+        - name: scheduler-sql
+          configMap:
+            {{- include "server.schedulerSql" . | nindent 12 }}
+{{- end }}

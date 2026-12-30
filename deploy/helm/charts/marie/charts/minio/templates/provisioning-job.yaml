@@ -1,4 +1,4 @@
-{{- if and .Values.enabled .Values.provisioning.enabled (eq (include "marie.lifecycleSuspended" .) "false") }}
+{{- if and .Values.enabled .Values.provisioning.enabled (eq (include "marie.provisionInfrastructure" .) "true") }}
 {{- $users := .Values.provisioning.users | default list }}
 {{- $user := dict }}
 {{- if gt (len $users) 0 }}
@@ -25,9 +25,19 @@ spec:
         {{- include "minio.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: minio-provisioning
     spec:
+      {{- include "marie.hostedJobPod" . | nindent 6 }}
       restartPolicy: OnFailure
+      {{- if .Values.global.hosted.enabled }}
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- end }}
       containers:
         - name: mc
+          {{- if .Values.global.hosted.enabled }}
+          {{- include "marie.containerSecurity" . | nindent 10 }}
+          {{- end }}
           image: {{ include "minio.mcImage" . }}
           imagePullPolicy: {{ .Values.provisioning.image.pullPolicy }}
           env:
@@ -46,30 +56,45 @@ spec:
                 secretKeyRef:
                   name: {{ include "minio.secretName" . }}
                   key: app-user
+                  {{- if not .Values.global.hosted.enabled }}
                   optional: true
+                  {{- end }}
             - name: MINIO_APP_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: {{ include "minio.secretName" . }}
                   key: app-password
+                  {{- if not .Values.global.hosted.enabled }}
                   optional: true
+                  {{- end }}
           command:
             - /bin/sh
             - -ec
             - |
+              {{- if .Values.global.hosted.enabled }}
+              export MC_CONFIG_DIR=/tmp/mc
+              : "${MINIO_APP_USER:?Missing MinIO app user}" "${MINIO_APP_PASSWORD:?Missing MinIO app password}"
+              {{- end }}
               until mc alias set localminio "http://{{ include "minio.fullname" . }}:{{ .Values.service.port }}" "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"; do
                 sleep 2
               done
 
+              {{- if .Values.global.hosted.enabled }}
+              mc admin user add localminio "$MINIO_APP_USER" "$MINIO_APP_PASSWORD"
+              mc admin policy attach localminio readwrite --user "$MINIO_APP_USER"
+              {{- else }}
               if [ -n "${MINIO_APP_USER:-}" ] && [ -n "${MINIO_APP_PASSWORD:-}" ]; then
                 mc admin user add localminio "$MINIO_APP_USER" "$MINIO_APP_PASSWORD" || true
                 mc admin policy attach localminio "{{ $user.policy | default "readwrite" }}" --user "$MINIO_APP_USER" || true
               fi
+              {{- end }}
 
               IFS=','
               for bucket in {{ .Values.defaultBuckets | quote }}; do
                 [ -z "$bucket" ] && continue
                 mc mb "localminio/$bucket" --ignore-existing
+                {{- if not .Values.global.hosted.enabled }}
                 mc encrypt clear "localminio/$bucket" 2>/dev/null || true
+                {{- end }}
               done
 {{- end }}

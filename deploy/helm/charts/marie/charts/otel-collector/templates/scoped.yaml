@@ -43,12 +43,14 @@ spec:
       annotations:
         checksum/config: {{ $config | toYaml | sha256sum }}
     spec:
+      {{- include "marie.podSecurity" . | nindent 6 }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       containers:
         - name: otel-scoped
+          {{- include "marie.containerSecurity" . | nindent 10 }}
           image: {{ include "otel-collector.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: ["--config=/etc/otel/scoped.yaml"]

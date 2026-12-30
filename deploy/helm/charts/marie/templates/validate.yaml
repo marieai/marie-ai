@@ -14,3 +14,24 @@
 {{- if and ($queue.enabled | default false) (not $queueURL) (not $queue.existingSecret) (not $hasQueueStore) }}
 {{- fail "global.llmQueue.url or global.llmQueue.existingSecret must be set when global.llmQueue.enabled=true without a bundled Valkey store" }}
 {{- end }}
+{{- if .Values.global.hosted.enabled }}
+{{- if not $lifecycle.managed }}
+{{- fail "hosted installations require global.lifecycle.managed" }}
+{{- end }}
+{{- range $name := list "postgresql" "rabbitmq" "valkey" "minio" }}
+{{- $service := index $.Values $name }}
+{{- $global := index $.Values.global $name }}
+{{- if and $service.enabled (or (not $service.auth.existingSecret) (ne $service.auth.existingSecret $global.auth.existingSecret)) }}
+{{- fail (printf "hosted %s requires matching auth.existingSecret on the service and global values" $name) }}
+{{- end }}
+{{- if or $service.auth.password $service.auth.postgresPassword $service.auth.rootPassword $global.auth.password $global.auth.postgresPassword }}
+{{- fail (printf "hosted %s credentials must come from a Secret" $name) }}
+{{- end }}
+{{- end }}
+{{- if and .Values.valkey.enabled (not (and .Values.valkey.auth.enabled $globalValkey.auth.enabled)) }}
+{{- fail "hosted Valkey requires authentication" }}
+{{- end }}
+{{- if or .Values.gitea.config.secretKey .Values.gitea.database.password .Values.clickhouse.config.defaultPassword .Values.postgresql.documentdb.password ((.Values.hyperdx.mongo | default dict).password) ((.Values.hyperdx.clickhouse | default dict).password) (((index .Values "otel-collector").clickhouse | default dict).password) }}
+{{- fail "hosted credentials must come from a Secret" }}
+{{- end }}
+{{- end }}

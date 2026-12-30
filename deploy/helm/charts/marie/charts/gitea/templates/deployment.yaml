@@ -10,10 +10,14 @@ spec:
   progressDeadlineSeconds: {{ .Values.progressDeadlineSeconds }}
   replicas: {{ include "marie.infrastructureReplicas" (dict "root" . "replicas" .Values.replicas) }}
   strategy:
+    {{- if .Values.global.hosted.enabled }}
+    type: Recreate
+    {{- else }}
     type: RollingUpdate
     rollingUpdate:
       maxSurge: 1
       maxUnavailable: 0
+    {{- end }}
   selector:
     matchLabels:
       {{- include "gitea.selectorLabels" . | nindent 6 }}
@@ -33,10 +37,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "gitea.serviceAccountName" . }}
-      {{- with .Values.podSecurityContext }}
-      securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+      {{- include "marie.podSecurity" . | nindent 6 }}
       containers:
         - name: gitea
           image: {{ include "gitea.image" . }}
@@ -46,12 +47,9 @@ spec:
               containerPort: {{ .Values.service.httpPort }}
               protocol: TCP
             - name: ssh
-              containerPort: {{ .Values.service.sshPort }}
+              containerPort: {{ if .Values.global.hosted.enabled }}2222{{ else }}{{ .Values.service.sshPort }}{{ end }}
               protocol: TCP
-          {{- with .Values.securityContext }}
-          securityContext:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+          {{- include "marie.containerSecurity" . | nindent 10 }}
           env:
             # User configuration
             - name: USER_UID
@@ -89,7 +87,7 @@ spec:
             - name: GITEA__server__SSH_PORT
               value: {{ .Values.config.sshPort | quote }}
             - name: GITEA__server__SSH_LISTEN_PORT
-              value: {{ .Values.config.sshListenPort | quote }}
+              value: {{ if .Values.global.hosted.enabled }}"2222"{{ else }}{{ .Values.config.sshListenPort | quote }}{{ end }}
             - name: GITEA__server__HTTP_PORT
               value: {{ .Values.service.httpPort | quote }}
             - name: GITEA__server__APP_NAME
@@ -97,7 +95,13 @@ spec:
             # Security configuration
             - name: GITEA__security__INSTALL_LOCK
               value: {{ .Values.config.installLock | quote }}
-            {{- if .Values.config.secretKey }}
+            {{- if .Values.global.hosted.enabled }}
+            - name: GITEA__security__SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "hosted Gitea requires config.existingSecret" .Values.config.existingSecret }}
+                  key: secret-key
+            {{- else if .Values.config.secretKey }}
             - name: GITEA__security__SECRET_KEY
               value: {{ .Values.config.secretKey | quote }}
             {{- end }}
@@ -139,7 +143,15 @@ spec:
           {{- end }}
           volumeMounts:
             - name: data
+              {{- if .Values.global.hosted.enabled }}
+              mountPath: /var/lib/gitea
+              subPath: data
+            - name: data
+              mountPath: /etc/gitea
+              subPath: config
+              {{- else }}
               mountPath: /data
+              {{- end }}
       volumes:
         {{- if .Values.persistence.enabled }}
         - name: data

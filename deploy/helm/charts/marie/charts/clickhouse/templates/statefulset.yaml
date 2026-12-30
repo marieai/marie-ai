@@ -27,15 +27,12 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.global.serviceAccount.name }}
-      serviceAccountName: {{ . | quote }}
-      {{- else }}
+      {{- if .Values.global.serviceAccount.name }}
+      serviceAccountName: {{ .Values.global.serviceAccount.name | quote }}
+      {{- else if not .Values.global.hosted.enabled }}
       automountServiceAccountToken: false
       {{- end }}
-      {{- with .Values.podSecurityContext }}
-      securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+      {{- include "marie.podSecurity" . | nindent 6 }}
       containers:
         - name: clickhouse
           image: {{ include "clickhouse.image" . }}
@@ -50,17 +47,25 @@ spec:
             - name: mysql
               containerPort: {{ .Values.service.mysqlPort }}
               protocol: TCP
-          {{- with .Values.securityContext }}
-          securityContext:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+          {{- include "marie.containerSecurity" . | nindent 10 }}
           env:
+            {{- if .Values.global.hosted.enabled }}
+            - name: CLICKHOUSE_SKIP_USER_SETUP
+              value: "1"
+            {{- end }}
             - name: CLICKHOUSE_DB
               value: {{ .Values.config.defaultDatabase | quote }}
             - name: CLICKHOUSE_USER
               value: {{ .Values.config.defaultUser | quote }}
             - name: CLICKHOUSE_PASSWORD
+              {{- if .Values.global.hosted.enabled }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "hosted ClickHouse requires global.clickhouse.existingSecret" .Values.global.clickhouse.existingSecret }}
+                  key: password
+              {{- else }}
               value: {{ .Values.config.defaultPassword | quote }}
+              {{- end }}
             - name: CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT
               value: {{ .Values.config.accessManagement | ternary "1" "0" | quote }}
           startupProbe:

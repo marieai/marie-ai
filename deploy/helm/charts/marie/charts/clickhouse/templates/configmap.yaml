@@ -52,8 +52,13 @@ data:
     <?xml version="1.0"?>
     <clickhouse>
         <users>
+            {{- if .Values.global.hosted.enabled }}
+            <default remove="remove"/>
+            {{- end }}
             <{{ .Values.config.defaultUser }}>
-                {{- if .Values.config.defaultPassword }}
+                {{- if .Values.global.hosted.enabled }}
+                <password from_env="CLICKHOUSE_PASSWORD" />
+                {{- else if .Values.config.defaultPassword }}
                 <password>{{ .Values.config.defaultPassword }}</password>
                 {{- else }}
                 <password></password>

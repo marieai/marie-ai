@@ -3,6 +3,12 @@
 
 # Global settings applied to all subcharts
 global:
+  # Flux owns hosted phases. Slot policy and ExternalSecrets live outside Helm.
+  hosted:
+    enabled: false
+    adminSecret: ""
+  clickhouse:
+    existingSecret: ""
   # Dedicated Secret with MARIE_GATEWAY_API_KEY and MARIE_GATEWAY_USER_API_KEY.
   gatewayAuth:
     existingSecret: ""
@@ -97,6 +103,7 @@ global:
   rabbitmq:
     enabled: true
     auth:
+      existingSecret: ""
       username: marie
     external:
       host: ""
@@ -525,6 +532,7 @@ minio:
     endpoint: ""
     accessKey: ""
     secretKey: ""
+    existingSecret: ""
     bucket: marie
 
 # -----------------------------------------------------------------------------

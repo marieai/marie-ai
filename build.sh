@@ -284,6 +284,8 @@ stage_build_context() {
         cp wheels/etcd3-0.12.0-py2.py3-none-any.whl "$context_dir/wheels/"
         mkdir -p "$context_dir/requirements/uv"
         cp requirements/uv/marie-gateway-cpu.lock.txt "$context_dir/requirements/uv/"
+        mkdir -p "$context_dir/deploy/marie_sandbox"
+        cp deploy/marie_sandbox/*.py "$context_dir/deploy/marie_sandbox/"
     else
         cp -a wheels/. "$context_dir/wheels/"
     fi

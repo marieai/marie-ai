@@ -258,6 +258,9 @@ explicit = true
 
 [dependency-groups]
 gateway = [
+    "filelock",
+    "rtree",
+    "portalocker==3.2.0",
     "cryptography>=44",
     "aiofiles",
     "aiohttp",

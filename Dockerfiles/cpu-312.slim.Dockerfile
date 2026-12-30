@@ -31,6 +31,7 @@ COPY marie_server/ marie_server/
 COPY hubble/ hubble/
 COPY packages/ packages/
 COPY patches/ patches/
+COPY deploy/marie_sandbox/*.py /opt/venv/lib/python3.12/site-packages/deploy/marie_sandbox/
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install \

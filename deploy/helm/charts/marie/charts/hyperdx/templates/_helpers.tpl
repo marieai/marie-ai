@@ -44,7 +44,7 @@ ClickHouse connection HyperDX creates for the first team (DEFAULT_CONNECTIONS).
 */}}
 {{- define "hyperdx.defaultConnections" -}}
 {{- $host := .Values.clickhouse.host | default (printf "%s-clickhouse" .Release.Name) -}}
-{{- list (dict "name" "Default" "host" (printf "http://%s:%v" $host .Values.clickhouse.httpPort) "username" .Values.clickhouse.username "password" .Values.clickhouse.password) | toJson -}}
+{{- list (dict "name" "Default" "host" (printf "http://%s:%v" $host .Values.clickhouse.httpPort) "username" .Values.clickhouse.username "password" (ternary "$(CLICKHOUSE_PASSWORD)" .Values.clickhouse.password .Values.global.hosted.enabled)) | toJson -}}
 {{- end }}
 
 {{/*
