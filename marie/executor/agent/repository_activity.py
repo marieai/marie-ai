@@ -1,4 +1,4 @@
-"""Attempt-local observations for saved agents. Do not export prompts or arguments."""
+"""Record saved-agent activity under the scheduler claim."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ from marie.executor.agent.repository_review import (
     ToolReview,
     pending_call,
 )
-from marie.executor.agent.repository_tracing import agent_tracer
 from marie.executor.agent.sandbox_provider import Allocation
 
 
@@ -51,7 +50,7 @@ def invocation_span(item: Allocation) -> Iterator[Span]:
         for link in links
     ):
         links.append(trace.Link(parent, attributes={'marie.link.kind': 'transport'}))
-    with agent_tracer('marie.agent.runtime').start_as_current_span(
+    with trace.get_tracer('marie.agent.runtime').start_as_current_span(
         'agent.invoke',
         context=Context(),
         links=links,
@@ -61,6 +60,7 @@ def invocation_span(item: Allocation) -> Iterator[Span]:
     ) as span:
         run = current_run.get()
         if run:
+            run.invocation = span
             run.attributes = run_attributes(item)
             if span.is_recording():
                 run.trace_id = trace.format_trace_id(span.get_span_context().trace_id)
@@ -127,7 +127,7 @@ class ToolActivity:
         if self.pending or call_id in self.seen:
             raise PermissionError('Repeated call or missing Box receipt')
         self.seen.add(call_id)
-        span = agent_tracer('marie.agent.tools').start_span(
+        span = trace.get_tracer('marie.agent.tools').start_span(
             'agent.tool.dispatch',
             context=trace.set_span_in_context(self.invocation),
             attributes={

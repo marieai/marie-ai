@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -12,16 +13,99 @@ from logging import Logger
 from time import monotonic, time
 
 from httpx import HTTPStatusError
+from marie.instrumentation import set_span_input, set_span_output
+from marie.instrumentation.tenant_scope import current_telemetry_scope
+from openinference.instrumentation import TraceConfig
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
-from marie.executor.agent.repository_tracing import agent_tracer
 from marie.executor.agent.sandbox_provider import Allocation
 from marie.executor.agent.skill_router import SkillMatch
 
 current_run: ContextVar[AgentProgress | None] = ContextVar(
     'agent_progress', default=None
 )
+
+
+def record_content(
+    span: trace.Span,
+    *,
+    request: object = None,
+    response: object = None,
+    tool: bool = False,
+) -> None:
+    """Attach content only to a recording span in a claimed attempt."""
+    if not span.is_recording() or current_telemetry_scope() is None:
+        return
+    privacy = TraceConfig()
+    if tool and privacy.hide_llm_tools:
+        return
+    if request is not None and not (
+        privacy.hide_inputs
+        or privacy.hide_input_text
+        or privacy.hide_input_messages
+        or privacy.hide_prompts
+    ):
+        set_span_input(span, request)
+    if response is not None and not (
+        privacy.hide_outputs
+        or privacy.hide_output_text
+        or privacy.hide_output_messages
+        or privacy.hide_choices
+    ):
+        set_span_output(span, response)
+
+
+def _model_messages(body: bytes, *, reply: bool = False) -> list[dict] | None:
+    # Read chat messages only. Transport envelopes and provider metadata are private.
+    try:
+        data = json.loads(body)
+        messages = (
+            [choice['message'] for choice in data['choices']]
+            if reply
+            else data['messages']
+        )
+        if not isinstance(messages, list):
+            return None
+        privacy = TraceConfig()
+        result = []
+        for message in messages:
+            role = message['role']
+            # History can replay earlier outputs and tool results as model input.
+            if role == 'tool' and privacy.hide_llm_tools:
+                continue
+            if (
+                not reply
+                and role in ('assistant', 'tool')
+                and (
+                    privacy.hide_outputs
+                    or privacy.hide_output_messages
+                    or privacy.hide_output_text
+                    or privacy.hide_choices
+                )
+            ):
+                continue
+            entry = {'role': role, 'content': message.get('content')}
+            if not privacy.hide_llm_tools:
+                for key in ('tool_calls', 'tool_call_id', 'name'):
+                    if key in message:
+                        entry[key] = message[key]
+                # Function arguments arrive as JSON text. Decode before key redaction.
+                for call in entry.get('tool_calls') or []:
+                    function = call['function']
+                    if isinstance(function.get('arguments'), str):
+                        function['arguments'] = json.loads(
+                            function['arguments'] or '{}'
+                        )
+                if role == 'tool' and isinstance(entry['content'], str):
+                    try:
+                        entry['content'] = json.loads(entry['content'])
+                    except ValueError:
+                        pass
+            result.append(entry)
+        return result
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        return None
 
 
 def elapsed_ms(start: float) -> int:
@@ -40,6 +124,7 @@ class AgentProgress:
     attributes: dict[str, str] = field(default_factory=dict)
     session_id: str | None = None
     trace_id: str | None = None
+    invocation: trace.Span | None = field(default=None, repr=False)
     model_id: str | None = None
     skills: dict[str, str] = field(default_factory=dict, repr=False)
     match: SkillMatch | None = None
@@ -90,7 +175,7 @@ class AgentProgress:
         visit_id: str | None = None,
     ) -> None:
         """Record selection or a validated in-guest receipt without instructions."""
-        with agent_tracer('marie.agent.runtime').start_as_current_span(
+        with trace.get_tracer('marie.agent.runtime').start_as_current_span(
             'agent.skill.activate',
             context=trace.set_span_in_context(self.member_spans[visit_id])
             if visit_id
@@ -135,7 +220,7 @@ class AgentProgress:
         start = monotonic()
         self.model_started_ms.append(round(time() * 1000))
         visit = next(reversed(self.member_spans), None)
-        with agent_tracer('marie.agent.runtime').start_as_current_span(
+        with trace.get_tracer('marie.agent.runtime').start_as_current_span(
             'agent.model.call',
             context=trace.set_span_in_context(self.member_spans[visit])
             if visit
@@ -152,11 +237,16 @@ class AgentProgress:
                 span.set_attribute('marie.visit_id', visit)
             if model or self.model_id:
                 span.set_attribute('llm.model_name', model or self.model_id)
+            capture = span.is_recording() and current_telemetry_scope() is not None
+            if capture:
+                record_content(span, request=_model_messages(body))
             try:
                 reply = await complete(body)
             except (Exception, asyncio.CancelledError) as exc:
                 span.set_status(StatusCode.ERROR, type(exc).__name__)
                 raise
+            if capture:
+                record_content(span, response=_model_messages(reply, reply=True))
             span.set_status(StatusCode.OK)
         self.model_ms.append(elapsed_ms(start))
         self.logger.info(

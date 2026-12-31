@@ -1,0 +1,71 @@
+# One OTLP feed. Vector selects the writer independently for each span.
+data_dir: /tmp
+secret:
+  deployment:
+    type: directory
+    path: /run/secrets
+sources:
+  collector:
+    type: http_server
+    address: "0.0.0.0:8689"
+    path: /v1/traces
+    strict_path: true
+    auth:
+      strategy: bearer
+      token: "SECRET[deployment.VECTOR_PLATFORM_TOKEN]"
+    decoding: {codec: json}
+    framing: {method: bytes}
+transforms:
+  unpack:
+    type: remap
+    inputs: [collector]
+    drop_on_error: true
+    drop_on_abort: true
+    reroute_dropped: false
+    file: /usr/share/marie/trace_unpack.vrl
+  # The trusted producer marks the resource. Gateway spans always stay private.
+  classify:
+    type: remap
+    inputs: [unpack]
+    drop_on_error: true
+    source: |
+      %ingress = "diagnostics"
+      if .scope.name != "marie-studio.gateway" && .span.name != "trpc.organization.request" {
+        for_each(array(.resource.attributes) ?? []) -> |_i, attr| {
+          if attr.key == "marie.visibility" && attr.value.stringValue == "application" {
+            %ingress = "application"
+          }
+        }
+      }
+  format_spans:
+    type: remap
+    inputs: [classify]
+    drop_on_error: true
+    drop_on_abort: true
+    reroute_dropped: false
+    file: /usr/share/marie/trace_standard.vrl
+  destination:
+    type: route
+    inputs: [format_spans]
+    reroute_unmatched: false
+    route:
+      platform: '%ingress == "diagnostics"'
+      application: '%ingress == "application"'
+sinks:
+  platform_spans:
+    type: clickhouse
+    inputs: [destination.platform]
+    endpoint: "http://host.docker.internal:8123"
+    database: platform_telemetry
+    table: spans
+    auth:
+      strategy: basic
+      user: vector_platform
+      password: "SECRET[deployment.VECTOR_PLATFORM_CLICKHOUSE_PASSWORD]"
+    format: json_each_row
+    date_time_best_effort: true
+    skip_unknown_fields: false
+    acknowledgements: {enabled: true}
+    batch: {timeout_secs: 0.1}
+    request: {retry_attempts: 0, timeout_secs: 6}
+    healthcheck: {enabled: false}

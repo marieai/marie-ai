@@ -1,0 +1,15 @@
+# One policy decision per span, even when a batch contains several organizations.
+items = []
+for_each(array!(.resourceSpans)) -> |_i, block| {
+  for_each(array(block.scopeSpans) ?? []) -> |_j, group| {
+    for_each(array(group.spans) ?? []) -> |_k, span| {
+      items = push(items, {
+        "resource": block.resource,
+        "schema": block.schemaUrl,
+        "scope": group.scope,
+        "span": span
+      })
+    }
+  }
+}
+. = items

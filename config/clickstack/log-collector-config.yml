@@ -1,12 +1,4 @@
-# ############### Log Collector Sidecar Configuration ###############
-#
-# Collects Docker container logs and forwards to the diagnostics Collector
-# Optimized for marie-ai log format:
-#   INFO   2026-01-12 14:59:55,272:            : PostgreSQLJobScheduler[]@ 7 Message here
-#
-# Data flow:
-#   Docker containers -> JSON logs -> OTel Collector -> platform_telemetry.logs
-
+# Docker file reader loaded by the shared Collector. No extra OTLP listener.
 receivers:
   # Docker container logs (JSON format from Docker daemon)
   filelog/docker:
@@ -189,29 +181,8 @@ receivers:
           info: ["INFO"]
           debug: ["DEBUG"]
 
-  # Additional diagnostic inputs never reach the scoped Collector
-  otlp:
-    protocols:
-      grpc:
-        endpoint: 0.0.0.0:4317
-      http:
-        endpoint: 0.0.0.0:4318
-
 processors:
-  # Batch logs for efficient export
-  batch:
-    send_batch_size: 500
-    send_batch_max_size: 1000
-    timeout: 5s
-
-  # Memory limiter
-  memory_limiter:
-    check_interval: 1s
-    limit_mib: 400
-    spike_limit_mib: 100
-
-  # Add resource attributes
-  resource:
+  resource/docker:
     attributes:
       - key: service.namespace
         value: marie-ai
@@ -221,7 +192,7 @@ processors:
         action: upsert
 
   # Transform to enrich logs
-  transform:
+  transform/docker:
     log_statements:
       - context: log
         statements:
@@ -232,45 +203,9 @@ processors:
           # Copy executor to resource
           - set(resource.attributes["executor.name"], attributes["executor_name"]) where attributes["executor_name"] != nil
 
-  # Optional: Filter to reduce noise (uncomment to enable)
-  # filter/important:
-  #   logs:
-  #     include:
-  #       match_type: regexp
-  #       bodies:
-  #         - ".*Job.*"
-  #         - ".*ERROR.*"
-  #         - ".*WARN.*"
-  #         - ".*failed.*"
-  #         - ".*scheduled.*"
-
-exporters:
-  # Export to OTel Collector (which exports to ClickHouse)
-  otlphttp:
-    endpoint: ${OTEL_EXPORTER_OTLP_ENDPOINT}
-    tls:
-      insecure: true
-
-extensions:
-  health_check:
-    endpoint: 0.0.0.0:13133
-
 service:
-  extensions: [health_check]
-
   pipelines:
-    logs:
-      receivers: [filelog/docker, otlp]
-      processors: [memory_limiter, resource, transform, batch]
-      exporters: [otlphttp]
-
-  telemetry:
-    logs:
-      level: info
-    metrics:
-      readers:
-        - pull:
-            exporter:
-              prometheus:
-                host: 0.0.0.0
-                port: 8888
+    logs/docker:
+      receivers: [filelog/docker]
+      processors: [memory_limiter, transform/untrusted, resource/docker, transform/docker, batch]
+      exporters: [clickhouse]

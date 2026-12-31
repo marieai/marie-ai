@@ -1,4 +1,4 @@
--- Run as the schema owner after schema.sql. Only the authenticated Collector
+-- Run as the schema owner after schema.sql. Only the shared Collector and Vector
 -- can publish to these non-persistent inputs. Public OTLP never uses these views.
 -- Incomplete claims fail the destination's valid_verified_scope constraint.
 -- A missing workspace key differs from an explicit organization-only empty value.
@@ -16,7 +16,7 @@ SELECT * REPLACE (
     'verified' AS identity_state,
     toUInt8(1) AS identity_version
 ) FROM marie_scoped_ingest.spans;
-GRANT INSERT ON marie_scoped_ingest.spans TO otel_scoped;
+REVOKE INSERT ON marie_scoped_ingest.spans FROM otel_scoped;
 
 CREATE TABLE IF NOT EXISTS marie_scoped_ingest.logs AS telemetry.logs ENGINE = Null;
 CREATE MATERIALIZED VIEW IF NOT EXISTS marie_scoped_ingest.publish_logs TO telemetry.logs

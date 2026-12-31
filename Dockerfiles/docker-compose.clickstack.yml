@@ -3,11 +3,10 @@
 # Used by: marie-ai monitoring and error tracking
 #
 # Architecture:
-#   Applications -> OTLP -> OTel Collector -> marie-clickhouse -> Studio Dashboard
+#   Traces -> OTel Collector -> Vector -> ClickHouse -> Studio
 #
 # Components:
-#   - otel-collector: Receives OTLP and exports to ClickHouse
-#   - log-collector: Collects Docker container logs
+#   - otel-collector: Receives OTLP, reads Docker logs and forwards traces to Vector
 #   - hyperdx: Alert API and observability UI connected to external ClickHouse (state in marie-psql-server)
 #
 # Prerequisites:
@@ -29,26 +28,66 @@
 services:
   # ############### OTel Collector - Telemetry Ingestion ###############
   # Receives OTLP data and exports to ClickHouse
+  # Core configuration is provisioned once. Never overwrite an operator's files.
+  vector-config-init:
+    image: timberio/vector:0.64.0-debian
+    network_mode: none
+    entrypoint: ["/bin/sh", "/defaults/seed-vector.sh"]
+    volumes:
+      - ${PWD}/deploy/helm/charts/marie/charts/otel-collector/files:/defaults:ro
+      - ${MARIE_DEFAULT_MOUNT:-/mnt/data/marie-ai}/organizations/00000000-0000-0000-0000-000000000000/00000000-0000-0000-0000-000000000000/config/vrl:/config
+
+  vector-traces:
+    depends_on:
+      vector-config-init:
+        condition: service_completed_successfully
+    image: timberio/vector:0.64.0-debian
+    command: ["--config", "/etc/vector/vector-traces.yaml", "--config", "/etc/vector/vector-scoped.yaml"]
+    restart: unless-stopped
+    logging: {driver: local}
+    networks: [trace_ingest]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ${MARIE_DEFAULT_MOUNT:-/mnt/data/marie-ai}/organizations/00000000-0000-0000-0000-000000000000/00000000-0000-0000-0000-000000000000/config/vrl:/etc/vector:ro
+      - ${PWD}/deploy/helm/charts/marie/charts/otel-collector/files:/usr/share/marie:ro
+    secrets: [VECTOR_PLATFORM_TOKEN, VECTOR_PLATFORM_CLICKHOUSE_PASSWORD, VECTOR_SCOPED_CLICKHOUSE_PASSWORD]
+    mem_limit: 512m
+
   otel-collector:
+    depends_on: [vector-traces]
     image: otel/opentelemetry-collector-contrib:0.149.0
     container_name: marie-otel-collector
     restart: unless-stopped
     # Keep collector output out of /var/lib/docker/containers/*-json.log so the
-    # log-collector does not ingest it (docker logs still works)
+    # file reader does not ingest it (docker logs still works)
     logging:
       driver: local
-    command: ["--config=/etc/otel/config.yml"]
+    # Docker log files are owned by root. Mount only the read-only log tree.
+    user: "0:0"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["--config=/etc/otel/config.yml", "--config=/etc/otel/application.yaml", "--config=/etc/otel/docker.yml"]
     environment:
+      - OTEL_SCOPED_CLICKHOUSE_ENDPOINT=tcp://marie-clickhouse:9000
+      - OTEL_SCOPED_CLICKHOUSE_PASSWORD=${OTEL_SCOPED_CLICKHOUSE_PASSWORD:-}
+      - VECTOR_PLATFORM_TOKEN=${VECTOR_PLATFORM_TOKEN:-}
       - CLICKHOUSE_USERNAME=otel_public
       - CLICKHOUSE_PASSWORD=${OTEL_PUBLIC_CLICKHOUSE_PASSWORD:-}
       - DEPLOYMENT_ENV=${STACK_NAME:-dev}
     volumes:
       - ${PWD}/config/clickstack/otel-collector-config.yml:/etc/otel/config.yml:ro
+      - ${PWD}/config/clickstack/log-collector-config.yml:/etc/otel/docker.yml:ro
+      - ${PWD}/deploy/helm/charts/marie/charts/otel-collector/files/scoped.yaml:/etc/otel/application.yaml:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
     ports:
+      - "[::1]:${OTEL_GRPC_PORT:-4317}:4317"
+      - "[::1]:${OTEL_HTTP_PORT:-4318}:4318"
       - "${OTEL_BIND_ADDRESS:-127.0.0.1}:${OTEL_GRPC_PORT:-4317}:4317"        # OTLP gRPC receiver
       - "${OTEL_BIND_ADDRESS:-127.0.0.1}:${OTEL_HTTP_PORT:-4318}:4318"        # OTLP HTTP receiver
       - "127.0.0.1:8889:8889"                            # Prometheus metrics
     networks:
+      - trace_ingest
       - marie_default
     # Note: otel-collector-contrib image is minimal (no curl/wget)
     # Health is verified by the collector's internal health_check extension
@@ -64,40 +103,6 @@ services:
           memory: ${OTEL_COLLECTOR_MEMORY_LIMIT:-1G}
         reservations:
           memory: ${OTEL_COLLECTOR_MEMORY_RESERVATION:-256M}
-
-  # ############### Log Collector Sidecar ###############
-  # Collects Docker container logs and forwards to OTel Collector
-  log-collector:
-    image: otel/opentelemetry-collector-contrib:0.149.0
-    container_name: marie-log-collector
-    restart: unless-stopped
-    # Keep collector output out of /var/lib/docker/containers/*-json.log so the
-    # log-collector does not ingest it (docker logs still works)
-    logging:
-      driver: local
-    command: ["--config=/etc/otel/config.yml"]
-    user: "0:0"  # Run as root to read Docker logs
-    environment:
-      - OTEL_EXPORTER_OTLP_ENDPOINT=http://marie-otel-collector:4318
-      - DEPLOYMENT_ENV=${STACK_NAME:-dev}
-    volumes:
-      - ${PWD}/config/clickstack/log-collector-config.yml:/etc/otel/config.yml:ro
-      - /var/lib/docker/containers:/var/lib/docker/containers:ro
-    networks:
-      - marie_default
-    depends_on:
-      otel-collector:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "/otelcol-contrib", "--version"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
-    deploy:
-      resources:
-        limits:
-          memory: ${LOG_COLLECTOR_MEMORY_LIMIT:-256M}
 
   # ############### HyperDX ###############
   # Observability UI connected to external marie-clickhouse
@@ -165,7 +170,16 @@ services:
     networks:
       - marie_default
 
+secrets:
+  VECTOR_SCOPED_CLICKHOUSE_PASSWORD:
+    environment: VECTOR_SCOPED_CLICKHOUSE_PASSWORD
+  VECTOR_PLATFORM_TOKEN:
+    environment: VECTOR_PLATFORM_TOKEN
+  VECTOR_PLATFORM_CLICKHOUSE_PASSWORD:
+    environment: VECTOR_PLATFORM_CLICKHOUSE_PASSWORD
+
 networks:
+  trace_ingest: {}
   marie_default:
     external: true
 

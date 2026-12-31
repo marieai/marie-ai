@@ -1,0 +1,72 @@
+span = object!(.span)
+start = to_int!(span.startTimeUnixNano)
+events = array(span.events) ?? []
+links = array(span.links) ?? []
+# Convert OTLP KeyValue arrays into the string maps used by the existing tables.
+groups = [.resource.attributes, .scope.attributes, span.attributes]
+times = []
+names = []
+for_each(events) -> |_i, event| {
+  times = push(times, from_unix_timestamp!(to_int!(event.timeUnixNano), unit: "nanoseconds"))
+  names = push(names, event.name || "")
+  groups = push(groups, event.attributes)
+}
+traces = []
+ids = []
+states = []
+for_each(links) -> |_i, link| {
+  traces = push(traces, link.traceId || "")
+  ids = push(ids, link.spanId || "")
+  states = push(states, link.traceState || "")
+  groups = push(groups, link.attributes)
+}
+maps = []
+for_each(groups) -> |_j, attributes| {
+  fields = {}
+  for_each(array(attributes) ?? []) -> |_k, attr| {
+    key = string!(attr.key)
+    if %ingress != "diagnostics" || !match(key, r'^(marie[._])?(organization_id|workspace_id|project_id|identity_state|identity_version)$') {
+      v = attr.value
+      value = if is_boolean(v.boolValue) {
+        to_string!(v.boolValue)
+      } else if is_object(v.arrayValue) {
+        items = map_values(array!(v.arrayValue.values || [])) -> |item| {
+          if is_boolean(item.boolValue) { item.boolValue } else {
+            item.stringValue || item.intValue || item.doubleValue || item.bytesValue || item
+          }
+        }
+        encode_json(items)
+      } else if is_object(v.kvlistValue) {
+        encode_json(v.kvlistValue.values || [])
+      } else { to_string!(v.stringValue || v.intValue || v.doubleValue || v.bytesValue || "") }
+      fields = set!(fields, [key], value)
+    }
+  }
+  maps = push(maps, fields)
+}
+r = object!(maps[0])
+if %ingress == "application" {
+  uuid = r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+  if r."marie.identity_state" != "verified" || r."marie.identity_version" != "1" ||
+     !match(string!(r."marie.organization_id"), uuid) ||
+     (r."marie.workspace_id" != "" && !match(string!(r."marie.workspace_id"), uuid)) { abort }
+} else if %ingress != "diagnostics" { abort }
+# Resource claims take precedence over conflicting sender attributes.
+if %ingress == "application" {
+  claims = filter(r) -> |key, _| { match(key, r'^marie\.(organization_id|workspace_id|project_id|identity_state|identity_version)$') }
+  maps[2] = merge(object!(maps[2]), claims)
+}
+split = 3 + length(events)
+. = {
+  "Timestamp": from_unix_timestamp!(start, unit: "nanoseconds"),
+  "TraceId": span.traceId, "SpanId": span.spanId, "ParentSpanId": span.parentSpanId || "",
+  "TraceState": span.traceState || "", "SpanName": span.name || "",
+  "SpanKind": get!(["Unspecified","Internal","Server","Client","Producer","Consumer"], [span.kind || 0]),
+  "ServiceName": r."service.name" || "", "ResourceAttributes": r, "ResourceSchemaUrl": .schema || "",
+  "ScopeName": .scope.name || "", "ScopeVersion": .scope.version || "",
+  "ScopeAttributes": maps[1], "ScopeDroppedAttrCount": .scope.droppedAttributesCount || 0,
+  "SpanAttributes": maps[2], "Duration": to_int!(span.endTimeUnixNano) - start,
+  "StatusCode": get!(["Unset","Ok","Error"], [span.status.code || 0]), "StatusMessage": span.status.message || "",
+  "Events.Timestamp": times, "Events.Name": names, "Events.Attributes": slice!(maps,3,split),
+  "Links.TraceId": traces, "Links.SpanId": ids, "Links.TraceState": states, "Links.Attributes": slice!(maps,split)
+}

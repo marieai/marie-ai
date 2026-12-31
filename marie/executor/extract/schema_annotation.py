@@ -80,6 +80,7 @@ class SchemaAnnotation:
         if set(op_params) - {
             'layout',
             'key',
+            'model_name',  # LLM mapper metadata. The saved prompt selects the model.
             'workspace_preview',
             'include_grounding',
             'result_format',

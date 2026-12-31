@@ -87,6 +87,7 @@ from openinference.instrumentation import (
     capture_span_context,
     suppress_tracing,
 )
+from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
 from opentelemetry.trace import Span
 
 from .config import configure
@@ -190,6 +191,7 @@ def register(
     trace_config: TraceConfig | None = None,
     set_global_tracer_provider: bool = True,
     console_export: bool = False,
+    route_spans: Callable[[SpanProcessor], SpanProcessor] | None = None,
 ) -> TracerProvider:
     """
     One-liner setup for Marie instrumentation with OpenInference.
@@ -201,6 +203,7 @@ def register(
         service_name: Service identity. Falls back to OTEL_SERVICE_NAME.
         endpoint: OTLP gRPC endpoint. Falls back to OTEL_EXPORTER_OTLP_ENDPOINT env var.
         resource_attributes: Additional OpenTelemetry resource attributes.
+        route_spans: Optionally annotate spans before the shared OTLP batch.
         console_export: If True, also prints spans to stdout via ConsoleSpanExporter.
             Useful for local debugging when no OTel Collector is running.
 
@@ -241,10 +244,19 @@ def register(
             if batch
             else SimpleSpanProcessor(exporter)
         )
-        provider.add_span_processor(processor)
+        provider.add_span_processor(
+            route_spans(processor) if route_spans else processor
+        )
 
     if console_export:
-        provider.add_span_processor(SimpleSpanProcessor(ConsoleSpanExporter()))
+
+        class DiagnosticConsoleProcessor(SimpleSpanProcessor):
+            def on_end(self, span: ReadableSpan) -> None:
+                if span.resource.attributes.get("marie.visibility") != "application":
+                    super().on_end(span)
+
+        console = DiagnosticConsoleProcessor(ConsoleSpanExporter())
+        provider.add_span_processor(route_spans(console) if route_spans else console)
 
     if set_global_tracer_provider:
         trace_api.set_tracer_provider(provider)
@@ -507,6 +519,15 @@ def set_span_input(span: Span, value: Any) -> None:
     text, mime_type = _serialise(value)
     span.set_attribute(SpanAttributes.INPUT_VALUE, text)
     span.set_attribute(SpanAttributes.INPUT_MIME_TYPE, mime_type)
+
+
+def set_span_output(span: Span, value: Any) -> None:
+    """Record the response using the same redaction as the request."""
+    if not span.is_recording():
+        return
+    text, mime_type = _serialise(value)
+    span.set_attribute(SpanAttributes.OUTPUT_VALUE, text)
+    span.set_attribute(SpanAttributes.OUTPUT_MIME_TYPE, mime_type)
 
 
 def _ensure_oi_api(span):
@@ -1071,6 +1092,7 @@ __all__ = [
     "start_span",
     "start_as_current_span",
     "set_span_input",
+    "set_span_output",
     "set_llm_io",
     # Constants
     "MAX_FIELD_BYTES",

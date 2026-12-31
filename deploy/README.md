@@ -1,5 +1,7 @@
 # Marie-AI Kubernetes Deployment Test
 
+For the M3Forge Environments pilot, use the [Multipass VM guide](multipass/README.md) to prepare a dedicated Ubuntu guest and inspect K3s from the host.
+
 Start with the [developer bootstrap](../docs/runbooks/developer-bootstrap.md) for Studio and the Marie runtime. The [VM pilot archive](pilots/firecracker/README.md) contains the pinned recovery recipes. For Python, Wasm, and agent workloads on a self-hosted worker or AWS AgentCore, use the [Marie Sandbox](marie_sandbox/README.md).
 
 This guide tests the Marie-AI backend and its bootstrap dependencies on a local Kubernetes cluster. It uses the official Marie runtime images:

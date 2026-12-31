@@ -64,19 +64,24 @@ types or malformed JSON fail the extraction node.
 
 ## Route the existing executors
 
-Deploy the OCR executor under `extract_executor` and the LLM annotator under
-`annotator_llm_executor`. The planner targets:
+Include `schema_extract` in the gateway's `job_scheduler_kwargs.queue_names` if
+it restricts queue subscriptions. The planner routes OCR and annotation to
+the existing executor names in this order.
 
 ```text
 extract_executor://document/extract
-  → annotator_llm_executor://annotator/llm
+  → annotator_llm://annotator/llm
 ```
 
-The planner sets `result_format` to `schema` on the LLM annotation step. The worker validates the extracted fields and saves the result for this DAG. Deploy it with the existing executor class.
+The planner uses an `LLM` step so queued dispatch can reserve a route for
+annotation. Studio generates `model_config.model_name: marie-default` in
+the annotator's `config.yml`. The worker reads the saved model name at run
+time. Point the dispatch group at a provider that serves that name.
+The worker validates the extracted fields and saves the result for this DAG.
 
 ```yaml
 executors:
-  - name: annotator_llm_executor
+  - name: annotator_llm
     uses:
       jtype: DocumentAnnotatorLLMExecutor
       metas:

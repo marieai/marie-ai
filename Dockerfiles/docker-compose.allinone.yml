@@ -12,7 +12,7 @@
 #   # Core infrastructure only (psql, s3, rabbitmq, etcd)
 #   docker compose --env-file ./config/.env -f ./Dockerfiles/docker-compose.allinone.yml --project-directory . up -d
 #
-#   # With observability (+ clickhouse, hyperdx, log-collector)
+#   # With observability (+ clickhouse, hyperdx, otel-collector, vector-traces)
 #   docker compose --env-file ./config/.env -f ./Dockerfiles/docker-compose.allinone.yml --project-directory . --profile observability up -d
 #
 #   # With application services (+ gateway, gitea, litellm)
@@ -431,6 +431,18 @@ services:
     profiles:
       - observability
 
+  vector-config-init:
+    extends:
+      file: ./Dockerfiles/docker-compose.clickstack.yml
+      service: vector-config-init
+    profiles: [observability]
+
+  vector-traces:
+    extends:
+      file: ./Dockerfiles/docker-compose.clickstack.yml
+      service: vector-traces
+    profiles: [observability]
+
   # Use the same Collector and untrusted OTLP policy as ClickStack.
   otel-collector:
     extends:
@@ -439,12 +451,6 @@ services:
     depends_on:
       clickhouse:
         condition: service_healthy
-    profiles: [observability]
-
-  log-collector:
-    extends:
-      file: ./Dockerfiles/docker-compose.clickstack.yml
-      service: log-collector
     profiles: [observability]
 
   # =====================================================================
@@ -475,10 +481,10 @@ services:
       --ports 51000 52000
       --extra-search-paths /etc/marie/config/extra_py_modules
       --metrics
-      --metrics-exporter-host localhost
+      --metrics-exporter-host 127.0.0.1
       --metrics-exporter-port 4317
       --tracing
-      --traces-exporter-host localhost
+      --traces-exporter-host 127.0.0.1
       --traces-exporter-port 4317
     environment:
       - MARIE_GATEWAY_API_KEY
@@ -610,6 +616,15 @@ volumes:
 # Networks
 # =====================================================================
 
+secrets:
+  VECTOR_SCOPED_CLICKHOUSE_PASSWORD:
+    environment: VECTOR_SCOPED_CLICKHOUSE_PASSWORD
+  VECTOR_PLATFORM_TOKEN:
+    environment: VECTOR_PLATFORM_TOKEN
+  VECTOR_PLATFORM_CLICKHOUSE_PASSWORD:
+    environment: VECTOR_PLATFORM_CLICKHOUSE_PASSWORD
+
 networks:
+  trace_ingest: {}
   marie_default:
     external: true

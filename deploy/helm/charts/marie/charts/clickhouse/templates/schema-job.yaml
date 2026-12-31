@@ -72,7 +72,7 @@ spec:
                 secretKeyRef:
                   name: {{ required "hosted ClickHouse requires global.clickhouse.existingSecret" .Values.global.clickhouse.existingSecret }}
                   key: password
-            {{- range $name, $key := dict "OTEL_PUBLIC_CLICKHOUSE_PASSWORD" "collector-password" "HYPERDX_CLICKHOUSE_PASSWORD" "hyperdx-password" "STUDIO_CLICKHOUSE_PASSWORD" "studio-password" }}
+            {{- range $name, $key := dict "OTEL_PUBLIC_CLICKHOUSE_PASSWORD" "collector-password" "VECTOR_PLATFORM_CLICKHOUSE_PASSWORD" "vector-password" "HYPERDX_CLICKHOUSE_PASSWORD" "hyperdx-password" "STUDIO_CLICKHOUSE_PASSWORD" "studio-password" }}
             - name: {{ $name }}
               valueFrom:
                 secretKeyRef:

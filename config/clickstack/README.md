@@ -7,12 +7,14 @@ ClickStack provides logs, traces, and metrics collection using OpenTelemetry and
 ## Architecture
 
 ```text
-Gateway, service SDKs and files → diagnostics Collector (4317/4318) → platform_telemetry
-Studio API and saved agents   → scoped Collector (4320/4321) → marie_scoped_ingest → telemetry
-HyperDX and Studio            → authorized reads from telemetry
+Agent, Studio, gateway → OTel Collector (4317 gRPC or 4318 HTTP) → Vector
+                                                                   ├─ application → telemetry.spans
+                                                                   └─ diagnostics → platform_telemetry.spans
+Logs and metrics → same Collector → platform or application tables
+HyperDX and Studio → authorized reads from telemetry
 ```
 
-Send only diagnostics to 4317/4318. These ports bind to loopback by default. Migrate clients using the former HyperDX ports 4327/4328 according to their purpose. Send application records through authenticated Studio intake. The all-in-one profile also stops publishing the HyperDX Fluentd port. Convert any remaining Fluentd input to OTLP before cutover.
+Restrict both ports and the Compose network to trusted services. The Collector trusts application markers set by Studio and the executor. Use authenticated Studio intake for external submissions. Migrate clients using the former HyperDX ports 4327/4328 according to their purpose. The all-in-one profile also stops publishing the HyperDX Fluentd port. Convert any remaining Fluentd input to OTLP before cutover.
 
 ## Directory Structure
 
@@ -23,7 +25,7 @@ config/
 └── clickstack/
     ├── README.md              # This file
     ├── otel-collector-config.yml   # OTel Collector configuration
-    ├── log-collector-config.yml    # Docker log collector sidecar
+    ├── log-collector-config.yml    # Docker file reader in the same Collector
     └── schema/
         └── observability.sql       # OTel table definitions (reference)
 ```
@@ -44,14 +46,13 @@ docker compose --env-file ./config/.env.dev \
   -f ./Dockerfiles/docker-compose.clickhouse.yml \
   --project-directory . up -d
 
-# Provision the accounts per the operator procedure before starting either Collector.
-# Supply the Collector credentials, both bearer tokens and HYPERDX_CLICKHOUSE_PASSWORD.
+# Provision the accounts per the operator procedure before starting the Collector.
+# Supply Collector and Vector credentials from the operator procedure and HYPERDX_CLICKHOUSE_PASSWORD.
 bash config/clickhouse/workspace-isolation/prepare-collector.sh
 
-# Start ClickStack and the separate application Collector
+# Start ClickStack
 docker compose --env-file ./config/.env.dev \
   -f ./Dockerfiles/docker-compose.clickstack.yml \
-  -f ./Dockerfiles/docker-compose.otel-scoped.yml \
   --project-directory . up -d
 
 # Verify services
@@ -65,7 +66,7 @@ payloads in OpenInference `input.value` and `output.value` attributes. The local
 collector is tuned for those larger spans:
 
 - OTLP gRPC receive messages up to 128 MiB.
-- Collector batches are capped at 200 telemetry items.
+- The Collector forwards trace requests to Vector without rebatching.
 - The Marie Python SDK defaults trace export batches to 32 spans.
 
 Override the SDK batch size only when you know the average prompt size:

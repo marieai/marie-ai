@@ -1,6 +1,7 @@
 """Operator logs must correlate attempts without exposing model or tool content."""
 
 import asyncio
+import json
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -124,7 +125,10 @@ def test_submission_and_transport_links_are_distinct(item, agent_traces) -> None
     assert first.parent is retry.parent is invalid.parent is None
     assert len(first.links) == 1
     assert first.links[0].attributes['marie.link.kind'] == 'submission'
-    assert [(link.attributes['marie.link.kind'], link.context.span_id) for link in retry.links] == [
+    assert [
+        (link.attributes['marie.link.kind'], link.context.span_id)
+        for link in retry.links
+    ] == [
         ('submission', submission.context.span_id),
         ('transport', transport.context.span_id),
     ]
@@ -135,18 +139,19 @@ def test_submission_link_survives_scoped_agent_export(
     item: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from marie.instrumentation.tenant_scope import TelemetryScope, using_telemetry_scope
+    from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
     from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
         InMemorySpanExporter,
     )
 
-    from marie.executor.agent import repository_activity
-    from marie.executor.agent.repository_tracing import _ClaimBatch, encode_spans
+    from marie.serve.instrumentation.scoped_traces import ClaimSpanProcessor
 
     provider = TracerProvider()
     exporter = InMemorySpanExporter()
-    provider.add_span_processor(_ClaimBatch(exporter))
-    monkeypatch.setattr(repository_activity, 'agent_tracer', provider.get_tracer)
+    provider.add_span_processor(ClaimSpanProcessor(SimpleSpanProcessor(exporter)))
+    monkeypatch.setattr(trace, 'get_tracer', provider.get_tracer)
     scope = TelemetryScope(str(item.claim.claim_input.organization_id), str(uuid4()))
     try:
         tracer = provider.get_tracer('test')
@@ -156,7 +161,8 @@ def test_submission_link_survives_scoped_agent_export(
         with using_telemetry_scope(scope), invocation_span(item):
             pass
         provider.force_flush()
-        (span,) = exporter.get_finished_spans()
+        gateway, span = exporter.get_finished_spans()
+        assert "marie.visibility" not in gateway.resource.attributes
         resource = encode_spans([span]).resource_spans[0]
         saved = resource.scope_spans[0].spans[0]
         assert not saved.parent_span_id
@@ -171,6 +177,22 @@ def test_submission_link_survives_scoped_agent_export(
         assert attrs['marie.workspace_id'] == scope.workspace_id
     finally:
         provider.shutdown()
+
+
+async def test_claimed_attempt_uses_normal_tracing(item, agent_traces, monkeypatch):
+    from marie.instrumentation.tenant_scope import TelemetryScope, using_telemetry_scope
+
+    monkeypatch.delenv('MARIE_AGENT_TRACE_WRITER', raising=False)
+    with using_telemetry_scope(
+        TelemetryScope(str(item.claim.claim_input.organization_id))
+    ):
+        with track_run(logging.getLogger(__name__), item) as run, invocation_span(item):
+            await run.relay(AsyncMock(return_value=b'ok'), b'task')
+            ToolActivity(item, None).begin('id', 'lookup').end()
+    spans = agent_traces.get_finished_spans()
+    assert len(spans) == 3
+    assert {span.name for span in spans} >= {'agent.invoke', 'agent.model.call'}
+    assert len({span.context.trace_id for span in spans}) == 1
 
 
 async def test_conversation_groups_distinct_turn_traces(item, agent_traces):
@@ -205,12 +227,15 @@ async def test_conversation_groups_distinct_turn_traces(item, agent_traces):
             assert span.parent is None
             (link,) = span.links
             assert link.attributes == {'marie.link.kind': 'submission'}
-            assert (f'{link.context.trace_id:032x}', f'{link.context.span_id:016x}') == origins[dag]
+            assert (
+                f'{link.context.trace_id:032x}',
+                f'{link.context.span_id:016x}',
+            ) == origins[dag]
         else:
             assert not span.links
 
 
-async def test_session_and_export_share_attempt_and_private_content_is_excluded(
+async def test_unscoped_session_and_export_share_attempt_without_private_content(
     item, agent_traces
 ):
     with track_run(logging.getLogger(__name__), item) as run:
@@ -283,3 +308,50 @@ async def test_graph_records_new_visits_before_final_result() -> None:
     graph.review.visits.append({'id': 'last'})
     assert await graph.advance({}) is None
     graph.record.assert_awaited_once_with('running')
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+async def test_claimed_agent_content_stays_on_spans(
+    item, agent_traces, monkeypatch, caplog, hidden
+):
+    from marie.instrumentation.tenant_scope import TelemetryScope, using_telemetry_scope
+
+    from marie.executor.agent.repository_progress import record_content
+
+    for key in ("INPUTS", "OUTPUTS"):
+        monkeypatch.setenv(f"OPENINFERENCE_HIDE_{key}", str(hidden).lower())
+    caplog.set_level(logging.INFO)
+    scope = TelemetryScope(str(item.claim.claim_input.organization_id))
+    messages = [{"role": "user", "content": "synthetic prompt"}]
+    reply = {"role": "assistant", "content": "synthetic answer"}
+    body = json.dumps({"messages": messages, "api_key": "credential"}).encode()
+    response = json.dumps(
+        {"choices": [{"message": reply}], "headers": {"token": "credential"}}
+    ).encode()
+    with (
+        using_telemetry_scope(scope),
+        track_run(logging.getLogger(__name__), item) as run,
+        invocation_span(item) as root,
+    ):
+        record_content(root, request="synthetic task", response="synthetic result")
+        assert await run.relay(AsyncMock(return_value=response), body) == response
+        tool = ToolActivity(item, None).begin("call", "lookup")
+        record_content(
+            tool,
+            request={"query": "synthetic search", "token": "credential"},
+            response={"count": 3},
+            tool=True,
+        )
+        tool.end()
+    model, tool, root = agent_traces.get_finished_spans()
+    assert "synthetic" not in caplog.text
+    assert all("credential" not in span.to_json() for span in (model, tool, root))
+    if hidden:
+        assert all("synthetic" not in span.to_json() for span in (model, tool, root))
+        return
+    assert root.attributes["input.value"] == "synthetic task"
+    assert root.attributes["output.value"] == "synthetic result"
+    assert json.loads(model.attributes["input.value"]) == messages
+    assert json.loads(model.attributes["output.value"]) == [reply]
+    assert json.loads(tool.attributes["input.value"]) == {"query": "synthetic search"}
+    assert json.loads(tool.attributes["output.value"]) == {"count": 3}

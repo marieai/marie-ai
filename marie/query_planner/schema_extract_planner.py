@@ -3,6 +3,7 @@ from __future__ import annotations
 from marie.job.job_manager import increment_uuid7str
 from marie.query_planner.base import (
     ExecutorEndpointQueryDefinition,
+    LlmQueryDefinition,
     NoopQueryDefinition,
     PlannerInfo,
     Query,
@@ -64,8 +65,9 @@ def query_planner_schema_extract(planner_info: PlannerInfo, **kwargs) -> QueryPl
         ),
         (
             'SCHEMA EXTRACT',
-            ExecutorEndpointQueryDefinition(
-                endpoint='annotator_llm_executor://annotator/llm',
+            LlmQueryDefinition(
+                model_name='marie-default',
+                endpoint='annotator_llm://annotator/llm',
                 params=annotation,
             ),
         ),

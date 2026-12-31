@@ -1,4 +1,4 @@
-# Diagnostics only. Scoped application OTLP uses its own receiver and database.
+# Shared OTLP intake. Vector handles the trace split after batching at the SDK.
 
 receivers:
   # OTLP receiver for logs, traces, and metrics
@@ -49,15 +49,9 @@ receivers:
       processes:
 
 processors:
-  # Public OTLP is never authoritative for tenant ownership.
+  # Unmarked diagnostics carry no application ownership.
   transform/untrusted:
     error_mode: propagate
-    trace_statements:
-      - context: span
-        statements:
-          - delete_matching_keys(resource.attributes, "^(marie[._])?(organization_id|workspace_id|project_id|identity_state|identity_version)$$")
-          - delete_matching_keys(scope.attributes, "^(marie[._])?(organization_id|workspace_id|project_id|identity_state|identity_version)$$")
-          - delete_matching_keys(attributes, "^(marie[._])?(organization_id|workspace_id|project_id|identity_state|identity_version)$$")
     log_statements:
       - context: log
         statements:
@@ -99,25 +93,23 @@ processors:
         value: marie-ai
         action: upsert
 
-  # Default UNSET status to OK for non-error spans
-  # The OTel SDK leaves status as UNSET (0) when the app doesn't explicitly
-  # call set_status(). This transform promotes UNSET → OK (1) so ClickHouse
-  # and dashboards show meaningful status values.
-  transform/status:
-    trace_statements:
-      - context: span
-        statements:
-          - set(status.code, 1) where status.code == 0
-
 exporters:
-  # No route from these receivers into application storage.
+  otlp_http/vector:
+    traces_endpoint: ${env:VECTOR_PLATFORM_ENDPOINT:-http://vector-traces:8689/v1/traces}
+    encoding: json
+    compression: none
+    headers:
+      Authorization: "Bearer ${env:VECTOR_PLATFORM_TOKEN}"
+    timeout: 8s
+    sending_queue: {enabled: false}
+    retry_on_failure: {enabled: false}
+  # Logs and metrics only.
   clickhouse:
     endpoint: tcp://marie-clickhouse:9000
     database: platform_telemetry
     username: ${env:CLICKHOUSE_USERNAME}
     password: ${env:CLICKHOUSE_PASSWORD}
     logs_table_name: logs
-    traces_table_name: spans
     # Per-type metric tables (metrics_table_name was removed in collector 0.116+)
     metrics_tables:
       gauge:
@@ -156,19 +148,29 @@ service:
   pipelines:
     # Logs pipeline
     logs:
-      receivers: [otlp, filelog]
+      receivers: [otlp]
       processors: [memory_limiter, transform/untrusted, resourcedetection, resource, batch]
       exporters: [clickhouse]
 
-    # Traces pipeline
+    logs/host:
+      receivers: [filelog]
+      processors: [memory_limiter, transform/untrusted, resourcedetection, resource, batch]
+      exporters: [clickhouse]
+
+    # Forward the complete trace request synchronously to Vector.
     traces:
       receivers: [otlp]
-      processors: [memory_limiter, transform/untrusted, resourcedetection, resource, transform/status, batch]
-      exporters: [clickhouse]
+      processors: [memory_limiter]
+      exporters: [otlp_http/vector]
 
     # Metrics pipeline
     metrics:
-      receivers: [otlp, hostmetrics]
+      receivers: [otlp]
+      processors: [memory_limiter, transform/untrusted, resourcedetection, resource, batch]
+      exporters: [clickhouse, prometheus]
+
+    metrics/host:
+      receivers: [hostmetrics]
       processors: [memory_limiter, transform/untrusted, resourcedetection, resource, batch]
       exporters: [clickhouse, prometheus]
 

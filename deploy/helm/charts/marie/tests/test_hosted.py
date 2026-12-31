@@ -208,6 +208,12 @@ class HostedChartTest(unittest.TestCase):
                 'clickhouse',
                 'collector-password',
             ),
+            (
+                'apply-schema',
+                'VECTOR_PLATFORM_CLICKHOUSE_PASSWORD',
+                'clickhouse',
+                'vector-password',
+            ),
             ('clickhouse', 'CLICKHOUSE_PASSWORD', 'clickhouse', 'password'),
             ('apply-schema', 'CLICKHOUSE_PASSWORD', 'clickhouse', 'password'),
             (

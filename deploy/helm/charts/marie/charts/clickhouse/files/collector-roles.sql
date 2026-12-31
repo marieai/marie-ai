@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS platform_telemetry.metrics_exponential_histogram AS t
 CREATE ROLE IF NOT EXISTS marie_collector_public;
 REVOKE INSERT ON telemetry.* FROM marie_collector_public;
 GRANT INSERT ON platform_telemetry.logs TO marie_collector_public;
-GRANT INSERT ON platform_telemetry.spans TO marie_collector_public;
+REVOKE INSERT ON platform_telemetry.spans FROM marie_collector_public;
 GRANT INSERT ON platform_telemetry.metrics_gauge TO marie_collector_public;
 GRANT INSERT ON platform_telemetry.metrics_sum TO marie_collector_public;
 GRANT INSERT ON platform_telemetry.metrics_summary TO marie_collector_public;

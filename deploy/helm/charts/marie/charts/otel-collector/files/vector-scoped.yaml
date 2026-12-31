@@ -1,0 +1,19 @@
+# Application sink for the shared trace router.
+sinks:
+  verified_spans:
+    type: clickhouse
+    inputs: [destination.application]
+    endpoint: "http://host.docker.internal:8123"
+    database: marie_scoped_ingest
+    table: spans
+    auth:
+      strategy: basic
+      user: vector_scoped
+      password: "SECRET[deployment.VECTOR_SCOPED_CLICKHOUSE_PASSWORD]"
+    format: json_each_row
+    date_time_best_effort: true
+    skip_unknown_fields: false
+    acknowledgements: {enabled: true}
+    batch: {timeout_secs: 0.1}
+    request: {retry_attempts: 0, timeout_secs: 6}
+    healthcheck: {enabled: false}

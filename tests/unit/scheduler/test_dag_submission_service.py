@@ -106,6 +106,41 @@ def admission_policy() -> AdmissionPolicy:
 
 
 @pytest.mark.asyncio
+async def test_schema_extract_routes_only_the_annotation_step(monkeypatch) -> None:
+    from marie.query_planner.base import PlannerInfo
+    from marie.query_planner.schema_extract_planner import query_planner_schema_extract
+
+    monkeypatch.setenv('LLM_QUEUE_ENABLED', 'true')
+    service = build_service()
+    service.repository.load_active_admission_policy = AsyncMock(
+        return_value=admission_policy()
+    )
+    service.repository.get_submission_document_for_routing = AsyncMock(
+        return_value=None
+    )
+    root = work_item('018fa1f1-0000-7000-8000-000000000001')
+    root.name = 'schema_extract'
+    root.routing_context = None
+    root.routing_fabric_group_id = 'default'
+    root.routing_request_source = 'gateway-job-api'
+    root.data['metadata'] = {
+        'ref_type': 'extractor_document',
+        'extractor_document_id': '018fa1f1-0000-7000-8000-000000000099',
+        'uri': 's3://marie/claims.tif',
+        'page_count': 9,
+        'run_params': {'layout': 'claims', 'key': 'interpret'},
+    }
+    plan = query_planner_schema_extract(
+        PlannerInfo(name=root.name, base_id=root.id, metadata=root.data['metadata'])
+    )
+    jobs = [SimpleNamespace(id=node.task_id) for node in plan.nodes]
+    (route,) = await service._plan_llm_routes(root, plan, jobs)
+    assert route.work_unit_id == plan.nodes[2].task_id
+    assert route.pool_id == 'document-medium'
+    assert route.effective_page_count == 9
+
+
+@pytest.mark.asyncio
 async def test_llm_plan_passes_immutable_routes_to_submission_transaction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

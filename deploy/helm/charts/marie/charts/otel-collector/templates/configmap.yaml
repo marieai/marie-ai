@@ -6,26 +6,44 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "otel-collector.labels" . | nindent 4 }}
+{{- $endpoint := printf "http://%s:%v" (include "otel-collector.clickhouseHost" .) .Values.clickhouse.httpPort }}
+{{- $vector := .Files.Get "files/vector-traces.yaml" | fromYaml }}
+{{- $_ := set $vector.sources.collector "address" "127.0.0.1:8689" }}
+{{- $_ := unset $vector.sources.collector "auth" }}
+{{- $_ := set $vector.sinks.platform_spans "endpoint" $endpoint }}
 data:
+{{ (.Files.Glob "files/*.vrl").AsConfig | indent 2 }}
+{{- if .Values.scoped.enabled }}
+{{- $config := .Files.Get "files/scoped.yaml" | fromYaml }}
+{{- $_ := merge $vector (.Files.Get "files/vector-scoped.yaml" | fromYaml) }}
+{{- $_ := set $vector.sinks.verified_spans "endpoint" $endpoint }}
+{{- $_ := set (index $config.service.pipelines "metrics/platform") "exporters" (list "clickhouse") }}
+  scoped.yaml: |
+{{ $config | toYaml | indent 4 }}
+{{- else }}
+{{- $_ := unset $vector.transforms.destination.route "application" }}
+{{- end }}
+  vector-traces.yaml: |
+{{ $vector | toYaml | indent 4 }}
   config.yml: |
     receivers:
       otlp:
         protocols:
           grpc:
             endpoint: 0.0.0.0:4317
+            {{- if .Values.scoped.tlsSecretName }}
+            tls: {cert_file: /tls/tls.crt, key_file: /tls/tls.key}
+            {{- end }}
           http:
             endpoint: 0.0.0.0:4318
+            {{- if .Values.scoped.tlsSecretName }}
+            tls: {cert_file: /tls/tls.crt, key_file: /tls/tls.key}
+            {{- end }}
 
     processors:
-      # Public OTLP is never authoritative for tenant ownership.
+      # Clear ownership on platform logs and metrics. Vector handles traces.
       transform/untrusted:
         error_mode: propagate
-        trace_statements:
-          - context: span
-            statements:
-              - delete_matching_keys(resource.attributes, "^(marie[._])?(organization_id|workspace_id|project_id|identity_state|identity_version)$$")
-              - delete_matching_keys(scope.attributes, "^(marie[._])?(organization_id|workspace_id|project_id|identity_state|identity_version)$$")
-              - delete_matching_keys(attributes, "^(marie[._])?(organization_id|workspace_id|project_id|identity_state|identity_version)$$")
         log_statements:
           - context: log
             statements:
@@ -51,22 +69,20 @@ data:
           - key: service.namespace
             value: {{ .Values.config.serviceNamespace | quote }}
             action: upsert
-      # The OTel SDK leaves status UNSET unless the app sets it; promote UNSET to OK so
-      # ClickHouse and dashboards show a meaningful status for non-error spans.
-      transform/status:
-        trace_statements:
-          - context: span
-            statements:
-              - set(status.code, 1) where status.code == 0
-
     exporters:
+      otlp_http/vector:
+        traces_endpoint: http://127.0.0.1:8689/v1/traces
+        encoding: json
+        compression: none
+        timeout: 8s
+        sending_queue: {enabled: false}
+        retry_on_failure: {enabled: false}
       clickhouse:
         endpoint: tcp://{{ include "otel-collector.clickhouseHost" . }}:{{ .Values.clickhouse.nativePort }}
         database: platform_telemetry
         username: ${env:CLICKHOUSE_USERNAME}
         password: ${env:CLICKHOUSE_PASSWORD}
         logs_table_name: logs
-        traces_table_name: spans
         metrics_tables:
           gauge:
             name: metrics_gauge
@@ -100,8 +116,8 @@ data:
           exporters: [clickhouse]
         traces:
           receivers: [otlp]
-          processors: [memory_limiter, transform/untrusted, resource, transform/status, batch]
-          exporters: [clickhouse]
+          processors: [memory_limiter]
+          exporters: [otlp_http/vector]
         metrics:
           receivers: [otlp]
           processors: [memory_limiter, transform/untrusted, resource, batch]

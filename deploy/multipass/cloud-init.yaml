@@ -1,0 +1,13 @@
+#cloud-config
+write_files:
+  - path: /etc/m3forge-pilot-id
+    owner: root:root
+    permissions: '0444'
+    content: "PILOT_UUID"
+  - path: /usr/local/sbin/m3forge-install-k3s
+    owner: root:root
+    permissions: '0700'
+    encoding: b64
+    content: 'INSTALLER_BASE64'
+runcmd:
+  - [/usr/local/sbin/m3forge-install-k3s, "PILOT_UUID"]

@@ -40,7 +40,11 @@ from deploy.marie_sandbox.tool_contract import (
 from deploy.marie_sandbox.workload_contract import contract_for
 from marie.executor.agent.agent_turn import AgentTurn
 from marie.executor.agent.repository_activity import ToolActivity, invocation_span
-from marie.executor.agent.repository_progress import current_run, track_run
+from marie.executor.agent.repository_progress import (
+    current_run,
+    record_content,
+    track_run,
+)
 from marie.executor.agent.repository_review import ReviewPending, ToolReview
 from marie.executor.agent.repository_specialists import SpecialistRun
 from marie.executor.agent.repository_tools import (
@@ -49,7 +53,6 @@ from marie.executor.agent.repository_tools import (
     tool_descriptors,
     validate_repository_tool_arguments,
 )
-from marie.executor.agent.repository_tracing import configure_agent_tracing
 from marie.executor.agent.sandbox_allocation import APPLICATION, Busy, digest, snapshot
 from marie.executor.agent.sandbox_contracts import (
     AttemptDeployment,
@@ -166,8 +169,6 @@ class AttemptWorker:
         )
         if any(b.contract not in allowed for b in config.bindings):
             raise ValueError('Wrong sandbox contract for executor')
-        if 'repository_agent' in allowed:
-            configure_agent_tracing()
         self.checkpoint_limit = int(os.getenv('MARIE_AGENT_SESSION_CHECKPOINTS', '0'))
         if not 0 <= self.checkpoint_limit <= 100:
             raise ValueError(
@@ -296,6 +297,9 @@ class AttemptWorker:
             > item.binding.max_input_bytes
         ):
             raise ValueError('Mismatched sandbox task')
+        if (progress := current_run.get()) and progress.invocation is not None:
+            # The executor has applied input guardrails before calling execute.
+            record_content(progress.invocation, request=task)
         op = parameters['payload']['op_params']
         contract = contract_for(workload)
         if contract.model and 'model' not in op:
@@ -592,6 +596,7 @@ class AttemptWorker:
                         raise PermissionError('Expired repository tool attempt')
                 span.set_attribute('tool.name', binding)
                 authorized = True
+                record_content(span, request=arguments, tool=True)
                 span.add_event('agent.tool.decision', {'decision': 'allow'})
                 if remote:
                     span.set_attribute('marie.mcp.server_id', remote['serverId'])
@@ -644,6 +649,7 @@ class AttemptWorker:
                 activity.pending = (call_id, span)
                 span.add_event('agent.tool.call')
                 return {'executeInBox': binding}
+            record_content(span, response=result, tool=True)
             failed = isinstance(result, dict) and 'error' in result
             activity.finished_tool('error' if failed else 'success')
             span.add_event(
@@ -722,8 +728,9 @@ class AttemptWorker:
             repository = None
             workspace = None
             if selector == 'repository-agent':
-                if job_row.get('workspace_id') and os.getenv(
-                    'MARIE_AGENT_TRACE_WRITER'
+                if (
+                    job_row.get('workspace_id')
+                    and getattr(handler, 'tracer', None) is not None
                 ):
                     workspace = await tx.fetchval(
                         '''SELECT id::text FROM marie_runtime.workspace_identity
@@ -815,6 +822,11 @@ class AttemptWorker:
             run = None
             try:
                 if item.binding.target.contract == 'repository_agent':
+                    # LLM instrumentation can install a provider even with runtime tracing off.
+                    if getattr(handler, 'tracer', None) is None:
+                        from openinference.instrumentation import suppress_tracing
+
+                        log_scope.enter_context(suppress_tracing())
                     scope = TelemetryScope(
                         str(claim.claim_input.organization_id), item.workspace_id or ''
                     )
@@ -928,6 +940,11 @@ class AttemptWorker:
                                     )
                                     agent_span.add_event('agent.invocation.suspended')
                                 else:
+                                    if result and not isinstance(result, dict):
+                                        record_content(
+                                            agent_span,
+                                            response=getattr(result[0], 'text', None),
+                                        )
                                     agent_span.add_event('agent.invocation.result')
                                     agent_span.set_status(StatusCode.OK)
                         else:

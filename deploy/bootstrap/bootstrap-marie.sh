@@ -91,7 +91,7 @@ get_running_services() {
     case "$service_type" in
         "infrastructure")
             # Only check for infrastructure containers
-            docker ps --format "table {{.Names}}\t{{.Status}}" --filter "name=marie-s3-server" --filter "name=marie-psql-server" --filter "name=marie-rabbitmq" --filter "name=marie-valkey" --filter "name=etcd-single" --filter "name=marie-litellm" --filter "name=marie-mc-setup" --filter "name=marie-clickhouse" --filter "name=marie-hyperdx" --filter "name=marie-log-collector" --filter "name=marie-gitea" 2>/dev/null | tail -n +2
+            docker ps --format "table {{.Names}}\t{{.Status}}" --filter "name=marie-s3-server" --filter "name=marie-psql-server" --filter "name=marie-rabbitmq" --filter "name=marie-valkey" --filter "name=etcd-single" --filter "name=marie-litellm" --filter "name=marie-mc-setup" --filter "name=marie-clickhouse" --filter "name=marie-hyperdx" --filter "name=marie-otel-collector" --filter "name=marie-infrastructure-vector-traces-1" --filter "name=marie-gitea" 2>/dev/null | tail -n +2
             ;;
         "application")
             # Only check for application containers (gateway, extract, etc.)
@@ -219,7 +219,7 @@ stop_infrastructure_services() {
 
     # Stop any remaining infrastructure containers
     local containers
-    containers=$(docker ps -q --filter "name=marie-s3-server" --filter "name=marie-psql-server" --filter "name=marie-rabbitmq" --filter "name=marie-valkey" --filter "name=etcd-single" --filter "name=marie-litellm" --filter "name=marie-mc-setup" --filter "name=marie-clickhouse" --filter "name=marie-hyperdx" --filter "name=marie-log-collector" --filter "name=marie-gitea" 2>/dev/null || true)
+    containers=$(docker ps -q --filter "name=marie-s3-server" --filter "name=marie-psql-server" --filter "name=marie-rabbitmq" --filter "name=marie-valkey" --filter "name=etcd-single" --filter "name=marie-litellm" --filter "name=marie-mc-setup" --filter "name=marie-clickhouse" --filter "name=marie-hyperdx" --filter "name=marie-otel-collector" --filter "name=marie-infrastructure-vector-traces-1" --filter "name=marie-gitea" 2>/dev/null || true)
     if [ -n "$containers" ]; then
         echo "Stopping remaining infrastructure containers..."
         docker stop $containers 2>/dev/null || true
@@ -1541,7 +1541,7 @@ verify_stack() {
 
         if [ "$DEPLOY_CLICKSTACK" = "true" ]; then
             verify_container_running "OTel collector" "marie-otel-collector" || failed=1
-            verify_container_running "Log collector" "marie-log-collector" || failed=1
+            verify_container_running "Vector" "marie-infrastructure-vector-traces-1" || failed=1
             verify_hyperdx || failed=1
         else
             verify_skip "ClickStack"
@@ -1809,10 +1809,12 @@ bootstrap_system() {
             clickstack_cmd="$clickstack_cmd --project-directory ."
 
             # Start ClickStack services
-            eval "$clickstack_cmd up -d hyperdx log-collector"
+            eval "$clickstack_cmd up -d hyperdx otel-collector" || return 1
 
             echo -e "${YELLOW}⏳ Waiting for HyperDX to be healthy...${NC}"
             verify_hyperdx || return 1
+            verify_container_running "OTel collector" "marie-otel-collector" || return 1
+            verify_container_running "Vector" "marie-infrastructure-vector-traces-1" || return 1
             eval "$clickstack_cmd run --rm --no-deps hyperdx-init" || return 1
             echo -e "${GREEN}✅ ClickStack is ready${NC}"
 
@@ -2203,7 +2205,7 @@ show_help() {
     echo "  --no-infrastructure   Skip infrastructure services (includes Valkey, LiteLLM, ClickHouse, Gitea)"
     echo "  --no-litellm          Skip LiteLLM proxy deployment"
     echo "  --no-clickhouse       Skip ClickHouse analytics database deployment"
-    echo "  --no-clickstack       Skip ClickStack observability stack (HyperDX + log collector)"
+    echo "  --no-clickstack       Skip ClickStack observability stack (HyperDX + OTel Collector + Vector)"
     echo "  --with-clickstack     Enable ClickStack observability stack (default with ClickHouse)"
     echo "  --no-gitea            Skip Gitea Git service deployment"
     echo "  --infrastructure-only Deploy only infrastructure services"
@@ -2374,7 +2376,7 @@ main() {
     fi
     if [ "$DEPLOY_CLICKSTACK" = "true" ]; then
         echo "  View HyperDX logs: docker logs -f marie-hyperdx"
-        echo "  View Log Collector logs: docker logs -f marie-log-collector"
+        echo "  View Collector logs: docker logs -f marie-otel-collector"
         echo "  HyperDX UI: http://localhost:8080"
     fi
     echo ""

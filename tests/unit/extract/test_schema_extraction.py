@@ -743,6 +743,7 @@ async def test_workspace_preview_uses_generated_bundle_without_published_base_fi
             'op_params': {
                 'layout': 'claims',
                 'key': 'interpret',
+                'model_name': 'marie-default',
                 'workspace_preview': True,
                 'result_format': 'schema',
             }

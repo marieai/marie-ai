@@ -110,7 +110,28 @@ VALUES(now64(9),'capacity-check',map('job.tag','RESOURCE_EXECUTOR_UPDATED','payl
 
     def test_actual_collector_writes_every_signal_without_recreating_legacy_storage(self) -> None:
         collector = self.name + '-collector'
+        vector = self.name + '-vector'
+        token = uuid4().hex
+        defaults = self.root / 'deploy/helm/charts/marie/charts/otel-collector/files'
+        roles = self.root / 'config/clickhouse/workspace-isolation/collector-roles.sql'
+        self.sql(roles.read_text().split('-- Studio')[0])
+        self.addCleanup(self.sql, 'DROP DATABASE IF EXISTS platform_telemetry SYNC')
         with tempfile.TemporaryDirectory(prefix='fresh-collector-') as folder:
+            files = Path(folder)
+            router = yaml.safe_load((defaults / 'vector-traces.yaml').read_text())
+            sink = router['sinks']['platform_spans']
+            sink['endpoint'] = f'http://{self.name}:8123'
+            sink['auth']['user'] = self.system_user
+            (files / 'vector.yaml').write_text(yaml.safe_dump(router))
+            (files / 'VECTOR_PLATFORM_TOKEN').write_text(token)
+            (files / 'VECTOR_PLATFORM_CLICKHOUSE_PASSWORD').write_text(self.password)
+            self.docker([
+                'run', '--detach', '--network', self.name, '--name', vector,
+                '--network-alias', 'vector-traces',
+                '-v', f'{files}:/run/secrets:ro', '-v', f'{defaults}:/usr/share/marie:ro',
+                'timberio/vector:0.64.0-debian', '--config', '/run/secrets/vector.yaml',
+            ])
+            self.addCleanup(self.docker, ['rm', '--force', '--volumes', vector])
             config = yaml.safe_load((self.root / 'config/clickstack/otel-collector-config.yml').read_text())
             self.assertFalse(config['exporters']['clickhouse']['create_schema'])
             config['exporters']['clickhouse']['endpoint'] = f'tcp://{self.name}:9000'
@@ -121,7 +142,7 @@ VALUES(now64(9),'capacity-check',map('job.tag','RESOURCE_EXECUTOR_UPDATED','payl
                 'run', '--detach', '--network', self.name, '--name', collector,
                 '--label', 'codex.telemetry=disposable', '--memory', '512m',
                 '-e', f'CLICKHOUSE_USERNAME={self.system_user}', '-e', f'CLICKHOUSE_PASSWORD={self.password}',
-                '-e', 'DEPLOYMENT_ENV=synthetic-test',
+                '-e', 'DEPLOYMENT_ENV=synthetic-test', '-e', f'VECTOR_PLATFORM_TOKEN={token}',
                 '--mount', f'type=bind,src={config_path},dst=/etc/collector.yaml,readonly',
                 'otel/opentelemetry-collector-contrib:0.149.0', '--config=/etc/collector.yaml',
             ])
@@ -181,7 +202,7 @@ VALUES(now64(9),'capacity-check',map('job.tag','RESOURCE_EXECUTOR_UPDATED','payl
                 ]
                 send('/v1/metrics', {'resourceMetrics': [{'resource': resource, 'scopeMetrics': [{'metrics': metrics}]}]})
                 for _ in range(200):
-                    counts = [int(self.sql(f"SELECT count() FROM telemetry.{table} WHERE {condition} FORMAT TSV").strip())
+                    counts = [int(self.sql(f"SELECT count() FROM platform_telemetry.{table} WHERE {condition} FORMAT TSV").strip())
                         for table, condition in [('spans', "SpanName='collector-cutover'"), ('logs', "Body='collector-cutover'")]
                         + [(f'metrics_{kind}', f"MetricName='collector-{kind}'") for kind in ('gauge','sum','histogram','summary','exponential_histogram')]]
                     if counts == [1] * 7:
@@ -190,7 +211,8 @@ VALUES(now64(9),'capacity-check',map('job.tag','RESOURCE_EXECUTOR_UPDATED','payl
                 else:
                     logs = self.docker(['logs', '--tail', '25', collector]).replace(self.password, '[redacted]')
                     self.fail(f'Collector did not persist all signals: {counts}; {logs}')
-                self.assertEqual(self.sql("SELECT identity_state,organization_id FROM telemetry.spans WHERE SpanName='collector-cutover' FORMAT TSV").strip(), 'unattributed')
+                self.assertEqual(self.sql("SELECT identity_state,organization_id FROM platform_telemetry.spans WHERE SpanName='collector-cutover' FORMAT TSV").strip(), 'unattributed')
+                self.assertEqual(self.sql("SELECT count() FROM telemetry.spans WHERE SpanName='collector-cutover'").strip(), '0')
                 self.assertEqual(self.sql("SELECT count() FROM system.databases WHERE name='otel' FORMAT TSV").strip(), '0')
             finally:
                 self.docker(['rm', '--force', '--volumes', collector])

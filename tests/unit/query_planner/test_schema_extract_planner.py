@@ -26,7 +26,9 @@ def test_schema_extract_planner_routes_ocr_then_configured_annotation() -> None:
         'parse_mode': 'ocr',
         'strict_result': True,
     }
-    assert extract.definition.endpoint == 'annotator_llm_executor://annotator/llm'
+    assert extract.definition.endpoint == 'annotator_llm://annotator/llm'
+    assert extract.definition.method == 'LLM'
+    assert extract.definition.model_name == 'marie-default'
     assert extract.definition.params == {
         'layout': 'claims',
         'key': 'extract',
@@ -137,7 +139,7 @@ def test_source_links_do_not_change_document_preparation(
     assert extract.dependencies == [prepare.task_id]
     assert prepare.definition.params['parse_mode'] == 'ocr'
     assert extract.definition.params['include_grounding'] is grounding
-    assert extract.definition.endpoint == 'annotator_llm_executor://annotator/llm'
+    assert extract.definition.endpoint == 'annotator_llm://annotator/llm'
     info.metadata['run_params']['include_grounding'] = 'false'
     with pytest.raises(ValueError, match='include_grounding'):
         query_planner_schema_extract(info)

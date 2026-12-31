@@ -1,32 +1,20 @@
-"""Scoped span export across the asynchronous batch boundary."""
+"""One exporter batches scoped workloads alongside infrastructure spans."""
 
-from pathlib import Path
 from uuid import uuid4
 
-import httpx
-import pytest
 from marie.instrumentation.tenant_scope import TelemetryScope, using_telemetry_scope
-from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
-    ExportTraceServiceRequest,
-    ExportTraceServiceResponse,
-)
+from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SpanExportResult
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from marie.executor.agent.repository_tracing import (
-    _AgentExporter,
-    _ClaimBatch,
-    _writer,
-    agent_tracer,
-    configure_agent_tracing,
-)
+from marie.serve.instrumentation.scoped_traces import ClaimSpanProcessor
 
 
 def test_seal_claim_before_batching() -> None:
     provider = TracerProvider()
     exporter = InMemorySpanExporter()
-    provider.add_span_processor(_ClaimBatch(exporter))
+    provider.add_span_processor(ClaimSpanProcessor(BatchSpanProcessor(exporter)))
     tracer = provider.get_tracer('marie.agent.runtime')
     scopes = [TelemetryScope(str(uuid4()), str(uuid4())), TelemetryScope(str(uuid4()))]
     try:
@@ -41,41 +29,17 @@ def test_seal_claim_before_batching() -> None:
                 span.add_event('agent.invocation.start')
         provider.force_flush()
         spans = exporter.get_finished_spans()
-        assert len(spans) == 2
-        token = str(uuid4())
-        writer = _AgentExporter('http://127.0.0.1:4321', token)
-        requests: list[httpx.Request] = []
-
-        def handle(request: httpx.Request) -> httpx.Response:
-            requests.append(request)
-            response = ExportTraceServiceResponse()
-            if len(requests) == 2:
-                response.partial_success.rejected_spans = 1
-            return httpx.Response(
-                200,
-                headers={'content-type': 'application/x-protobuf'},
-                content=response.SerializeToString(),
-            )
-
-        writer.client.close()
-        writer.client = httpx.Client(
-            transport=httpx.MockTransport(handle), headers=writer.client.headers
-        )
-        try:
-            assert writer.export(spans) == SpanExportResult.SUCCESS
-            assert writer.export(spans) == SpanExportResult.FAILURE
-        finally:
-            writer.shutdown()
-        assert len(requests) == 2
-        request = requests[0]
-        assert str(request.url) == 'http://127.0.0.1:4321/v1/traces'
-        assert request.headers['Authorization'] == f'Bearer {token}'
-        assert request.headers['Content-Type'] == 'application/x-protobuf'
-        batch = ExportTraceServiceRequest.FromString(request.content)
-        assert len(batch.resource_spans) == 2
-        assert 'spoofed' not in str(batch)
+        assert len(spans) == 3
+        batch = encode_spans(spans)
+        assert len(batch.resource_spans) == 3
+        assert 'marie.visibility' not in spans[-1].resource.attributes
         for resource, scope in zip(batch.resource_spans, scopes):
             span = resource.scope_spans[0].spans[0]
+            assert 'spoofed' not in str(span)
+            assert any(
+                a.key == 'marie.visibility' and a.value.string_value == 'application'
+                for a in resource.resource.attributes
+            )
             for attrs in (resource.resource.attributes, span.attributes):
                 values = {a.key: a.value for a in attrs}
                 assert (
@@ -90,56 +54,10 @@ def test_seal_claim_before_batching() -> None:
         provider.shutdown()
 
 
-def test_writer_requires_private_file(tmp_path: Path) -> None:
-    path = tmp_path / 'writer.json'
-    path.write_text('{}')
-    path.chmod(0o644)
-    with pytest.raises(PermissionError, match='0600'):
-        _writer(str(path))
-
-
-@pytest.mark.parametrize(
-    'url',
-    [
-        'http://example.org',
-        'https://other@example.org',
-        'https://example.org/?query=test',
-    ],
-)
-def test_writer_refuses_unsafe_endpoint(url: str) -> None:
-    with pytest.raises(ValueError, match='Invalid agent trace destination'):
-        _AgentExporter(url, str(uuid4()))
-
-
-def test_claim_never_falls_back_to_public_export(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from opentelemetry import trace
-
-    monkeypatch.delenv('MARIE_AGENT_TRACE_WRITER', raising=False)
-    public = trace.NoOpTracer()
-    monkeypatch.setattr(trace, 'get_tracer', lambda name: public)
-    assert agent_tracer('test') is public
-    with using_telemetry_scope(TelemetryScope(str(uuid4()))):
-        assert agent_tracer('test') is not public
-    monkeypatch.setenv('MARIE_AGENT_TRACE_WRITER', 'unused')
-    monkeypatch.setattr(trace, 'get_tracer_provider', lambda: None)
-    with pytest.raises(RuntimeError, match='requires tracing'):
-        configure_agent_tracing()
-
-
-def test_retired_database_config_is_rejected(tmp_path: Path) -> None:
-    path = tmp_path / 'writer.json'
-    path.write_text('{"url":"https://example.org","user":"","password":""}')
-    path.chmod(0o600)
-    with pytest.raises(ValueError, match='Collector url and token'):
-        _writer(str(path))
-
-
 def test_async_end_cannot_change_verified_scope() -> None:
     provider = TracerProvider()
     exporter = InMemorySpanExporter()
-    provider.add_span_processor(_ClaimBatch(exporter))
+    provider.add_span_processor(ClaimSpanProcessor(BatchSpanProcessor(exporter)))
     tracer = provider.get_tracer('marie.agent.runtime')
     scope = TelemetryScope(str(uuid4()))
     try:
@@ -152,7 +70,8 @@ def test_async_end_cannot_change_verified_scope() -> None:
         with using_telemetry_scope(TelemetryScope(str(uuid4()))):
             conflict.end()
         provider.force_flush()
-        (span,) = exporter.get_finished_spans()
+        unmarked, span = exporter.get_finished_spans()
+        assert "marie.visibility" not in unmarked.resource.attributes
         assert span.name == 'delayed'
         assert (
             span.resource.attributes['marie.organization_id'] == scope.organization_id

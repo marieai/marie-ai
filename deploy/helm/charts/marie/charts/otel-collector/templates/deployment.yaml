@@ -33,7 +33,19 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - --config=/etc/otel/config.yml
+            {{- if .Values.scoped.enabled }}
+            - --config=/etc/otel/scoped.yaml
+            {{- end }}
           env:
+            {{- if .Values.scoped.enabled }}
+            - name: OTEL_SCOPED_CLICKHOUSE_ENDPOINT
+              value: tcp://{{ include "otel-collector.clickhouseHost" . }}:{{ .Values.clickhouse.nativePort }}
+            - name: OTEL_SCOPED_CLICKHOUSE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "scoped.secretName is required" .Values.scoped.secretName }}
+                  key: OTEL_SCOPED_CLICKHOUSE_PASSWORD
+            {{- end }}
             - name: CLICKHOUSE_USERNAME
               value: otel_public
             - name: CLICKHOUSE_PASSWORD
@@ -79,10 +91,49 @@ spec:
           {{- end }}
           volumeMounts:
             - name: config
-              mountPath: /etc/otel/config.yml
-              subPath: config.yml
+              mountPath: /etc/otel
               readOnly: true
+            {{- if .Values.scoped.tlsSecretName }}
+            - {name: tls, mountPath: /tls, readOnly: true}
+            {{- end }}
+        - name: vector-traces
+          {{- include "marie.containerSecurity" . | nindent 10 }}
+          image: {{ .Values.vectorImage }}
+          args: ["--config", "/etc/vector/vector-traces.yaml"]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - {name: config, mountPath: /etc/vector, readOnly: true}
+            - {name: config, mountPath: /usr/share/marie, readOnly: true}
+            - {name: vector-auth, mountPath: /run/secrets, readOnly: true}
+            - {name: vector-tmp, mountPath: /tmp}
       volumes:
+        - name: vector-tmp
+          emptyDir: {}
+        - name: vector-auth
+          projected:
+            sources:
+              - secret:
+                  {{- if .Values.global.hosted.enabled }}
+                  name: {{ .Values.global.clickhouse.existingSecret }}
+                  items:
+                    - {key: vector-password, path: VECTOR_PLATFORM_CLICKHOUSE_PASSWORD}
+                  {{- else }}
+                  name: {{ ternary .Values.scoped.secretName .Values.vectorSecretName .Values.scoped.enabled }}
+                  items:
+                    - {key: VECTOR_PLATFORM_CLICKHOUSE_PASSWORD, path: VECTOR_PLATFORM_CLICKHOUSE_PASSWORD}
+                  {{- end }}
+              {{- if .Values.scoped.enabled }}
+              - secret:
+                  name: {{ .Values.scoped.secretName }}
+                  items:
+                    - {key: VECTOR_SCOPED_CLICKHOUSE_PASSWORD, path: VECTOR_SCOPED_CLICKHOUSE_PASSWORD}
+              {{- end }}
+        {{- if .Values.scoped.tlsSecretName }}
+        - name: tls
+          secret:
+            secretName: {{ required "scoped.tlsSecretName is required" .Values.scoped.tlsSecretName }}
+        {{- end }}
         - name: config
           configMap:
             name: {{ include "otel-collector.fullname" . }}-config

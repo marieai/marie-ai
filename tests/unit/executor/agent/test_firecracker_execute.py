@@ -131,6 +131,7 @@ def test_local_installer_is_atomic_and_repeatable(
 async def test_agent_logs_resolved_sandbox_once_without_credentials(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv('MARIE_AGENT_TRACE_WRITER', str(tmp_path / 'retired.json'))
     monkeypatch.setenv('MARIE_LOCAL_FIRECRACKER_DIR', str(tmp_path))
     monkeypatch.delenv('MARIE_SANDBOX_RELEASE_DIR', raising=False)
     _write_guest(tmp_path / 'assets')

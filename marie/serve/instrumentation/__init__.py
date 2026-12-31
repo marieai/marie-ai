@@ -65,11 +65,18 @@ class InstrumentationMixin:
                 "MARIE_OTEL_CONSOLE_EXPORT", ""
             ).lower() in ("1", "true")
 
+            route_spans = None
+            if service_name == EXECUTOR_SERVICE_NAME:
+                from .scoped_traces import ClaimSpanProcessor
+
+                route_spans = ClaimSpanProcessor
+
             provider = register(
                 service_name=service_name,
                 endpoint=f'{traces_exporter_host}:{traces_exporter_port}',
                 set_global_tracer_provider=True,
                 console_export=console_export,
+                route_spans=route_spans,
             )
             self.tracer_provider = provider
             self.tracer = provider.get_tracer(name)
@@ -108,19 +115,8 @@ class InstrumentationMixin:
     def aio_tracing_server_interceptors(
         self,
     ) -> Optional[Sequence['ServerInterceptor']]:
-        """Create a gRPC aio server interceptor.
-        :returns: A service-side aio interceptor object.
-        """
-        self.tracing = False
-        # return [LoggingInterceptor()]
-        if self.tracing:
-            from opentelemetry.instrumentation.grpc._aio_server import (
-                OpenTelemetryAioServerInterceptor,
-            )
-
-            return [OpenTelemetryAioServerInterceptor(self.tracer)]
-        else:
-            return None
+        """Keep automatic server spans disabled without disabling provider teardown."""
+        return None
 
     def aio_tracing_client_interceptors(
         self,
