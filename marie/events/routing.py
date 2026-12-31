@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 from opentelemetry import metrics
 from psycopg.types.json import Jsonb
 
+from marie.events.blackboard import recipients
 from marie.events.json_codec import dumps, loads
 from marie.events.pattern import (
     Pattern,
@@ -41,6 +42,7 @@ _ATTEMPTS = _METER.create_counter('event_bus_delivery_attempts')
 _TARGET_SECONDS = _METER.create_histogram('event_bus_target_seconds', unit='s')
 _DB = 'marie_scheduler'
 _BATCH = 100
+_BOARD_BATCH = 8
 # Keep the indexed event position inside the live/archive union during point lookups.
 DELIVERY_LOOKUP = f"""LATERAL (
     SELECT h.* FROM {_DB}.event_delivery_readable h
@@ -480,12 +482,14 @@ class EventRouter:
         async with self.pool.acquire() as conn, conn.transaction():
             await _org_gate(conn, organization_id)
             if rule_id is not None:
-                await _one(
+                previous = await _one(
                     conn,
                     _RULE + ' WHERE r.id=$1 AND r.organization_id=$2 AND NOT r.deleted',
                     _uuid(rule_id),
                     organization_id,
                 )
+                if any(t['type'] == 'blackboard' for t in previous['targets']):
+                    raise ValueError('Manage this rule in Blackboard')
             name, enabled, pattern, inputs = _rule_definition(body, 'ORGANIZATION')
             if not await conn.fetchval(
                 'SELECT id FROM marie_runtime.organization WHERE id=$1 FOR SHARE',
@@ -494,6 +498,8 @@ class EventRouter:
                 raise LookupError('Organization not found')
             resolved = []
             for candidate, policy in inputs:
+                if candidate['type'] == 'blackboard':
+                    raise ValueError('Manage this rule in Blackboard')
                 binding = await self.dispatch.validate_target(
                     candidate,
                     organization_id=organization_id,
@@ -547,6 +553,8 @@ class EventRouter:
                 _uuid(rule_id),
                 org,
             )
+            if any(t['type'] == 'blackboard' for t in rule['targets']):
+                raise ValueError('Manage this rule in Blackboard')
             await conn.execute(
                 f'UPDATE {_DB}.event_rule SET deleted=$2,revision=revision+1,updated_at=clock_timestamp() WHERE id=$1',
                 rule_id,
@@ -806,8 +814,69 @@ class EventRouter:
                 time.monotonic() - started, {'target_type': target['type']}
             )
 
+    async def match_private_boards(self) -> int:
+        """Hand off a locked prefix of each private case without public delivery or replay."""
+        fabric = getattr(self.dispatch, 'fabric', None)
+        if not fabric:
+            return 0
+        async with self.pool.acquire() as conn, conn.transaction():
+            # Gateways can run without Studio or without access to its case table.
+            if not await conn.fetchval(
+                """SELECT EXISTS (
+                   SELECT FROM pg_class c JOIN pg_namespace n ON c.relnamespace=n.oid
+                   WHERE n.nspname='marie_studio' AND c.relname='agent_boards'
+                     AND has_schema_privilege(n.oid,'USAGE')
+                     AND has_table_privilege(c.oid,'SELECT')
+                     AND has_table_privilege(c.oid,'UPDATE'))"""
+            ):
+                return 0
+            # Posts and their events commit together. An append beyond 'through'
+            # is outstanding work, even after the final agent session finishes.
+            cases = await _rows(
+                conn,
+                """SELECT id, board#>'{config,participants}' AS participants,
+                       jsonb_array_length(board->'entries') AS through,
+                       (SELECT jsonb_agg(jsonb_build_object(
+                           'position',pos,'sequence',post->'sequence','id',post->'id',
+                           'author',post->'author','kind',post->'kind','key',post->'key',
+                           'event',post->'event'))
+                        FROM jsonb_array_elements(board->'entries') WITH ORDINALITY p(post,pos)
+                        WHERE pos > (board#>>'{routing,through}')::int) AS posts
+                   FROM marie_studio.agent_boards
+                   WHERE next_check IS NOT NULL AND state='open'
+                     AND board#>>'{config,groupId}'=$1 AND board#>>'{config,protocol}'='events'
+                     AND board ? 'routing' AND NOT (board->'routing' ? 'failed')
+                     AND (board->>'deadline')::bigint > extract(epoch FROM clock_timestamp())*1000
+                     AND jsonb_array_length(board->'entries') > (board#>>'{routing,through}')::int
+                   ORDER BY next_check,id LIMIT $2 FOR UPDATE SKIP LOCKED""",
+                fabric,
+                _BOARD_BATCH,
+            )
+            for case in cases:
+                try:
+                    decisions = recipients(case)
+                except (KeyError, TypeError, ValueError):
+                    # A corrupt event cannot authorize a turn or block other cases.
+                    patch = {'failed': True}
+                    decisions = {}
+                else:
+                    patch = {'through': case['through']}
+                await conn.execute(
+                    """UPDATE marie_studio.agent_boards
+                       SET board=jsonb_set(board,'{routing}',(board->'routing') || $2::jsonb ||
+                           jsonb_build_object('recipients',(board#>'{routing,recipients}') || $3::jsonb)),
+                           next_check=clock_timestamp(), updated_at=clock_timestamp()
+                       WHERE id=$1""",
+                    case['id'],
+                    Jsonb(patch),
+                    Jsonb(decisions),
+                )
+            return len(cases)
+
     async def run(self) -> None:
         running = set()
+        next_board_scan = 0.0
+        board_scan_ok = True
 
         def done(task: asyncio.Task) -> None:
             running.discard(task)
@@ -844,7 +913,20 @@ class EventRouter:
                 except Exception:
                     cycle_ok = False
                     _LOG.exception('Event delivery claim failed')
-                if cycle_ok:
+                if time.monotonic() >= next_board_scan:
+                    next_board_scan = time.monotonic() + self.poll_seconds
+                    try:
+                        if await self.match_private_boards() == _BOARD_BATCH:
+                            next_board_scan = 0.0
+                            processed = True
+                        board_scan_ok = True
+                    except Exception as exc:
+                        board_scan_ok = False
+                        # Avoid including query parameters or private event data in logs.
+                        _LOG.error(
+                            'Private board matching failed (%s)', type(exc).__name__
+                        )
+                if cycle_ok and board_scan_ok:
                     # A successful empty scan is progress even on a quiet bus.
                     self.last_success_at = time.time()
                 if processed or replay:

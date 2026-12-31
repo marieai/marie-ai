@@ -32,6 +32,8 @@ COPY hubble/ hubble/
 COPY packages/ packages/
 COPY patches/ patches/
 COPY deploy/marie_sandbox/*.py /opt/venv/lib/python3.12/site-packages/deploy/marie_sandbox/
+COPY deploy/marie_sandbox/profiles/ /opt/venv/lib/python3.12/site-packages/deploy/marie_sandbox/profiles/
+RUN /opt/venv/bin/python -B -c 'from deploy.marie_sandbox.workload_contract import installed_contracts; assert {"default", "repository-agent"} <= installed_contracts().keys()'
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install \

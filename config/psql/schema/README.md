@@ -228,3 +228,7 @@ references. For example, use `marie_scheduler.processor_definitions` and
 to `marie_scheduler` in older files. Omit schema-name checks in new migrations.
 
 Apply [149_agent_system_tools.sql](149_agent_system_tools.sql) and [150_agent_artifacts.sql](150_agent_artifacts.sql) before deploying Studio's session tool seed. The first expands the runtime grant catalog. The second stores generated files under the assistant message that owns them. With separate database logins, grant the worker SELECT and INSERT on `marie_runtime.agent_artifact` and grant Studio SELECT. Keep the existing catalog execution grants. After publishing the new bindings, use the current migrations for repairs. Replaying the older web-only constraint rejects session bindings.
+
+### Blackboard starts
+
+Apply [151_blackboard_target.sql](151_blackboard_target.sql) after the event registry and install Studio migration `20261231_blackboard_definitions` in the same database before publishing boards. Upgrade the event dispatcher, schedule sensor worker, agent executor and Studio workers together. For separate trusted worker logins, allow reading the Studio board definitions and releases, inserting board requests and reading their conflict keys and case IDs. Keep the usual registration, delivery and sensor access. The existing private board matcher uses its own rollout flag.

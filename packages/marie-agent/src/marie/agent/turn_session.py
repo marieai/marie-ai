@@ -108,5 +108,13 @@ def completed_turn(snapshot: dict, task: str) -> dict:
     for i in reversed(range(len(messages))):
         if messages[i]["role"] == "user" and messages[i]["content"] == [{"text": task}]:
             data["messages"] = messages[i:]
+            # Provider reasoning is private to inference and cannot be replayed as chat history.
+            for message in data["messages"]:
+                if message["role"] == "assistant":
+                    message["content"] = [
+                        block
+                        for block in message["content"]
+                        if block.keys() != {"reasoningContent"}
+                    ]
             return snapshot
     raise ValueError("Incomplete conversation turn")

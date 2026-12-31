@@ -173,6 +173,16 @@ class SchedulerTargetDispatcher(TargetRegistry):
             return await self._admit(delivery_id, target, binding, event, payload)
         if kind == 'resume':
             return await self._resume(delivery_id, binding, event, payload)
+        if kind == 'blackboard':
+            from marie.events.board_starts import admit_event
+
+            if self.fabric != binding['fabric_group_id'] or payload != event.get(
+                'data'
+            ):
+                raise TargetRejected('Invalid board destination or payload')
+            return await admit_event(
+                self.pool, delivery_id, organization_id, binding, event
+            )
         if kind == 'human_review':
             depth = event.get('mariedepth', 0)
             if type(depth) is not int or not 0 <= depth < 16:

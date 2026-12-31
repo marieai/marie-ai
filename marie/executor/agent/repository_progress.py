@@ -35,6 +35,9 @@ def record_content(
     tool: bool = False,
 ) -> None:
     """Attach content only to a recording span in a claimed attempt."""
+    run = current_run.get()
+    if run and run.private_board:
+        return
     if not span.is_recording() or current_telemetry_scope() is None:
         return
     privacy = TraceConfig()
@@ -122,6 +125,7 @@ class AgentProgress:
     usage: dict[str, int] = field(default_factory=dict)
 
     attributes: dict[str, str] = field(default_factory=dict)
+    private_board: bool = False
     session_id: str | None = None
     trace_id: str | None = None
     invocation: trace.Span | None = field(default=None, repr=False)
@@ -237,7 +241,11 @@ class AgentProgress:
                 span.set_attribute('marie.visit_id', visit)
             if model or self.model_id:
                 span.set_attribute('llm.model_name', model or self.model_id)
-            capture = span.is_recording() and current_telemetry_scope() is not None
+            capture = (
+                not self.private_board
+                and span.is_recording()
+                and current_telemetry_scope() is not None
+            )
             if capture:
                 record_content(span, request=_model_messages(body))
             try:

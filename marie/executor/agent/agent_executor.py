@@ -720,7 +720,13 @@ class AgentExecutor(MarieExecutor):
                 'Isolated execution requires the configured scheduled task capability'
             )
         submitted_task = bounded_text(op_params['task'])
-        docs = DocList[TextDoc]([TextDoc(text=submitted_task)])
+        task = submitted_task
+        if (
+            contract.binding_kind == 'repository_agent'
+            and '"boardId"' in submitted_task
+        ):
+            task = await self._isolated_execution.prepare_board_task(submitted_task)
+        docs = DocList[TextDoc]([TextDoc(text=task)])
         self._ensure_initialized()
         execution_id = self._required_execution_id(parameters, 'job_id')
         prompt, before, blocked = await self._run_before_guardrails(

@@ -47,6 +47,7 @@ from marie.executor.agent.repository_board import (
     board_context,
     board_grants,
     board_id,
+    board_prompt,
     call_board,
 )
 from marie.executor.agent.repository_progress import (
@@ -288,6 +289,23 @@ class AttemptWorker:
             and current[0].claim.claim_input.worker_incarnation == self.incarnation
         )
 
+    async def prepare_board_task(self, submitted: str) -> str:
+        """Load case data for the reserved turn without adding it to job metadata."""
+        item, turn, _, _ = _CURRENT.get((None, None, None, False))
+        board = board_id(submitted) if turn else None
+        if not board:
+            return submitted
+        if not self.has_claim():
+            raise PermissionError('Scheduled sandbox admission required')
+        claim = item.claim.claim_input
+        async with self.pool.acquire() as tx, tx.transaction():
+            context = await board_context(
+                tx, board, claim.organization_id, turn.message, claim.job_id
+            )
+            if not context:
+                raise PermissionError('Unavailable board session')
+            return board_prompt(context, turn.message, submitted)
+
     async def execute(
         self, task: str, system_message: str, parameters: dict, *, submitted_task: str
     ) -> str | dict:
@@ -307,9 +325,11 @@ class AttemptWorker:
             > item.binding.max_input_bytes
         ):
             raise ValueError('Mismatched sandbox task')
-        if (progress := current_run.get()) and progress.invocation is not None:
-            # The executor has applied input guardrails before calling execute.
-            record_content(progress.invocation, request=task)
+        board = board_id(submitted_task) if turn else None
+        if progress := current_run.get():
+            progress.private_board = board is not None
+            if progress.invocation is not None:
+                record_content(progress.invocation, request=task)
         op = parameters['payload']['op_params']
         contract = contract_for(workload)
         if contract.model and 'model' not in op:
@@ -365,7 +385,6 @@ class AttemptWorker:
                     run.match.score,
                 )
         grants = parameters['payload'].get('agent_tool_grants', [])
-        board = board_id(submitted_task) if turn else None
         if board:
             async with self.pool.acquire() as tx, tx.transaction():
                 if not await board_context(
@@ -638,7 +657,8 @@ class AttemptWorker:
                         raise PermissionError('Expired repository tool attempt')
                 span.set_attribute('tool.name', binding)
                 authorized = True
-                record_content(span, request=arguments, tool=True)
+                if not board:
+                    record_content(span, request=arguments, tool=True)
                 span.add_event('agent.tool.decision', {'decision': 'allow'})
                 if board:
                     context = await board_context(
@@ -662,6 +682,7 @@ class AttemptWorker:
                         message,
                         activity.review.visit_id,
                         call_id,
+                        attempt=claim.claim_input.run_attempt_id,
                     )
                 elif remote:
                     span.set_attribute('marie.mcp.server_id', remote['serverId'])
@@ -735,7 +756,8 @@ class AttemptWorker:
                 activity.pending = (call_id, span)
                 span.add_event('agent.tool.call')
                 return {'executeInBox': binding}
-            record_content(span, response=result, tool=True)
+            if not board:
+                record_content(span, response=result, tool=True)
             failed = isinstance(result, dict) and 'error' in result
             activity.finished_tool('error' if failed else 'success')
             span.add_event(

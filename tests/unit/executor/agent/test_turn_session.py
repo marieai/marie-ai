@@ -174,3 +174,34 @@ def test_completed_file_keeps_attachment_id_and_discards_python_from_model_histo
     assert b'print(42)' not in raw and b'large output' not in raw
     assert len(json.loads(raw)['data']['messages']) == 4
     assert b'file identifier' not in worker._checkpoint('redacted')[0]
+
+
+def test_completed_turn_excludes_provider_reasoning_and_preserves_board_receipts() -> None:
+    from marie.agent.turn_session import completed_turn
+
+    reasoning = {'reasoningContent': {'reasoningText': {'text': 'private marker'}}}
+    call = {'toolUseId': 'write', 'name': 'board_note', 'input': {'body': 'East gate'}}
+    result = {'toolUseId': 'write', 'status': 'success', 'content': [{'text': 'posted'}]}
+    snapshot = {
+        'scope': 'agent',
+        'schema_version': '1.0',
+        'data': {
+            'messages': [
+                {'role': 'user', 'content': [{'text': 'pickup'}]},
+                {'role': 'assistant', 'content': [reasoning, {'toolUse': call}]},
+                {'role': 'user', 'content': [{'toolResult': result}]},
+                {'role': 'assistant', 'content': [reasoning, {'text': 'Done'}]},
+            ]
+        },
+    }
+    exported = json.dumps(completed_turn(snapshot, 'pickup'))
+    assert 'private marker' not in exported
+    worker = turn()
+    assert worker.accept(exported, 'pickup') == 'Done'
+    assert worker.calls == [
+        {'tool_call_id': 'write', 'tool_name': 'board_note', 'tool_success': True}
+    ]
+
+    snapshot['data']['messages'][-1]['content'] = [reasoning]
+    with pytest.raises(ValueError, match='Invalid message content'):
+        worker.accept(json.dumps(completed_turn(snapshot, 'pickup')), 'pickup')

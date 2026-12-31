@@ -286,6 +286,8 @@ stage_build_context() {
         cp requirements/uv/marie-gateway-cpu.lock.txt "$context_dir/requirements/uv/"
         mkdir -p "$context_dir/deploy/marie_sandbox"
         cp deploy/marie_sandbox/*.py "$context_dir/deploy/marie_sandbox/"
+        # The scheduler validates submissions against these contracts, even for plain jobs.
+        cp --parents deploy/marie_sandbox/profiles/*/contract.py "$context_dir/"
     else
         cp -a wheels/. "$context_dir/wheels/"
     fi

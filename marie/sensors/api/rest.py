@@ -159,6 +159,19 @@ def get_settings() -> SensorSettings:
 # =============================================================================
 
 
+def _check_target(target: str | None) -> None:
+    if target == 'blackboard_start':
+        raise HTTPException(
+            status_code=403, detail='Manage this schedule in Blackboard'
+        )
+
+
+async def _check_editable(storage: PostgreSQLSensorStorage, sensor_id: str) -> None:
+    sensor = await storage.get_sensor(sensor_id)
+    if sensor:
+        _check_target(sensor.get('target_job_name'))
+
+
 @router.post("", response_model=SensorResponse, status_code=201)
 async def create_sensor(
     request: SensorCreateRequest,
@@ -169,6 +182,7 @@ async def create_sensor(
 
     Called when a user creates a trigger in the UI.
     """
+    _check_target(request.target_job_name)
     # Validate sensor type
     try:
         SensorType(request.sensor_type)
@@ -223,6 +237,8 @@ async def update_sensor(
     storage: PostgreSQLSensorStorage = Depends(get_storage),
 ):
     """Update sensor configuration."""
+    _check_target(request.target_job_name)
+    await _check_editable(storage, sensor_id)
     updates = request.model_dump(exclude_none=True)
     if not updates:
         raise HTTPException(status_code=400, detail="No updates provided")
@@ -240,6 +256,7 @@ async def delete_sensor(
     storage: PostgreSQLSensorStorage = Depends(get_storage),
 ):
     """Delete sensor (called when trigger deleted in UI)."""
+    await _check_editable(storage, sensor_id)
     deleted = await storage.delete_sensor(sensor_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Sensor not found")
@@ -256,6 +273,7 @@ async def activate_sensor(
     storage: PostgreSQLSensorStorage = Depends(get_storage),
 ):
     """Activate sensor (start evaluating)."""
+    await _check_editable(storage, sensor_id)
     updated = await storage.update_sensor_status(sensor_id, SensorStatus.ACTIVE)
     if not updated:
         raise HTTPException(status_code=404, detail="Sensor not found")
@@ -270,6 +288,7 @@ async def deactivate_sensor(
     storage: PostgreSQLSensorStorage = Depends(get_storage),
 ):
     """Deactivate sensor (stop evaluating)."""
+    await _check_editable(storage, sensor_id)
     updated = await storage.update_sensor_status(sensor_id, SensorStatus.INACTIVE)
     if not updated:
         raise HTTPException(status_code=404, detail="Sensor not found")

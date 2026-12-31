@@ -72,6 +72,7 @@ async def bus(request):
             '111_event_source_registry.sql',
             '113_event_scope.sql',
             '148_event_operations.sql',
+            '151_blackboard_target.sql',
         ]:
             if hasattr(request, 'param') and int(migration[:3]) > request.param:
                 continue
@@ -1200,12 +1201,148 @@ async def test_router_records_idle_progress_and_http_success_code(bus):
     assert bus.router.last_success_at > 0
 
 
-async def test_failed_scan_does_not_refresh_router_progress(bus, monkeypatch):
+@pytest.mark.parametrize('scan', ['match_pending', 'match_private_boards'])
+async def test_failed_scan_does_not_refresh_router_progress(bus, monkeypatch, scan):
     async def fail() -> int:
         bus.router.stop()
         raise RuntimeError('scan failed')
 
     bus.router.last_success_at = 123.0
-    monkeypatch.setattr(bus.router, 'match_pending', fail)
+    monkeypatch.setattr(bus.router, scan, fail)
     await bus.router.run()
     assert bus.router.last_success_at == 123.0
+
+
+async def test_private_board_matching_is_atomic_and_never_enters_public_history(bus):
+    router, pool = bus.router, bus.pool
+    bus.dispatch.fabric = 'east'
+    assert await router.match_private_boards() == 0
+    await pool.execute("""
+        CREATE SCHEMA marie_studio;
+        CREATE TABLE marie_studio.agent_boards(
+            id uuid PRIMARY KEY, state text, board jsonb, next_check timestamptz, updated_at timestamptz
+        )""")
+    board_id = str(uuid4())
+    a, b, c = ['participant:' + name for name in 'abc']
+
+    def post(sequence, author, key=None):
+        ident = str(uuid4())
+        kind = 'fact' if key else 'note'
+        return dict(
+            id=ident,
+            sequence=sequence,
+            author=author,
+            kind=kind,
+            key=key,
+            body='private',
+            event=dict(
+                specversion='1.0',
+                source='urn:marie:blackboard:' + board_id,
+                id=ident,
+                type='marie.blackboard.' + kind,
+                data={'key': key} if key else {},
+            ),
+        )
+
+    entries = [
+        post(1, a, 'slot'),
+        post(2, b, 'ready'),
+        post(3, c, 'unused'),
+        post(4, a),
+        dict(sequence=5, author='operator', kind='note', body='private'),
+    ]
+    board = dict(
+        deadline=4102444800000,
+        routing=dict(through=0, recipients={}),
+        config=dict(
+            protocol='events',
+            groupId='east',
+            participants=[
+                dict(id='a', start=True, facts=['ready', 'slot'], notes=False),
+                dict(id='b', start=True, facts=['slot', 'slot'], notes=True),
+                dict(id='c', start=False, facts='*', notes=False),
+            ],
+        ),
+        entries=entries,
+    )
+    await pool.execute(
+        """INSERT INTO marie_studio.agent_boards VALUES ($1,'open',$2,now()+interval '30 minutes',now())""",
+        board_id,
+        Jsonb(board),
+    )
+    other = EventRouter(pool, SimpleNamespace(fabric='west'))
+    assert await other.match_private_boards() == 0
+    for state in ('paused', 'cancelled', 'completed', 'expired', 'failed'):
+        await pool.execute('UPDATE marie_studio.agent_boards SET state=$1', state)
+        assert await router.match_private_boards() == 0
+    await pool.execute("UPDATE marie_studio.agent_boards SET state='open'")
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute('SELECT id FROM marie_studio.agent_boards FOR UPDATE')
+        assert await router.match_private_boards() == 0
+    # A transaction interrupted while persisting the receipt remains retryable.
+    await pool.execute(
+        "ALTER TABLE marie_studio.agent_boards ADD CONSTRAINT interrupt "
+        "CHECK (board#>>'{routing,through}' = '0')"
+    )
+    with pytest.raises(psycopg.errors.CheckViolation):
+        await router.match_private_boards()
+    assert (
+        await pool.fetchval("SELECT board->'routing' FROM marie_studio.agent_boards")
+        == board['routing']
+    )
+    await pool.execute(
+        "ALTER TABLE marie_studio.agent_boards DROP CONSTRAINT interrupt"
+    )
+    other.dispatch.fabric = 'east'
+    assert (
+        sum(
+            await asyncio.gather(
+                router.match_private_boards(), other.match_private_boards()
+            )
+        )
+        == 1
+    )
+    assert await router.match_private_boards() == 0
+
+    async def receipt():
+        return await pool.fetchval(
+            "SELECT board->'routing' FROM marie_studio.agent_boards"
+        )
+
+    expected = {
+        entries[0]['id']: [b, c],
+        entries[1]['id']: [a, c],
+        entries[2]['id']: [],
+        entries[3]['id']: [b],
+    }
+    assert await receipt() == dict(through=5, recipients=expected)
+    assert await pool.fetchval(
+        'SELECT next_check <= now() FROM marie_studio.agent_boards'
+    )
+    # A later post is matched by the normal run loop even without a public event.
+    followup = post(6, a, 'slot')
+    await pool.execute(
+        "UPDATE marie_studio.agent_boards SET board=jsonb_insert(board,'{entries,5}',$1)",
+        Jsonb(followup),
+    )
+    worker = asyncio.create_task(router.run())
+    try:
+        async with asyncio.timeout(5):
+            while (await receipt())['through'] < 6:
+                await asyncio.sleep(0.01)
+    finally:
+        router.stop()
+        await worker
+    expected[followup['id']] = [b, c]
+    assert await receipt() == dict(through=6, recipients=expected)
+    invalid = post(7, a, 'slot')
+    invalid['event']['source'] = 'urn:marie:blackboard:' + str(uuid4())
+    await pool.execute(
+        "UPDATE marie_studio.agent_boards SET board=jsonb_insert(board,'{entries,6}',$1)",
+        Jsonb(invalid),
+    )
+    assert await other.match_private_boards() == 1
+    assert await receipt() == dict(through=6, recipients=expected, failed=True)
+    assert await other.match_private_boards() == 0
+    for table in ('event_log', 'event_bus_pending', 'event_delivery', 'event_rule'):
+        assert not await pool.fetchval(f'SELECT count(*) FROM marie_scheduler.{table}')

@@ -310,9 +310,9 @@ async def test_graph_records_new_visits_before_final_result() -> None:
     graph.record.assert_awaited_once_with('running')
 
 
-@pytest.mark.parametrize("hidden", [False, True])
+@pytest.mark.parametrize("hidden,board", [(False, False), (True, False), (False, True)])
 async def test_claimed_agent_content_stays_on_spans(
-    item, agent_traces, monkeypatch, caplog, hidden
+    item, agent_traces, monkeypatch, caplog, hidden, board
 ):
     from marie.instrumentation.tenant_scope import TelemetryScope, using_telemetry_scope
 
@@ -333,6 +333,7 @@ async def test_claimed_agent_content_stays_on_spans(
         track_run(logging.getLogger(__name__), item) as run,
         invocation_span(item) as root,
     ):
+        run.private_board = board
         record_content(root, request="synthetic task", response="synthetic result")
         assert await run.relay(AsyncMock(return_value=response), body) == response
         tool = ToolActivity(item, None).begin("call", "lookup")
@@ -346,7 +347,7 @@ async def test_claimed_agent_content_stays_on_spans(
     model, tool, root = agent_traces.get_finished_spans()
     assert "synthetic" not in caplog.text
     assert all("credential" not in span.to_json() for span in (model, tool, root))
-    if hidden:
+    if hidden or board:
         assert all("synthetic" not in span.to_json() for span in (model, tool, root))
         return
     assert root.attributes["input.value"] == "synthetic task"

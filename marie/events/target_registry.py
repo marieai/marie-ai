@@ -33,6 +33,7 @@ _REQUIRED = {
     'messaging': {'transport'},
     'job': {'queue', 'planner', 'fabric_group_id'},
     'dag': {'queue', 'planner', 'fabric_group_id', 'revision', 'plan_sha256'},
+    'blackboard': {'release_id', 'fabric_group_id'},
     'human_review': {'assigned_user_id', 'title'},
     'resume': {'queue', 'fabric_group_id'},
     'http': {'url'},
@@ -147,6 +148,10 @@ def validate_registration(spec: dict, *, self_service: bool = False) -> dict:
             _alias(saved['fabric_group_id'])
     if 'approval_binding' in saved:
         _alias(saved['approval_binding'])
+    if kind == 'blackboard':
+        saved['release_id'] = _uuid(saved['release_id'])
+        if not isinstance(saved.get('input_schema'), dict):
+            raise ValueError('Board starts require an input schema')
     if kind == 'human_review':
         saved['assigned_user_id'] = _uuid(saved['assigned_user_id'])
     if 'priority' in saved and type(saved['priority']) is not int:

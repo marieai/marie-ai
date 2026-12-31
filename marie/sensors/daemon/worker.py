@@ -788,6 +788,12 @@ class SensorWorker:
         dag_id = run_request.dag_id or sensor.get('target_dag_id')
         if not job_name:
             raise ValueError('Sensor has no target job queue configured')
+        if job_name == 'blackboard_start':
+            from marie.events.board_starts import admit_schedule
+
+            return await admit_schedule(
+                self._storage.pool, sensor_id, self._fabric_group_id, run_request
+            )
         item_store = None
         item_scope = None
         item_execution = None
