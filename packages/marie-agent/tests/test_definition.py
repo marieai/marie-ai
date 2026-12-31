@@ -114,3 +114,24 @@ def test_hooks_members_and_session(
     conflict = SimpleNamespace(options=lambda: {"hooks": []})
     with pytest.raises(ValueError, match="hooks"):
         saved.build("System", observer=observer, session=conflict)
+
+
+def test_board_tools_are_scoped_to_the_invocation(provider: Mock) -> None:
+    from uuid import NAMESPACE_URL, uuid5
+
+    saved = definition()
+    tools = [
+        {
+            "toolId": str(uuid5(NAMESPACE_URL, "marie:board:" + name)),
+            "name": name,
+            "description": "Shared case tool.",
+            "inputSchema": {"type": "object", "properties": {}},
+        }
+        for name in ("board_read", "board_publish", "board_note")
+    ]
+    with saved.build("System", tools=tools) as agent:
+        assert set(agent.tool_registry.registry) == {t["name"] for t in tools}
+    with saved.build("System") as agent:
+        assert not agent.tool_registry.registry
+    with pytest.raises(ValueError, match="Tool grant"):
+        saved.build("System", tools=[{**tools[0], "toolId": tools[1]["toolId"]}])

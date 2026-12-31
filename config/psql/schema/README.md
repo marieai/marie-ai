@@ -226,3 +226,5 @@ Use `marie_scheduler` directly in new SQL, including table, type and function
 references. For example, use `marie_scheduler.processor_definitions` and
 `marie_scheduler.processor_category`. The installer still expands `{schema}`
 to `marie_scheduler` in older files. Omit schema-name checks in new migrations.
+
+Apply [149_agent_system_tools.sql](149_agent_system_tools.sql) and [150_agent_artifacts.sql](150_agent_artifacts.sql) before deploying Studio's session tool seed. The first expands the runtime grant catalog. The second stores generated files under the assistant message that owns them. With separate database logins, grant the worker SELECT and INSERT on `marie_runtime.agent_artifact` and grant Studio SELECT. Keep the existing catalog execution grants. After publishing the new bindings, use the current migrations for repairs. Replaying the older web-only constraint rejects session bindings.

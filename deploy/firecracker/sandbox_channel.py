@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from pathlib import Path
 from threading import Lock
 
 from deploy.marie_sandbox.agent_package import MANIFEST_LIMIT, WHEEL_LIMIT
@@ -23,10 +24,14 @@ from deploy.marie_sandbox.protocol import (
     wire_limit,
 )
 from deploy.marie_sandbox.tool_contract import (
+    ARTIFACT_LIMIT,
     MAX_TOOL_CALLS,
     MAX_TOOL_FRAMES,
+    RESOURCE_COUNT,
+    RESOURCE_LIMIT,
     InvalidToolArguments,
     ToolChannel,
+    valid_resource_path,
     valid_tool_frame,
 )
 
@@ -177,6 +182,45 @@ async def exchange_tools(
         package = dispatch.initial_package
 
     selected_model = None
+    resources_sent = False
+
+    async def workspace_call(name: str, source: tuple[str, bytes] | None) -> bytes:
+        nonlocal used_workspace, resources_sent
+        resources = None
+        if name == 'execute_python' and dispatch.resources and not resources_sent:
+            resources = await dispatch.resources()
+            resources_sent = True
+        used_workspace = True
+        # Only a host-authorized grant can open these separately authenticated frames.
+        permit = json.dumps(
+            {
+                'workspaceTool': name,
+                'input': source[0] if source else None,
+                **({'resources': list(resources)} if resources is not None else {}),
+            },
+            ensure_ascii=False,
+        ).encode()
+        await asyncio.to_thread(
+            _send, sock, key, b'tool-reply' + index, permit, MAX_TEXT_BYTES
+        )
+        if source:
+            await asyncio.to_thread(
+                _send, sock, key, b'input' + index, source[1], ARTIFACT_LIMIT
+            )
+        if resources:
+            for i, content in enumerate(resources.values()):
+                await asyncio.to_thread(
+                    _send,
+                    sock,
+                    key,
+                    b'resource' + index + bytes([i]),
+                    content,
+                    ARTIFACT_LIMIT,
+                )
+        maximum = ARTIFACT_LIMIT if name == 'publish_artifact' else MAX_TEXT_BYTES
+        return await asyncio.to_thread(
+            _receive, sock, key, b'workspace' + index, maximum + 1
+        )
 
     async def send(data: bytes, files: tuple[bytes, bytes]) -> None:
         nonlocal selected_model
@@ -257,6 +301,7 @@ async def exchange_tools(
             seen.clear()
             completions = 0
             continue
+        used_workspace = False
         if 'callId' in request:
             call_id = request['callId']
             calls += 1
@@ -265,11 +310,12 @@ async def exchange_tools(
             seen.add(call_id)
             try:
                 async with timeout():
-                    response = {
-                        'result': await dispatch.dispatch(
-                            call_id, request['toolId'], request['arguments']
-                        )
-                    }
+                    args = (call_id, request['toolId'], request['arguments'])
+                    if dispatch.workspace_dispatch:
+                        value = await dispatch.workspace_dispatch(*args, workspace_call)
+                    else:
+                        value = await dispatch.dispatch(*args)
+                    response = {'result': value}
             except InvalidToolArguments as exc:
                 response = {'error': str(exc)}
         else:
@@ -282,7 +328,12 @@ async def exchange_tools(
             separators=(',', ':'),
         ).encode()
         await asyncio.to_thread(
-            _send, sock, key, b'tool-reply' + index, reply, MAX_TEXT_BYTES
+            _send,
+            sock,
+            key,
+            (b'tool-final' if used_workspace else b'tool-reply') + index,
+            reply,
+            MAX_TEXT_BYTES,
         )
     raise ProtocolError('Too many tool calls')
 
@@ -327,7 +378,13 @@ def _parallel_results(
         return json.dumps({'branches': [first.result(), second.result()]}).encode()
 
 
-def serve_guest(sock: socket.socket, boot: Boot, handler: Callable[..., bytes]) -> None:
+def serve_guest(
+    sock: socket.socket,
+    boot: Boot,
+    handler: Callable[..., bytes],
+    *,
+    workspace: Path | None = None,
+) -> None:
     """Serve exactly one turn. Never authorize a CID or accept another connection."""
     hello = _read(sock, 36)
     if not hello.startswith(_VERSION):
@@ -347,7 +404,7 @@ def serve_guest(sock: socket.socket, boot: Boot, handler: Callable[..., bytes]) 
     request = decode_json(data) if package is not None else None
     if isinstance(request, dict) and 'tools' in request:
         sequence = 0
-        limit = MAX_TOOL_FRAMES + (2000 if "participant" in request else 0)
+        limit = MAX_TOOL_FRAMES + (2000 if 'participant' in request else 0)
 
         channel_lock = Lock()
 
@@ -368,7 +425,54 @@ def serve_guest(sock: socket.socket, boot: Boot, handler: Callable[..., bytes]) 
             if participant is not None and 'checkpoint' in decode_json(request):
                 # Unwind and dispose the Box before opening the next participant.
                 raise _Interrupted
-            return _receive(sock, key, b'tool-reply' + index, MAX_TEXT_BYTES)
+            reply = _receive(sock, key, b'tool-reply' + index, MAX_TEXT_BYTES)
+            permit = decode_json(reply)
+            if isinstance(permit, dict) and 'workspaceTool' in permit:
+                from deploy.marie_sandbox.guest import workspace_tool
+
+                if participant is not None or workspace is None:
+                    raise ProtocolError('Missing private workspace')
+                source = None
+                if permit['input']:
+                    source = (
+                        permit['input'],
+                        _receive(sock, key, b'input' + index, ARTIFACT_LIMIT),
+                    )
+                if 'resources' in permit:
+                    names = permit['resources']
+                    if (
+                        permit['workspaceTool'] != 'execute_python'
+                        or not isinstance(names, list)
+                        or len(names) > RESOURCE_COUNT
+                    ):
+                        raise ProtocolError('Unexpected skill resources')
+                    root = workspace.parent / 'resources'
+                    root.mkdir(mode=0o700)
+                    budget = RESOURCE_LIMIT
+                    for i, name in enumerate(names):
+                        if not valid_resource_path(name):
+                            raise ProtocolError('Invalid resource path')
+                        content = _receive(
+                            sock,
+                            key,
+                            b'resource' + index + bytes([i]),
+                            min(budget, ARTIFACT_LIMIT),
+                        )
+                        budget -= len(content)
+                        target = root / name
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        with target.open('xb') as output:
+                            output.write(content)
+                        target.chmod(0o400)
+                result = workspace_tool(
+                    workspace,
+                    permit['workspaceTool'],
+                    decode_json(request)['arguments'],
+                    source,
+                )
+                _send(sock, key, b'workspace' + index, result, ARTIFACT_LIMIT + 1)
+                return _receive(sock, key, b'tool-final' + index, MAX_TEXT_BYTES)
+            return reply
 
         while sequence <= limit:
             participant = request.get('participant')

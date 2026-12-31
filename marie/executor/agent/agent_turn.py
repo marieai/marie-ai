@@ -123,8 +123,10 @@ class AgentTurn:
     claim: Claim
     session: str = field(repr=False, default='null')
     calls: list[dict] = field(default_factory=list)
+    artifacts: dict[str, tuple[dict, bytes]] = field(default_factory=dict, repr=False)
     skills: tuple[str, ...] = ()
     restored: bool = False
+    review_all_tools: bool = False
     state: dict = field(default_factory=dict, repr=False)
     current: list[dict] = field(default_factory=list, repr=False)
     private_turns: list[dict] = field(default_factory=list, repr=False)
@@ -147,7 +149,8 @@ class AgentTurn:
         """Load history only for the job to which the runtime assigned the pending message."""
         c = claim.claim_input
         row = await pool.fetchrow(
-            """SELECT t.id,t.user_id,t.agent_snapshot FROM marie_runtime.agent_thread t
+            """SELECT t.id,t.user_id,t.agent_snapshot
+               FROM marie_runtime.agent_thread t
                JOIN marie_runtime.organization_membership m
                ON m.user_id=t.user_id AND m.organization_id=t.organization_id AND m.status='active'
                WHERE t.pending_turn_id=%s AND t.pending_job_id=%s AND t.organization_id=%s
@@ -271,7 +274,20 @@ class AgentTurn:
             calls = []
             current = [current[0], {'role': 'assistant', 'content': [{'text': reply}]}]
         history = previous['data']['messages'] if previous else []
-        messages = history + current
+        # The next VM edits the published file. Replaying previous Python source,
+        # stdout and tracebacks can exhaust a small model's context before it runs.
+        # Keep all receipts for inspection and preserve mixed tool batches intact.
+        messages = history + [current[0]]
+        for index in range(1, len(current) - 1, 2):
+            tools = [
+                block['toolUse']['name']
+                for block in current[index]['content']
+                if 'toolUse' in block
+            ]
+            if self.artifacts and tools and set(tools) == {'execute_python'}:
+                continue
+            messages.extend(current[index : index + 2])
+        messages.append(current[-1])
         snapshot = {
             **SNAPSHOT_HEADER,
             'owner': self._checkpoint_owner(),
@@ -371,6 +387,29 @@ class AgentTurn:
             c.run_attempt_id,
             Jsonb(entries),
         )
+        # Files never enter the model snapshot. Publish only observed, successful
+        # calls that survived output guards and won the job's commit transaction.
+        for call in calls:
+            entry = self.artifacts.get(call['tool_call_id'])
+            if (
+                not entry
+                or call['tool_name'] != 'publish_artifact'
+                or not call['tool_success']
+            ):
+                continue
+            meta, data = entry
+            await tx.execute(
+                """INSERT INTO marie_runtime.agent_artifact(id,reply_id,name,digest,content)
+                   SELECT %s,id,%s,%s,%s FROM marie_runtime.agent_message
+                   WHERE thread_id=%s AND turn_id=%s AND role='assistant' AND run_attempt_id=%s""",
+                UUID(meta['id']),
+                meta['name'],
+                meta['digest'],
+                data,
+                self.thread,
+                self.message,
+                c.run_attempt_id,
+            )
         if blob is not None and checkpoint_limit:
             # The thread UPDATE above serializes publication with restores.
             await tx.execute(

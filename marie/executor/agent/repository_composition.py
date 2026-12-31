@@ -230,7 +230,8 @@ class CompositionRun(SpecialistRun):
 
     def _independent(self, k: str) -> bool:
         return (
-            not self.plan.nodes[k].get('review')
+            not self.review.board
+            and not self.plan.nodes[k].get('review')
             and not self.roster[k]['grants']
             and not any(m['path'][:-1] == [k] for m in self.review.bundle['members'])
             and not any('maxReturns' in e for e in self.plan.outgoing[k].values())

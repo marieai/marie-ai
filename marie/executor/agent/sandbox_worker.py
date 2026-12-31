@@ -31,15 +31,24 @@ from deploy.marie_sandbox.protocol import (
     decode_json,
 )
 from deploy.marie_sandbox.tool_contract import (
+    BOARD_IDS,
     BOX_TOOLS,
+    SESSION_TOOLS,
     WEB_TOOLS,
     ToolChannel,
+    WorkspaceExchange,
     effective_tool_ids,
     tool_id,
 )
 from deploy.marie_sandbox.workload_contract import contract_for
 from marie.executor.agent.agent_turn import AgentTurn
 from marie.executor.agent.repository_activity import ToolActivity, invocation_span
+from marie.executor.agent.repository_board import (
+    board_context,
+    board_grants,
+    board_id,
+    call_board,
+)
 from marie.executor.agent.repository_progress import (
     current_run,
     record_content,
@@ -61,6 +70,7 @@ from marie.executor.agent.sandbox_contracts import (
 )
 from marie.executor.agent.sandbox_provider import Allocation, Provider
 from marie.executor.agent.sandbox_recovery import Lifecycle
+from marie.executor.agent.skill_resources import resource_loader
 from marie.executor.agent.skill_router import select_skill
 from marie.logging_core.mdc import MDC
 from marie.scheduler.repository_agents import authorized_package, current_tool_binding
@@ -355,6 +365,14 @@ class AttemptWorker:
                     run.match.score,
                 )
         grants = parameters['payload'].get('agent_tool_grants', [])
+        board = board_id(submitted_task) if turn else None
+        if board:
+            async with self.pool.acquire() as tx, tx.transaction():
+                if not await board_context(
+                    tx, board, c.organization_id, turn.message, c.job_id
+                ):
+                    raise PermissionError('Unavailable board session')
+                grants = grants + board_grants(turn.review_all_tools)
         dispatch = None
         activity = None
         # An empty descriptor list opens the usage channel without granting tools.
@@ -382,7 +400,9 @@ class AttemptWorker:
                     for row in bundle['members']
                     for g in row['grants']
                 )
-            if reviewed or bundle:
+                if board:
+                    reviewed |= any(m.get('reviewAllTools') for m in bundle['members'])
+            if reviewed or bundle or board:
                 from marie.scheduler.suspension import SuspensionStore
 
                 if reviewed and self.lifecycle.s != 'marie_scheduler':
@@ -390,6 +410,7 @@ class AttemptWorker:
                         'Agent approval requires scheduler review routing'
                     )
                 review = ToolReview(item, grants, SuspensionStore(self.pool), bundle)
+                review.board = board
                 if reviewed:
                     continuation = await review.continuation()
             if bundle and 'composition' in bundle:
@@ -411,6 +432,15 @@ class AttemptWorker:
                 dispatch = ToolChannel(
                     partial(self._dispatch_repository_tool, item, activity=activity),
                     activity.observe,
+                    resources=resource_loader(
+                        self.pool, turn, request.get('selected_skill'), submitted_task
+                    ),
+                    workspace_dispatch=partial(
+                        self._dispatch_repository_tool,
+                        item,
+                        activity=activity,
+                        turn=turn,
+                    ),
                 )
         try:
             if specialists:
@@ -495,8 +525,10 @@ class AttemptWorker:
         call_id: str,
         identity: str,
         arguments: dict,
+        workspace_exchange: WorkspaceExchange | None = None,
         *,
         activity: ToolActivity,
+        turn: AgentTurn | None = None,
     ) -> dict | str:
         identity = tool_id(identity)
         target = item.binding.target
@@ -527,20 +559,30 @@ class AttemptWorker:
                             await authorized_package(tx, org, UUID(entry['agentId']))
                     agent_id = UUID(member['agentId'])
                     grants = member['grants']
+                board = (
+                    activity.review.board
+                    if activity.review and identity in BOARD_IDS
+                    else None
+                )
+                if board:
+                    grants = activity.review.grants
                 grant = next(
                     (g for g in grants if g['toolId'] == identity),
                     None,
                 )
                 if grant is None:
                     raise PermissionError('Tool is outside the admitted step grants')
-                binding, remote = await current_tool_binding(
-                    tx,
-                    org,
-                    agent_id,
-                    identity,
-                    grant['fromStep'],
-                    metadata.get('fabric_group_id'),
-                )
+                if board:
+                    binding, remote = BOARD_IDS[identity], None
+                else:
+                    binding, remote = await current_tool_binding(
+                        tx,
+                        org,
+                        agent_id,
+                        identity,
+                        grant['fromStep'],
+                        metadata.get('fabric_group_id'),
+                    )
                 if isinstance(binding, str):
                     span.set_attribute('marie.tool.binding', binding)
                 if binding != grant['binding'] or remote != grant.get('mcp'):
@@ -598,9 +640,36 @@ class AttemptWorker:
                 authorized = True
                 record_content(span, request=arguments, tool=True)
                 span.add_event('agent.tool.decision', {'decision': 'allow'})
-                if remote:
+                if board:
+                    context = await board_context(
+                        tx, board, org, message, claim.claim_input.job_id
+                    )
+                    if (
+                        not context
+                        or await self.lifecycle.store.revalidate(
+                            tx, claim, phase='running'
+                        )
+                        is None
+                    ):
+                        raise PermissionError('Inactive board session')
+                    span.add_event('agent.tool.call')
+                    activity.started_tool(binding, call_id)
+                    result = await call_board(
+                        tx,
+                        context,
+                        binding,
+                        arguments,
+                        message,
+                        activity.review.visit_id,
+                        call_id,
+                    )
+                elif remote:
                     span.set_attribute('marie.mcp.server_id', remote['serverId'])
-                elif binding not in BOX_TOOLS and binding not in WEB_TOOLS:
+                elif (
+                    binding not in BOX_TOOLS
+                    and binding not in WEB_TOOLS
+                    and binding not in SESSION_TOOLS
+                ):
                     span.add_event('agent.tool.call')
                     activity.started_tool(binding, call_id)
                     result = call_repository_tool(binding, arguments)
@@ -611,6 +680,23 @@ class AttemptWorker:
                 result = await call_mcp_tool(
                     remote, connection, arguments, self.allow_private_mcp
                 )
+            elif binding in SESSION_TOOLS:
+                from marie.executor.agent.repository_files import call_workspace
+
+                span.add_event('agent.tool.call')
+                activity.started_tool(binding, call_id)
+                if (
+                    turn is None
+                    or workspace_exchange is None
+                    or message != turn.message
+                ):
+                    result = {
+                        'error': 'This tool requires a single-agent Firecracker session.'
+                    }
+                else:
+                    result = await call_workspace(
+                        self.pool, turn, workspace_exchange, binding, call_id, arguments
+                    )
             elif binding in WEB_TOOLS:
                 from marie.executor.agent.repository_web import (
                     call_web_tool,
@@ -868,6 +954,9 @@ class AttemptWorker:
                         )
                         if turn is not None:
                             turn.skills = tuple(manifest['skills'])
+                            turn.review_all_tools = manifest.get(
+                                'reviewAllTools', False
+                            )
                         run.model_id = manifest['modelId']
                         run.skills = manifest.get('skillDescriptions', {})
                         reports_usage = (

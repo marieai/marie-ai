@@ -32,12 +32,12 @@ async def tools_catalog(db):
             CREATE TABLE marie_runtime.fabric_groups (
                 group_id text PRIMARY KEY, is_enabled boolean DEFAULT true, metadata jsonb);
         """)
-        for name in ('139_shared_catalog.sql', '140_agent_catalog.sql', '146_agent_web_tools.sql'):
+        for name in ('139_shared_catalog.sql', '140_agent_catalog.sql', '146_agent_web_tools.sql', '149_agent_system_tools.sql'):
             await pool.execute((schema / name).read_text())
         await pool.execute(
             "INSERT INTO marie_runtime.agent_tool_grants(tool_id,visibility,binding) "
             "SELECT gen_random_uuid(),'system',binding FROM unnest("
-            "ARRAY['get_node_defaults','get_node_types','file_read','file_write','web_search','web_fetch']) binding"
+            "ARRAY['get_node_defaults','get_node_types','file_read','file_write','web_search','web_fetch','execute_python','publish_artifact']) binding"
         )
         rows = await pool.fetch(
             'SELECT tool_id,binding FROM marie_runtime.agent_tool_grants'
@@ -418,3 +418,92 @@ async def test_web_dispatch_rechecks_each_grant(
     assert execute.await_count == 2
     for span in agent_traces.get_finished_spans():
         assert 'private' not in span.to_json()
+
+
+@pytest.mark.parametrize('guarded', [False, True])
+async def test_session_tools_publish_only_the_winning_reply(
+    db, admitted_tools, tools_catalog, guarded
+):
+    from unittest.mock import AsyncMock
+
+    from marie.executor.agent.agent_turn import AgentTurn
+    from marie.executor.agent.repository_files import call_workspace
+
+    pool, _ = db
+    org, agent, data, manifest = admitted_tools
+    owner, thread, message = uuid4(), uuid4(), uuid4()
+    schema = Path(__file__).resolve().parents[3] / 'config/psql/schema'
+    await pool.execute(
+        'CREATE TABLE marie_runtime.organization_membership (organization_id uuid, user_id uuid, status text, UNIQUE(organization_id,user_id))'
+    )
+    for name in ('132_agent_conversations.sql', '150_agent_artifacts.sql'):
+        await pool.execute((schema / name).read_text())
+    names = ['execute_python', 'publish_artifact']
+    ids = [tools_catalog[name] for name in names]
+    manifest['tools'] = [{'toolId': ident, 'enabled': True} for ident in ids]
+    await pool.execute('UPDATE marie_runtime.agent_execution SET tools=%s::jsonb WHERE id=%s',
+                       json.dumps(manifest['tools']), agent)
+    async with pool.acquire() as tx, tx.transaction():
+        with pytest.raises(PermissionError):
+            await _admit_tools(tx, org, agent, manifest, [], 'guest')
+        await tx.execute(
+            "UPDATE marie_runtime.fabric_groups SET metadata=%s::jsonb WHERE group_id='guest'",
+            json.dumps({'agentSystemTools': names}),
+        )
+        grants = await _admit_tools(tx, org, agent, manifest, [], 'guest')
+    data['metadata'].update(agent_tool_grants=grants, ref_type='agent_turn', ref_id=str(message))
+    del data['metadata']['op_params']['step_tool_ids']
+    worker, item = await claim_attempt(db, admitted_tools)
+    await pool.execute("INSERT INTO marie_runtime.organization_membership VALUES (%s,%s,'active')", org, owner)
+    await pool.execute(
+        "INSERT INTO marie_runtime.agent_thread(id,user_id,organization_id,pending_turn_id,pending_job_id) VALUES (%s,%s,%s,%s,%s)",
+        thread, owner, org, message, item.claim.claim_input.job_id,
+    )
+    await pool.execute(
+        "INSERT INTO marie_runtime.agent_session_pins(thread_id,agent_id,organization_id,manifest_digest,runtime_group_id) VALUES (%s,%s,%s,%s,'guest')",
+        thread, agent, org, 'a' * 64,
+    )
+    await pool.execute(
+        "INSERT INTO marie_runtime.agent_message(id,thread_id,role,content) VALUES (%s,%s,'user','Review')",
+        message, thread,
+    )
+    for phase in ('launching', 'ready', 'running'):
+        await worker.lifecycle.check(item.claim, phase)
+    turn = await AgentTurn.load(pool, item.claim, message)
+    activity = ToolActivity(item, None)
+    exchange = AsyncMock(side_effect=[b'P42', b'Fsynthetic file'])
+    args = {'activity': activity, 'turn': turn, 'workspace_exchange': exchange}
+    execute = worker._dispatch_repository_tool
+    assert await execute(item, 'calc', ids[0], {'code': 'print(6 * 7)'}, **args) == {'stdout': '42'}
+    with pytest.raises(ValueError):
+        await execute(item, 'invalid', ids[1], {'name': '../file'}, **args)
+    meta = await execute(item, 'attach', ids[1], {'name': 'result.txt'}, **args)
+    assert meta['size'] == 14
+    assert not await pool.fetchval('SELECT count(*) FROM marie_runtime.agent_artifact')
+    await pool.execute("UPDATE marie_runtime.fabric_groups SET metadata='{}'")
+    with pytest.raises(PermissionError):
+        await execute(item, 'denied', ids[0], {'code': 'print(1)'}, **args)
+    assert exchange.await_count == 2
+    turn.calls = [{'tool_call_id': 'attach', 'tool_name': names[1], 'tool_success': True}]
+    turn.current = [{'role': 'user', 'content': [{'text': 'Review'}]},
+                    {'role': 'assistant', 'content': [{'text': 'Done'}]}]
+    async with pool.acquire() as tx, tx.transaction():
+        await turn.publish(tx, 'Redacted' if guarded else 'Done', 'completed')
+    result = await pool.fetchval('SELECT content FROM marie_runtime.agent_artifact')
+    if guarded:
+        assert result is None
+        return
+    assert bytes(result) == b'synthetic file'
+    following = uuid4()
+    await pool.execute('UPDATE marie_runtime.agent_thread SET pending_turn_id=%s,pending_job_id=%s', following, item.claim.claim_input.job_id)
+    source = {'input_id': meta['id']}
+    resume = AsyncMock(return_value=b'Pdone')
+    turn.message = following
+    await call_workspace(pool, turn, resume, names[0], 'revise', source)
+    resume.assert_awaited_once_with(names[0], ('result.txt', b'synthetic file'))
+    await pool.execute("UPDATE marie_runtime.organization_membership SET status='inactive'")
+    assert 'error' in await call_workspace(pool, turn, resume, names[0], 'inactive', source)
+    await pool.execute("UPDATE marie_runtime.organization_membership SET status='active'")
+    turn.thread = uuid4()
+    assert 'error' in await call_workspace(pool, turn, resume, names[0], 'other', source)
+    assert resume.await_count == 1

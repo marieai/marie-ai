@@ -190,3 +190,24 @@ This test checks the guest assets, creates four or eight
 loopback workers and verifies one claim, one result and one confirmed disposal.
 Its scheduler callbacks and route membership are test fixtures. Qualify the
 deployed Flow and Gateway failover separately before enabling admission.
+
+## Enable Python and file downloads for private agent sessions
+
+Apply runtime schema revisions 149 and 150 and the Studio session tool seed. Build the repository agent guest from this checkout. The standard image supports Python. For document production, layer the matching shared skill directories, Python packages and LibreOffice onto the local sandbox base.
+
+```bash
+docker build --build-context skills=../marie-studio/seeds/skills \
+  -f deploy/marie_sandbox/Dockerfile.skills -t marie-sandbox:skills deploy/marie_sandbox/profiles/python
+deploy/firecracker/build-image.sh "$NEW_RELEASE/assets" --sandbox marie-sandbox:skills local-repository-agent
+.venv/bin/python -m deploy.firecracker.install_local "$NEW_RELEASE"
+```
+
+Use a fresh, absolute directory owned by the worker with mode 0700 for `NEW_RELEASE`. Keep the previous release available for rollback. Drain active attempts, set `MARIE_LOCAL_FIRECRACKER_DIR` to the verified directory and start the shared worker. With S3 configured in both the Flow and executor, set `JINA_MP_START_METHOD=spawn` to avoid inheriting the parent storage registry. Check the image digest in the startup log and verify claim support on `/agent/execute`.
+
+Enable `execute_python` and `publish_artifact` in the selected runtime's `agentSystemTools`. Assign them explicitly to a trusted single agent, save and open a new session. The workspace belongs to one attempt. A retry or review that requires another VM discards scratch files. Store durable results by publishing them with the completed reply. A later call can request a previous attachment in the same thread by passing its ID as `input_id`. No shell or external storage account is required.
+
+Limit Python calls to 30 seconds with under 8 KiB of printed output. Allow up to four nonempty files of 4 MiB each per turn. The guest rejects links and directory paths. The host checks ownership and file integrity. Review generated content independently before use. Reply guardrails do not scan binary attachments.
+
+### Skill resource folders
+
+Use the same S3 bucket and endpoint for the agent worker and Studio. Rebuild the guest and restart the worker after updating the tool channel. For a private turn with a pinned skill and explicit `/brand-guidelines branding/customer/` request, the host checks the active organization membership and pending job. The first authorized Python call receives a read-only snapshot of the selected folder at `SKILL_RESOURCES`. The root only includes immediate files. A selected subdirectory includes its descendants. The host caps input at 64 files, 4 MiB each and 16 MiB total. The guest has no S3 credentials. Use the existing artifact tool to return generated files.

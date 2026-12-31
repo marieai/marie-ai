@@ -7,10 +7,11 @@ import hashlib
 import json
 import os
 import socket
+import stat
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from .agent_package import package_sources
 from .protocol import WORKLOAD_NAME, invocation, output_format
@@ -84,6 +85,8 @@ def invoke_handler(
                     workspaces
                     / hashlib.sha256(participant['visit'].encode()).hexdigest()
                 )
+        if participant is None and workspaces is not None:
+            workspace = workspaces / 'agent'
         files = package_sources(*package, binding, delegation=participant is not None)
     text = asyncio.run(
         run_workload(
@@ -107,6 +110,64 @@ def invoke_handler(
     return json.dumps({'text': text}, ensure_ascii=False).encode()
 
 
+def workspace_tool(
+    workspace: Path, name: str, arguments: dict, source: tuple[str, bytes] | None
+) -> bytes:
+    """Use the existing offline Python workload and the agent's scratch directory."""
+    from .tool_contract import ARTIFACT_LIMIT, valid_artifact_name
+
+    try:
+        if name == 'publish_artifact':
+            filename = arguments['name']
+            if not valid_artifact_name(filename):
+                raise ValueError
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(workspace / filename, flags), 'rb') as handle:
+                info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError
+                data = handle.read(ARTIFACT_LIMIT + 1)
+                if not 0 < len(data) <= ARTIFACT_LIMIT:
+                    raise ValueError
+                return b'F' + data
+        if name != 'execute_python':
+            raise ValueError
+        if source:
+            filename, data = source
+            if not valid_artifact_name(filename):
+                raise ValueError
+            with NamedTemporaryFile(dir=workspace) as handle:
+                handle.write(data)
+                handle.flush()
+                os.link(handle.name, workspace / filename)
+        output = asyncio.run(
+            asyncio.wait_for(
+                run_workload(
+                    BINARY,
+                    PROFILES,
+                    {'workload': 'python', 'task': arguments['code'], 'capture': True},
+                    workspace=workspace,
+                    agent_python=True,
+                    max_output_bytes=8192,
+                ),
+                timeout=30,
+            )
+        )
+        if not output.endswith(('P\n', 'E\n')):
+            return b'EIncomplete Python execution.'
+        return (output[-2] + output[:-2]).encode()
+    except FileExistsError:
+        return b'EInput filename already exists. Inspect or rename it before retrying.'
+    except (asyncio.TimeoutError, TimeoutError):
+        return b'EPython exceeded 30 seconds. Reduce the work and try again.'
+    except ValueError as exc:
+        if str(exc).startswith('Box workload output exceeded'):
+            return b'EPython output exceeded 8 KiB. Print a shorter summary.'
+        return b'EUse a regular nonempty file of at most 4 MiB in the workspace root.'
+    except (RuntimeError, OSError, KeyError):
+        return b'ECheck the filename, file size or Python runtime. No output returned.'
+
+
 def main() -> None:
     """Accept a single supervisor connection after guest init drops privileges."""
     from deploy.firecracker.sandbox_channel import BOOT_SIZE, Boot, serve_guest
@@ -121,7 +182,12 @@ def main() -> None:
     with conn:
         conn.settimeout(boot.binding['timeout_seconds'])
         with TemporaryDirectory(prefix='marie-visits-', dir='/tmp') as workspace:
-            serve_guest(conn, boot, partial(invoke_handler, workspaces=Path(workspace)))
+            serve_guest(
+                conn,
+                boot,
+                partial(invoke_handler, workspaces=Path(workspace)),
+                workspace=Path(workspace) / 'agent',
+            )
         # PID 1 must remain alive while the VMM drains the reply.
         conn.shutdown(socket.SHUT_WR)
         conn.recv(1)

@@ -12,6 +12,7 @@ from deploy.marie_sandbox.model_contract import model_selection
 from deploy.marie_sandbox.protocol import bounded_text
 from deploy.marie_sandbox.tool_contract import (
     BOX_TOOLS,
+    SESSION_TOOLS,
     WEB_TOOLS,
     effective_tool_ids,
     step_ids,
@@ -121,6 +122,7 @@ async def _admit_tools(
         )
         if (
             remote is None
+            and binding not in SESSION_TOOLS
             and binding not in WEB_TOOLS
             and binding not in BOX_TOOLS
             and binding
@@ -378,6 +380,11 @@ async def _admit_members(
                     'compositionToolIds': edge['toolIds'],
                     'stepToolIds': step,
                     'allowStepTools': allow,
+                    **(
+                        {'reviewAllTools': True}
+                        if review_all or manifest.get('reviewAllTools')
+                        else {}
+                    ),
                 }
             )
             await visit(

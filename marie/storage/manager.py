@@ -1,15 +1,15 @@
 import fnmatch
-from concurrent.futures import ThreadPoolExecutor
-from os import PathLike
-from pathlib import Path
-from typing import MutableMapping, Any, List, Optional, Union, Dict
+import io
 import multiprocessing as mp
 import os
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from os import PathLike
+from pathlib import Path
+from typing import Any, Dict, List, MutableMapping, Optional, Union
+
 from marie.excepts import BadConfigSource
 from marie.logging_core.predefined import default_logger as logger
-
-import io
 
 StrOrBytesPath = Union[str, Path, PathLike]
 
@@ -221,6 +221,11 @@ class StorageManager:
             if path.startswith(p):
                 return StorageManager._PATH_HANDLERS[p]
         return StorageManager._NATIVE_PATH_HANDLER
+
+    @staticmethod
+    def registered_handler(prefix: str) -> PathHandler | None:
+        """Return the configured handler for an exact protocol without native fallback."""
+        return StorageManager._PATH_HANDLERS.get(prefix)
 
     @staticmethod
     def register_handler(handler: PathHandler, native: Optional[bool] = False) -> None:

@@ -5,14 +5,45 @@ from __future__ import annotations
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 MAX_TOOLS = 32
+BOARD_IDS = {
+    str(uuid5(NAMESPACE_URL, 'marie:board:' + name)): name
+    for name in ('board_read', 'board_publish', 'board_note')
+}
 MAX_TOOL_CALLS = 64
 # One authorization and one guest receipt per call, plus usage and a checkpoint.
 MAX_TOOL_FRAMES = 2 * MAX_TOOL_CALLS + 2
+SESSION_TOOLS = frozenset({'execute_python', 'publish_artifact'})
+ARTIFACT_LIMIT = 4 * 1024 * 1024
+RESOURCE_COUNT = 64
+RESOURCE_LIMIT = 16 * 1024 * 1024
+
+
+def valid_resource_path(path: str) -> bool:
+    """Only allow relative, non-hidden paths under a private skill mount."""
+    return (
+        isinstance(path, str)
+        and len(path.encode()) <= 512
+        and all(
+            part
+            and part.isprintable()
+            and not part.startswith('.')
+            and len(part.encode()) <= 255
+            and '\\' not in part
+            for part in path.split('/')
+        )
+    )
+
+
+WorkspaceExchange = Callable[[str, tuple[str, bytes] | None], Awaitable[bytes]]
 WEB_TOOLS = frozenset({'web_search', 'web_fetch'})
 BOX_TOOLS = frozenset({'file_read', 'file_write', 'file_edit', 'shell'})
+
+
+def valid_artifact_name(name: str) -> bool:
+    return bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,126}', name))
 
 
 class InvalidToolArguments(ValueError):
@@ -80,7 +111,11 @@ def effective_tool_ids(manifest: dict, additions: object) -> dict[str, bool]:
 def validate_descriptors(value: object) -> None:
     ids = set()
     names = set()
-    for entry in _tool_list(value):
+    # Keep the saved tool limit independent of invocation-scoped board tools.
+    if not isinstance(value, list) or len(value) > MAX_TOOLS + len(BOARD_IDS) + 1:
+        raise ValueError('Too many tool descriptors')
+    ordinary = 0
+    for entry in value:
         if (
             not isinstance(entry, dict)
             or entry.keys() - {'requireApproval'}
@@ -99,6 +134,12 @@ def validate_descriptors(value: object) -> None:
             raise ValueError('Duplicate tool descriptor')
         ids.add(identity)
         names.add(entry['name'])
+        if BOARD_IDS.get(identity) != entry['name']:
+            ordinary += 1
+    if ordinary > MAX_TOOLS + int(
+        'handoff_to_agent' in names and bool(ids & BOARD_IDS.keys())
+    ):
+        raise ValueError('Expected at most 32 tools')
 
 
 @dataclass(frozen=True)
@@ -111,7 +152,11 @@ class ToolChannel:
     initial_package: tuple[bytes, bytes] | None = None
     complete: Callable[[], bytes] | None = None
     sibling: Callable[[], tuple[bytes, tuple[bytes, bytes]] | None] | None = None
+    workspace_dispatch: (
+        Callable[[str, str, dict, WorkspaceExchange], Awaitable[object]] | None
+    ) = None
     remaining: Callable[[], float] | None = None
+    resources: Callable[[], Awaitable[dict[str, bytes]]] | None = None
 
 
 def valid_tool_frame(event: dict) -> bool:

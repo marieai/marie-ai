@@ -141,12 +141,8 @@ observer() { kubectl --kubeconfig "$work/observer" --context "$vm" auth can-i "$
 observer get externalsecrets.external-secrets.io -n "$workload" --quiet
 [[ $(observer get secrets -n "$workload" || true) == no ]]
 [[ $(observer create pods -n "$workload" || true) == no ]]
-# Trust only this probe's CA in the Git subprocess. Leave system trust untouched.
-mkdir "$work/bin"
-# shellcheck disable=SC2016
-printf '#!/bin/sh\nexport GIT_SSL_CAINFO="${0%%/*}/../tls/ca.crt"\nexec "%s" "$@"\n' "$(command -v git)" > "$work/bin/git"
-chmod 700 "$work/bin/git"
-(cd "$module" && PATH="$work/bin:$PATH" DEV="$work" M3_TEST_MULTIPASS=1 M3_TEST_BAO_ADDR="$bao_addr" \
+# The test pins tls/ca.crt in the slot writer separately from the OpenBao CA.
+(cd "$module" && DEV="$work" M3_TEST_MULTIPASS=1 M3_TEST_BAO_ADDR="$bao_addr" \
   go test -tags integration ./internal/hosted -run '^TestManagementFlux$' -count=1 -timeout=5m -v)
 jq -e '.projections|length==9' "$work/projection-receipt" >/dev/null
 check_slot

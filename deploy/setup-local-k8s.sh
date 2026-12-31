@@ -272,6 +272,12 @@ setup_k3d() {
         [[ "${KUBECONFIG:-}" == /* && ! -e "$KUBECONFIG" && "$KUBECONFIG" != *:* ]] ||
             { log_error "Set KUBECONFIG to a new, absolute file path"; return 1; }
         k3d_args+=(--api-port 127.0.0.1:random --kubeconfig-update-default=false --kubeconfig-switch-context=false)
+        if [[ -n "${K3D_ISOLATED_INGRESS_PORT:-}" ]]; then
+            [[ $K3D_ISOLATED_INGRESS_PORT =~ ^[1-9][0-9]{3,4}$ ]] &&
+                (( K3D_ISOLATED_INGRESS_PORT >= 1024 && K3D_ISOLATED_INGRESS_PORT <= 65535 )) ||
+                { log_error "Use a loopback ingress port between 1024 and 65535"; return 1; }
+            k3d_args+=(--port "127.0.0.1:${K3D_ISOLATED_INGRESS_PORT}:80@loadbalancer")
+        fi
         if [[ -n "${K3D_REGISTRY_USE:-}" ]]; then
             k3d_args+=(--registry-use "$K3D_REGISTRY_USE")
         fi
@@ -403,7 +409,8 @@ print_usage() {
     echo "  LOCAL_BIN=<path>      Install kind/k3d here if missing (default: ~/.local/bin)"
     echo "  KIND_VERSION=<ver>    kind version to install if missing (default: v0.24.0)"
     echo "  K3D_VERSION=<ver>     k3d version to install if missing (default: v5.7.5)"
-    echo "  K3D_ISOLATED=true     Require a new absolute KUBECONFIG and expose only the loopback API"
+    echo "  K3D_ISOLATED=true     Require a new absolute KUBECONFIG and expose the loopback API by default"
+    echo "  K3D_ISOLATED_INGRESS_PORT  Optionally publish HTTP on loopback for an isolated target"
     echo "  K3D_REGISTRY_USE      Attach a dedicated k3d registry in isolated mode"
     echo "  EXPOSE_OPTIONAL_PORTS=true|false"
     echo "  HTTP_HOST_PORT=<port> Marie HTTP host port (default: 8080)"

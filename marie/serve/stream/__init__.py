@@ -96,11 +96,12 @@ class RequestStreamer:
                         previous_parameters=None,
                         endpoint=endp,
                     )
-                    if (
-                        leaf_input_output_model is not None
-                        and len(leaf_input_output_model) > 0
-                    ):
-                        _endpoints_models_map[endp] = leaf_input_output_model[0]
+                    # Parallel branches without this endpoint propagate empty
+                    # schemas. They must not replace a matching branch's models.
+                    for models in leaf_input_output_model or ():
+                        if models["input"] is not None and models["output"] is not None:
+                            _endpoints_models_map[endp] = models
+                            break
         cached_models = {}
         for k, v in _endpoints_models_map.items():
             if v["input"].__name__ not in cached_models:

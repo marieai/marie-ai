@@ -90,6 +90,7 @@ install -m 644 "$repo"/packages/marie-agent/src/marie/agent/tools/filesystem/{fi
     "$root/opt/agent/lib/python3.12/site-packages/marie/agent/tools/filesystem/"
 install -d -m 755 "$root/opt/workloads/repository-agent"
 install -m 644 "$src"/../marie_sandbox/profiles/repository-agent/{box.toml,launch.py,policy.dw} "$root/opt/workloads/repository-agent/"
+install -m 644 "$src"/../marie_sandbox/profiles/python/{agent.toml,skills.toml,run.py} "$root/opt/workloads/python/"
 for contract in "$src"/../marie_sandbox/profiles/*/contract.py; do
     module_dir=$(basename "$(dirname "$contract")")
     install -D -m 444 "$contract" "$root/app/deploy/marie_sandbox/profiles/$module_dir/contract.py"

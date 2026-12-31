@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from datetime import datetime, timedelta, timezone
-from uuid import NAMESPACE_OID, uuid5
+from uuid import NAMESPACE_OID, UUID, uuid5
 
 from deploy.marie_sandbox.protocol import MAX_WIRE_BYTES, bounded_text, decode_json
 from marie.executor.agent.repository_tools import validate_repository_tool_arguments
@@ -118,6 +118,7 @@ class ToolReview:
     ) -> None:
         self.item = item
         self.root_grants = grants
+        self.board: UUID | None = None
         self.bundle = bundle
         self.visits: list[dict] = []
         self.composition: dict | None = None
@@ -133,7 +134,17 @@ class ToolReview:
 
     @property
     def grants(self) -> list[dict]:
-        return self.member['grants'] if self.member else self.root_grants
+        if not self.member:
+            return self.root_grants
+        return self.member['grants'] + self.member_board_grants
+
+    @property
+    def member_board_grants(self) -> list[dict]:
+        from marie.executor.agent.repository_board import board_grants
+
+        if self.board and self.member:
+            return board_grants(self.member.get('reviewAllTools', False))
+        return []
 
     @property
     def visit_id(self) -> str:

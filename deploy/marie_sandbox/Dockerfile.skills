@@ -1,0 +1,16 @@
+# Layer optional skill dependencies onto Marie's existing Box application image.
+ARG SANDBOX_IMAGE=marie-sandbox:latest
+FROM ${SANDBOX_IMAGE}
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends libreoffice-calc libreoffice-writer libreoffice-impress fonts-liberation \
+    && rm -rf /var/lib/apt/lists/* \
+    && /opt/agent/bin/python -m pip install --no-cache-dir openpyxl==3.1.5 python-docx==1.2.0 python-pptx==1.0.2 defusedxml==0.7.1 reportlab==4.4.10
+COPY --from=skills xlsx /opt/skills/xlsx
+COPY --from=skills pptx /opt/skills/pptx
+COPY --from=skills docx /opt/skills/docx
+COPY --from=skills pdf /opt/skills/pdf
+RUN echo '7265aa4a41f5273596ee5694ce8a4d881c18adafb6203fece769107d08403263  /opt/skills/xlsx/scripts/recalc.py' | sha256sum -c - \
+ && echo 'bcfa227707681ffbecc0f0af5c4e7155407b3baaf5cec5cdd41387c97cdd40c7  /opt/skills/xlsx/scripts/office/soffice.py' | sha256sum -c -
+COPY skills.toml /opt/workloads/python/skills.toml
+RUN ln -s /usr/lib/libreoffice/program/soffice.bin /opt/agent/bin/soffice
+USER ubuntu

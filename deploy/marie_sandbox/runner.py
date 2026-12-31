@@ -24,6 +24,7 @@ async def run_workload(
     max_output_bytes: int = MAX_TEXT_BYTES,
     package_files: dict[str, bytes] | None = None,
     workspace: Path | None = None,
+    agent_python: bool = False,
     tool_dispatch: Callable[[bytes], bytes] | None = None,
 ) -> str:
     """Run a validated invocation with the output budget supplied by its caller."""
@@ -32,7 +33,13 @@ async def run_workload(
     name = request['workload']
     if not WORKLOAD_NAME.fullmatch(name):
         raise ValueError('Invalid Box workload')
-    profile = profiles / name / 'box.toml'
+    if agent_python and (
+        name != 'python' or workspace is None or tool_dispatch is not None
+    ):
+        raise ValueError('Expected a private Python workspace')
+    profile = profiles / name / ('agent.toml' if agent_python else 'box.toml')
+    if agent_python and Path('/opt/skills').is_dir():
+        profile = profiles / name / 'skills.toml'
     if not profile.is_file():
         raise ValueError('Unknown Box workload')
     with TemporaryDirectory(prefix='marie-sandbox-', dir='/tmp') as directory:
@@ -51,6 +58,13 @@ async def run_workload(
         rendered = template.replace('{{run_dir}}', directory).replace(
             '{{profile_dir}}', json.dumps(str(profile.parent), ensure_ascii=False)[1:-1]
         )
+        if agent_python and (workspace.parent / 'resources').is_dir():
+            # Only the authenticated guest channel can populate this sibling.
+            path = json.dumps(str(workspace.parent / 'resources'))
+            rendered = rendered.replace(
+                '[agent.env]', f'[agent.env]\nSKILL_RESOURCES = {path}'
+            )
+            rendered = rendered.replace('read = [', f'read = [{path}, ', 1)
         settings = tomllib.loads(rendered)
         if settings.get('box_dir') != str(root / 'state') or settings.get(
             'agent', {}

@@ -1,0 +1,15 @@
+# Same Python workload, scoped to the current repository agent's workspace.
+name = "python"
+box_dir = "{{run_dir}}/state"
+[agent]
+command = ["/opt/agent/bin/python", "-IB", "{{profile_dir}}/run.py"]
+workspace = "{{run_dir}}/workspace"
+[agent.env]
+HOME = "{{run_dir}}/workspace"
+TMPDIR = "{{run_dir}}/workspace"
+PATH = "/opt/agent/bin:/usr/bin:/bin"
+[agent.filesystem]
+read = ["/opt/agent", "/opt/skills", "/usr/lib", "/usr/share/fonts", "/usr/share/libreoffice", "/usr/share/fontconfig", "/etc/fonts", "/etc/libreoffice", "/var/cache/fontconfig", "{{run_dir}}/workspace"]
+read_file = ["{{profile_dir}}/run.py"]
+write = ["{{run_dir}}/workspace"]
+exec = ["/opt/agent/bin/python", "/opt/agent/lib/python3.12/site-packages", "/usr/lib/python3.12/lib-dynload", "/usr/lib/libreoffice/program", "/usr/bin/timeout"]

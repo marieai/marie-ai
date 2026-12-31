@@ -252,7 +252,9 @@ path for another layout. Docker must have access to `postgres:17-alpine`.
 The script builds a fresh standalone CLI. It prepares temporary OpenBao
 and Gitea instances, a read-only observer and a Flux service account that
 can manage ExternalSecrets in the workload namespace. It uses a private
-test directory for the credentials and the test CA. The observer cannot
+test directory for credentials and separate Git and OpenBao CAs. The
+slot writer pins the public Git CA by SHA-256. Flux receives its own
+copy through the reader Secret. The observer cannot
 read Kubernetes Secrets or create Pods.
 
 The integration test registers the actual cluster, namespace and controller

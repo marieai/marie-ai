@@ -9,8 +9,8 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from threading import Lock
 from typing import Any, TextIO
+from uuid import NAMESPACE_URL, uuid5
 
-from marie.agent.tools import AgentTool, ToolMetadata, ToolOutput
 from strands.hooks import (
     AfterInvocationEvent,
     BeforeToolCallEvent,
@@ -20,6 +20,8 @@ from strands.hooks import (
 from strands.tools.executors.sequential import SequentialToolExecutor
 from strands.types import Snapshot
 from strands.types.tools import ToolResult, ToolUse
+
+from marie.agent.tools import AgentTool, ToolMetadata, ToolOutput
 
 
 def _exchange(request: dict, *, output: TextIO | None = None) -> dict:
@@ -252,6 +254,11 @@ def repository_tools(
         or len({entry["name"] for entry in descriptors}) != len(descriptors)
         or not all(
             policy.get(d["toolId"], allow_step_tools)
+            or (
+                d["name"] in ("board_read", "board_publish", "board_note")
+                and d["toolId"] not in policy
+                and d["toolId"] == str(uuid5(NAMESPACE_URL, "marie:board:" + d["name"]))
+            )
             or (d["name"] == "handoff_to_agent" and d["toolId"] not in policy)
             for d in descriptors
         )

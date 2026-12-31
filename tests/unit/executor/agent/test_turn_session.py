@@ -147,3 +147,30 @@ def test_search_details_stay_out_of_model_history_and_guarded_replies() -> None:
     assert 'private search' not in json.dumps(saved['data'])
     guarded, _ = worker._checkpoint('blocked')
     assert b'private search' not in guarded
+
+
+def test_completed_file_keeps_attachment_id_and_discards_python_from_model_history() -> None:
+    worker = turn()
+    snapshot = invoke('null', 1)
+    steps = []
+    for name, args, result in (
+        ('execute_python', {'code': 'print(42)'}, 'large output'),
+        ('publish_artifact', {'name': 'a.txt'}, 'file identifier'),
+    ):
+        steps.extend([
+            {'role': 'assistant', 'content': [{'toolUse': {
+                'name': name, 'toolUseId': name, 'input': args,
+            }}]},
+            {'role': 'user', 'content': [{'toolResult': {
+                'toolUseId': name, 'status': 'success', 'content': [{'text': result}],
+            }}]},
+        ])
+    snapshot['data']['messages'][1:1] = steps
+    worker.accept(json.dumps(snapshot), 'next')
+    worker.artifacts['publish_artifact'] = ({'name': 'a.txt'}, b'42')
+    raw, calls = worker._checkpoint('ok')
+    assert len(calls) == 2
+    assert b'file identifier' in raw
+    assert b'print(42)' not in raw and b'large output' not in raw
+    assert len(json.loads(raw)['data']['messages']) == 4
+    assert b'file identifier' not in worker._checkpoint('redacted')[0]
